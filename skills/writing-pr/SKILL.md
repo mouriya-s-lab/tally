@@ -5,7 +5,7 @@ description: 起草或修复 open PR：closing link、实现说明、重试评�
 
 # writing-pr
 
-PR 承载实现说明与证据：正文说明 diff 怎样兑现 issue 的原因、结果与契约；证据由 `skill://gh-contract` 的 `ghc` 采集，作为证据包 comment 发在 PR 上。现场、原因、范围和预期结果在 `skill://writing-issue`，裁决在 `skill://review-pr`。讨论位置与已合并记录的处理按 `~/.claude/rules/git.rule.md` 的「GitHub issue / PR routing rule」，更严的 repo-local 流程优先。
+PR 承载实现说明与证据：正文说明 diff 怎样兑现 issue 的原因、结果与契约；证据由 `gh-contract` skill（`../gh-contract/SKILL.md`）的 `ghc` 采集，作为证据包 comment 发在 PR 上。现场、原因、范围和预期结果在 `writing-issue` skill，裁决在 `review-pr` skill。讨论位置与已合并记录的处理按 `git` 规则的「GitHub issue / PR routing rule」，更严的 repo-local 流程优先。
 
 模板由 PR 交付的 issue 决定：「无代码变更」issue 用无代码变更模板，其余用标准模板并发布证据包；把树的缓冲分支合入默认分支的用 tree PR 模板。总体验收 issue 没有自己的 PR，证据发在它上面，由 tree PR 关闭。
 
@@ -52,13 +52,13 @@ PR 承载实现说明与证据：正文说明 diff 怎样兑现 issue 的原因�
 1. 开工前跑 `ghc ev plan <issue>`，逐条结果定下从哪个真实入口观察、在哪个环境、需要哪些前置（部署目标、依赖服务、数据、凭据），实现要把这个入口交出来。`[改]` 与 `[保持]` 的改动前观察在 base 提交的干净检出上采，这时就可以采。
 2. 实现、提交并通过 `review diff` 后，逐条结果采集：
    - 命令行能读到的：`ghc ev run <issue> --result N [--step S] --shows "<看点>" -- <命令>`。一条记录同时证明多条结果时用 `--result N,M`。
-   - 界面上的：Web 界面按 `skill://ego-browser`、Tern 界面按 `skill://tern` 操作到该状态并截图，再 `ghc ev attach <issue> --result N [--step S] --shows "<看点>" <图片>`。
+   - 界面上的：Web 界面按 `ego-browser` skill、Tern 界面按 `tern` skill 操作到该状态并截图，再 `ghc ev attach <issue> --result N [--step S] --shows "<看点>" <图片>`。
    - issue 声明了多个面时用 `--face` 指明这条记录经哪个面观察；每个声明的面至少有一条结果经它观察。
 3. `ghc ev check <issue>` 退出码 0 才开 PR；它列出的缺失、过期、无效项就是待办。工作区有未提交改动时 `ghc` 拒绝采集；在 `review 证据和 PR` 通过之前，HEAD 变了且自记录以来改动不只是 `.md` 文件，才在新 HEAD 上重采；一旦 `review 证据和 PR` 通过，PR 直接合入中转分支，即便为解冲突更新分支也必定不再重采。
 
 **证据成立的两条规则。**
 
-- 经真实入口观察：产品的 CLI、HTTP 接口、界面、控制面或数据库读回，环境按 issue 的「测试形态」，不升级；运行强度按 `~/.claude/rules/runtime-verification-required.rule.md`。
+- 经真实入口观察：产品的 CLI、HTTP 接口、界面、控制面或数据库读回，环境按 issue 的「测试形态」，不升级；运行强度按 `runtime-verification-required` 规则。
 - 本次自写的测试、mock、stub，以及专为取证写的 driver，输出不算证据。
 
 准备动作（造数据、起依赖、切换设置）和多条命令可以在同一条记录里，只要看点指向的读数来自真实入口。输出不手写、不挪用别次的；PR 正文不贴日志或截图。
@@ -69,7 +69,7 @@ PR 承载实现说明与证据：正文说明 diff 怎样兑现 issue 的原因�
 
 - 换一个入口、输入或环境能观察到：直接换，这是你的决定，不改 issue。
 - 结果本身与事实不符（现场写错了，或它要求的行为与实现后的事实、既有行为矛盾），或它在本 issue 这一层没有入口：不改写结果迁就实现。在 PR thread（PR 还没开时在 issue 上）写「结果 N：<不符的事实与证据>；建议改为 <…>」或「建议移给 <能观察它的 issue>」，交派工方裁决；该结果的证据如实缺失，其余结果照常采集。issue 改写这条结果后只需重采这一条。
-- 外部 blocker 用 `skill://writing-issue` 发布并写解除条件。缺凭据先按 `credentials-from-owning-source` 规则查拥有方的 secret store 与本机既有来源。
+- 外部 blocker 用 `writing-issue` skill 发布并写解除条件。缺凭据先按 `credentials-from-owning-source` 规则查拥有方的 secret store 与本机既有来源。
 
 这次采集是每条结果唯一的一次证明：review 判断证据而不重跑，合并后也不重跑。
 

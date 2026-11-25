@@ -5,7 +5,7 @@ description: 起草或修订单个 GitHub issue：先调查并写清现场（提
 
 # writing-issue
 
-本 skill 管单个 issue。两个及以上相关 issue 用 `skill://writing-complex-issues` 组织成树；PR 的实现说明与证据用 `skill://writing-pr`，关闭裁决用 `skill://review-pr`。issue 与 PR 各承载什么按 `~/.claude/rules/git.rule.md` 的「GitHub issue / PR routing rule」，更严的 repo-local 规则优先；目标 repo 使用 coder-loop preset 时，先读 `presets/<preset>/contract.md` 的分类 label、必需段和 review replay 契约。
+本 skill 管单个 issue。两个及以上相关 issue 用 `writing-complex-issues` skill 组织成树；PR 的实现说明与证据用 `writing-pr` skill，关闭裁决用 `review-pr` skill。issue 与 PR 各承载什么按 `git` 规则的「GitHub issue / PR routing rule」，更严的 repo-local 规则优先；目标 repo 使用 coder-loop preset 时，先读 `presets/<preset>/contract.md` 的分类 label、必需段和 review replay 契约。
 
 ## 先写现场
 
@@ -26,13 +26,13 @@ issue 是一段叙事：已经发生了一件事，所以要改。写别的段�
 - **现场里没有改法。** 改法在决策表或 PR；现场混入改法，后面的目标和结果都会被它牵着走。
 - **写不出来就停。** 缺的事实现在取得：复现、读日志、查历史 issue 与 PR，或按 [decision-closure](../writing-complex-issues/references/decision-closure.md) 派 subagent 取得；只有操作员知道的经过直接问操作员，写成陈述并注明出自操作员，不贴对话原话。现场仍然空着时，这条 issue 还不能写。
 
-读取已有 issue/PR 先用 `skill://gh-contract` 的 `ghc fetch <ref>` 完整落盘，之后只读本地文件。转述标清来源，来源互相矛盾时点明。
+读取已有 issue/PR 先用 `gh-contract` skill（`../gh-contract/SKILL.md`）的 `ghc fetch <ref>` 完整落盘，之后只读本地文件。转述标清来源，来源互相矛盾时点明。
 
 ## 从现场往后推
 
 后面每一段都要能指回现场；指不回去的句子是写作者自己加的，删掉。
 
-**一个问题。** 一段连贯的现场能撑起整个 issue；现场讲的是几件互不相干的事，就拆成树。正文不放草稿 ID、临时路径，也不写编排（谁实现、用哪个 agent 或模型、实现顺序、分支安排）：那由交付方决定（本机会话交付时按 `skill://delivering-issues`）。agent、模型或交付流程本身是要改的对象时除外。
+**一个问题。** 一段连贯的现场能撑起整个 issue；现场讲的是几件互不相干的事，就拆成树。正文不放草稿 ID、临时路径，也不写编排（谁实现、用哪个 agent 或模型、实现顺序、分支安排）：那由交付方决定（本机会话交付时按 `delivering-issues` skill）。agent、模型或交付流程本身是要改的对象时除外。
 
 **目标。** 现场里的哪件事不再发生，或者变成什么：谁在哪里观察到什么。自包含，不贴请求原话。目标之外、现场没有提到的改进不自行添加。
 
@@ -51,7 +51,7 @@ issue 是一段叙事：已经发生了一件事，所以要改。写别的段�
 | `[删]` | 现场里存在的入口、行为或数据不再存在 |
 | `[保持]` | 改动经过的路径上，现场里正常的行为保持原样 |
 
-- 类型是给交付方的参考：它决定证据默认用前后对比、新功能还是删功能的模板（`skill://writing-pr`「证据」）。采集证据的人发现实际情况不同时按实际类型采集，不为此改 issue。
+- 类型是给交付方的参考：它决定证据默认用前后对比、新功能还是删功能的模板（`writing-pr` skill「证据」）。采集证据的人发现实际情况不同时按实际类型采集，不为此改 issue。
 - 改动只作用于部分人群、入口或状态时，单列一条 `[保持]` 写其余部分的已有行为不变。
 - 裁决了状态空间或错误分类时，逐个 variant 写可观察表现（哪个错误码对应什么界面、消息或 exit status），不用「出错时给出提示」概括。
 - 结果要能被证伪：读者能说出看到什么算没达到。发布前设想最省事的交付：用户的问题没解决也能说每条结果都达到了，就把结果写得更具体。

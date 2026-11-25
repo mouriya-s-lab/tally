@@ -1,7 +1,7 @@
 ---
 name: gh-contract
 description: ghc CLI：程序化读取与检查 GitHub issue/PR 内容——完整抓取、issue/PR/树 lint、按预期结果采集证据与发布证据包、review 结论首行、PR 合并与 tree PR 合并前提。writing-issue / writing-complex-issues / writing-pr / review-pr / delivering-issues 要求调用它的地方使用。
-hide: true
+disable-model-invocation: true
 ---
 
 # gh-contract
@@ -9,8 +9,10 @@ hide: true
 `ghc` 把 issue/PR 正文按模板解析成类型化内容再检查；`gh` 仍是传输层。凡是有确定答案的检查（抓全没有、关闭的是不是这个 issue、issue 有没有带原样记录的现场、每条结果有没有标类型、每条结果在当前 HEAD 上有没有证据、review 结论对当前输入是否仍有效、PR 是否落在该去的分支）以 `ghc` 的结果为准，不再人工核对。需要判断的部分（证据是否有意义、实现说明是否回答原因、代码审查）仍按各 skill 文字执行。
 
 ```bash
-~/.claude/skills/gh-contract/bin/ghc <command>
+ghc <command>
 ```
+
+`ghc` 是 `PATH` 上指向本 skill `bin/ghc` 的命令；`PATH` 上没有时，直接运行本 SKILL.md 所在目录下的 `bin/ghc`。
 
 `<ref>` 写 `owner/repo#N` 或 github.com 链接。完整用法：`ghc help`。
 
@@ -37,11 +39,11 @@ hide: true
 
 - 证据只能经 `ghc ev run` / `ghc ev attach` 产生；不在 PR 正文、comment 或报告里手写输出、日志或截图。
 - 证据挂在 issue 的预期结果上。结果上的类型决定模板：`[改]` 与 `[保持]` 多交一条 `before`，在 base 提交的检出上采；`[新]` 与 `[删]` 只交 HEAD 上的观察。issue 标的类型是参考，`--kind` 按实际类型采集，证据包标出差异。
-- 每条记录带 `--shows`：一句话写明 reviewer 能从它看出什么。怎样观察由采集的人在实现后决定：经真实入口；本次自写的测试、mock、stub 和取证 driver 的输出不算（`skill://writing-pr`「证据」）。
+- 每条记录带 `--shows`：一句话写明 reviewer 能从它看出什么。怎样观察由采集的人在实现后决定：经真实入口；本次自写的测试、mock、stub 和取证 driver 的输出不算（`writing-pr` skill「证据」）。
 - issue 声明多个面时用 `--face` 指明记录经哪个面观察，面决定步骤（`ghc ev plan` 列出）；每个声明的面至少要有一条结果经它观察。
 - 采集前提交改动：checkout 有未提交的 tracked 改动时 `ghc` 拒绝采集。在 `review 证据和 PR` 通过之前，HEAD 变了且自记录以来改动不只是 `.md` 文件（或新 HEAD 不是记录所在 HEAD 的后代），旧记录对新 HEAD 失效，在新 HEAD 上重采；只改了 `.md` 文件时，记录仍对新 HEAD 有效，`ghc ev check` 照常判 linked，不重采（改动前的记录按 base 判定，不受此影响）；issue 改写了某条结果的文字，只有这条结果的记录失效。一旦 `review 证据和 PR` 通过（`PASS`），PR 直接合入中转分支，必定不再 review 也不要再重新采集证据；之后为合入中转分支用 merge 解冲突而更新 HEAD，`ghc gate list`、`ghc ev check <PR>` 与 `ghc merge-ready` 仍直接认可在 `PASS` 提交上已通过的结论与证据。后续再发生什么问题必须开新的 issue 和 PR。
 - 同一条结果的同一步骤取最新一条有效记录。
-- 截图经 `skill://gh-attachment` 上传为 GitHub 附件；日志以末尾片段写进证据包。
+- 截图经 `gh-attachment` skill 上传为 GitHub 附件；日志以末尾片段写进证据包。
 - `ghc ev publish` 发现疑似凭据时拒绝发布：换成不打印凭据的命令重新采集。
 - 证据记录存在 `${XDG_STATE_HOME:-~/.local/state}/ghc/<owner>/<repo>/<N>/`，是发布前的本地原始记录；发布出去的证据包 comment 发出后不改，HEAD 变化后发新的。
 

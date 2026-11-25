@@ -7,7 +7,7 @@ description: 实现 issue 时必读：单个、多个或一棵 issue 树
 
 本 skill 规定一个会话用子代理把 issue 推进到「代码进入默认分支、issue 已关闭」时怎么做：怎样拆、怎样并行、怎样测试、怎样合并。
 
-issue 写什么、PR 交什么、证据与合并前提怎样判定，在 `skill://writing-issue`、`skill://writing-complex-issues`、`skill://writing-pr`、`skill://review-pr` 和 `skill://gh-contract`，对任何执行方都一样。不经本会话派工的执行方只遵守那些契约，不读本 skill。
+issue 写什么、PR 交什么、证据与合并前提怎样判定，在 `writing-issue`、`writing-complex-issues`、`writing-pr`、`review-pr` 和 `gh-contract`（`../gh-contract/SKILL.md`）这几个 skill 里，对任何执行方都一样。不经本会话派工的执行方只遵守那些契约，不读本 skill。
 
 ## 会话持有 issue
 
@@ -41,7 +41,7 @@ issue 写什么、PR 交什么、证据与合并前提怎样判定，在 `skill:
 3. `[改]` 与 `[保持]` 结果的改动前观察现在就在 base 提交的干净检出上采。它要重现 issue 现场里的那一幕；重现不了，说明现场或结果与事实不符，按「契约问题」处理。
 4. 某条结果在本 issue 这一层没有入口，或环境不可达，现在就按「契约问题」处理，不留到实现之后。
 
-证据计划约束切分：每条结果的入口都要有切片负责交出，采集所需的环境在实现期间备好。具体用什么输入、读哪个数在实现完成后定（`skill://writing-pr`「证据」）。计划记在会话的本地计划里，不写进 issue。
+证据计划约束切分：每条结果的入口都要有切片负责交出，采集所需的环境在实现期间备好。具体用什么输入、读哪个数在实现完成后定（`writing-pr` skill「证据」）。计划记在会话的本地计划里，不写进 issue。
 
 ## 切片
 
@@ -69,7 +69,7 @@ issue 写什么、PR 交什么、证据与合并前提怎样判定，在 `skill:
 | review 证据和 PR | `ghc lint <PR>` 与 `ghc ev publish <PR>` 通过之后 | PR 当前 HEAD |
 | 总体验收 issue 每条功能结果的 e2e 证据（树里唯一的 e2e） | 树的 child 全部合入缓冲分支之后 | 缓冲分支当前提交 |
 
-- 构建、测试与证据采集由会话执行；证据的逐条采集可以作为一个切片派出，采集计划仍是会话开工前定下的那一份。两类 review 均由不继承本会话上下文的只读 reviewer 按 `skill://review-pr` 执行。
+- 构建、测试与证据采集由会话执行；证据的逐条采集可以作为一个切片派出，采集计划仍是会话开工前定下的那一份。两类 review 均由不继承本会话上下文的只读 reviewer 按 `review-pr` skill 执行。
 - 切片不测，review 不重跑证据，合并后不重跑。
 - 代码问题在 `review diff` 阶段一次审出、一次改完，定稿之后才采证据。在 `review 证据和 PR` 通过之前，HEAD 一变，`review diff` 的结论对新 HEAD 失效；已采的证据只在自记录以来改动不只是 `.md` 文件时才失效；一旦 `review 证据和 PR` 通过，PR 直接合入中转分支，必定不再 review，也不要再重新采集证据。
 - 实现途中要确认某段行为，跑针对这个疑点的一次探针，不跑整套。
@@ -77,12 +77,12 @@ issue 写什么、PR 交什么、证据与合并前提怎样判定，在 `skill:
 ## 合并纪律
 
 - **一个 issue，一个分支，一个 PR。** PR 的 diff 只含本 issue 的改动；base 是树的缓冲分支（树内 child）或默认分支（独立 issue）。只有会话把切片整合进 issue 分支。
-- **实现方不审自己的代码与 PR。** Review 分为两种，均由不继承本会话上下文的只读 reviewer 按 `skill://review-pr` 执行，review 期间不向该分支推送：
+- **实现方不审自己的代码与 PR。** Review 分为两种，均由不继承本会话上下文的只读 reviewer 按 `review-pr` skill 执行，review 期间不向该分支推送：
   1. **review diff**：切片整合、repo 检查通过并提交后立即进行，**此时不需要采集证据**。reviewer 把结论 comment 发到 issue（PR 已开出时发到 PR thread），第一行是 `ghc gate diff <issue> --head <被审提交的 sha> --result PASS|FAIL` 的输出。未通过则在原分支就地修代码、重跑 repo 检查，再送 `review diff`。
   2. **review 证据和 PR**：`review diff` 通过后采集证据、开出 PR，并在 `ghc lint <PR>` 与 `ghc ev publish <PR>` 通过后送审。reviewer 不重复确认 `ghc` 已经检查过的东西，重点看证据本身能否看出来解决了 issue，并把结论 comment 发到 PR thread。未通过则在原分支补采证据或修正 PR 正文，按 `writing-pr` 发重试评论，再送 `review 证据和 PR`；要改代码时先回到 `review diff`，新提交通过后在它上面重采证据。
 - **核实发现。** 会话逐条核实 reviewer 提出的发现；驳回或改判的写明判定、依据和核实所用的命令与输出。
 - **通过即合并，永不重审、永不重采。** 一旦 `review 证据和 PR` 通过（`PASS`），该 PR **直接合并到中转分支**（树内为缓冲分支 `tree/*`，独立 issue 为默认分支），**必定不再 review，也不要再重新采集证据**。别的 issue 合入或设计修正提交使 base 前进时，无冲突的直接合并；有冲突的用 merge 把 base 合入分支（不 rebase）、解完冲突后**直接合并，必定不再 review，也不要再重新采集证据**。`PASS` 之后分支上只加这种合并提交。`ghc merge-ready <PR> --issue <issue> --head <HEAD>` 退出码 0 后执行 `gh pr merge <N> --merge --match-head-commit <HEAD>`，合并后用实时状态确认；`ghc merge-ready` 核对的是：`PASS` 所在提交有 `review diff` 的 `PASS` 与证据，之后只新增了合并 base 的提交，checks 在要合并的 HEAD 上通过。
-- **后续问题必须开新的 issue 和 PR。** `review 证据和 PR` 通过之后再发生什么问题（包括解冲突、合入中转分支或后续组合时暴露的缺陷、遗漏或回归），必须用 `skill://writing-issue` 开新的 issue 和新的 PR（树内的作为 sub-issue 挂到树下，加入总体验收 issue 的组合对象与依赖），绝不在已通过的 PR 上重采或重审。单个 issue 的证据不证明组合，组合由总体验收负责。
+- **后续问题必须开新的 issue 和 PR。** `review 证据和 PR` 通过之后再发生什么问题（包括解冲突、合入中转分支或后续组合时暴露的缺陷、遗漏或回归），必须用 `writing-issue` skill 开新的 issue 和新的 PR（树内的作为 sub-issue 挂到树下，加入总体验收 issue 的组合对象与依赖），绝不在已通过的 PR 上重采或重审。单个 issue 的证据不证明组合，组合由总体验收负责。
 
 ### 树
 

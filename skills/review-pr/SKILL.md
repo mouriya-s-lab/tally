@@ -5,14 +5,14 @@ description: 分为 review diff（采证前只审代码 diff）与 review 证据
 
 # review-pr
 
-本 skill 将审查分为两种：**review diff**（采集证据前，只审代码 diff）与 **review 证据和 PR**（证据发布后，不重复确认 `ghc` 已检查过的东西，重点看证据本身能否看出来是否解决了 issue），并规定 issue 的关闭资格。现场、原因与预期结果见 `skill://writing-issue`，实现说明与证据见 `skill://writing-pr`，树的完备性见 `skill://writing-complex-issues`。有确定答案的检查以 `skill://gh-contract` 的 `ghc` 为准。
+本 skill 将审查分为两种：**review diff**（采集证据前，只审代码 diff）与 **review 证据和 PR**（证据发布后，不重复确认 `ghc` 已检查过的东西，重点看证据本身能否看出来是否解决了 issue），并规定 issue 的关闭资格。现场、原因与预期结果见 `writing-issue` skill，实现说明与证据见 `writing-pr` skill，树的完备性见 `writing-complex-issues` skill。有确定答案的检查以 `gh-contract` skill（`../gh-contract/SKILL.md`）的 `ghc` 为准。
 
-先用 `ghc fetch` 完整取得 issue（及已开出的 PR）的本地 payload（全部 review、thread、timeline、checks、图边、附件）；源码和 diff 从本地 checkout 读，不经 GitHub API 取代码。讨论位置与已合并记录的处理按 `~/.claude/rules/git.rule.md` 的「GitHub issue / PR routing rule」。
+先用 `ghc fetch` 完整取得 issue（及已开出的 PR）的本地 payload（全部 review、thread、timeline、checks、图边、附件）；源码和 diff 从本地 checkout 读，不经 GitHub API 取代码。讨论位置与已合并记录的处理按 `git` 规则的「GitHub issue / PR routing rule」。
 
 ## 边界
 
 - **把关，不代工。** 不替作者补测试、截图、PR body 或代码；缺口要求作者补。自己补跑的结果不算作者证据。
-- **以 issue 为尺。** 按原 issue 的现场、原因、预期结果与范围边界审，不追加它没写的目标或重构要求。本 diff 自身引入的缺陷（回归、越界改动、secret 或垃圾泄漏、破坏既有性质）在范围内；diff 之外的既有问题和「最好也做」的建议不阻塞本交付，按 `skill://writing-issue` 另开 issue 并附链接。
+- **以 issue 为尺。** 按原 issue 的现场、原因、预期结果与范围边界审，不追加它没写的目标或重构要求。本 diff 自身引入的缺陷（回归、越界改动、secret 或垃圾泄漏、破坏既有性质）在范围内；diff 之外的既有问题和「最好也做」的建议不阻塞本交付，按 `writing-issue` skill 另开 issue 并附链接。
 - **观察方式归 PR，产品要求归 issue。** 证据没让你看出某条结果达到时，要求作者在 PR 内换一种观察或补一条记录，不为此改 issue。结果本身与事实不符（现场写错了，或结果要求的行为与既有行为矛盾）才是 issue 的问题：指出并要求修正 issue 的那条结果，不放行，也不让实现者改写结果去迁就实现。修正只改写已有结果，不借机新增结果。
 
 ## 两种 Review
@@ -50,7 +50,7 @@ description: 分为 review diff（采证前只审代码 diff）与 review 证据
 
 - **如果 `review 证据和 PR` 通过（`PASS`），PR 直接合并到中转分支（树内为缓冲分支 `tree/*`，独立 issue 为默认分支），并且必定不再 review、也不要再重新采集证据。**
 - 即使合并前中转分支已前进或存在冲突，也只用 merge 把它合入分支、解冲突并直接完成合并，**必定不再 review，也不要再重新采集证据**；`PASS` 之后分支上不加别的提交。
-- **后续再发生什么问题（包括解冲突、合入中转分支或后续组合验收时暴露的任何问题），必须按 `skill://writing-issue` 开新的 issue 和新的 PR，绝不回写或重审已通过的 PR。**
+- **后续再发生什么问题（包括解冲突、合入中转分支或后续组合验收时暴露的任何问题），必须按 `writing-issue` skill 开新的 issue 和新的 PR，绝不回写或重审已通过的 PR。**
 
 ## 关闭资格
 

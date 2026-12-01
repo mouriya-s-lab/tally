@@ -3,6 +3,7 @@ import { z } from "@oh-my-pi/omptype/zod";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { InternalUrlRouter } from "@oh-my-pi/pi-coding-agent/internal-urls";
 import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { isLocalAgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session-handle";
 import { logger } from "@oh-my-pi/pi-utils";
 import { applyActiveTools } from "./omomp-shared/active-tools.ts";
 import { tr } from "./omomp-shared/i18n.ts";
@@ -95,7 +96,13 @@ class ProcessRuntime {
 	async start(pi: ExtensionAPI, ctx: ExtensionContext, identity: CoordinatorIdentity): Promise<void> {
 		if (this.started) return;
 		const root = AgentRegistry.global().get(MAIN_AGENT_ID)?.session;
-		if (ctx.agent.id !== MAIN_AGENT_ID || ctx.agent.kind !== "main" || !root || root.sessionManager !== ctx.sessionManager)
+		if (
+			ctx.agent.id !== MAIN_AGENT_ID ||
+			ctx.agent.kind !== "main" ||
+			!root ||
+			!isLocalAgentSession(root) ||
+			root.sessionManager !== ctx.sessionManager
+		)
 			throw new Error("Dispatch requires the actual native Main");
 		this.started = true;
 		this.binding = { pi, ctx };

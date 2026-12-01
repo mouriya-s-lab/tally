@@ -68,7 +68,7 @@ export function createHostPort(options: HostOptions): HostPort {
 	return {
 		bind(ctx) {
 			const ref = registry.get(ctx.agent.id);
-			if (!ref?.session || ref.session.sessionManager !== ctx.sessionManager)
+			if (!ref?.session || !isLocalAgentSession(ref.session) || ref.session.sessionManager !== ctx.sessionManager)
 				return { ok: false, error: { kind: "precondition", message: "Caller is not the current native session" } };
 			if (ref.id === MAIN_AGENT_ID && ref.kind === "main")
 				return {

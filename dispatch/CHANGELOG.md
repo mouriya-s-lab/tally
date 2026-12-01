@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Type-checks against omp 19.4.0, whose session handles gained `getForkBaseline()`: Main and seat identity checks now compare only this process's local sessions, so `bun run check` passes again with unchanged runtime behavior
+
 ## [0.4.0] - 2026-11-28
 
 ### Breaking Changes

@@ -108,7 +108,13 @@ function* startPlan(trigger: string): MainPlan {
 					},
 				},
 			};
-	for (const id of opened.value?.launchable ?? []) yield { call: { name: "dispatch_step", args: { ticketId: id, launch: true } } };
+	for (const id of opened.value?.launchable ?? [])
+		yield {
+			call: {
+				name: "dispatch_step",
+				args: { ticketId: id, launch: true, ...(scenario.launchRole === undefined ? {} : { role: scenario.launchRole }) },
+			},
+		};
 }
 
 function* attentionPlan(trigger: string): MainPlan {

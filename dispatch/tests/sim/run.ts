@@ -318,8 +318,8 @@ function normalizeDispatchCall(name: string | undefined, args: Record<string, un
 	}
 	if (name === "dispatch_step") {
 		const ticketId = typeof args.ticketId === "string" ? args.ticketId : undefined;
-		if (typeof args.launch === "object" && args.launch !== null) {
-			const role = (args.launch as { role?: unknown }).role;
+		if (args.launch === true) {
+			const role = args.role;
 			return {
 				op: "launch",
 				...(ticketId !== undefined ? { ticketId } : {}),
@@ -1407,6 +1407,19 @@ cases.push({
 	name: "tree-meerkat",
 	meerkat: { holdComment: null },
 	check: async (run) => [...(await tree.check(run)), ...(await meerkatChecks(run))],
+});
+const head = cases.find((item) => item.name === "head")!;
+const ROLE_LAUNCH = "Main named a role in launch";
+cases.push({
+	...head,
+	name: "launch-role",
+	scenario: (markers) => ({ ...head.scenario(markers), launchRole: "owner" }),
+	check: async (run) => {
+		const failures = await head.check(run);
+		return failures.includes(ROLE_LAUNCH)
+			? failures.filter((failure) => failure !== ROLE_LAUNCH)
+			: [...failures, `${ROLE_LAUNCH} went unreported`];
+	},
 });
 cases.push(...askCases({ agenda, waitUntil, start, kill, modelLog, seatSessions, simState, commonChecks }));
 

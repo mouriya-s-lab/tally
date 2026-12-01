@@ -57,6 +57,7 @@ export const scenarioSchema = z.object({
 	workRoles: z.array(z.string()),
 	retryFailed: z.string().optional(),
 	resumeFirst: z.string().optional(),
+	launchRole: z.string().optional(),
 	log: z.string(),
 });
 export type Scenario = z.infer<typeof scenarioSchema>;

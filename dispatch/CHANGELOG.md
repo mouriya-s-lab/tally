@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Seat agents are told they may use helpers only when they have `task`, which OMP grants seats only when `task.maxRecursionDepth` is `2` or higher (or `-1`); under OMP 19.4.0's default `1` seats run without `task`, and Dispatch never raises the setting
+
 ### Fixed
 
 - Type-checks against omp 19.4.0, whose session handles gained `getForkBaseline()`: Main and seat identity checks now compare only this process's local sessions, so `bun run check` passes again with unchanged runtime behavior

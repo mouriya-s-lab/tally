@@ -49,7 +49,8 @@ function playedBy(workflow: Workflow, agent: string): Workflow {
 		},
 	};
 }
-const SIM_WORKFLOW = playedBy(workflowOf(YAML.parse(readFileSync(join(ROOT, "src/default-workflow.yml"), "utf8"))), "sim-seat");
+const DEFAULT_WORKFLOW = workflowOf(YAML.parse(readFileSync(join(ROOT, "src/default-workflow.yml"), "utf8")));
+const SIM_WORKFLOW = playedBy(DEFAULT_WORKFLOW, "sim-seat");
 function judgeSubjects(workflow: Workflow): Map<string, "pullRequest" | "mergeCommit" | "parent"> {
 	const subjects = new Map<string, "pullRequest" | "mergeCommit" | "parent">();
 	for (const state of Object.values(workflow.ticket.states))
@@ -77,6 +78,8 @@ export type Run = {
 	proc: Subprocess<"pipe", number, number> | null;
 	starts: number;
 	mcp: boolean;
+	maxRecursionDepth: number;
+	packagedAgents: boolean;
 };
 export type Case = {
 	name: string;
@@ -84,6 +87,8 @@ export type Case = {
 	saved?: string[];
 	meerkat?: { holdComment: Pick<NonNullable<SimState["commentHold"]>, "skip" | "at"> | null; guardiansURL?: string };
 	mcp?: boolean;
+	maxRecursionDepth?: number;
+	packagedAgents?: boolean;
 	files: Record<string, string>;
 	issues: { title: string; children?: number[] }[];
 	requiredChecks: string[];
@@ -122,12 +127,14 @@ function setup(spec: Case): Run {
 				}
 			: null,
 	});
-	const workflow = spec.workflow ?? SIM_WORKFLOW;
+	const workflow = spec.workflow ?? (spec.packagedAgents ? DEFAULT_WORKFLOW : SIM_WORKFLOW);
 	for (const agent of workflowAgents(workflow))
-		writeFileSync(
-			join(work, ".omp", "agents", `${agent}.md`),
-			`---\nname: ${agent}\ndescription: Scripted dispatch seat for the state-flow simulation\nmodel: sim/seat\n---\n\nFollow the dispatch brief.\n`,
-		);
+		if (spec.packagedAgents) cpSync(join(ROOT, "agents", `${agent}.md`), join(work, ".omp", "agents", `${agent}.md`));
+		else
+			writeFileSync(
+				join(work, ".omp", "agents", `${agent}.md`),
+				`---\nname: ${agent}\ndescription: Scripted dispatch seat for the state-flow simulation\nmodel: sim/seat\n---\n\nFollow the dispatch brief.\n`,
+			);
 	writeFileSync(join(data, "workflow.yml"), JSON.stringify(encodeWorkflow(workflow), null, 1));
 	for (const file of spec.saved ?? []) {
 		mkdirSync(join(data, "state"), { recursive: true, mode: 0o700 });
@@ -192,6 +199,8 @@ function setup(spec: Case): Run {
 		proc: null,
 		starts: 0,
 		mcp: spec.mcp ?? false,
+		maxRecursionDepth: spec.maxRecursionDepth ?? 1,
+		packagedAgents: spec.packagedAgents ?? false,
 	};
 }
 
@@ -201,7 +210,16 @@ function start(run: Run): void {
 		stderr = openSync(join(run.dir, `omp-${run.starts}.stderr.log`), "a");
 	// The injected provider failure must surface at once: omp's automatic retry would otherwise wait out its budget.
 	const config = join(run.dir, "omp-config.yml");
-	writeFileSync(config, `retry:\n  enabled: false\n${run.mcp ? "tools:\n  commands: false\n" : ""}`);
+	writeFileSync(
+		config,
+		`retry:\n  enabled: false\ntask:\n  maxRecursionDepth: ${run.maxRecursionDepth}\n${
+			run.packagedAgents
+				? `  agentModelOverrides:\n${workflowAgents(run.workflow)
+						.map((agent) => `    ${agent}: sim/seat\n`)
+						.join("")}`
+				: ""
+		}${run.mcp ? "tools:\n  commands: false\n" : ""}`,
+	);
 	const {
 		OMP_DISPATCH_DIR: _dir,
 		OMP_DISPATCH_RECOMPUTE_SECONDS: _interval,
@@ -796,9 +814,14 @@ const cases: Case[] = [
 				const init = session.lines.find((line) => line.type === "session_init");
 				const tools = Array.isArray(init?.tools) ? init.tools : [];
 				const expectedTools =
-					session.role === "owner" ? ["task", "dispatch_submit", "dispatch_escalate"] : ["task", "dispatch_verdict", "dispatch_escalate"];
+					session.role === "owner" ? ["dispatch_submit", "dispatch_escalate"] : ["dispatch_verdict", "dispatch_escalate"];
 				for (const name of expectedTools)
 					if (!tools.includes(name)) failures.push(`${session.ticket} ${session.role} seat lacks ${name}: ${JSON.stringify(tools)}`);
+				const seatsSpawn = run.maxRecursionDepth < 0 || run.maxRecursionDepth > 1;
+				if (tools.includes("task") !== seatsSpawn)
+					failures.push(
+						`${session.ticket} ${session.role} seat ${seatsSpawn ? "lacks" : "has"} task at task.maxRecursionDepth ${run.maxRecursionDepth}: ${JSON.stringify(tools)}`,
+					);
 				if (init?.spawns !== "*") failures.push(`${session.ticket} ${session.role} seat spawns ${JSON.stringify(init?.spawns)}, not "*"`);
 			}
 			if (ticketOf(state, "E")?.terminal?.kind !== "noCode") failures.push("E did not finish as noCode");
@@ -1402,6 +1425,7 @@ const cases: Case[] = [
 	},
 ];
 const tree = cases.find((item) => item.name === "tree")!;
+cases.push({ ...tree, name: "tree-nested", maxRecursionDepth: 2 });
 cases.push({
 	...tree,
 	name: "tree-meerkat",
@@ -1409,6 +1433,26 @@ cases.push({
 	check: async (run) => [...(await tree.check(run)), ...(await meerkatChecks(run))],
 });
 const head = cases.find((item) => item.name === "head")!;
+cases.push({
+	...head,
+	name: "head-packaged",
+	packagedAgents: true,
+	check: async (run) => {
+		const failures = await head.check(run);
+		const bodies = workflowAgents(run.workflow).map((agent) =>
+			readFileSync(join(ROOT, "agents", `${agent}.md`), "utf8")
+				.replace(/^---\n[\s\S]*?\n---\n/, "")
+				.trim(),
+		);
+		for (const session of seatSessions(run, (await agenda(run))?.id ?? "")) {
+			const contract = session.lines.find((line) => line.type === "custom" && line.customType === "dispatch-session-contract");
+			const prompt = z.object({ data: z.object({ systemPrompt: z.array(z.string()) }) }).safeParse(contract);
+			if (!prompt.success || !bodies.some((body) => prompt.data.data.systemPrompt.some((part) => part.includes(body))))
+				failures.push(`${session.ticket} ${session.role} seat prompt lacks its packaged agent`);
+		}
+		return failures;
+	},
+});
 const ROLE_LAUNCH = "Main named a role in launch";
 cases.push({
 	...head,

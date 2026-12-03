@@ -153,22 +153,41 @@ async function writeComments(dir: string, comments: readonly Comment[]): Promise
   }
 }
 
-export async function fetchAll(ref: Ref, outDir: string | null): Promise<string> {
+export type FetchReport = {
+  readonly dir: string;
+  readonly kind: "Issue" | "PullRequest";
+  readonly ref: string;
+  readonly comments: number;
+  readonly reviews: number;
+  readonly reviewThreads: number;
+  readonly timeline: number;
+  readonly attachments: readonly { url: string; file: string | null; error: string | null }[];
+  readonly contractRefs: readonly { ref: string; file: string | null; error: string | null }[];
+};
+
+export async function fetchWithReport(ref: Ref, outDir: string | null): Promise<FetchReport> {
   const dir = outDir ?? join("/tmp", "ghc", `${ref.repo.owner}-${ref.repo.name}-${ref.number}`);
   await mkdir(dir, { recursive: true });
   const kind = await objectKind(ref);
   let core: IssueData | PrData;
   let extras: Record<string, unknown>;
   const texts: string[] = [];
+  let reviewsCount = 0;
+  let threadsCount = 0;
+  let contractRefs: { ref: string; file: string | null; error: string | null }[] = [];
   if (kind === "Issue") {
     core = await getIssue(ref);
     extras = await issueExtras(ref);
-    extras.contractRefs = await expandRefs(core, join(dir, "refs"));
+    contractRefs = await expandRefs(core, join(dir, "refs"));
+    extras.contractRefs = contractRefs;
   } else {
     core = await getPr(ref);
     extras = await prExtras(ref);
     const reviews = arr(extras.reviews, "reviews").map((r) => str(field(obj(r, "review"), "body"), "review.body"));
-    const threadBodies = arr(extras.reviewThreads, "threads").flatMap((t) =>
+    const threads = arr(extras.reviewThreads, "threads");
+    reviewsCount = reviews.length;
+    threadsCount = threads.length;
+    const threadBodies = threads.flatMap((t) =>
       arr(field(obj(field(obj(t, "thread"), "comments"), "comments"), "nodes"), "thread.comments").map((c) => str(field(obj(c, "c"), "body"), "c.body")),
     );
     texts.push(...reviews, ...threadBodies);
@@ -176,7 +195,23 @@ export async function fetchAll(ref: Ref, outDir: string | null): Promise<string>
   texts.push(core.body, ...core.comments.map((c) => c.body));
   await Bun.write(join(dir, "body.md"), `${core.body}\n`);
   await writeComments(join(dir, "comments"), core.comments);
-  extras.attachments = await downloadAttachments(texts, join(dir, "attachments"));
+  const attachments = await downloadAttachments(texts, join(dir, "attachments"));
+  extras.attachments = attachments;
   await Bun.write(join(dir, "payload.json"), `${JSON.stringify({ kind, fetchedAt: new Date().toISOString(), core, ...extras }, null, 2)}\n`);
-  return dir;
+  const timeline = Array.isArray(extras.timeline) ? extras.timeline.length : 0;
+  return {
+    dir,
+    kind,
+    ref: refKey(ref),
+    comments: core.comments.length,
+    reviews: reviewsCount,
+    reviewThreads: threadsCount,
+    timeline,
+    attachments,
+    contractRefs,
+  };
+}
+
+export async function fetchAll(ref: Ref, outDir: string | null): Promise<string> {
+  return (await fetchWithReport(ref, outDir)).dir;
 }

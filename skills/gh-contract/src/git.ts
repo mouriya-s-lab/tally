@@ -35,7 +35,7 @@ export async function isAncestor(co: Checkout | null, repo: Repo, ancestor: stri
     const r = await run(["git", "-C", co.path, "merge-base", "--is-ancestor", ancestor, descendant]);
     if (r.code === 0) return true;
     if (r.code === 1) return false;
-    throw new EnvError(`git merge-base: ${r.stderr.trim()}`);
+    throw new EnvError(`git merge-base (exit ${r.code}): ${r.stderr.trim() || r.stdout.trim() || "(无输出)"}`);
   }
   return isAncestorRemote(repo, ancestor, descendant);
 }
@@ -48,7 +48,7 @@ export async function mergeBase(path: string, a: string, b: string): Promise<str
 export async function changedFiles(co: Checkout | null, repo: Repo, from: string, to: string): Promise<Changes> {
   if (co !== null && (await hasCommit(co.path, from)) && (await hasCommit(co.path, to))) {
     const r = await run(["git", "-C", co.path, "diff", "--name-only", "--no-renames", `${from}..${to}`]);
-    if (r.code !== 0) throw new EnvError(`git diff: ${r.stderr.trim()}`);
+    if (r.code !== 0) throw new EnvError(`git diff (exit ${r.code}): ${r.stderr.trim() || r.stdout.trim() || "(无输出)"}`);
     return { kind: "all", files: r.stdout.split("\n").filter((l) => l !== "") };
   }
   return changedFilesRemote(repo, from, to);

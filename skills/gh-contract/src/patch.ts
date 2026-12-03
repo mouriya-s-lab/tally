@@ -12,7 +12,7 @@ export const isPatchId = (s: string): s is PatchId => PATCH_ID.test(s);
 export async function patchIdOfDiff(diff: string): Promise<PatchId> {
   if (diff.trim() === "") return EMPTY_PATCH;
   const r = await run(["git", "patch-id", "--stable"], { stdin: diff });
-  if (r.code !== 0) throw new EnvError(`git patch-id: ${r.stderr.trim()}`);
+  if (r.code !== 0) throw new EnvError(`git patch-id (exit ${r.code}): ${r.stderr.trim() || r.stdout.trim() || "(无输出)"}`);
   const id = r.stdout.trim().split(/\s+/)[0] ?? "";
   if (!isPatchId(id)) throw new EnvError(`git patch-id: unexpected output ${JSON.stringify(r.stdout.trim())}`);
   return id;

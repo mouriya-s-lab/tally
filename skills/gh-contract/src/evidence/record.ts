@@ -1,12 +1,13 @@
 // Evidence records: what `ghc ev run/attach` observed. ghc is their source; the store is a directory per issue.
 
-import { mkdir, readdir } from "node:fs/promises";
+import { mkdir, readdir, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { arr, bool, field, num, type Obj, obj, str, strOrNull } from "../json.ts";
 import { type Face, isFace, isKind, type Kind } from "../model.ts";
 import { isPatchId, type PatchId } from "../patch.ts";
-import { type Ref, refKey } from "../ref.ts";
+import { EnvError } from "../proc.ts";
+import { parseRef, type Ref, refKey, sameRef } from "../ref.ts";
 import { isStep, type Step } from "../requirements.ts";
 
 export type Completion =
@@ -149,26 +150,62 @@ export function parseRecord(v: unknown): EvidenceRecord {
   };
 }
 
-export async function loadRecords(issue: Ref): Promise<{ record: EvidenceRecord; dir: string }[]> {
+export type LoadedRecords = {
+  readonly records: { record: EvidenceRecord; dir: string }[];
+  readonly warnings: string[];
+};
+
+export async function loadRecordsDetailed(issue: Ref): Promise<LoadedRecords> {
   const root = storeDir(issue);
   let names: string[];
   try {
     names = await readdir(root);
-  } catch {
-    return []; // no evidence recorded for this issue yet
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "ENOENT") return { records: [], warnings: [] };
+    const msg = e instanceof Error ? e.message : String(e);
+    throw new EnvError(`无法读取证据目录 ${root}：${msg}`);
   }
   const out: { record: EvidenceRecord; dir: string }[] = [];
+  const warnings: string[] = [];
   for (const name of names.sort()) {
-    const file = Bun.file(join(root, name, "record.json"));
-    if (!(await file.exists())) continue; // a run still in progress or aborted without saving
-    const json: unknown = await file.json();
+    const dir = join(root, name);
+    const filePath = join(dir, "record.json");
+    const file = Bun.file(filePath);
+    if (!(await file.exists())) {
+      const s = await stat(dir).catch(() => null);
+      if (s?.isDirectory()) warnings.push(`跳过未完成的记录目录 ${name}（缺少 record.json）`);
+      continue;
+    }
+    let json: unknown;
+    try {
+      json = await file.json();
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      throw new EnvError(`无法解析证据记录 ${filePath}：${msg}`, { nextSteps: [`检查或移除损坏记录目录 ${dir}`] });
+    }
     // Records taken against acceptance rows predate result-keyed evidence and prove nothing about a result; a `before`
     // record belongs to the removed base double-checkout and proves nothing about the result's new behaviour.
-    if (typeof json === "object" && json !== null && ("rows" in json || ("step" in json && json.step === "before"))) continue;
-    const record = parseRecord(json);
-    if (record.issue === refKey(issue)) out.push({ record, dir: join(root, name) });
+    if (typeof json === "object" && json !== null && ("rows" in json || ("step" in json && json.step === "before"))) {
+      warnings.push(`跳过旧版不兼容证据记录 ${name}`);
+      continue;
+    }
+    let record: EvidenceRecord;
+    try {
+      record = parseRecord(json);
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      throw new EnvError(`证据记录格式无效 ${filePath}：${msg}`, { nextSteps: [`检查或移除损坏记录目录 ${dir}`] });
+    }
+    const recIssue = parseRef(record.issue);
+    const same = recIssue !== null ? sameRef(recIssue, issue) : record.issue.toLowerCase() === refKey(issue).toLowerCase();
+    if (same) out.push({ record, dir });
+    else warnings.push(`跳过目录 ${name} 中的记录 ${record.id}：所属 issue 为 ${record.issue}（期望 ${refKey(issue)}）`);
   }
-  return out;
+  return { records: out, warnings };
+}
+
+export async function loadRecords(issue: Ref): Promise<{ record: EvidenceRecord; dir: string }[]> {
+  return (await loadRecordsDetailed(issue)).records;
 }
 
 /** The stream's tail: at most `lines` lines and `maxChars` characters, whole lines from the end; when the last line

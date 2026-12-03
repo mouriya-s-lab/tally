@@ -5,11 +5,12 @@ import { readdir, stat } from "node:fs/promises";
 import { extname, join, resolve } from "node:path";
 import { getIssue } from "../github.ts";
 import { type Checkout, checkoutAt, headOf, isClean } from "../git.ts";
-import { type IssueBody, parseIssue, type TypedOutcome } from "../issue.ts";
+import { codeRepo, type IssueBody, parseIssue, type TypedOutcome } from "../issue.ts";
 import { type Face, IMAGE_TYPES, isFace, isKind, KINDS, type Kind } from "../model.ts";
+import { writeJson } from "../output.ts";
 import { localPatchId, type PatchId } from "../patch.ts";
 import { UsageError } from "../proc.ts";
-import { type Ref, type Repo, refKey, repoKey } from "../ref.ts";
+import { type Ref, type Repo, refKey, repoKey, sameRepo } from "../ref.ts";
 import { defaultStep, isStep, requirementFor, type Step } from "../requirements.ts";
 import { uploadAttachment } from "../upload.ts";
 import { baseRefFor } from "./publish.ts";
@@ -34,6 +35,7 @@ type Target = {
   readonly shows: string;
   /** The tree root whose buffer branch is the target base; null for an independent or integration issue. */
   readonly root: Ref | null;
+  readonly expectedRepo: Repo | null;
 };
 
 const stepsText = (face: Face): string => requirementFor(face).steps.map((s) => s.step).join(" → ");
@@ -42,7 +44,12 @@ async function resolveTarget(o: CaptureOptions): Promise<Target> {
   const issueData = await getIssue(o.issue);
   const parsed = parseIssue(issueData.body, { repo: o.issue.repo, hasParent: issueData.parent !== null });
   const body = parsed.value;
-  if (body === null) throw new UsageError(`${refKey(o.issue)} 的正文不合契约，先跑 ghc lint ${refKey(o.issue)}`);
+  if (body === null) {
+    throw new UsageError(`${refKey(o.issue)} 的正文不合契约`, {
+      diagnostics: parsed.diagnostics.map((d) => `${d.severity === "error" ? "ERROR" : "WARN"} ${d.where}: ${d.message}`),
+      nextSteps: [`修复 issue 正文后运行 ghc lint ${refKey(o.issue)}`],
+    });
+  }
   if (body.kind === "no-code") throw new UsageError(`${refKey(o.issue)} 是无代码变更 issue，不采集运行证据`);
   if (o.results.length === 0) throw new UsageError("--result 至少给一个结果编号");
   const outcomes = o.results.map((n) => {
@@ -52,6 +59,11 @@ async function resolveTarget(o: CaptureOptions): Promise<Target> {
   });
   const shows = o.shows?.trim() ?? "";
   if (shows === "") throw new UsageError("缺少 --shows：用一句话写明 reviewer 能从这条证据里看出什么");
+  if (body.scope.faces.length === 0) {
+    throw new UsageError(`${refKey(o.issue)} 的「## 影响范围」没有声明任何有效面`, {
+      nextSteps: [`修复 issue 正文后运行 ghc lint ${refKey(o.issue)}`],
+    });
+  }
   let face: Face;
   if (o.face === null) {
     const only = body.scope.faces[0];
@@ -86,7 +98,8 @@ async function resolveTarget(o: CaptureOptions): Promise<Target> {
     throw new UsageError(`${face} 面的 [${kind}] 结果不需要步骤 ${step}；需要：${stepsText(face)}`);
   }
   const root = body.kind === "integration" ? null : issueData.parent;
-  return { body, outcomes, face, kind, step, shows, root };
+  const expectedRepo = body.kind === "integration" ? null : codeRepo(issueData.body, o.issue.repo);
+  return { body, outcomes, face, kind, step, shows, root, expectedRepo };
 }
 
 type Opened = { readonly co: Checkout; readonly head: string };
@@ -98,34 +111,51 @@ async function openCheckouts(paths: readonly string[]): Promise<Opened[]> {
   for (const p of list) {
     const co = await checkoutAt(resolve(p));
     if (!(await isClean(co.path))) {
-      throw new UsageError(`${co.path} 有未提交的 tracked 改动：证据只对提交过的 HEAD 有意义，先提交再采集`);
+      throw new UsageError(`${co.path} 有未提交的 tracked 改动：证据只对提交过的 HEAD 有意义，先提交再采集`, {
+        nextSteps: [`在 ${co.path} 提交或清理未提交改动后重新采集`],
+      });
     }
     out.push({ co, head: await headOf(co.path) });
   }
   return out;
 }
 
-async function checkoutPatch(path: string, root: Ref | null): Promise<PatchId | null> {
+function repoWarnings(opened: readonly Opened[], expectedRepo: Repo | null): string[] {
+  if (expectedRepo === null || opened.some((x) => sameRepo(x.co.repo, expectedRepo))) return [];
+  return [
+    `检出仓库（${opened.map((x) => repoKey(x.co.repo)).join(", ")}）与 issue 期望代码仓库 ${repoKey(expectedRepo)} 不一致（可用 --checkout <path> 指定）`,
+  ];
+}
+
+async function checkoutPatch(path: string, root: Ref | null): Promise<{ patchId: PatchId | null; warning: string | null }> {
   try {
-    return await localPatchId(path, await baseRefFor(path, root));
-  } catch {
-    return null;
+    return { patchId: await localPatchId(path, await baseRefFor(path, root)), warning: null };
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    return { patchId: null, warning: `无法计算 ${path} 的 patch-id：${msg}；rebase 后的补丁等价判定将不可用` };
   }
 }
 
-async function stateAfter(opened: readonly Opened[], root: Ref | null): Promise<CheckoutState[]> {
-  const out: CheckoutState[] = [];
+async function stateAfter(opened: readonly Opened[], root: Ref | null): Promise<{ checkouts: CheckoutState[]; warnings: string[] }> {
+  const checkouts: CheckoutState[] = [];
+  const warnings: string[] = [];
   for (const { co, head } of opened) {
-    out.push({
+    const { patchId, warning } = await checkoutPatch(co.path, root);
+    if (warning !== null) warnings.push(warning);
+    const cleanAfter = (await isClean(co.path)) && (await headOf(co.path)) === head;
+    if (!cleanAfter) {
+      warnings.push(`运行后工作区 ${co.path} 有未提交改动或 HEAD 已变化（cleanAfter=false）`);
+    }
+    checkouts.push({
       repo: repoKey(co.repo),
       path: co.path,
       head,
-      patchId: await checkoutPatch(co.path, root),
+      patchId,
       cleanBefore: true,
-      cleanAfter: (await isClean(co.path)) && (await headOf(co.path)) === head,
+      cleanAfter,
     });
   }
-  return out;
+  return { checkouts, warnings };
 }
 
 /** Upload target: the integration issue's repo, else the first checkout's repo (where the PR lives). */
@@ -142,37 +172,55 @@ async function uploadAll(repo: Repo, files: readonly string[]): Promise<Attachme
   return out;
 }
 
-async function imageFiles(paths: readonly string[]): Promise<string[]> {
+async function imageFiles(paths: readonly string[]): Promise<{ files: string[]; skippedNonImages: string[] }> {
   const out: string[] = [];
+  const skippedNonImages: string[] = [];
   for (const p of paths) {
     const abs = resolve(p);
     const s = await stat(abs).catch(() => null);
     if (s === null) throw new UsageError(`${p} 不存在`);
     if (s.isDirectory()) {
-      for (const name of (await readdir(abs)).sort()) if (IMAGE_TYPES[extname(name).toLowerCase()] !== undefined) out.push(join(abs, name));
+      for (const name of (await readdir(abs)).sort()) {
+        if (IMAGE_TYPES[extname(name).toLowerCase()] !== undefined) out.push(join(abs, name));
+        else skippedNonImages.push(join(abs, name));
+      }
     } else if (IMAGE_TYPES[extname(abs).toLowerCase()] !== undefined) out.push(abs);
-    else throw new UsageError(`${p} 不是图片（png/jpg/gif/webp）`);
+    else throw new UsageError(`${p} 不是图片（支持：png、jpg、jpeg、gif、webp）`);
   }
-  return out;
+  return { files: out, skippedNonImages };
 }
 
-async function snapshot(dir: string | null): Promise<Map<string, number>> {
+async function snapshot(dir: string | null): Promise<{ files: Map<string, number>; warning: string | null }> {
   const m = new Map<string, number>();
-  if (dir === null) return m;
-  const names = await readdir(dir).catch(() => [] as string[]);
+  if (dir === null) return { files: m, warning: null };
+  const dirStat = await stat(dir).catch(() => null);
+  if (dirStat === null || !dirStat.isDirectory()) {
+    return { files: m, warning: `--artifacts 目录不存在或不是目录：${dir}` };
+  }
+  let names: string[];
+  try {
+    names = await readdir(dir);
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    return { files: m, warning: `无法读取 --artifacts 目录 ${dir}：${msg}` };
+  }
   for (const n of names) {
     if (IMAGE_TYPES[extname(n).toLowerCase()] === undefined) continue;
-    m.set(join(dir, n), (await stat(join(dir, n))).mtimeMs);
+    const s = await stat(join(dir, n)).catch(() => null);
+    if (s !== null) m.set(join(dir, n), s.mtimeMs);
   }
-  return m;
+  return { files: m, warning: null };
 }
 
 const label = (r: EvidenceRecord): string => `结果 ${r.results.map((x) => x.id).join("、")} [${r.kind}] ${r.face} ${r.step}`;
+const checkoutSummary = (cs: readonly CheckoutState[]): string =>
+  cs.map((c) => `${c.repo}@${c.head.slice(0, 7)}${c.patchId === null ? "" : ` (patch ${c.patchId.slice(0, 7)})`}`).join(", ");
 
 export type RunOptions = CaptureOptions & {
   readonly argv: readonly string[];
   readonly artifacts: string | null;
   readonly timeoutSeconds: number | null;
+  readonly json?: boolean;
 };
 
 /** Run the command, tee its output, store the record. Returns the command's exit status. */
@@ -180,20 +228,22 @@ export async function evRun(o: RunOptions): Promise<number> {
   if (o.argv.length === 0) throw new UsageError('缺少要执行的命令：ghc ev run <issue> --result N --shows "<看点>" [--step S] -- <command>');
   const t = await resolveTarget(o);
   const cos = await openCheckouts(o.checkouts);
+  const warnings = repoWarnings(cos, t.expectedRepo);
   const artifactsDir = o.artifacts === null ? null : resolve(o.artifacts);
   const pre = await snapshot(artifactsDir);
+  if (pre.warning !== null) warnings.push(pre.warning);
   const { id, dir } = await newRecordDir(o.issue);
   const shell = process.env.SHELL ?? "/bin/sh";
   const command = o.argv.length === 1 ? (o.argv[0] as string) : o.argv.map((a) => (/^[\w@%+=:,./-]+$/.test(a) ? a : `'${a.replace(/'/g, "'\\''")}'`)).join(" ");
   const startedAt = new Date().toISOString();
   const proc = Bun.spawn([shell, "-c", command], { stdin: "inherit", stdout: "pipe", stderr: "pipe" });
-  const tee = async (stream: ReadableStream<Uint8Array>, file: string, sink: NodeJS.WriteStream): Promise<number> => {
+  const tee = async (stream: ReadableStream<Uint8Array>, file: string, sink: NodeJS.WriteStream | null): Promise<number> => {
     const out = createWriteStream(join(dir, file));
     let lines = 0;
     let last = 10;
     for await (const chunk of stream) {
       out.write(chunk);
-      sink.write(chunk);
+      if (sink !== null) sink.write(chunk);
       for (const b of chunk) if (b === 10) lines++;
       last = chunk.at(-1) ?? last;
     }
@@ -211,8 +261,8 @@ export async function evRun(o: RunOptions): Promise<number> {
           proc.kill("SIGTERM");
         }, o.timeoutSeconds * 1000);
   const [stdoutLines, stderrLines, code] = await Promise.all([
-    tee(proc.stdout, "stdout.txt", process.stdout),
-    tee(proc.stderr, "stderr.txt", process.stderr),
+    tee(proc.stdout, "stdout.txt", o.json ? null : process.stdout),
+    tee(proc.stderr, "stderr.txt", o.json ? null : process.stderr),
     proc.exited,
   ]);
   clearTimeout(timer ?? undefined);
@@ -223,8 +273,14 @@ export async function evRun(o: RunOptions): Promise<number> {
       ? { kind: "signal", signal: String(proc.signalCode) }
       : { kind: "exited", code };
   const post = await snapshot(artifactsDir);
-  const fresh = [...post].filter(([p, m]) => pre.get(p) !== m).map(([p]) => p).sort();
+  if (post.warning !== null && pre.warning === null) warnings.push(post.warning);
+  const fresh = [...post.files].filter(([p, m]) => pre.files.get(p) !== m).map(([p]) => p).sort();
+  if (artifactsDir !== null && pre.warning === null && post.warning === null && fresh.length === 0) {
+    warnings.push(`--artifacts 目录 ${artifactsDir} 中未发现新增或更新的图片文件（支持：png、jpg、jpeg、gif、webp）`);
+  }
   const attachments = await uploadAll(uploadRepo(t, cos, o.issue), fresh);
+  const after = await stateAfter(cos, t.root);
+  warnings.push(...after.warnings);
   const record: EvidenceRecord = {
     id,
     issue: refKey(o.issue),
@@ -236,32 +292,87 @@ export async function evRun(o: RunOptions): Promise<number> {
     capture: { kind: "run", command, shell, cwd: process.cwd(), completion, stdoutLines, stderrLines },
     startedAt,
     endedAt,
-    checkouts: await stateAfter(cos, t.root),
+    checkouts: after.checkouts,
     attachments,
   };
   await saveRecord(dir, record);
-  const att = attachments.length > 0 ? `，截图 ${attachments.length} 张` : "";
-  process.stderr.write(`ghc: 已记录 ${id}（${refKey(o.issue)} ${label(record)}${att}）\n`);
-  switch (completion.kind) {
-    case "exited":
-      return completion.code;
-    case "timeout":
-      return 124;
-    case "signal":
-      return 128;
+  const exitCode = completion.kind === "exited" ? completion.code : completion.kind === "timeout" ? 124 : 128;
+  const recordValid = completion.kind === "exited";
+  const compText =
+    completion.kind === "exited"
+      ? `exit ${completion.code}`
+      : completion.kind === "timeout"
+        ? `超时 ${completion.seconds}s（注意：该记录在 ghc ev check 中会被判为 invalid）`
+        : `信号 ${completion.signal} 终止（注意：该记录在 ghc ev check 中会被判为 invalid）`;
+  const reasons: string[] = [];
+  const nextSteps: string[] = [];
+  if (completion.kind === "timeout") {
+    reasons.push(`命令执行超时（${completion.seconds}s），记录 ${id} 在 ghc ev check 中将被判为 invalid`);
+    nextSteps.push("增大 --timeout 或改用耗时更短的观察命令重新采集");
+  } else if (completion.kind === "signal") {
+    reasons.push(`命令被信号 ${completion.signal} 终止，记录 ${id} 在 ghc ev check 中将被判为 invalid`);
+    nextSteps.push("排查命令被信号终止的原因并重新采集");
+  } else if (completion.code !== 0) {
+    reasons.push(`被观察命令退出码为 ${completion.code}（若预期为失败场景可忽略，否则请检查输出后重采）`);
   }
+  if (nextSteps.length === 0) nextSteps.push(`运行 ghc ev check ${refKey(o.issue)} 检查证据完备性`);
+  const summary = `已记录 ${id}（${refKey(o.issue)} ${label(record)} · ${compText}${attachments.length > 0 ? ` · 截图 ${attachments.length} 张` : ""}）`;
+  if (o.json) {
+    writeJson({
+      ok: exitCode === 0,
+      command: "ev run",
+      status: exitCode !== 0 ? "fail" : warnings.length > 0 ? "warn" : "pass",
+      target: { kind: "issue", ref: refKey(o.issue), results: o.results, face: t.face, evidenceKind: t.kind, step: t.step },
+      summary,
+      reasons,
+      warnings: [...new Set(warnings)],
+      nextSteps,
+      data: {
+        recordId: id,
+        dir,
+        recordValid,
+        exitCode,
+        completion,
+        stdoutLines,
+        stderrLines,
+        attachments,
+        checkouts: after.checkouts,
+      },
+    });
+  } else {
+    process.stderr.write(`ghc: ${summary}\n`);
+    process.stderr.write(`ghc: 检出 ${checkoutSummary(after.checkouts)} · stdout ${stdoutLines} 行 · stderr ${stderrLines} 行 · 目录 ${dir}\n`);
+    for (const w of new Set(warnings)) process.stderr.write(`ghc: 警告：${w}\n`);
+    if (!recordValid) {
+      for (const r of reasons) process.stderr.write(`ghc: 未通过原因：${r}\n`);
+      for (const s of nextSteps) process.stderr.write(`ghc: 下一步：${s}\n`);
+    }
+  }
+  return exitCode;
 }
 
-export type AttachOptions = CaptureOptions & { readonly files: readonly string[] };
+export type AttachOptions = CaptureOptions & {
+  readonly files: readonly string[];
+  readonly json?: boolean;
+};
 
-export async function evAttach(o: AttachOptions): Promise<void> {
+export async function evAttach(o: AttachOptions): Promise<number> {
   const t = await resolveTarget(o);
   const cos = await openCheckouts(o.checkouts);
-  const files = await imageFiles(o.files);
-  if (files.length === 0) throw new UsageError("没有找到图片文件");
+  const warnings = repoWarnings(cos, t.expectedRepo);
+  const scanned = await imageFiles(o.files);
+  if (scanned.files.length === 0) {
+    const skippedNote = scanned.skippedNonImages.length > 0 ? `（跳过 ${scanned.skippedNonImages.length} 个非图片文件：${scanned.skippedNonImages.slice(0, 3).join(", ")}）` : "";
+    throw new UsageError(`没有找到图片文件（支持：png、jpg、jpeg、gif、webp）${skippedNote}`);
+  }
+  if (scanned.skippedNonImages.length > 0) {
+    warnings.push(`目录中已跳过 ${scanned.skippedNonImages.length} 个非图片文件（仅上传 png/jpg/jpeg/gif/webp）`);
+  }
   const { id, dir } = await newRecordDir(o.issue);
   const startedAt = new Date().toISOString();
-  const attachments = await uploadAll(uploadRepo(t, cos, o.issue), files);
+  const attachments = await uploadAll(uploadRepo(t, cos, o.issue), scanned.files);
+  const after = await stateAfter(cos, t.root);
+  warnings.push(...after.warnings);
   const record: EvidenceRecord = {
     id,
     issue: refKey(o.issue),
@@ -273,9 +384,35 @@ export async function evAttach(o: AttachOptions): Promise<void> {
     capture: { kind: "attach" },
     startedAt,
     endedAt: new Date().toISOString(),
-    checkouts: await stateAfter(cos, t.root),
+    checkouts: after.checkouts,
     attachments,
   };
   await saveRecord(dir, record);
-  process.stderr.write(`ghc: 已记录 ${id}（${refKey(o.issue)} ${label(record)}，截图 ${attachments.length} 张）\n`);
+  const summary = `已记录 ${id}（${refKey(o.issue)} ${label(record)}，截图 ${attachments.length} 张）`;
+  const uniqueWarnings = [...new Set(warnings)];
+  if (o.json) {
+    writeJson({
+      ok: true,
+      command: "ev attach",
+      status: uniqueWarnings.length > 0 ? "warn" : "pass",
+      target: { kind: "issue", ref: refKey(o.issue), results: o.results, face: t.face, evidenceKind: t.kind, step: t.step },
+      summary,
+      reasons: [],
+      warnings: uniqueWarnings,
+      nextSteps: [`运行 ghc ev check ${refKey(o.issue)} 检查证据完备性`],
+      data: {
+        recordId: id,
+        dir,
+        attachments,
+        checkouts: after.checkouts,
+      },
+    });
+  } else {
+    process.stdout.write(`${summary}\n`);
+    process.stdout.write(`  检出：${checkoutSummary(after.checkouts)}\n`);
+    process.stdout.write(`  目录：${dir}\n`);
+    for (const a of attachments) process.stdout.write(`  附件：${a.source} -> ${a.url}\n`);
+    for (const w of uniqueWarnings) process.stdout.write(`  警告：${w}\n`);
+  }
+  return 0;
 }

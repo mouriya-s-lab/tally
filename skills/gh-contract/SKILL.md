@@ -14,25 +14,23 @@ ghc <command>
 
 `ghc` 是 `PATH` 上指向本 skill `bin/ghc` 的命令；`PATH` 上没有时，直接运行本 SKILL.md 所在目录下的 `bin/ghc`。
 
-`<ref>` 写 `owner/repo#N` 或 github.com 链接。完整用法：`ghc help`。
+`<ref>` 写 `owner/repo#N` 或 github.com 链接。完整用法：`ghc help`。所有命令均支持 `--json`（输出统一结构 `{ ok, command, status, target?, summary, reasons, warnings, nextSteps, data? }` 到 `stdout`）。
 
 | 命令 | 何时用 |
 |---|---|
-| `ghc fetch <ref> [--out DIR]` | 读取任何 issue/PR 之前：正文、全部 comment、review 与 thread、timeline、checks、图边、附件一次落盘（默认 `/tmp/ghc/<owner>-<repo>-<N>/`），并把契约引用展开到 `refs/`；之后只读本地文件 |
-| `ghc lint <issue>` | 发布或修改 issue 之后 |
-| `ghc lint <umbrella> --tree` | 发布或修改 issue 树之后 |
-| `ghc lint <PR>` | 创建 PR、改 PR 正文之后：身份与分支（树内 child 合入缓冲分支；独立 issue 合入默认分支且恰好关闭它；tree PR 从缓冲分支合入默认分支并关闭该 repo 全部未关闭的树内 issue）、正文模板、无代码变更的范围与链接 |
-| `ghc ev plan <issue>` | 开工前定证据计划时，以及采集前：列出每条预期结果的类型、证据模板，以及按面要采集的步骤；并说明有 `test` 检查时哪些结果由它证明 |
-| `ghc ev run <issue> --result N[,M] --shows "<看点>" [--face F] [--kind 改\|新\|删\|保持] [--step S] [--artifacts DIR] [--checkout PATH]... [--timeout SEC] -- <command>` | 采集一条记录：执行经真实入口的观察并记录，输出照常打印；面只欠一个步骤时可省略 `--step`；`--artifacts` 目录里新出现的图片随记录登记 |
-| `ghc ev attach <issue> --result N[,M] --shows "<看点>" [--face F] [--kind 改\|新\|删\|保持] [--step S] [--checkout PATH]... <image\|dir>...` | 把真实会话里截的图登记进证据 |
-| `ghc ev check <issue\|PR>` | 开 PR 前与发布前：逐条结果、逐个步骤报告 linked / stale / invalid / missing，以及没有任何结果经它观察的面；issue 在本地检出上检查时，以检出相对 `origin/<默认分支>`（树内 child 为 `origin/<缓冲分支>`）的补丁为基准 |
-| `ghc ev publish <PR\|总体验收 issue>` | 发布证据包 comment；无代码变更 issue 的检查发在它的 PR 上；全部结果由 PR 的 `test` 检查证明时不发证据包 |
-| `ghc gate header <PR> --result PASS\|FAIL [--design REF]` | review 结论 comment 的第一行，原样放在 comment 开头（含当前 `patch <patchId>`、HEAD、base 与 issue 修订） |
-| `ghc gate list <PR>` | 列出 review 结论各自的 patch 与是否仍有效，并给出当前 patch：结论要求 base 与当前一致；`PASS` 还按 patch 判定，HEAD 变了而 patch 不变仍有效，patch 变了即失效；`FAIL` 还要求 issue 正文未修订 |
-| `ghc merge-ready <PR> --issue <ref> [--head <sha>]` | 合并交付一个 issue 的 PR 之前：PR open 非 draft、落在该去的分支、非 `evidence/` 检查全部 success、有对当前 patch 有效的 review `PASS`、按面所需的证据齐全（无代码变更 PR 改查正文要点与范围）；`--head` 是可选的前置断言，给出时 HEAD 必须仍是它 |
-| `ghc merge-ready <树根> --tree` | 合并 tree PR 之前：剩余 child 都已合入缓冲分支、总体验收证据包齐全且对缓冲分支当前补丁有效、每个 repo 恰有一个合规的 tree PR；树根之外 repo 的 tree PR 先合并 |
-| `ghc land <PR> --issue <ref> [--checkout PATH] [--timeout SEC]` | 单个 issue 的 PR 落盘：fetch、必要时 rebase 到 base（冲突即 abort 并列出文件；干净但补丁变化则推送后退出 1，等复核）、等待新 HEAD 的检查、复验合并前提、`--squash --delete-branch` 合并并读回状态（issue 的 CLOSED 在 `--timeout` 内等待） |
-| `ghc land <树根> --tree [--timeout SEC]` | tree PR 落盘：先根 repo 之外、最后根 repo，逐个完成落盘，最后在 `--timeout` 内等待树内 issue 全部 CLOSED |
+| `ghc fetch <ref> [--out DIR] [--json]` | 读取任何 issue/PR 之前：正文、全部 comment、review 与 thread、timeline、checks、图边、附件一次落盘（默认 `/tmp/ghc/<owner>-<repo>-<N>/`），并把契约引用展开到 `refs/`；`stdout` 输出目录路径，`stderr` 输出抓取统计及附件/引用失败警告；之后只读本地文件 |
+| `ghc lint <ref> [--tree] [--json]` | 发布或修改 issue / PR / issue 树之后：通过时输出检查项摘要，失败时逐行给出位置、原因与下一步 |
+| `ghc ev plan <issue> [--json]` | 开工前定证据计划时，以及采集前：列出每条预期结果的类型、证据模板，以及按面要采集的步骤；并说明有 `test` 检查时哪些结果由它证明 |
+| `ghc ev run <issue> --result N[,M] --shows "<看点>" [--face F] [--kind 改\|新\|删\|保持] [--step S] [--artifacts DIR] [--checkout PATH]... [--timeout SEC] [--json] -- <command>` | 采集一条记录：执行经真实入口的观察并记录，输出照常打印（`--json` 时仅向 `stdout` 输出 JSON 摘要）；面只欠一个步骤时可省略 `--step`；`--artifacts` 目录里新出现的图片随记录登记 |
+| `ghc ev attach <issue> --result N[,M] --shows "<看点>" [--face F] [--kind 改\|新\|删\|保持] [--step S] [--checkout PATH]... [--json] <image\|dir>...` | 把真实会话里截的图登记进证据 |
+| `ghc ev check <issue\|PR> [--checkout PATH] [--json]` | 开 PR 前与发布前：逐条结果、逐个步骤报告 linked / stale / invalid / missing（含未匹配原因与下一步），以及没有任何结果经它观察的面；issue 在本地检出上检查时，以检出相对 `origin/<默认分支>`（树内 child 为 `origin/<缓冲分支>`）的补丁为基准 |
+| `ghc ev publish <PR\|总体验收 issue> [--json]` | 发布证据包 comment；无代码变更 issue 的检查发在它的 PR 上；全部结果由 PR 的 `test` 检查证明时不发证据包；失败时逐条列出阻断原因 |
+| `ghc gate header <PR> --result PASS\|FAIL\|FAIL@Gate1..6 [--design REF] [--json]` | review 结论 comment 的第一行，原样放在 comment 开头（含当前 `patch <patchId>`、HEAD、base 与 issue 修订） |
+| `ghc gate list <PR> [--json]` | 列出 review 结论各自的 patch、是否仍有效及当前生效结论，并给出当前 patch：结论要求 base 与当前一致；`PASS` 还按 patch 判定，HEAD 变了而 patch 不变仍有效，patch 变了即失效；`FAIL` 还要求 issue 正文未修订 |
+| `ghc merge-ready <PR> --issue <ref> [--head <sha>] [--json]` | 合并交付一个 issue 的 PR 之前：PR open 非 draft、落在该去的分支、非 `evidence/` 检查全部 success、有对当前 patch 有效的 review `PASS`、按面所需的证据齐全（无代码变更 PR 改查正文要点与范围）；`--head` 是可选的前置断言，给出时 HEAD 必须仍是它；通过时输出检查清单，失败时说明阻断原因（含过期 review 原因） |
+| `ghc merge-ready <树根> --tree [--json]` | 合并 tree PR 之前：剩余 child 都已合入缓冲分支、总体验收证据包齐全且对缓冲分支当前补丁有效、每个 repo 恰有一个合规的 tree PR；树根之外 repo 的 tree PR 先合并 |
+| `ghc land <PR> --issue <ref> [--checkout PATH] [--timeout SEC] [--json]` | 单个 issue 的 PR 落盘：fetch、必要时 rebase 到 base（冲突即 abort 并列出文件；干净但补丁变化则推送后退出 1，等复核）、等待新 HEAD 的检查（开始等待时报告待候检查）、复验合并前提、`--squash --delete-branch` 合并并读回状态（issue 的 CLOSED 在 `--timeout` 内等待） |
+| `ghc land <树根> --tree [--timeout SEC] [--json]` | tree PR 落盘：先根 repo 之外、最后根 repo，逐个完成落盘，最后在 `--timeout` 内等待树内 issue 全部 CLOSED |
 
 树的缓冲分支名固定为 `tree/<树根 owner>-<树根 repo>-<树根编号>`，`ghc` 据此检查树内 PR 的 base 与 tree PR 的 head。child 的 PR 在 issue 正文 `## 上下文` 的 `**Repo**` 所写的 repo 里找（缺省为 issue 所在 repo），所以 issue 与代码分处两个 repo 时这一行必须写代码所在的 repo。
 
@@ -56,4 +54,4 @@ ghc <command>
 
 ## 退出码
 
-`0` 通过；`1` 有检查未通过或落盘未完成（输出逐条列出）；`2` 用法或环境错误（stderr 说明原因）。`ghc ev run` 例外：返回被执行命令自己的退出码（超时 124，被信号终止 128）。
+`0` 通过；`1` 有检查未通过或落盘未完成（输出逐条列出原因及下一步）；`2` 用法或环境错误（stderr 说明原因；`--json` 时向 stdout 输出 JSON 错误信封）。`ghc ev run` 例外：返回被执行命令自己的退出码（超时 124，被信号终止 128）。

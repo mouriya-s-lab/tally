@@ -107,7 +107,17 @@ function parseOutcomes(sec: Section, d: Diagnostic[]): RawOutcome[] {
     const text = (m[4] as string).trim();
     out.push({ id, text, line: b.n, digest: digestOf([kindText ?? "", viaText ?? "", text, ...rest]), kindText, viaText });
   }
-  if (out.length === 0) d.push(err(at(sec.line), "预期结果至少要有一条「- 结果 N [改|新|删|保持]：…」"));
+  if (out.length === 0) {
+    const hasContent = nonEmpty(sec.lines).length > 0;
+    d.push(
+      err(
+        at(sec.line),
+        hasContent
+          ? "预期结果没有可解析的无序列表项（需写成「- 结果 N [改|新|删|保持]：…」）"
+          : "预期结果至少要有一条「- 结果 N [改|新|删|保持]：…」",
+      ),
+    );
+  }
   return out;
 }
 
@@ -183,15 +193,30 @@ function parseForm(sec: Section, d: Diagnostic[]): Form | null {
   return only.v;
 }
 
-function parseDeps(sec: Section | undefined, repo: Repo): Deps {
+function parseDeps(sec: Section | undefined, repo: Repo, d?: Diagnostic[]): Deps {
   if (sec === undefined) return { dependsOn: [], blocks: [] };
   const dependsOn: Ref[] = [];
   const blocks: Ref[] = [];
   for (const b of bullets(sec.lines)) {
     const dm = /^Depends on\s*[：:]\s*(.*)$/i.exec(b.text);
     const bm = /^Blocks\s*[：:]\s*(.*)$/i.exec(b.text);
-    if (dm !== null) dependsOn.push(...scanRefs(dm[1] as string, repo));
-    if (bm !== null) blocks.push(...scanRefs(bm[1] as string, repo));
+    if (dm !== null) {
+      const raw = (dm[1] as string).trim();
+      const refs = scanRefs(raw, repo);
+      if (raw !== "" && refs.length === 0 && !/^(无|none)$/i.test(raw)) {
+        d?.push(err(at(b.n), `Depends on「${raw}」没有可解析的 issue 引用`));
+      }
+      dependsOn.push(...refs);
+    } else if (bm !== null) {
+      const raw = (bm[1] as string).trim();
+      const refs = scanRefs(raw, repo);
+      if (raw !== "" && refs.length === 0 && !/^(无|none)$/i.test(raw)) {
+        d?.push(err(at(b.n), `Blocks「${raw}」没有可解析的 issue 引用`));
+      }
+      blocks.push(...refs);
+    } else {
+      d?.push(warn(at(b.n), `依赖关系条目「${b.text}」无法识别，应写成「- Depends on: …」或「- Blocks: …」`));
+    }
   }
   return { dependsOn, blocks };
 }
@@ -233,9 +258,18 @@ export function parseIssue(text: string, ctx: IssueContext): Parsed<IssueBody> {
   }
   const sceneSec = findSection(doc, "现场");
   if (sceneSec !== undefined) checkScene(sceneSec, d);
+  const ctxSec = findSection(doc, "上下文");
+  if (ctxSec !== undefined) {
+    for (const b of bullets(ctxSec.lines)) {
+      const m = /^\*\*Repo\*\*\s*[：:]\s*`?([^`\s（(]+)/.exec(b.text);
+      if (m !== null && parseRepo(m[1] as string) === null) {
+        d.push(err(at(b.n), `上下文 **Repo**「${m[1]}」格式无效，应写成 owner/repo`));
+      }
+    }
+  }
   const allLines = [...doc.preamble, ...doc.sections.flatMap((s) => [{ n: s.line, text: s.title }, ...s.lines])];
   const contractRefs = parseContractRefs(allLines, ctx.repo);
-  const deps = parseDeps(findSection(doc, "依赖关系"), ctx.repo);
+  const deps = parseDeps(findSection(doc, "依赖关系"), ctx.repo, d);
   const outSec = findSection(doc, "预期结果");
   const raw = outSec === undefined ? [] : parseOutcomes(outSec, d);
 

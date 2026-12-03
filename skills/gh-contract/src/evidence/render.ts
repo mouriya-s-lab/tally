@@ -53,7 +53,7 @@ function recordText(s: StepStatus): string {
       return "没有记录";
     case "stale":
     case "invalid":
-      return s.reason;
+      return `记录 ${s.record.id}：${s.reason}`;
     case "linked": {
       const r = s.record;
       const images = r.attachments.length > 0 ? `截图 ${r.attachments.length} 张` : "";
@@ -179,8 +179,12 @@ function renderOutcome(x: OutcomeStatus): string[] {
         if (st.kind === "linked") {
           const head = st.record.checkouts[0]?.head.slice(0, 7) ?? "?";
           out.push(`- **${s.rule.step}**（\`${head}\`，记录 \`${st.record.id}\`）看点：${st.record.shows.replace(/\n/g, " ")}`);
-        } else out.push(`- **${s.rule.step}**：${st.kind === "missing" ? "没有记录" : st.reason}`);
+        } else {
+          const idNote = st.kind === "missing" ? "" : `（记录 \`${st.record.id}\`）`;
+          out.push(`- **${s.rule.step}**${idNote}：${st.kind === "missing" ? "没有记录" : st.reason}`);
+        }
       }
+      if (x.proof.orderProblem !== null) out.push(`- **顺序错误**：${x.proof.orderProblem}`);
       const withImages = x.proof.steps.flatMap((s) => (s.status.kind === "linked" && s.status.record.attachments.length > 0 ? [s.status.record] : []));
       if (withImages.length > 0) {
         out.push("");

@@ -15,7 +15,7 @@ export type GateHeader = {
   readonly design: string | null;
 };
 
-function verdictText(v: Verdict): string {
+export function verdictText(v: Verdict): string {
   switch (v.kind) {
     case "pass":
       return "PASS";
@@ -50,7 +50,7 @@ export function parseHeader(body: string): GateHeader | null {
 
 export function headerFor(pr: PrData, issue: IssueData, verdict: string, design: string | null, patch: PatchId): string {
   const v = parseVerdict(verdict);
-  if (v === null) throw new UsageError("--result 只能是 PASS 或 FAIL");
+  if (v === null) throw new UsageError(`--result「${verdict}」无效：只能是 PASS、FAIL 或 FAIL@Gate1..FAIL@Gate6`);
   return renderHeader({ verdict: v, patch, head: pr.headRefOid, base: pr.baseRefName, issueRev: issue.bodyRev, design });
 }
 

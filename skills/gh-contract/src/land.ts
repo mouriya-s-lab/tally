@@ -15,8 +15,10 @@ import {
   pushWithLease,
   unmergedFiles,
 } from "./git.ts";
+import { formatDiagnostic } from "./lint.ts";
 import { prMergeReady, treeMergeReady, treeStatus } from "./merge.ts";
 import type { Diagnostic } from "./model.ts";
+import { type CommandStatus, type JsonEnvelope, writeJson } from "./output.ts";
 import { localPatchId, type PatchId } from "./patch.ts";
 import { run, runOk, UsageError } from "./proc.ts";
 import { type Ref, refKey, type Repo, repoKey, sameRepo } from "./ref.ts";
@@ -34,7 +36,7 @@ function reportStage(name: string, problems: readonly Diagnostic[], write: (line
     return true;
   }
   write(`${name}\t${errors.length} 项问题\n`);
-  for (const p of problems) write(`${p.severity === "error" ? "ERROR" : "WARN "} ${p.where}  ${p.message}\n`);
+  for (const p of problems) write(`${formatDiagnostic(p)}\n`);
   return false;
 }
 
@@ -107,24 +109,56 @@ export function checkWaitDecision(w: WaitInput): WaitDecision {
       return { kind: "success", detail: `无检查（GitHub 在 ${Math.round((w.now - w.startedAt) / 1000)}s 内未登记）` };
     }
   }
-  if (w.now >= w.deadline) return { kind: "failure", detail: `${w.timeoutSeconds}s 内未全部 success（GitHub HEAD ${short(w.snapshot.head)}）` };
+  if (w.now >= w.deadline) {
+    if (w.snapshot.head !== w.head) {
+      return {
+        kind: "failure",
+        detail: `${w.timeoutSeconds}s 内未全部 success（期望 HEAD ${short(w.head)}，GitHub 当前 HEAD ${w.snapshot.head === "" ? "无" : short(w.snapshot.head)}）`,
+      };
+    }
+    const active = w.snapshot.checks.filter((c) => !c.name.startsWith("evidence/"));
+    const pending = active.filter((c) => c.state === "pending").map((c) => c.name);
+    return {
+      kind: "failure",
+      detail:
+        pending.length > 0
+          ? `${w.timeoutSeconds}s 内未全部 success（仍在等待：${pending.join("、")}；HEAD ${short(w.head)}）`
+          : `${w.timeoutSeconds}s 内未全部 success（HEAD ${short(w.head)} 尚无检查结果）`,
+    };
+  }
   return { kind: "wait" };
 }
 
-async function waitChecks(ref: Ref, head: string, pollSeconds: number, timeoutSeconds: number): Promise<number> {
+async function waitChecks(
+  ref: Ref,
+  head: string,
+  pollSeconds: number,
+  timeoutSeconds: number,
+  log: (name: string, detail: string) => void = stage,
+): Promise<number> {
   const startedAt = Date.now();
   const deadline = startedAt + timeoutSeconds * 1000;
   const noChecksAt = startedAt + 60_000;
+  let reported = false;
   for (;;) {
     const snapshot = await prChecks(ref);
     const d = checkWaitDecision({ head, snapshot, now: Date.now(), startedAt, noChecksAt, deadline, timeoutSeconds });
     if (d.kind === "success") {
-      stage("checks", d.detail);
+      log("checks", d.detail);
       return 0;
     }
     if (d.kind === "failure") {
-      stage("checks", d.detail);
+      log("checks", d.detail);
       return 1;
+    }
+    if (!reported) {
+      if (snapshot.head !== head) {
+        log("checks", `等待 GitHub 为 HEAD ${short(head)} 登记检查（当前 ${snapshot.head === "" ? "无" : short(snapshot.head)}，最多 ${timeoutSeconds}s）`);
+      } else {
+        const pending = snapshot.checks.filter((c) => !c.name.startsWith("evidence/") && c.state === "pending").map((c) => c.name);
+        log("checks", `等待检查完成：${pending.join("、") || "检查登记中"}（最多 ${timeoutSeconds}s）`);
+      }
+      reported = true;
     }
     await Bun.sleep(pollSeconds * 1000);
   }
@@ -226,12 +260,12 @@ export async function landPipeline(p: Pipeline, deps: LandDeps = LAND_DEPS): Pro
     const baseRef = `origin/${p.base}`;
     const rebase = await deps.rebaseOnto(ws.path, baseRef);
     if (rebase.kind === "conflict") {
-      step("rebase", `${rebase.files.length} 个文件冲突，已 abort，分支不变`);
+      step("rebase", `${rebase.files.length} 个文件冲突，已 abort，远端分支不变`);
       for (const f of rebase.files) deps.log(`冲突\t${f}\n`);
       return 1;
     }
     let current = head;
-    if (rebase.kind === "up-to-date") step("rebase", `已包含 ${baseRef}@${short(head)}`);
+    if (rebase.kind === "up-to-date") step("rebase", `分支已是最新（已包含 ${baseRef}，HEAD ${short(head)}），无需 rebase`);
     else {
       current = rebase.newHead;
       step("rebase", `${short(rebase.oldHead)} → ${short(rebase.newHead)}`);
@@ -241,7 +275,10 @@ export async function landPipeline(p: Pipeline, deps: LandDeps = LAND_DEPS): Pro
       step("patch-id", `${short(rebase.oldPatch)} → ${short(patch)}`);
       await deps.pushWithLease(ws.path, p.headRef, rebase.oldHead);
       if (rebase.oldPatch !== patch) {
-        deps.log(`patch 已从 ${short(rebase.oldPatch)} 变为 ${short(patch)}，需要复核\n`);
+        step(
+          "patch-changed",
+          `已将新 HEAD ${short(current)} 推送到 origin/${p.headRef}；patch 已从 ${short(rebase.oldPatch)} 变为 ${short(patch)}，需要复核（复核后运行 ghc gate header ${refKey(p.ref)} --result PASS 并重跑 ghc land）`,
+        );
         return 1;
       }
     } else step("patch-id", patch);
@@ -257,14 +294,19 @@ export async function landPipeline(p: Pipeline, deps: LandDeps = LAND_DEPS): Pro
     step("merge", `squash --delete-branch --match-head-commit ${short(current)}`);
     const state = await deps.prState(p.ref);
     if (state.state !== "MERGED") {
-      step("readback", `PR 状态是 ${state.state}`);
+      step("readback", `PR 状态是 ${state.state}（期望 MERGED）`);
       return 1;
     }
     const readback = await p.readback(state);
     step("readback", readback.detail);
     return readback.ok ? 0 : 1;
   } finally {
-    await ws.close();
+    try {
+      await ws.close();
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      deps.log(`WARN  cleanup  工作区清理失败：${msg}\n`);
+    }
   }
 }
 
@@ -278,11 +320,11 @@ export type LandOptions = {
 export async function landPr(ref: Ref, o: LandOptions, deps: LandDeps = LAND_DEPS): Promise<number> {
   const pr = await getPr(ref);
   if (pr.state !== "OPEN") {
-    process.stdout.write(`pr\t${refKey(ref)} 状态是 ${pr.state}\n`);
+    deps.log(`pr\t${refKey(ref)} 状态是 ${pr.state}（必须为 OPEN 才能落盘）\n`);
     return 1;
   }
   if (pr.headRepo !== null && !sameRepo(pr.headRepo, pr.ref.repo)) {
-    process.stdout.write(`pr\t${refKey(ref)} 的 head 在 fork ${repoKey(pr.headRepo)}：无法推送，拒绝落盘\n`);
+    deps.log(`pr\t${refKey(ref)} 的 head 在 fork ${repoKey(pr.headRepo)}：无法推送，拒绝落盘\n`);
     return 1;
   }
   return landPipeline({
@@ -310,15 +352,19 @@ export function landOrder<T extends { readonly repo: Repo }>(steps: readonly T[]
 
 export async function landTree(root: Ref, o: TreeLandOptions, deps: LandDeps = LAND_DEPS): Promise<number> {
   const status = await treeStatus(root);
-  if (!reportStage("merge-ready", status.problems)) return 1;
-  for (const step of landOrder(status.treePrs, root.repo)) {
+  if (!reportStage("merge-ready", status.problems, deps.log)) return 1;
+  const ordered = landOrder(status.treePrs, root.repo);
+  if (ordered.length === 0) {
+    deps.log("tree-prs\t所有 repo 的 tree PR 已合并，跳过合并阶段，直接等待 issue CLOSED\n");
+  }
+  for (const step of ordered) {
     const pr = await getPr(step.pr);
     if (pr.state !== "OPEN") {
-      process.stdout.write(`pr\t${refKey(step.pr)} 状态是 ${pr.state}\n`);
+      deps.log(`pr\t${refKey(step.pr)} 状态是 ${pr.state}（必须为 OPEN 才能落盘）\n`);
       return 1;
     }
     if (pr.defaultBranch === "") {
-      process.stdout.write(`pr\t${repoKey(step.repo)} 没有默认分支\n`);
+      deps.log(`pr\t${repoKey(step.repo)} 没有默认分支\n`);
       return 1;
     }
     const code = await landPipeline({
@@ -336,6 +382,73 @@ export async function landTree(root: Ref, o: TreeLandOptions, deps: LandDeps = L
   }
   const issues = [status.root.ref, ...status.root.subIssues.map((s) => s.ref)];
   const readback = await readbackTree(issues, o.pollSeconds, o.timeoutSeconds, deps);
-  stage("readback", readback.detail);
+  deps.log(`readback\t${readback.detail}\n`);
   return readback.ok ? 0 : 1;
+}
+
+export async function landCommand(
+  ref: Ref,
+  opts: {
+    readonly tree: boolean;
+    readonly issue: Ref | null;
+    readonly checkout: string | null;
+    readonly pollSeconds: number;
+    readonly timeoutSeconds: number;
+    readonly json: boolean;
+  },
+): Promise<number> {
+  const events: string[] = [];
+  const deps: LandDeps = {
+    ...LAND_DEPS,
+    waitChecks: (r, head, ps, ts) => waitChecks(r, head, ps, ts, (n, d) => deps.log(`${n}\t${d}\n`)),
+    log: (line) => {
+      events.push(line.trimEnd());
+      if (!opts.json) process.stdout.write(line);
+    },
+  };
+  const code = opts.tree
+    ? await landTree(ref, { pollSeconds: opts.pollSeconds, timeoutSeconds: opts.timeoutSeconds }, deps)
+    : await landPr(
+        ref,
+        {
+          issue: opts.issue as Ref,
+          checkout: opts.checkout,
+          pollSeconds: opts.pollSeconds,
+          timeoutSeconds: opts.timeoutSeconds,
+        },
+        deps,
+      );
+  const warnings = events.filter((e) => e.startsWith("WARN "));
+  const errors = events.filter((e) => e.startsWith("ERROR "));
+  const lastStage = [...events].reverse().find((e) => !e.startsWith("WARN ") && !e.startsWith("ERROR ") && !e.startsWith("冲突\t"));
+  const ok = code === 0;
+  const status: CommandStatus = ok ? (warnings.length > 0 ? "warn" : "pass") : "fail";
+  const targetRef = refKey(ref);
+  const summary = ok
+    ? `LANDED ${targetRef}${opts.tree ? " (tree)" : ""}：${lastStage ?? "完成"}`
+    : `BLOCKED ${targetRef}${opts.tree ? " (tree)" : ""}：${errors[0] ?? lastStage ?? "落盘未完成"}`;
+  const reasons = ok ? [] : errors.length > 0 ? errors : lastStage !== undefined ? [lastStage] : ["落盘未完成"];
+  const nextSteps = ok ? [] : ["根据上述阶段输出处理阻塞项后重跑 ghc land"];
+  if (opts.json) {
+    const envelope: JsonEnvelope = {
+      ok,
+      command: opts.tree ? "land --tree" : "land",
+      status,
+      target: {
+        kind: opts.tree ? "tree" : "pr",
+        ref: targetRef,
+        ...(opts.issue ? { issue: refKey(opts.issue) } : {}),
+      },
+      summary,
+      reasons,
+      warnings,
+      nextSteps,
+      data: { events },
+    };
+    writeJson(envelope);
+    return code;
+  }
+  process.stdout.write(`${summary}\n`);
+  for (const s of nextSteps) process.stdout.write(`下一步：${s}\n`);
+  return code;
 }

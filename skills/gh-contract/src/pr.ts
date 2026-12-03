@@ -4,7 +4,7 @@ import { fileAt, type IssueData, type PrData } from "./github.ts";
 import type { IssueBody } from "./issue.ts";
 import { bullets, findSection, headingSlugs, links, nonEmpty, parseDoc } from "./markdown.ts";
 import { type Diagnostic, err, warn } from "./model.ts";
-import { parseRef, type Ref, refKey, sameRef, sameRepo, treeBranch } from "./ref.ts";
+import { parseRef, type Ref, refKey, repoKey, sameRef, sameRepo, treeBranch } from "./ref.ts";
 
 const at = (line: number): string => `pr-body:${line}`;
 
@@ -50,7 +50,11 @@ export function checkPlacement(pr: PrData, issue: IssueData): Diagnostic[] {
     if (pr.baseRefName !== buffer) d.push(err("pr", `${refKey(issue.ref)} 属于 ${refKey(issue.parent)} 的树：PR 的 base 必须是缓冲分支 ${buffer}，现在是 ${pr.baseRefName}`));
     return d;
   }
-  if (pr.baseRefName !== pr.defaultBranch) d.push(err("pr", `独立 issue 的 PR 合入默认分支 ${pr.defaultBranch}，现在 base 是 ${pr.baseRefName}`));
+  if (pr.defaultBranch === "") {
+    d.push(err("pr", `仓库 ${repoKey(pr.ref.repo)} 没有默认分支，无法校验独立 issue PR 的合入分支`));
+  } else if (pr.baseRefName !== pr.defaultBranch) {
+    d.push(err("pr", `独立 issue 的 PR 合入默认分支 ${pr.defaultBranch}，现在 base 是 ${pr.baseRefName}`));
+  }
   if (pr.closingIssues.length !== 1) {
     d.push(err("closingIssuesReferences", `PR 关闭 ${pr.closingIssues.length} 个 issue（${pr.closingIssues.map(refKey).join(", ") || "无"}），必须恰好一个`));
   } else if (!sameRef(pr.closingIssues[0] as Ref, issue.ref)) {
@@ -69,7 +73,11 @@ export function checkTreePr(pr: PrData, root: IssueData): Diagnostic[] {
   if (root.parent !== null) d.push(err(refKey(root.ref), `${refKey(root.ref)} 自身挂在 ${refKey(root.parent)} 下：嵌套树不经 tree PR 交付`));
   if (root.subIssues.length === 0) d.push(err(refKey(root.ref), `${refKey(root.ref)} 没有 sub-issue，不是树根`));
   if (pr.headRefName !== buffer) d.push(err("pr", `tree PR 的 head 必须是缓冲分支 ${buffer}，现在是 ${pr.headRefName}`));
-  if (pr.baseRefName !== pr.defaultBranch) d.push(err("pr", `tree PR 合入默认分支 ${pr.defaultBranch}，现在 base 是 ${pr.baseRefName}`));
+  if (pr.defaultBranch === "") {
+    d.push(err("pr", `仓库 ${repoKey(pr.ref.repo)} 没有默认分支，无法校验 tree PR 的合入分支`));
+  } else if (pr.baseRefName !== pr.defaultBranch) {
+    d.push(err("pr", `tree PR 合入默认分支 ${pr.defaultBranch}，现在 base 是 ${pr.baseRefName}`));
+  }
   const expected = [
     ...(sameRepo(root.ref.repo, pr.ref.repo) ? [root.ref] : []),
     ...root.subIssues.filter((s) => s.state === "OPEN" && sameRepo(s.ref.repo, pr.ref.repo)).map((s) => s.ref),
@@ -144,7 +152,12 @@ export async function checkNoCode(pr: PrData, issue: Extract<IssueBody, { kind: 
   };
   for (const file of pr.files.filter((f) => /\.(md|markdown|mdx)$/i.test(f))) {
     const text = await content(file);
-    if (text === null) continue; // deleted in this PR
+    if (text === null) {
+      if (pr.headRepo === null) {
+        d.push(warn("diff", `无法读取 ${file}@${pr.headRefOid.slice(0, 7)}（head 仓库已不存在或文件已删除），跳过该文件相对链接检查`));
+      }
+      continue;
+    }
     for (const l of links(text)) {
       if (/^[a-z][a-z0-9+.-]*:/i.test(l.target)) continue; // absolute URL or mailto:
       const hash = l.target.indexOf("#");

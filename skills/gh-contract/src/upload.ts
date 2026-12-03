@@ -13,8 +13,14 @@ const UPLOADER = join(import.meta.dir, "..", "..", "gh-attachment", "bin", "gh-a
 export async function uploadAttachment(repo: Repo, file: string): Promise<Attachment> {
   const contentType = IMAGE_TYPES[extname(file).toLowerCase()];
   if (contentType === undefined) throw new EnvError(`${file} 不是支持的图片类型`);
+  if (!(await Bun.file(file).exists())) throw new EnvError(`截图文件不存在：${file}`);
   if (!(await Bun.file(UPLOADER).exists())) throw new EnvError(`缺少 gh-attachment skill（${UPLOADER}），先安装它`);
   const r = await run([UPLOADER, repoKey(repo), file]);
-  if (r.code !== 0) throw new EnvError(`上传 ${file} 失败：${r.stderr.trim()}`);
-  return { source: file, url: r.stdout.trim(), contentType, bytes: (await stat(file)).size };
+  if (r.code !== 0) {
+    const detail = r.stderr.trim() || r.stdout.trim() || `(exit ${r.code}，无输出)`;
+    throw new EnvError(`上传 ${file} 失败：${detail}`);
+  }
+  const url = r.stdout.trim();
+  if (url === "") throw new EnvError(`上传 ${file} 失败：gh-attachment 返回空 URL`);
+  return { source: file, url, contentType, bytes: (await stat(file)).size };
 }

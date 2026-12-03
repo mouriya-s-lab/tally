@@ -284,12 +284,31 @@ export async function prsFrom(repo: Repo, head: string, state: "open" | "merged"
   return rows.map((r) => ({ repo, number: num(field(obj(r, "pr"), "number"), "pr.number") }));
 }
 
+const verifiedRepos = new Set<string>();
+
+async function ensureRepoExistsOn404(repo: Repo): Promise<void> {
+  const key = repoKey(repo);
+  if (verifiedRepos.has(key)) return;
+  const check = await run(["gh", "api", `repos/${key}`, "--jq", ".id"]);
+  if (check.code === 0) {
+    verifiedRepos.add(key);
+    return;
+  }
+  if (/HTTP 404/.test(check.stderr)) throw new EnvError(`仓库 ${key} 不存在或当前 token 无权限访问`);
+  const detail = check.stderr.trim() || check.stdout.trim() || `(exit ${check.code}，无输出)`;
+  throw new EnvError(`无法检查仓库 ${key}：${detail}`);
+}
+
 /** Tip of a remote branch, or null when it does not exist. */
 export async function branchHead(repo: Repo, branch: string): Promise<string | null> {
   const r = await run(["gh", "api", `repos/${repoKey(repo)}/git/ref/heads/${branch.split("/").map(encodeURIComponent).join("/")}`, "--jq", ".object.sha"]);
   if (r.code === 0) return r.stdout.trim();
-  if (/HTTP 404/.test(r.stderr)) return null;
-  throw new EnvError(`branch ${branch}: ${r.stderr.trim()}`);
+  if (/HTTP 404/.test(r.stderr)) {
+    await ensureRepoExistsOn404(repo);
+    return null;
+  }
+  const detail = r.stderr.trim() || r.stdout.trim() || `(exit ${r.code}，无输出)`;
+  throw new EnvError(`branch ${branch}: ${detail}`);
 }
 
 export async function compareDiff(repo: Repo, base: string, head: string): Promise<string> {
@@ -346,7 +365,8 @@ export async function prState(ref: Ref): Promise<PrState> {
 
 export async function squashMerge(ref: Ref, head: string): Promise<{ readonly ok: boolean; readonly output: string }> {
   const r = await run(["gh", "pr", "merge", String(ref.number), "--repo", repoKey(ref.repo), "--squash", "--delete-branch", "--match-head-commit", head], { cwd: tmpdir() });
-  return { ok: r.code === 0, output: r.stderr.trim() || r.stdout.trim() };
+  const output = r.stderr.trim() || r.stdout.trim();
+  return { ok: r.code === 0, output: r.code === 0 ? output : output || `gh pr merge exited ${r.code} with no output` };
 }
 
 /** Post a new comment on an issue or PR; returns its URL. */
@@ -395,8 +415,12 @@ export async function changedFilesRemote(repo: Repo, from: string, to: string): 
 export async function fileAt(repo: Repo, sha: string, path: string): Promise<string | null> {
   const r = await run(["gh", "api", `repos/${repoKey(repo)}/contents/${path.split("/").map(encodeURIComponent).join("/")}?ref=${sha}`, "-H", "Accept: application/vnd.github.raw"]);
   if (r.code === 0) return r.stdout;
-  if (/HTTP 404/.test(r.stderr)) return null;
-  throw new EnvError(`contents ${path}@${sha}: ${r.stderr.trim()}`);
+  if (/HTTP 404/.test(r.stderr)) {
+    await ensureRepoExistsOn404(repo);
+    return null;
+  }
+  const detail = r.stderr.trim() || r.stdout.trim() || `(exit ${r.code}，无输出)`;
+  throw new EnvError(`contents ${path}@${sha}: ${detail}`);
 }
 
 export async function repoDatabaseId(repo: Repo): Promise<number> {

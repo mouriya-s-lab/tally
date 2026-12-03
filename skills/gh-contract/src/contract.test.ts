@@ -1,10 +1,11 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { type CheckResult, checkEvidence, type OutcomeStatus, outcomeVerdict, type Proof, type StepStatus } from "./evidence/check.ts";
-import { type EvidenceRecord, loadRecords } from "./evidence/record.ts";
+import { type CheckResult, checkEvidence, describe as describeCheck, type OutcomeStatus, outcomeVerdict, type Proof, type StepStatus } from "./evidence/check.ts";
+import { type EvidenceRecord, loadRecords, loadRecordsDetailed } from "./evidence/record.ts";
 import { packComplete, parsePack, renderPack, toPack } from "./evidence/render.ts";
+import { scanSecrets } from "./evidence/secrets.ts";
 import { clauseText } from "./fetch.ts";
 import { type GateHeader, gateEntries, headerFor, latestValid, parseHeader, renderHeader } from "./gate.ts";
 import type { Comment, IssueData, PrData, PrState } from "./github.ts";
@@ -12,9 +13,10 @@ import { codeRepo, type IssueBody, parseIssue, type TypedOutcome } from "./issue
 import { checkWaitDecision, type LandDeps, landOrder, landPipeline, type Pipeline, readbackIssue, readbackTree, type ReadbackDeps, rebaseOnto, type RebaseOutcome } from "./land.ts";
 import { checkPrMergeReady } from "./merge.ts";
 import { err, FACES, templateOf } from "./model.ts";
+import { splitJsonFlag } from "./output.ts";
 import { EMPTY_PATCH, localPatchId, patchIdOfDiff } from "./patch.ts";
 import { checkPlacement, checkTreePr } from "./pr.ts";
-import type { Ref } from "./ref.ts";
+import { type Ref, repoFromRemote } from "./ref.ts";
 import { defaultStep, requirementFor } from "./requirements.ts";
 
 const repo = { owner: "acme", name: "app" };
@@ -150,6 +152,14 @@ describe("issue contract", () => {
       ["# t", "类型：无代码变更", "## 现场", "> 旧说法", "## 目标", "x", "## 范围", "- docs/a.md", "- docs/*.md", "## 预期结果", outcome, "## 范围边界", "x"].join("\n");
     expect(errors(text("- 结果 1：x"))).toEqual(["范围「docs/*.md」含通配符；无代码变更 issue 只列确切路径"]);
     expect(errors(text("- 结果 1 [改]：x"))).toContain("结果 1：无代码变更 issue 的结果不标类型，也不写「经由」");
+  });
+
+  test("malformed **Repo** and dependency lines produce explicit diagnostics", () => {
+    const badRepo = standard({ extra: ["## 上下文", "- **Repo**: not-a-repo"] });
+    expect(errors(badRepo)).toContain("上下文 **Repo**「not-a-repo」格式无效，应写成 owner/repo");
+    const badDeps = standard({ extra: ["## 依赖关系", "- Depends on: not a ref", "- Blocks: none", "- 其他条目"] });
+    expect(errors(badDeps)).toContain("Depends on「not a ref」没有可解析的 issue 引用");
+    expect(warnings(badDeps)).toContain("依赖关系条目「其他条目」无法识别，应写成「- Depends on: …」或「- Blocks: …」");
   });
 });
 
@@ -370,7 +380,16 @@ describe("evidence check", () => {
     const reworded = await check(before.replace("：a", "：b"), () => [taken]);
     expect(reworded.outcomes[0]?.proof).toEqual({
       kind: "records",
-      steps: [{ rule: { step: "run", needsImage: false }, status: { kind: "stale", reason: "结果 1 的文字在采集之后改过" } }],
+      steps: [
+        {
+          rule: { step: "run", needsImage: false },
+          status: {
+            kind: "stale",
+            reason: `结果 1 的文字在采集之后改过（采集摘要 ${taken.results[0]?.digest}，当前 ${standardBody(before.replace("：a", "：b")).outcomes[0]?.digest}）`,
+            record: taken,
+          },
+        },
+      ],
       orderProblem: null,
     });
     const elsewhere = await check(before.replace("## 目标\nx", "## 目标\n另一种说法"), () => [taken]);
@@ -391,6 +410,97 @@ describe("evidence check", () => {
     const r = await check(standard({ faces: ["cli", "library"], outcomes: ["- 结果 1 [新]：a"] }), (b) => [recordFor(firstOutcome(b))]);
     expect(r.unseenFaces).toEqual(["library"]);
     expect(r.complete).toBe(false);
+    expect(r.reasons).toContain("声明的面 library 没有任何结果经它观察");
+    const textOut = describeCheck(r);
+    expect(textOut).toContain("未通过（1/1 条结果齐全）");
+    expect(textOut).toContain("未通过原因：");
+    expect(textOut).toContain("下一步：");
+  });
+
+  test("empty scope faces or empty outcomes never fail silently as 0/0", async () => {
+    const bodyNoFaces: Extract<IssueBody, { kind: "standard" }> = {
+      ...standardBody(standard({ faces: ["cli"], outcomes: ["- 结果 1 [新]：a"] })),
+      scope: { faces: [], packReason: null },
+    };
+    const noFaces = await checkEvidence(issueData(standard()), bodyNoFaces, [], mode);
+    expect(noFaces.complete).toBe(false);
+    expect(noFaces.skippedOutcomes.length).toBe(1);
+    expect(noFaces.reasons.length).toBeGreaterThan(0);
+    expect(describeCheck(noFaces)).toContain("未通过（0/1 条结果齐全）");
+    expect(describeCheck(noFaces)).toContain("未通过原因：");
+
+    const bodyNoOutcomes: Extract<IssueBody, { kind: "standard" }> = {
+      ...standardBody(standard()),
+      outcomes: [],
+    };
+    const noOutcomes = await checkEvidence(issueData(standard()), bodyNoOutcomes, [], mode);
+    expect(noOutcomes.complete).toBe(false);
+    expect(noOutcomes.reasons).toContain("acme/app#7 的「## 预期结果」为空或没有合法的结果条目");
+    expect(describeCheck(noOutcomes)).toContain("未通过原因：");
+  });
+
+  test("missing step reports near-miss candidate records and explains why they did not match", async () => {
+    const text = standard({ faces: ["service"], outcomes: ["- 结果 1 [改]：返回字段"] });
+    const body = standardBody(text);
+    const o = firstOutcome(body);
+    const wrongFace = recordFor(o, { id: "r-wrong-face", face: "cli", step: "run" });
+    const wrongStep = recordFor(o, { id: "r-wrong-step", face: "service", step: "log" });
+    const r = await checkEvidence(issueData(text), body, [wrongFace, wrongStep], mode);
+    expect(r.complete).toBe(false);
+    const proof = r.outcomes[0]?.proof;
+    expect(proof?.kind).toBe("records");
+    if (proof?.kind === "records") {
+      const reqStep = proof.steps.find((s) => s.rule.step === "request");
+      expect(reqStep?.status.kind).toBe("missing");
+      if (reqStep?.status.kind === "missing") {
+        expect(reqStep.status.nearMisses?.map((m) => m.recordId)).toEqual(["r-wrong-face", "r-wrong-step"]);
+      }
+    }
+    const textOut = describeCheck(r);
+    expect(textOut).toContain("候选不匹配");
+    expect(textOut).toContain("r-wrong-face");
+    expect(textOut).toContain("r-wrong-step");
+  });
+
+  test("local mode warns when checkout repo differs from issue codeRepo and clarifies deferred test checks", async () => {
+    const text = standard({
+      faces: ["cli"],
+      outcomes: ["- 结果 1 [新]：a"],
+      extra: ["## 上下文", "- **Repo**: acme/other"],
+    });
+    const { dir } = newRepo();
+    const r = await checkLocal(dir, text, []);
+    expect(r.complete).toBe(true);
+    expect(r.warnings.some((w) => w.includes("acme/app") && w.includes("acme/other"))).toBe(true);
+    expect(describeCheck(r)).toContain("延后到 PR 的 test 检查证明（deferred）");
+  });
+
+  test("ordered steps report orderProblem with record ids and renderPack includes it in outcome details", async () => {
+    const text = standard({ faces: ["iac"], outcomes: ["- 结果 1 [改]：资源更新"] });
+    const body = standardBody(text);
+    const o = firstOutcome(body);
+    const preview = recordFor(o, { id: "r-prev", face: "iac", step: "preview", startedAt: "2026-11-03T00:02:00.000Z" });
+    const apply = recordFor(o, { id: "r-apply", face: "iac", step: "apply", startedAt: "2026-11-03T00:01:00.000Z" });
+    const readback = recordFor(o, { id: "r-read", face: "iac", step: "readback", startedAt: "2026-11-03T00:03:00.000Z" });
+    const r = await checkEvidence(issueData(text), body, [preview, apply, readback], mode);
+    expect(r.complete).toBe(false);
+    expect(r.reasons.some((x) => x.includes("顺序错误") && x.includes("r-apply"))).toBe(true);
+    const pack = toPack(r, "2026-11-03T00:04:00Z");
+    const rendered = renderPack(pack, [], r);
+    expect(rendered).toContain("**顺序错误**");
+  });
+
+  test("describeCheck integrates problems without contradicting line-1 verdict", async () => {
+    const r = await check(standard({ outcomes: ["- 结果 1 [新]：a"] }), (b) => [recordFor(firstOutcome(b))]);
+    expect(r.complete).toBe(true);
+    const out = describeCheck(r, {
+      problems: [err("acme/app#12", "组合对象还没有合入缓冲分支的 PR")],
+      extraNextSteps: ["等待全部组合 child 合入缓冲分支后再运行 ghc ev check acme/app#7"],
+    });
+    expect(out.split("\n")[0]).toContain("未通过（1/1 条结果齐全）");
+    expect(out).toContain("ERROR acme/app#12: 组合对象还没有合入缓冲分支的 PR");
+    expect(out).toContain("未通过原因：");
+    expect(out).toContain("下一步：");
   });
 });
 
@@ -507,10 +617,12 @@ describe("evidence check for testable faces", () => {
     const r = await checkLocal(dir, text, [record]);
     expect(r.outcomes[0]?.proof).toEqual({
       kind: "records",
-      steps: [{ rule: { step: "after", needsImage: true }, status: { kind: "invalid", reason: "缺截图" } }],
+      steps: [{ rule: { step: "after", needsImage: true }, status: { kind: "invalid", reason: "缺截图（需要 png/jpg/gif/webp 附件）", record } }],
       orderProblem: null,
     });
     expect(r.complete).toBe(false);
+    expect(describeCheck(r)).toContain("未通过");
+    expect(describeCheck(r)).toContain("记录 r1");
   });
 });
 
@@ -546,6 +658,7 @@ describe("evidence check after the HEAD moved", () => {
     expect(proof !== undefined && proof.kind === "records" ? proof.steps[0]?.status : null).toEqual({
       kind: "stale",
       reason: `采于 ${first.slice(0, 7)}，当前 HEAD ${head.slice(0, 7)}；之后改动 README.md, src/a.ts`,
+      record: recordAt(dir, first),
     });
   });
 
@@ -568,6 +681,7 @@ describe("evidence check after the HEAD moved", () => {
     expect(proof !== undefined && proof.kind === "records" ? proof.steps[0]?.status : null).toEqual({
       kind: "stale",
       reason: `采于 ${side.slice(0, 7)}，当前 HEAD ${head.slice(0, 7)}；当前 HEAD 不是采集 HEAD 的后代`,
+      record: recordAt(dir, side),
     });
     expect(first).not.toBe(side);
   });
@@ -607,13 +721,14 @@ describe("evidence records on the target patch", () => {
     const takenPatch = await localPatchId(dir, "main");
     commit(dir, { "a.txt": "3\n" });
     const current = await localPatchId(dir, "main");
-    const r = await checkLocal(dir, text, [recordAt(dir, taken, takenPatch)]);
+    const rec = recordAt(dir, taken, takenPatch);
+    const r = await checkLocal(dir, text, [rec]);
     expect(r.outcomes[0]?.proof).toEqual({
       kind: "records",
       steps: [
         {
           rule: { step: "session", needsImage: false },
-          status: { kind: "stale", reason: `patch 已从 ${takenPatch.slice(0, 7)} 变为 ${current.slice(0, 7)}；之后改动 a.txt` },
+          status: { kind: "stale", reason: `patch 已从 ${takenPatch.slice(0, 7)} 变为 ${current.slice(0, 7)}；之后改动 a.txt`, record: rec },
         },
       ],
       orderProblem: null,
@@ -672,6 +787,37 @@ describe("evidence store", () => {
       if (saved === undefined) delete process.env.XDG_STATE_HOME;
       else process.env.XDG_STATE_HOME = saved;
     }
+  });
+
+  test("loadRecordsDetailed matches issue ref case-insensitively and surfaces incomplete/legacy warnings and corrupt json paths", async () => {
+    const state = join(root, "state-detailed");
+    const base = join(state, "ghc", "acme", "app", "9");
+    const validDir = join(base, "20260101T010000Z-bbbbbb");
+    const incompleteDir = join(base, "20260101T020000Z-pending");
+    mkdirSync(validDir, { recursive: true });
+    mkdirSync(incompleteDir, { recursive: true });
+    const text = standard({ outcomes: ["- 结果 1 [新]：a"] });
+    writeFileSync(join(validDir, "record.json"), JSON.stringify(recordFor(firstOutcome(standardBody(text)), { issue: "Acme/App#9" })));
+    const saved = process.env.XDG_STATE_HOME;
+    process.env.XDG_STATE_HOME = state;
+    try {
+      const res = await loadRecordsDetailed({ repo, number: 9 });
+      expect(res.records.map((x) => x.record.id)).toEqual(["r1"]);
+      expect(res.warnings.some((w) => w.includes("20260101T020000Z-pending"))).toBe(true);
+      const corruptDir = join(base, "20260101T030000Z-corrupt");
+      mkdirSync(corruptDir, { recursive: true });
+      writeFileSync(join(corruptDir, "record.json"), "{not-json");
+      await expect(loadRecordsDetailed({ repo, number: 9 })).rejects.toThrow("record.json");
+    } finally {
+      if (saved === undefined) delete process.env.XDG_STATE_HOME;
+      else process.env.XDG_STATE_HOME = saved;
+    }
+  });
+
+  test("scanSecrets detects credentials in record shows as well as command and logs", () => {
+    const fakeToken = ["ghp", "1234567890abcdef1234567890abcdef1234"].join("_");
+    expect(scanSecrets("r1 shows", `token=${fakeToken}`)).toHaveLength(1);
+    expect(scanSecrets("r1 shows", "clean description")).toEqual([]);
   });
 });
 
@@ -800,9 +946,18 @@ describe("merge readiness", () => {
   const failLine = () => renderHeader({ verdict: { kind: "fail", gate: null }, patch: P1, head: HEAD, base: "main", issueRev: issue.bodyRev, design: null });
   const evidence = (complete: boolean): CheckResult => ({
     issue,
+    modeKind: "pr",
+    testState: "absent",
+    declaredFaces: ["cli"],
+    expectedOutcomeCount: 0,
+    skippedOutcomes: [],
+    recordsLoaded: 0,
     outcomes: [],
     unseenFaces: [],
     complete,
+    reasons: complete ? [] : ["测试用缺失"],
+    warnings: [],
+    nextActions: [],
     patch: P1,
     heads: [{ repo, head: HEAD, patchId: P1 }],
     base: "b".repeat(40),
@@ -839,23 +994,29 @@ describe("merge readiness", () => {
       { name: "test", state: "failure" as const },
       { name: "evidence/acme/app#7", state: "failure" as const },
     ];
-    expect(await problems({ pr: { checks } })).toEqual(["test：failure"]);
+    expect(await problems({ pr: { checks } })).toEqual(["test：failure（先修复失败检查）"]);
   });
 
   test("a missing or stale PASS is rejected", async () => {
-    expect(await problems({ comments: [] })).toEqual(["没有对当前输入有效的 review 结论"]);
-    expect(await problems({ comments: [comment(1, "2026-11-03T01:00:00Z", passLine(P2, HEAD))] })).toEqual(["没有对当前输入有效的 review 结论"]);
-    expect(await problems({ comments: [comment(9, "2026-11-03T01:00:00Z", failLine())] })).toEqual(["当前有效的 review 结论不是 PASS：u9"]);
+    expect(await problems({ comments: [] })).toEqual([
+      `PR 上没有任何 review Gate 结论（当前 patch ${P1.slice(0, 7)}）：先按 review-pr 审查并用 ghc gate header 发布`,
+    ]);
+    expect(await problems({ comments: [comment(1, "2026-11-03T01:00:00Z", passLine(P2, HEAD))] })).toEqual([
+      `没有对当前输入有效的 review 结论（共 1 条均已失效，最新 u1：patch 已从 ${P2.slice(0, 7)} 变为 ${P1.slice(0, 7)}）`,
+    ]);
+    expect(await problems({ comments: [comment(9, "2026-11-03T01:00:00Z", failLine())] })).toEqual(["当前有效的 review 结论是 FAIL 而非 PASS：u9"]);
     expect(
       await problems({
         comments: [comment(1, "2026-11-03T01:00:00Z", passLine(P1, HEAD)), comment(2, "2026-11-03T02:00:00Z", failLine())],
       }),
-    ).toEqual(["当前有效的 review 结论不是 PASS：u2"]);
+    ).toEqual(["当前有效的 review 结论是 FAIL 而非 PASS：u2"]);
   });
 
   test("a FAIL given after a PASS on the same patch blocks the merge", async () => {
     const comments = [comment(1, "2026-11-03T01:00:00Z", passLine(P1, HEAD)), comment(2, "2026-11-03T02:00:00Z", failLine())];
-    expect(await problems({ comments })).toEqual(["当前有效的 review 结论不是 PASS：u2"]);
+    expect(await problems({ comments })).toEqual(["当前有效的 review 结论是 FAIL 而非 PASS：u2"]);
+    const gateFail = renderHeader({ verdict: { kind: "fail", gate: 3 }, patch: P1, head: HEAD, base: "main", issueRev: issue.bodyRev, design: null });
+    expect(await problems({ comments: [comment(3, "2026-11-03T03:00:00Z", gateFail)] })).toEqual(["当前有效的 review 结论是 FAIL@Gate3 而非 PASS：u3"]);
   });
 
   test("incomplete evidence, or evidence never computed, blocks the merge", async () => {
@@ -944,7 +1105,7 @@ describe("land check wait", () => {
     expect(checkWaitDecision({ ...at, snapshot: pending })).toEqual({ kind: "wait" });
     expect(checkWaitDecision({ ...at, now: 600_000, snapshot: pending })).toEqual({
       kind: "failure",
-      detail: `600s 内未全部 success（GitHub HEAD ${HEAD.slice(0, 7)}）`,
+      detail: `600s 内未全部 success（仍在等待：test；HEAD ${HEAD.slice(0, 7)}）`,
     });
   });
 
@@ -953,7 +1114,7 @@ describe("land check wait", () => {
     expect(checkWaitDecision({ ...at, snapshot: other })).toEqual({ kind: "wait" });
     expect(checkWaitDecision({ ...at, now: 600_000, snapshot: other })).toEqual({
       kind: "failure",
-      detail: `600s 内未全部 success（GitHub HEAD ${H2.slice(0, 7)}）`,
+      detail: `600s 内未全部 success（期望 HEAD ${HEAD.slice(0, 7)}，GitHub 当前 HEAD ${H2.slice(0, 7)}）`,
     });
   });
 
@@ -1103,6 +1264,21 @@ describe("land pipeline", () => {
     expect(calls.merged).toEqual([fetched]);
     expect(calls.readbacks).toEqual(["MERGED"]);
   });
+
+  test("workspace cleanup failure warns without masking a primary exit-1 failure", async () => {
+    const { calls, deps, pipeline } = harness({ checks: 1 });
+    const failingClose: LandDeps = {
+      ...deps,
+      workspace: async () => ({
+        path: "/w",
+        close: async () => {
+          throw new Error("rm failed");
+        },
+      }),
+    };
+    expect(await landPipeline(pipeline(), failingClose)).toBe(1);
+    expect(calls.lines.join("")).toContain("WARN  cleanup  工作区清理失败：rm failed");
+  });
 });
 
 describe("land readback", () => {
@@ -1193,7 +1369,7 @@ describe("ghc cli", () => {
   test("ghc gate diff is gone: it exits 2 as a usage error", () => {
     const r = run("gate", "diff", "acme/app#77");
     expect(r.code).toBe(2);
-    expect(r.stderr).toContain("未知的 gate 子命令 diff");
+    expect(r.stderr).toContain("未知的 gate 子命令「diff」");
   });
 
   test("ghc help lists no gate diff", () => {
@@ -1201,6 +1377,108 @@ describe("ghc cli", () => {
     expect(r.code).toBe(0);
     expect(r.stdout).toContain("ghc gate header <PR>");
     expect(r.stdout).not.toContain("gate diff");
+  });
+
+  test("ghc help --json and error --json emit valid JsonEnvelope", () => {
+    const ok = run("help", "--json");
+    expect(ok.code).toBe(0);
+    const okJson = JSON.parse(ok.stdout) as { ok: boolean; command: string; status: string };
+    expect(okJson.ok).toBe(true);
+    expect(okJson.command).toBe("help");
+    expect(okJson.status).toBe("pass");
+
+    const errRes = run("gate", "diff", "acme/app#77", "--json");
+    expect(errRes.code).toBe(2);
+    const errJson = JSON.parse(errRes.stdout) as { ok: boolean; command: string; status: string; reasons: string[] };
+    expect(errJson.ok).toBe(false);
+    expect(errJson.command).toBe("gate diff");
+    expect(errJson.status).toBe("error");
+    expect(errJson.reasons[0]).toContain("未知的 gate 子命令");
+  });
+
+  test("splitJsonFlag stops at -- so child command flags pass through untouched", () => {
+    expect(splitJsonFlag(["ev", "run", "acme/app#1", "--json", "--", "cmd", "--json"])).toEqual({
+      json: true,
+      rest: ["ev", "run", "acme/app#1", "--", "cmd", "--json"],
+    });
+    expect(splitJsonFlag(["ev", "run", "acme/app#1", "--", "cmd", "--json"])).toEqual({
+      json: false,
+      rest: ["ev", "run", "acme/app#1", "--", "cmd", "--json"],
+    });
+  });
+
+  test("strict flag and positional checks reject unknown or conflicting args with exit 2", () => {
+    expect(run("ev", "plan", "acme/app#1", "--bad").code).toBe(2);
+    expect(run("ev", "check", "acme/app#1", "--bad").code).toBe(2);
+    expect(run("ev", "publish", "acme/app#1", "--bad").code).toBe(2);
+    expect(run("gate", "list", "acme/app#77", "--result", "PASS").code).toBe(2);
+    const extraPos = run("ev", "run", "acme/app#1", "--result", "1", "--shows", "ok", "echo");
+    expect(extraPos.code).toBe(2);
+    expect(extraPos.stderr).toContain("多余的位置参数");
+    expect(run("fetch", "acme/app#1", "--out", "").code).toBe(2);
+    expect(run("merge-ready", "acme/app#1", "--tree", "--issue", "acme/app#2").code).toBe(2);
+    expect(run("land", "acme/app#1", "--tree", "--checkout", ".").code).toBe(2);
+  });
+
+  test("repoFromRemote rejects URLs missing a repo name", () => {
+    expect(repoFromRemote("https://github.com/owner/")).toBeNull();
+    expect(repoFromRemote("https://github.com/owner/repo.git")).toEqual({ owner: "owner", name: "repo" });
+    expect(repoFromRemote("git@github.com:owner/repo.git")).toEqual({ owner: "owner", name: "repo" });
+  });
+
+  test("ghc ev run --json preserves target.kind=issue and human timeout prints reasons and nextSteps", () => {
+    const { dir } = newRepo();
+    const fakeBin = join(root, "fake-bin");
+    const state = join(root, "ev-run-state");
+    mkdirSync(fakeBin, { recursive: true });
+    mkdirSync(state, { recursive: true });
+    const issueBody = standard({ faces: ["cli"], outcomes: ["- 结果 1 [新]：输出 ok"] });
+    const fakeGhPath = join(fakeBin, "gh");
+    const payload = JSON.stringify({
+      data: {
+        repository: {
+          issue: {
+            id: "I_fake",
+            title: "t",
+            state: "OPEN",
+            stateReason: null,
+            body: issueBody,
+            createdAt: "2026-11-01T00:00:00Z",
+            lastEditedAt: "2026-11-02T00:00:00Z",
+            url: "https://github.com/acme/app/issues/7",
+            parent: null,
+            comments: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+            subIssues: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+          },
+        },
+      },
+    });
+    writeFileSync(fakeGhPath, `#!/bin/sh\ncat <<'EOF'\n${payload}\nEOF\n`);
+    chmodSync(fakeGhPath, 0o755);
+    const env = { ...process.env, PATH: `${fakeBin}:${process.env.PATH}`, XDG_STATE_HOME: state };
+
+    const jsonRun = Bun.spawnSync(
+      [process.execPath, join(import.meta.dir, "main.ts"), "ev", "run", "acme/app#7", "--result", "1", "--shows", "打印 ok", "--json", "--", "echo", "child-stdout"],
+      { cwd: dir, env },
+    );
+    expect(jsonRun.exitCode).toBe(0);
+    const parsed = JSON.parse(jsonRun.stdout.toString()) as {
+      ok: boolean;
+      target: { kind: string; ref: string; evidenceKind: string };
+      data: { recordValid: boolean };
+    };
+    expect(parsed.ok).toBe(true);
+    expect(parsed.target.kind).toBe("issue");
+    expect(parsed.target.evidenceKind).toBe("新");
+    expect(parsed.data.recordValid).toBe(true);
+
+    const timeoutRun = Bun.spawnSync(
+      [process.execPath, join(import.meta.dir, "main.ts"), "ev", "run", "acme/app#7", "--result", "1", "--shows", "超时测试", "--timeout", "0.1", "--", "sleep", "2"],
+      { cwd: dir, env },
+    );
+    expect(timeoutRun.exitCode).toBe(124);
+    expect(timeoutRun.stderr.toString()).toContain("未通过原因：");
+    expect(timeoutRun.stderr.toString()).toContain("下一步：");
   });
 });
 

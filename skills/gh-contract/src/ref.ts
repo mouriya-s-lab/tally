@@ -65,6 +65,8 @@ export function parseRepo(text: string): Repo | null {
 
 /** owner/repo from a git remote URL (https or ssh form). */
 export function repoFromRemote(url: string): Repo | null {
-  const m = new RegExp(`github\\.com[:/](${NAME})/(${NAME}?)(?:\\.git)?/?$`).exec(url.trim());
-  return m === null ? null : { owner: m[1] as string, name: (m[2] as string).replace(/\.git$/, "") };
+  const m = new RegExp(`github\\.com[:/](${NAME})/(${NAME})(?:\\.git)?/?$`).exec(url.trim());
+  if (m === null) return null;
+  const name = (m[2] as string).replace(/\.git$/, "");
+  return name === "" ? null : { owner: m[1] as string, name };
 }

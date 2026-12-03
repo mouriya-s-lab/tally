@@ -2,11 +2,12 @@
 
 import { type Changes, type Check, type IssueData, mergeBaseRemote, type PrData } from "../github.ts";
 import { type Checkout, changedFiles, checkoutAt, headOf, isAncestor, mergeBase } from "../git.ts";
-import type { IssueBody, TypedOutcome } from "../issue.ts";
-import { type Face, IMAGE_TYPES, type Kind, proofOf } from "../model.ts";
+import { codeRepo, type IssueBody, type TypedOutcome } from "../issue.ts";
+import { type Diagnostic, type Face, IMAGE_TYPES, type Kind, proofOf } from "../model.ts";
 import { localPatchId, type PatchId, prPatchId } from "../patch.ts";
-import { parseRepo, type Repo, refKey, sameRepo } from "../ref.ts";
-import { requirementFor, type StepRule } from "../requirements.ts";
+import { EnvError } from "../proc.ts";
+import { parseRepo, type Repo, refKey, repoKey, sameRepo } from "../ref.ts";
+import { requirementFor, type Step, type StepRule } from "../requirements.ts";
 import type { EvidenceRecord } from "./record.ts";
 
 export type Mode =
@@ -17,11 +18,26 @@ export type Mode =
 
 export type ChildMerge = { readonly child: string; readonly repo: Repo; readonly commit: string; readonly mergedAt: string };
 
+export type NearMiss = {
+  readonly recordId: string;
+  readonly face: Face;
+  readonly kind: Kind;
+  readonly step: Step;
+  readonly digestMatch: boolean;
+  readonly mismatch: string;
+};
+
 export type StepStatus =
   | { readonly kind: "linked"; readonly record: EvidenceRecord }
-  | { readonly kind: "stale"; readonly reason: string }
-  | { readonly kind: "invalid"; readonly reason: string }
-  | { readonly kind: "missing" };
+  | { readonly kind: "stale"; readonly reason: string; readonly record: EvidenceRecord; readonly otherFailures?: readonly string[] }
+  | { readonly kind: "invalid"; readonly reason: string; readonly record: EvidenceRecord; readonly otherFailures?: readonly string[] }
+  | { readonly kind: "missing"; readonly nearMisses?: readonly NearMiss[] };
+
+export type SkippedOutcome = {
+  readonly id: number;
+  readonly text: string;
+  readonly reason: string;
+};
 
 /** The state of the PR's `test` check, the proof testable faces fall back to; a local check defers it to the PR. */
 export type TestState = "success" | "pending" | "failure" | "absent" | "deferred";
@@ -44,10 +60,19 @@ export type OutcomeStatus = {
 
 export type CheckResult = {
   readonly issue: IssueData;
+  readonly modeKind: Mode["kind"];
+  readonly testState: TestState;
+  readonly declaredFaces: readonly Face[];
+  readonly expectedOutcomeCount: number;
+  readonly skippedOutcomes: readonly SkippedOutcome[];
+  readonly recordsLoaded: number;
   readonly outcomes: readonly OutcomeStatus[];
   /** Declared faces no result was observed through. */
   readonly unseenFaces: readonly Face[];
   readonly complete: boolean;
+  readonly reasons: readonly string[];
+  readonly warnings: readonly string[];
+  readonly nextActions: readonly string[];
   /** The patch of the target the evidence is checked against; null for integration mode or when it cannot be computed. */
   readonly patch: PatchId | null;
   /** Target commit and patch per repo the evidence must sit on (empty for integration mode). */
@@ -55,12 +80,18 @@ export type CheckResult = {
   readonly base: string | null;
 };
 
-type Facts = { head: { repo: Repo; sha: string } | null; base: string | null; local: Checkout | null; patch: PatchId | null };
+type Facts = {
+  head: { repo: Repo; sha: string } | null;
+  base: string | null;
+  local: Checkout | null;
+  patch: PatchId | null;
+  warnings: string[];
+};
 
 /** A PR's patch and merge base, resolved by the caller so the same check runs without reading GitHub. */
 export type TargetFacts = { readonly patch: PatchId; readonly base: string | null };
 
-async function factsFor(mode: Mode, target: TargetFacts | undefined): Promise<Facts> {
+async function factsFor(mode: Mode, target: TargetFacts | undefined, expectedRepo: Repo | null): Promise<Facts> {
   switch (mode.kind) {
     case "pr": {
       const repo = mode.pr.headRepo ?? mode.pr.ref.repo;
@@ -69,25 +100,44 @@ async function factsFor(mode: Mode, target: TargetFacts | undefined): Promise<Fa
         base: target === undefined ? await mergeBaseRemote(mode.pr.ref.repo, mode.pr.baseRefOid, mode.pr.headRefOid) : target.base,
         local: null,
         patch: target === undefined ? await prPatchId(mode.pr.ref) : target.patch,
+        warnings: [],
       };
     }
     case "local": {
+      const warnings: string[] = [];
+      if (expectedRepo !== null && !sameRepo(mode.checkout.repo, expectedRepo)) {
+        warnings.push(
+          `当前检出仓库为 ${repoKey(mode.checkout.repo)}，与 issue 期望代码仓库 ${repoKey(expectedRepo)} 不一致（可用 --checkout <path> 指定）`,
+        );
+      }
       const sha = await headOf(mode.checkout.path);
       let patch: PatchId | null;
       try {
         patch = await localPatchId(mode.checkout.path, mode.baseRef);
-      } catch {
+      } catch (e) {
         patch = null;
+        const msg = e instanceof Error ? e.message : String(e);
+        warnings.push(`无法计算相对 ${mode.baseRef} 的本地 patch-id：${msg}；rebase 后的 patch 等价判定将降级为 SHA 比较`);
+      }
+      let base: string;
+      try {
+        base = await mergeBase(mode.checkout.path, sha, mode.baseRef);
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e);
+        throw new EnvError(`无法计算 ${sha.slice(0, 7)} 与 ${mode.baseRef} 的 merge-base：${msg}`, {
+          nextSteps: [`在 ${mode.checkout.path} 执行 git fetch origin 更新远端基准分支`],
+        });
       }
       return {
         head: { repo: mode.checkout.repo, sha },
-        base: await mergeBase(mode.checkout.path, sha, mode.baseRef),
+        base,
         local: mode.checkout,
         patch,
+        warnings,
       };
     }
     case "integration":
-      return { head: null, base: null, local: null, patch: null };
+      return { head: null, base: null, local: null, patch: null, warnings: [] };
   }
 }
 
@@ -119,7 +169,14 @@ function driftNote(d: Drift | null): string {
       return "";
     case "code": {
       const shown = d.changes.files.slice(0, 5).join(", ");
-      return d.changes.files.length === 0 ? "" : `；之后改动 ${shown}${d.changes.files.length > 5 || d.changes.kind === "partial" ? " …" : ""}`;
+      if (d.changes.files.length === 0) return "";
+      const more =
+        d.changes.kind === "partial"
+          ? ` …（共 ${d.changes.files.length}+ 个文件）`
+          : d.changes.files.length > 5
+            ? ` …（共 ${d.changes.files.length} 个文件）`
+            : "";
+      return `；之后改动 ${shown}${more}`;
     }
   }
 }
@@ -127,13 +184,23 @@ function driftNote(d: Drift | null): string {
 /** Why the record is not valid for the current inputs, or null when it is. */
 async function judge(r: EvidenceRecord, rule: StepRule, outcome: TypedOutcome, mode: Mode, a: Facts): Promise<{ kind: "stale" | "invalid"; reason: string } | null> {
   if (r.capture.kind === "run" && r.capture.completion.kind !== "exited") {
-    return { kind: "invalid", reason: r.capture.completion.kind === "timeout" ? "命令超时" : `命令被信号 ${r.capture.completion.signal} 终止` };
+    return {
+      kind: "invalid",
+      reason: r.capture.completion.kind === "timeout" ? `命令超时（${r.capture.completion.seconds}s）` : `命令被信号 ${r.capture.completion.signal} 终止`,
+    };
   }
   if (rule.needsImage && !r.attachments.some((x) => Object.values(IMAGE_TYPES).includes(x.contentType))) {
-    return { kind: "invalid", reason: "缺截图" };
+    return { kind: "invalid", reason: "缺截图（需要 png/jpg/gif/webp 附件）" };
   }
-  if (r.checkouts.some((c) => !c.cleanBefore)) return { kind: "invalid", reason: "采集前工作区不干净" };
-  if (!takenFor(r, outcome)) return { kind: "stale", reason: `结果 ${outcome.id} 的文字在采集之后改过` };
+  const dirtyBefore = r.checkouts.filter((c) => !c.cleanBefore).map((c) => c.path);
+  if (dirtyBefore.length > 0) return { kind: "invalid", reason: `采集前工作区不干净：${dirtyBefore.join(", ")}` };
+  if (!takenFor(r, outcome)) {
+    const takenDigest = r.results.find((x) => x.id === outcome.id)?.digest;
+    return {
+      kind: "stale",
+      reason: `结果 ${outcome.id} 的文字在采集之后改过${takenDigest === undefined ? "" : `（采集摘要 ${takenDigest}，当前 ${outcome.digest}）`}`,
+    };
+  }
   switch (mode.kind) {
     case "integration": {
       for (const m of mode.merges) {
@@ -145,7 +212,7 @@ async function judge(r: EvidenceRecord, rule: StepRule, outcome: TypedOutcome, m
         if (!(await isAncestor(await localCheckout(co.path), m.repo, m.commit, co.head))) {
           return { kind: "stale", reason: `${m.repo.owner}/${m.repo.name}@${co.head.slice(0, 7)} 不含 ${m.child} 的合并提交` };
         }
-        if (r.startedAt <= m.mergedAt) return { kind: "stale", reason: `采集早于 ${m.child} 合并` };
+        if (r.startedAt <= m.mergedAt) return { kind: "stale", reason: `采集时间 ${r.startedAt} 早于 ${m.child} 合并时间 ${m.mergedAt}` };
       }
       return null;
     }
@@ -153,19 +220,23 @@ async function judge(r: EvidenceRecord, rule: StepRule, outcome: TypedOutcome, m
     case "local": {
       const head = a.head;
       if (head === null) return { kind: "invalid", reason: "没有目标 HEAD" };
+      if (r.checkouts.length === 0) return { kind: "invalid", reason: `记录 ${r.id} 没有任何检出信息` };
       if (r.checkouts.some((c) => c.head === head.sha)) return null;
       const co = r.checkouts.find((c) => {
         const repo = parseRepo(c.repo);
         return repo !== null && sameRepo(repo, head.repo);
       });
-      if (co !== undefined && co.patchId !== null && a.patch !== null && co.patchId === a.patch) return null;
-      const drift = co === undefined ? null : await driftSince(a.local ?? (await localCheckout(co.path)), head.repo, co.head, head.sha);
-      if (drift?.kind === "docs-only") return null;
-      if (co !== undefined && co.patchId !== null && a.patch !== null) {
+      if (co === undefined) {
+        const recorded = r.checkouts.map((c) => `${c.repo}@${c.head.slice(0, 7)}`).join(", ");
+        return { kind: "stale", reason: `记录采于仓库 ${recorded}，与目标仓库 ${repoKey(head.repo)}@${head.sha.slice(0, 7)} 不匹配` };
+      }
+      if (co.patchId !== null && a.patch !== null && co.patchId === a.patch) return null;
+      const drift = await driftSince(a.local ?? (await localCheckout(co.path)), head.repo, co.head, head.sha);
+      if (drift.kind === "docs-only") return null;
+      if (co.patchId !== null && a.patch !== null) {
         return { kind: "stale", reason: `patch 已从 ${co.patchId.slice(0, 7)} 变为 ${a.patch.slice(0, 7)}${driftNote(drift)}` };
       }
-      const from = (co ?? r.checkouts[0])?.head ?? "?";
-      return { kind: "stale", reason: `采于 ${from.slice(0, 7)}，当前 HEAD ${head.sha.slice(0, 7)}${driftNote(drift)}` };
+      return { kind: "stale", reason: `采于 ${co.head.slice(0, 7)}，当前 HEAD ${head.sha.slice(0, 7)}${driftNote(drift)}` };
     }
   }
 }
@@ -173,21 +244,50 @@ async function judge(r: EvidenceRecord, rule: StepRule, outcome: TypedOutcome, m
 /** The record covers this result as it is worded now. */
 const takenFor = (r: EvidenceRecord, o: TypedOutcome): boolean => r.results.some((x) => x.id === o.id && x.digest === o.digest);
 
-const newestFirst = (x: EvidenceRecord, y: EvidenceRecord): number => (x.startedAt < y.startedAt ? 1 : -1);
+const newestFirst = (x: EvidenceRecord, y: EvidenceRecord): number => (x.startedAt < y.startedAt ? 1 : x.startedAt > y.startedAt ? -1 : 0);
+
+function collectNearMisses(o: TypedOutcome, face: Face, kind: Kind, rule: StepRule, records: readonly EvidenceRecord[]): NearMiss[] {
+  const related = records.filter((r) => r.results.some((x) => x.id === o.id)).sort(newestFirst);
+  const out: NearMiss[] = [];
+  for (const r of related) {
+    const diffs: string[] = [];
+    const digestMatch = takenFor(r, o);
+    if (r.face !== face) diffs.push(`面为 ${r.face}（期望 ${face}）`);
+    if (r.kind !== kind) diffs.push(`类型为 [${r.kind}]（期望 [${kind}]）`);
+    if (r.step !== rule.step) diffs.push(`步骤为 ${r.step}（期望 ${rule.step}）`);
+    if (!digestMatch) diffs.push("结果文字在采集后已改");
+    if (diffs.length > 0) {
+      out.push({ recordId: r.id, face: r.face, kind: r.kind, step: r.step, digestMatch, mismatch: diffs.join("；") });
+    }
+  }
+  return out;
+}
 
 async function stepStatus(o: TypedOutcome, face: Face, kind: Kind, rule: StepRule, records: readonly EvidenceRecord[], mode: Mode, a: Facts): Promise<StepStatus> {
   const candidates = records.filter((r) => r.results.some((x) => x.id === o.id) && r.step === rule.step && r.face === face && r.kind === kind).sort(newestFirst);
-  let stale: string | null = null;
-  let invalid: string | null = null;
+  const stale: { record: EvidenceRecord; reason: string }[] = [];
+  const invalid: { record: EvidenceRecord; reason: string }[] = [];
   for (const r of candidates) {
     const v = await judge(r, rule, o, mode, a);
     if (v === null) return { kind: "linked", record: r };
-    if (v.kind === "stale") stale ??= v.reason;
-    else invalid ??= v.reason;
+    if (v.kind === "stale") stale.push({ record: r, reason: v.reason });
+    else invalid.push({ record: r, reason: v.reason });
   }
-  if (stale !== null) return { kind: "stale", reason: stale };
-  if (invalid !== null) return { kind: "invalid", reason: invalid };
-  return { kind: "missing" };
+  const primary = stale[0] ?? invalid[0];
+  if (primary !== undefined) {
+    const kindTag = stale[0] !== undefined ? "stale" : "invalid";
+    const others = [...stale, ...invalid]
+      .filter((x) => x !== primary)
+      .map((x) => `${x.record.id}: ${x.reason}`);
+    return {
+      kind: kindTag,
+      reason: primary.reason,
+      record: primary.record,
+      ...(others.length > 0 ? { otherFailures: others } : {}),
+    };
+  }
+  const nearMisses = collectNearMisses(o, face, kind, rule, records);
+  return nearMisses.length > 0 ? { kind: "missing", nearMisses } : { kind: "missing" };
 }
 
 const RANK: Record<StepStatus["kind"], number> = { missing: 3, invalid: 2, stale: 1, linked: 0 };
@@ -224,23 +324,50 @@ function testStateOf(checks: readonly Check[]): TestState {
   return "success";
 }
 
+function captureHint(issueRef: string, outcomeId: number, face: Face, kind: Kind, rule: StepRule, totalFaces: number, totalSteps: number): string {
+  const faceFlag = totalFaces > 1 ? ` --face ${face}` : "";
+  const stepFlag = totalSteps > 1 ? ` --step ${rule.step}` : "";
+  const flags = `--result ${outcomeId}${faceFlag} --kind ${kind}${stepFlag} --shows "<reviewer 能看出什么>"`;
+  return rule.needsImage
+    ? `ghc ev attach ${issueRef} ${flags} <真实会话截图>`
+    : `ghc ev run ${issueRef} ${flags} -- <经真实入口的观察>`;
+}
+
 export async function checkEvidence(
   issue: IssueData,
   body: Extract<IssueBody, { kind: "standard" | "integration" }>,
   records: readonly EvidenceRecord[],
   mode: Mode,
   target?: TargetFacts,
+  extra?: { readonly extraWarnings?: readonly string[] },
 ): Promise<CheckResult> {
-  const a = await factsFor(mode, target);
+  const expectedRepo = mode.kind === "integration" ? null : codeRepo(issue.body, issue.ref.repo);
+  const a = await factsFor(mode, target, expectedRepo);
   const integration = mode.kind === "integration";
   const test: TestState = integration ? "absent" : mode.kind === "pr" ? testStateOf(mode.pr.checks) : "deferred";
   const fallbackFace = body.scope.faces.find((f) => proofOf(f) === "testable") ?? body.scope.faces[0];
   const outcomes: OutcomeStatus[] = [];
+  const skippedOutcomes: SkippedOutcome[] = [];
+  const reasons: string[] = [];
+  const warnings: string[] = [...(extra?.extraWarnings ?? []), ...a.warnings];
+  const nextActions: string[] = [];
+  const issueRef = refKey(issue.ref);
+
+  if (test === "deferred" && body.scope.faces.some((f) => proofOf(f) === "testable")) {
+    warnings.push("当前为本地检查模式：可测试面结果暂按延后到 PR 的 test 检查计；若仓库未接入 test 检查，PR 阶段需补采运行证据");
+  }
+  if (mode.kind === "pr" && test === "absent" && body.scope.faces.some((f) => proofOf(f) === "testable")) {
+    warnings.push("PR 上未发现名为 test 的检查，可测试面回退为要求 ghc ev 记录");
+  }
+
   for (const o of body.outcomes) {
     // The issue's kind tag is a reference: the collector's newest record for this wording says which template applies.
-    const lead = records.filter((r) => takenFor(r, o)).sort(newestFirst)[0];
+    const lead = records.filter((r) => takenFor(r, o) && body.scope.faces.includes(r.face)).sort(newestFirst)[0];
     const face = lead?.face ?? fallbackFace;
-    if (face === undefined) continue; // no declared face: the issue fails lint and owes nothing checkable
+    if (face === undefined) {
+      skippedOutcomes.push({ id: o.id, text: o.text, reason: "issue 的「## 影响范围」未声明任何有效面，无法确定观察步骤" });
+      continue;
+    }
     const kind = lead?.kind ?? o.kind;
     const testProof = testProofOf(face, test, integration);
     switch (testProof) {
@@ -256,11 +383,13 @@ export async function checkEvidence(
         for (const rule of req.steps) steps.push({ rule, status: await stepStatus(o, face, kind, rule, records, mode, a) });
         let orderProblem: string | null = null;
         if (req.ordered) {
-          const linked = steps.flatMap((s) => (s.status.kind === "linked" ? [{ step: s.rule.step, at: s.status.record.startedAt }] : []));
+          const linked = steps.flatMap((s) => (s.status.kind === "linked" ? [{ step: s.rule.step, at: s.status.record.startedAt, id: s.status.record.id }] : []));
           for (let i = 1; i < linked.length; i++) {
-            const prev = linked[i - 1] as { step: string; at: string };
-            const cur = linked[i] as { step: string; at: string };
-            if (cur.at < prev.at) orderProblem ??= `${cur.step} 早于 ${prev.step}`;
+            const prev = linked[i - 1] as { step: string; at: string; id: string };
+            const cur = linked[i] as { step: string; at: string; id: string };
+            if (cur.at < prev.at) {
+              orderProblem ??= `${cur.step}（${cur.id} @ ${cur.at}）早于 ${prev.step}（${prev.id} @ ${prev.at}）`;
+            }
           }
         }
         outcomes.push({ outcome: o, face, kind, proof: { kind: "records", steps, orderProblem } });
@@ -268,12 +397,89 @@ export async function checkEvidence(
       }
     }
   }
+
   const unseenFaces = body.scope.faces.filter((f) => (proofOf(f) === "external" || test === "absent") && !outcomes.some((x) => x.face === f));
+
+  if (body.outcomes.length === 0) {
+    reasons.push(`${issueRef} 的「## 预期结果」为空或没有合法的结果条目`);
+    nextActions.push(`修复 ${issueRef} 的「## 预期结果」后运行 ghc lint ${issueRef}`);
+  }
+  for (const sk of skippedOutcomes) {
+    reasons.push(`结果 ${sk.id} 无法检查：${sk.reason}`);
+  }
+  if (skippedOutcomes.length > 0) {
+    nextActions.push(`在 ${issueRef} 的「## 影响范围」补全有效面后运行 ghc lint ${issueRef}`);
+  }
+
+  for (const x of outcomes) {
+    switch (x.proof.kind) {
+      case "test":
+        if (x.proof.state === "pending") {
+          reasons.push(`结果 ${x.outcome.id}（${x.face}）：PR 的 test 检查仍在 pending，尚未证明`);
+          nextActions.push("等待 PR 的 test 检查完成");
+        } else if (x.proof.state === "failure") {
+          reasons.push(`结果 ${x.outcome.id}（${x.face}）：PR 的 test 检查失败（failure），未证明`);
+          nextActions.push("修复失败的测试并重新推送 PR");
+        }
+        break;
+      case "records": {
+        const totalSteps = x.proof.steps.length;
+        for (const s of x.proof.steps) {
+          const st = s.status;
+          if (st.kind === "linked") {
+            if (st.record.checkouts.some((c) => !c.cleanAfter)) {
+              warnings.push(`结果 ${x.outcome.id} ${s.rule.step}（记录 ${st.record.id}）：命令运行后工作区有残留改动或 HEAD 发生变化（cleanAfter=false）`);
+            }
+            continue;
+          }
+          if (st.kind === "missing") {
+            const missNote =
+              st.nearMisses !== undefined && st.nearMisses.length > 0
+                ? `（找到 ${st.nearMisses.length} 条不匹配记录：${st.nearMisses.map((m) => `${m.recordId}: ${m.mismatch}`).join("；")}）`
+                : "（没有任何候选记录）";
+            reasons.push(`结果 ${x.outcome.id}（${x.face} ${s.rule.step}）：缺失有效记录${missNote}`);
+          } else {
+            reasons.push(`结果 ${x.outcome.id}（${x.face} ${s.rule.step}）：记录 ${st.record.id} ${st.kind}（${st.reason}）`);
+          }
+          nextActions.push(captureHint(issueRef, x.outcome.id, x.face, x.kind, s.rule, body.scope.faces.length, totalSteps));
+        }
+        if (x.proof.orderProblem !== null) {
+          reasons.push(`结果 ${x.outcome.id}（${x.face}）步骤顺序错误：${x.proof.orderProblem}`);
+          nextActions.push(`按 ${requirementFor(x.face).steps.map((s) => s.step).join(" → ")} 的时间顺序重新采集结果 ${x.outcome.id}`);
+        }
+        break;
+      }
+    }
+  }
+
+  for (const f of unseenFaces) {
+    reasons.push(`声明的面 ${f} 没有任何结果经它观察`);
+    const firstStep = requirementFor(f).steps[0];
+    const example =
+      firstStep === undefined
+        ? `用 --face ${f} 采集证据（参见 ghc ev plan ${issueRef}）`
+        : captureHint(issueRef, body.outcomes[0]?.id ?? 1, f, body.outcomes[0]?.kind ?? "新", firstStep, body.scope.faces.length, requirementFor(f).steps.length);
+    nextActions.push(example);
+  }
+
+  const dedupedNext = [...new Set(nextActions)];
+  const complete =
+    outcomes.length > 0 && outcomes.length === body.outcomes.length && outcomes.every((x) => outcomeVerdict(x) === "linked") && unseenFaces.length === 0;
+
   return {
     issue,
+    modeKind: mode.kind,
+    testState: test,
+    declaredFaces: body.scope.faces,
+    expectedOutcomeCount: body.outcomes.length,
+    skippedOutcomes,
+    recordsLoaded: records.length,
     outcomes,
     unseenFaces,
-    complete: outcomes.length > 0 && outcomes.length === body.outcomes.length && outcomes.every((x) => outcomeVerdict(x) === "linked") && unseenFaces.length === 0,
+    complete,
+    reasons,
+    warnings: [...new Set(warnings)],
+    nextActions: dedupedNext,
     patch: a.patch,
     heads: a.head === null ? [] : [{ repo: a.head.repo, head: a.head.sha, patchId: a.patch }],
     base: a.base,
@@ -307,15 +513,36 @@ export function outcomeVerdict(x: OutcomeStatus): StepStatus["kind"] {
 /** How a result's evidence deviates from the issue's tag, for display. */
 export const kindNote = (x: OutcomeStatus): string => (x.kind === x.outcome.kind ? `[${x.kind}]` : `[${x.kind}]（issue 标 [${x.outcome.kind}]）`);
 
-export function describe(r: CheckResult): string {
-  const lines = [`${refKey(r.issue.ref)}：${r.outcomes.filter((x) => outcomeVerdict(x) === "linked").length}/${r.outcomes.length} 条结果齐全`];
+export type DescribeOptions = {
+  readonly problems?: readonly Diagnostic[];
+  readonly extraNextSteps?: readonly string[];
+};
+
+export function describe(r: CheckResult, opts?: DescribeOptions): string {
+  const problemErrors = (opts?.problems ?? []).filter((p) => p.severity === "error");
+  const problemWarnings = (opts?.problems ?? []).filter((p) => p.severity === "warn");
+  const ok = r.complete && problemErrors.length === 0;
+  const linkedCount = r.outcomes.filter((x) => outcomeVerdict(x) === "linked").length;
+  const expectedCount = r.expectedOutcomeCount ?? r.outcomes.length;
+  const verdict = ok ? "通过" : "未通过";
+  const headsText = r.heads.length === 0 ? "无" : r.heads.map((h) => `${repoKey(h.repo)}@${h.head.slice(0, 7)}`).join(", ");
+  const patchText = r.patch === null ? "无" : r.patch.slice(0, 7);
+  const baseText = r.base === null ? "无" : r.base.slice(0, 7);
+  const allWarnings = [...new Set([...(r.warnings ?? []), ...problemWarnings.map((p) => `${p.where}: ${p.message}`)])];
+  const lines = [
+    `${refKey(r.issue.ref)}：${verdict}（${linkedCount}/${expectedCount} 条结果齐全）`,
+    `  目标：mode=${r.modeKind ?? "unknown"} · 检出 ${headsText} · patch ${patchText} · base ${baseText} · 已加载记录 ${r.recordsLoaded ?? 0} 条 · test=${r.testState ?? "absent"}`,
+  ];
+  for (const w of allWarnings) lines.push(`  警告：${w}`);
   for (const x of r.outcomes) {
     switch (x.proof.kind) {
       case "test":
         switch (x.proof.state) {
           case "success":
+            lines.push(`  结果 ${x.outcome.id} ${kindNote(x)} ${x.face}: 由 PR 的 test 检查证明（success）`);
+            break;
           case "deferred":
-            lines.push(`  结果 ${x.outcome.id} ${kindNote(x)} ${x.face}: 由 test 检查证明（${x.proof.state}）`);
+            lines.push(`  结果 ${x.outcome.id} ${kindNote(x)} ${x.face}: 可测试面，延后到 PR 的 test 检查证明（deferred）`);
             break;
           case "pending":
           case "failure":
@@ -326,7 +553,18 @@ export function describe(r: CheckResult): string {
       case "records": {
         for (const s of x.proof.steps) {
           const st = s.status;
-          const detail = st.kind === "linked" ? `记录 ${st.record.id}` : st.kind === "missing" ? "没有记录" : st.reason;
+          let detail: string;
+          if (st.kind === "linked") {
+            detail = `记录 ${st.record.id}`;
+          } else if (st.kind === "missing") {
+            detail =
+              st.nearMisses !== undefined && st.nearMisses.length > 0
+                ? `没有匹配记录；候选不匹配：${st.nearMisses.map((m) => `${m.recordId}(${m.mismatch})`).join("；")}`
+                : "没有记录";
+          } else {
+            const extra = st.otherFailures !== undefined && st.otherFailures.length > 0 ? `；另有失败：${st.otherFailures.join("；")}` : "";
+            detail = `记录 ${st.record.id}：${st.reason}${extra}`;
+          }
           lines.push(`  结果 ${x.outcome.id} ${kindNote(x)} ${x.face} ${s.rule.step}: ${st.kind}（${detail}）`);
         }
         if (x.proof.orderProblem !== null) lines.push(`  结果 ${x.outcome.id} 顺序错误：${x.proof.orderProblem}`);
@@ -334,6 +572,20 @@ export function describe(r: CheckResult): string {
       }
     }
   }
+  for (const sk of r.skippedOutcomes ?? []) lines.push(`  结果 ${sk.id}：未检查（${sk.reason}）`);
   for (const f of r.unseenFaces) lines.push(`  面 ${f}：没有任何结果经它观察（采集时用 --face ${f}）`);
+  for (const p of problemErrors) lines.push(`  ERROR ${p.where}: ${p.message}`);
+  if (!ok) {
+    const allReasons = [...(r.reasons ?? []), ...problemErrors.map((p) => `${p.where}: ${p.message}`)];
+    const allNext = [...new Set([...(r.nextActions ?? []), ...(opts?.extraNextSteps ?? [])])];
+    if (allReasons.length > 0) {
+      lines.push("  未通过原因：");
+      for (const reason of allReasons) lines.push(`    - ${reason}`);
+    }
+    if (allNext.length > 0) {
+      lines.push("  下一步：");
+      for (const act of allNext) lines.push(`    - ${act}`);
+    }
+  }
   return lines.join("\n");
 }

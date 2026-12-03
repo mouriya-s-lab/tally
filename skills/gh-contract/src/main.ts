@@ -1,40 +1,44 @@
 // ghc: programmatic GitHub issue/PR contracts. Exit 0 ok, 1 a check failed, 2 usage or environment error.
 // `ghc ev run` exits with the observed command's status instead.
 
+import { join } from "node:path";
 import { evAttach, evRun } from "./evidence/capture.ts";
 import { evPlan } from "./evidence/plan.ts";
 import { evCheck, evPublish } from "./evidence/publish.ts";
-import { fetchAll } from "./fetch.ts";
-import { gateEntries, headerFor } from "./gate.ts";
+import { fetchWithReport } from "./fetch.ts";
+import { gateEntries, headerFor, latestValid, verdictText } from "./gate.ts";
 import { getIssue, getPr } from "./github.ts";
-import { landPr, landTree } from "./land.ts";
-import { lint, printDiagnostics } from "./lint.ts";
-import { prMergeReady, treeMergeReady } from "./merge.ts";
+import { landCommand } from "./land.ts";
+import { lint } from "./lint.ts";
+import { mergeReadyCommand } from "./merge.ts";
+import { type CommandStatus, formatErrorText, type JsonEnvelope, splitJsonFlag, writeJson } from "./output.ts";
 import { prPatchId } from "./patch.ts";
 import { checkIdentity } from "./pr.ts";
 import { EnvError, UsageError } from "./proc.ts";
-import { parseRefArg } from "./ref.ts";
+import { parseRefArg, refKey } from "./ref.ts";
 
 const HELP = `ghc — GitHub issue/PR 内容契约
 
-  ghc fetch <ref> [--out DIR]                 完整抓取 issue/PR 到本地（默认 /tmp/ghc/<owner>-<repo>-<N>）
-  ghc lint <ref> [--tree]                     检查 issue / PR / 整棵 issue 树
-  ghc ev plan <issue>                         列出该 issue 要采集的证据
+  ghc fetch <ref> [--out DIR] [--json]        完整抓取 issue/PR 到本地（默认 /tmp/ghc/<owner>-<repo>-<N>）
+  ghc lint <ref> [--tree] [--json]            检查 issue / PR / 整棵 issue 树
+  ghc ev plan <issue> [--json]                列出该 issue 要采集的证据
   ghc ev run <issue> --result N[,M] --shows "<看点>" [--face F] [--kind 改|新|删|保持] [--step S]
-             [--artifacts DIR] [--checkout PATH]... [--timeout SEC] -- <command>
-  ghc ev attach <issue> --result N[,M] --shows "<看点>" [--face F] [--kind 改|新|删|保持] [--step S] [--checkout PATH]... <image|dir>...
-  ghc ev check <issue|PR>                     证据是否齐全（issue：对当前检出 HEAD；PR：对 PR HEAD）
-  ghc ev publish <PR|总体验收 issue>          发布证据包 comment
-  ghc gate header <PR> --result PASS|FAIL [--design REF]
+             [--artifacts DIR] [--checkout PATH]... [--timeout SEC] [--json] -- <command>
+  ghc ev attach <issue> --result N[,M] --shows "<看点>" [--face F] [--kind 改|新|删|保持] [--step S] [--checkout PATH]... [--json] <image|dir>...
+  ghc ev check <issue|PR> [--checkout PATH] [--json]
+                                              证据是否齐全（issue：对当前检出 HEAD；PR：对 PR HEAD）
+  ghc ev publish <PR|总体验收 issue> [--json] 发布证据包 comment
+  ghc gate header <PR> --result PASS|FAIL|FAIL@Gate1..6 [--design REF] [--json]
                                               review 结论 comment 的第一行（含当前 patch）
-  ghc gate list <PR>                          列出 review 结论的 patch 与有效性，以及当前 patch
-  ghc merge-ready <PR> --issue <ref> [--head <sha>]
-  ghc merge-ready <树根> --tree
-  ghc land <PR> --issue <ref> [--checkout PATH] [--timeout SEC]
+  ghc gate list <PR> [--json]                 列出 review 结论的 patch 与有效性，以及当前 patch
+  ghc merge-ready <PR> --issue <ref> [--head <sha>] [--json]
+  ghc merge-ready <树根> --tree [--json]
+  ghc land <PR> --issue <ref> [--checkout PATH] [--timeout SEC] [--json]
                                               rebase 到 base、等检查、squash 合并
-  ghc land <树根> --tree [--timeout SEC]       逐 repo 合并 tree PR
+  ghc land <树根> --tree [--timeout SEC] [--json]
+                                              逐 repo 合并 tree PR
 
-<ref> 写 owner/repo#N 或 github.com 链接。`;
+<ref> 写 owner/repo#N 或 github.com 链接。退出码：0 通过，1 检查未通过，2 用法或环境错误（--json 输出统一 JSON 到 stdout）。`;
 
 type Flags = { positional: string[]; values: Map<string, string[]>; bools: Set<string>; rest: string[] };
 
@@ -60,6 +64,14 @@ function parseFlags(args: readonly string[], valued: readonly string[], booleans
 
 const one = (f: Flags, k: string): string | null => f.values.get(k)?.at(-1) ?? null;
 
+const tailArgs = (sub: string | undefined, rest: readonly string[]): string[] => (sub === undefined ? [] : [sub, ...rest]);
+
+function ensureMaxPositional(f: Flags, max: number, label: string): void {
+  if (f.positional.length > max) {
+    throw new UsageError(`${label} 不接受多余参数：${f.positional.slice(max).join(" ")}`);
+  }
+}
+
 function resultsOf(f: Flags): number[] {
   const v = one(f, "--result");
   if (v === null) throw new UsageError("缺少 --result");
@@ -84,102 +96,319 @@ function captureOptions(f: Flags) {
   };
 }
 
-async function main(argv: readonly string[]): Promise<number> {
+function commandName(argv: readonly string[]): string {
+  const [cmd, sub] = argv;
+  if (cmd === undefined || cmd === "help" || cmd === "--help" || cmd === "-h") return "help";
+  if (cmd === "ev" || cmd === "gate") return sub === undefined ? cmd : `${cmd} ${sub}`;
+  return cmd;
+}
+
+async function main(argv: readonly string[], json: boolean): Promise<number> {
   const [cmd, sub, ...rest] = argv;
   switch (cmd) {
     case undefined:
     case "help":
     case "--help":
     case "-h":
-      process.stdout.write(`${HELP}\n`);
+      if (json) {
+        writeJson({
+          ok: true,
+          command: "help",
+          status: "pass",
+          summary: "ghc CLI usage",
+          reasons: [],
+          warnings: [],
+          nextSteps: [],
+          data: { help: HELP },
+        });
+      } else {
+        process.stdout.write(`${HELP}\n`);
+      }
       return 0;
     case "fetch": {
-      const f = parseFlags([sub ?? "", ...rest].filter((x) => x !== ""), ["--out"], []);
-      process.stdout.write(`${await fetchAll(parseRefArg(f.positional[0], "ref"), one(f, "--out"))}\n`);
+      const f = parseFlags(tailArgs(sub, rest), ["--out"], []);
+      ensureMaxPositional(f, 1, "fetch");
+      const outDir = one(f, "--out");
+      if (outDir === "") throw new UsageError("--out 不能为空");
+      const report = await fetchWithReport(parseRefArg(f.positional[0], "ref"), outDir);
+      const failedAttachments = report.attachments.filter((a) => a.error !== null);
+      const failedRefs = report.contractRefs.filter((c) => c.error !== null);
+      const warnings = [
+        ...failedAttachments.map((a) => `附件下载失败：${a.url}（${a.error}）`),
+        ...failedRefs.map((c) => `契约引用展开失败：${c.ref}（${c.error}）`),
+      ];
+      const attOk = report.attachments.length - failedAttachments.length;
+      const refOk = report.contractRefs.length - failedRefs.length;
+      const summary =
+        report.kind === "Issue"
+          ? `已抓取 ${report.ref} (Issue) 到 ${report.dir}：body.md、${report.comments} 条 comment、${report.timeline} 条 timeline、${attOk}/${report.attachments.length} 个附件、${refOk}/${report.contractRefs.length} 条契约引用`
+          : `已抓取 ${report.ref} (PullRequest) 到 ${report.dir}：body.md、${report.comments} 条 comment、${report.reviews} 条 review、${report.reviewThreads} 条 thread、${report.timeline} 条 timeline、${attOk}/${report.attachments.length} 个附件`;
+      const nextSteps =
+        warnings.length > 0
+          ? [`检查失败的附件/引用详情（${join(report.dir, "payload.json")}）后可重跑 ghc fetch ${report.ref}`]
+          : [];
+      const status: CommandStatus = warnings.length > 0 ? "warn" : "pass";
+      if (json) {
+        writeJson({
+          ok: true,
+          command: "fetch",
+          status,
+          target: { kind: report.kind === "Issue" ? "issue" : "pr", ref: report.ref },
+          summary,
+          reasons: [],
+          warnings,
+          nextSteps,
+          data: report,
+        });
+      } else {
+        process.stdout.write(`${report.dir}\n`);
+        process.stderr.write(`ghc fetch: ${summary}\n`);
+        for (const w of warnings) process.stderr.write(`WARN  ${w}\n`);
+        for (const s of nextSteps) process.stderr.write(`下一步：${s}\n`);
+      }
       return 0;
     }
     case "lint": {
-      const f = parseFlags([sub ?? "", ...rest].filter((x) => x !== ""), [], ["--tree"]);
-      return lint(parseRefArg(f.positional[0], "ref"), f.bools.has("--tree"));
+      const f = parseFlags(tailArgs(sub, rest), [], ["--tree"]);
+      ensureMaxPositional(f, 1, "lint");
+      return lint(parseRefArg(f.positional[0], "ref"), f.bools.has("--tree"), { json });
     }
     case "ev": {
       switch (sub) {
         case "plan": {
-          await evPlan(parseRefArg(rest[0], "issue"));
-          return 0;
+          const f = parseFlags(rest, [], []);
+          ensureMaxPositional(f, 1, "ev plan");
+          return evPlan(parseRefArg(f.positional[0], "issue"), { json });
         }
         case "run": {
           const f = parseFlags(rest, [...CAPTURE_FLAGS, "--artifacts", "--timeout"], []);
+          if (f.positional.length > 1) {
+            throw new UsageError(`多余的位置参数「${f.positional.slice(1).join(" ")}」：要执行的命令必须放在 -- 之后`, {
+              nextSteps: ['用法：ghc ev run <issue> --result N --shows "<看点>" -- <command>'],
+            });
+          }
           const t = one(f, "--timeout");
           const timeout = t === null ? null : Number(t);
           if (timeout !== null && (!Number.isFinite(timeout) || timeout <= 0)) throw new UsageError("--timeout 必须是正数秒");
-          return evRun({ ...captureOptions(f), artifacts: one(f, "--artifacts"), timeoutSeconds: timeout, argv: f.rest });
+          return evRun({ ...captureOptions(f), artifacts: one(f, "--artifacts"), timeoutSeconds: timeout, argv: f.rest, json });
         }
         case "attach": {
           const f = parseFlags(rest, CAPTURE_FLAGS, []);
-          await evAttach({ ...captureOptions(f), files: f.positional.slice(1) });
-          return 0;
+          return evAttach({ ...captureOptions(f), files: f.positional.slice(1), json });
         }
-        case "check":
-          return evCheck(parseRefArg(rest[0], "issue 或 PR"));
-        case "publish":
-          return evPublish(parseRefArg(rest[0], "PR 或总体验收 issue"));
+        case "check": {
+          const f = parseFlags(rest, ["--checkout"], []);
+          ensureMaxPositional(f, 1, "ev check");
+          return evCheck(parseRefArg(f.positional[0], "issue 或 PR"), { json, checkout: one(f, "--checkout") });
+        }
+        case "publish": {
+          const f = parseFlags(rest, [], []);
+          ensureMaxPositional(f, 1, "ev publish");
+          return evPublish(parseRefArg(f.positional[0], "PR 或总体验收 issue"), { json });
+        }
         default:
-          throw new UsageError(`未知的 ev 子命令 ${sub ?? ""}`);
+          throw new UsageError(`未知的 ev 子命令「${sub ?? ""}」，可选：plan、run、attach、check、publish`);
       }
     }
     case "gate": {
-      if (sub !== "header" && sub !== "list") throw new UsageError(`未知的 gate 子命令 ${sub ?? ""}`);
-      const f = parseFlags(rest, ["--result", "--design"], []);
-      const pr = await getPr(parseRefArg(f.positional[0], "PR"));
-      const target = checkIdentity(pr, null).target;
-      if (target === null) throw new UsageError("PR 正文第一行没有 Closes，无法确定 issue");
-      if (target.kind === "tree") throw new UsageError("tree PR 没有 review 结论：合并前提用 ghc merge-ready <树根> --tree");
-      const issue = await getIssue(target.issue);
+      if (sub !== "header" && sub !== "list") {
+        throw new UsageError(`未知的 gate 子命令「${sub ?? ""}」，可选：header、list`);
+      }
       if (sub === "header") {
+        const f = parseFlags(rest, ["--result", "--design"], []);
+        ensureMaxPositional(f, 1, "gate header");
         const result = one(f, "--result");
-        if (result === null) throw new UsageError("gate header 需要 --result");
-        process.stdout.write(`${headerFor(pr, issue, result, one(f, "--design"), await prPatchId(pr.ref))}\n`);
+        if (result === null) throw new UsageError("gate header 需要 --result（PASS、FAIL 或 FAIL@Gate1..FAIL@Gate6）");
+        const pr = await getPr(parseRefArg(f.positional[0], "PR"));
+        const target = checkIdentity(pr, null).target;
+        if (target === null) {
+          throw new UsageError("PR 正文第一行没有 Closes，无法确定 issue", {
+            nextSteps: ["在 PR 正文第一行加上 Closes owner/repo#N"],
+          });
+        }
+        if (target.kind === "tree") {
+          throw new UsageError("tree PR 没有 review 结论：合并前提用 ghc merge-ready <树根> --tree");
+        }
+        const issue = await getIssue(target.issue);
+        const patch = await prPatchId(pr.ref);
+        const design = one(f, "--design");
+        const header = headerFor(pr, issue, result, design, patch);
+        if (json) {
+          writeJson({
+            ok: true,
+            command: "gate header",
+            status: "pass",
+            target: { kind: "pr", ref: refKey(pr.ref), issue: refKey(issue.ref) },
+            summary: `已生成 ${refKey(pr.ref)} 的 Gate 结论首行（${result}，patch ${patch.slice(0, 7)}）`,
+            reasons: [],
+            warnings: [],
+            nextSteps: ["将该行原样放在 review comment 的第一行发布"],
+            data: { header, verdict: result, patch, head: pr.headRefOid, base: pr.baseRefName, issueRev: issue.bodyRev, design },
+          });
+        } else {
+          process.stdout.write(`${header}\n`);
+        }
         return 0;
       }
-      const patch = await prPatchId(pr.ref);
-      for (const e of gateEntries(pr, issue, patch)) {
-        const state = e.stale.length === 0 ? "有效" : `失效（${e.stale.join("；")}）`;
-        process.stdout.write(`review\t${e.header.verdict.kind}\tpatch ${e.header.patch.slice(0, 7)}\t${state}\t${e.comment.url}\n`);
+      const f = parseFlags(rest, [], []);
+      ensureMaxPositional(f, 1, "gate list");
+      const pr = await getPr(parseRefArg(f.positional[0], "PR"));
+      const target = checkIdentity(pr, null).target;
+      if (target === null) {
+        throw new UsageError("PR 正文第一行没有 Closes，无法确定 issue", {
+          nextSteps: ["在 PR 正文第一行加上 Closes owner/repo#N"],
+        });
       }
-      process.stdout.write(`当前 patch ${patch}\n`);
+      if (target.kind === "tree") {
+        throw new UsageError("tree PR 没有 review 结论：合并前提用 ghc merge-ready <树根> --tree");
+      }
+      const issue = await getIssue(target.issue);
+      const patch = await prPatchId(pr.ref);
+      const entries = gateEntries(pr, issue, patch);
+      const active = latestValid(entries);
+      const prKey = refKey(pr.ref);
+      const warnings =
+        entries.length > 0 && active === null
+          ? [`全部 ${entries.length} 条 review 结论均已失效`]
+          : active !== null && active.header.verdict.kind !== "pass"
+            ? [`当前生效结论为 ${verdictText(active.header.verdict)}，阻断合并`]
+            : [];
+      const nextSteps =
+        entries.length === 0
+          ? [`完成审查后运行 ghc gate header ${prKey} --result PASS|FAIL 生成结论首行`]
+          : active === null
+            ? [`复核变更后运行 ghc gate header ${prKey} --result PASS|FAIL 发布新结论`]
+            : active.header.verdict.kind !== "pass"
+              ? ["按 review 意见修复后重审并发布新的 PASS 结论"]
+              : [];
+      const status: CommandStatus =
+        entries.length === 0 ? "noop" : active === null ? "warn" : "pass";
+      const summary =
+        entries.length === 0
+          ? `${prKey}：尚无 review Gate 结论（当前 patch ${patch.slice(0, 7)}，base ${pr.baseRefName}）`
+          : active === null
+            ? `${prKey}：共 ${entries.length} 条 review 结论，当前均已失效（当前 patch ${patch.slice(0, 7)}）`
+            : `${prKey}：共 ${entries.length} 条 review 结论，当前生效 ${verdictText(active.header.verdict)}（${active.comment.url}）`;
+      if (json) {
+        writeJson({
+          ok: true,
+          command: "gate list",
+          status,
+          target: { kind: "pr", ref: prKey, issue: refKey(issue.ref) },
+          summary,
+          reasons: [],
+          warnings,
+          nextSteps,
+          data: {
+            current: { patch, head: pr.headRefOid, base: pr.baseRefName, issueRev: issue.bodyRev },
+            latestValid: active
+              ? {
+                  verdict: verdictText(active.header.verdict),
+                  patch: active.header.patch,
+                  url: active.comment.url,
+                }
+              : null,
+            entries: entries.map((e) => ({
+              verdict: verdictText(e.header.verdict),
+              patch: e.header.patch,
+              head: e.header.head,
+              base: e.header.base,
+              issueRev: e.header.issueRev,
+              design: e.header.design,
+              valid: e.stale.length === 0,
+              isLatestValid: active?.comment.id === e.comment.id,
+              stale: e.stale,
+              url: e.comment.url,
+              createdAt: e.comment.createdAt,
+              author: e.comment.author,
+            })),
+          },
+        });
+        return 0;
+      }
+      if (entries.length === 0) {
+        process.stdout.write(`${summary}\n`);
+      } else {
+        for (const e of entries) {
+          const vText = verdictText(e.header.verdict);
+          const state =
+            e.stale.length === 0
+              ? active?.comment.id === e.comment.id
+                ? "有效（当前生效）"
+                : "有效（已被更新结论覆盖）"
+              : `失效（${e.stale.join("；")}）`;
+          process.stdout.write(`review\t${vText}\tpatch ${e.header.patch.slice(0, 7)}\t${state}\t${e.comment.url}\n`);
+        }
+        process.stdout.write(`${summary}\n`);
+      }
+      process.stdout.write(`当前 patch ${patch}（base ${pr.baseRefName}，HEAD ${pr.headRefOid.slice(0, 7)}）\n`);
+      for (const s of nextSteps) process.stdout.write(`下一步：${s}\n`);
       return 0;
     }
     case "merge-ready": {
-      const f = parseFlags([sub ?? "", ...rest].filter((x) => x !== ""), ["--issue", "--head"], ["--tree"]);
+      const f = parseFlags(tailArgs(sub, rest), ["--issue", "--head"], ["--tree"]);
+      ensureMaxPositional(f, 1, "merge-ready");
+      const isTree = f.bools.has("--tree");
+      if (isTree && (one(f, "--issue") !== null || one(f, "--head") !== null)) {
+        throw new UsageError("merge-ready --tree 不能与 --issue 或 --head 同时使用");
+      }
       const ref = parseRefArg(f.positional[0], "PR 或树根");
-      if (f.bools.has("--tree")) return printDiagnostics(await treeMergeReady(ref));
-      return printDiagnostics(await prMergeReady(ref, { issue: parseRefArg(one(f, "--issue") ?? undefined, "--issue"), head: one(f, "--head") }));
+      return mergeReadyCommand(ref, {
+        tree: isTree,
+        issue: isTree ? null : parseRefArg(one(f, "--issue") ?? undefined, "--issue"),
+        head: one(f, "--head"),
+        json,
+      });
     }
     case "land": {
-      const f = parseFlags([sub ?? "", ...rest].filter((x) => x !== ""), ["--issue", "--checkout", "--timeout"], ["--tree"]);
+      const f = parseFlags(tailArgs(sub, rest), ["--issue", "--checkout", "--timeout"], ["--tree"]);
+      ensureMaxPositional(f, 1, "land");
+      const isTree = f.bools.has("--tree");
+      if (isTree && (one(f, "--issue") !== null || one(f, "--checkout") !== null)) {
+        throw new UsageError("land --tree 不能与 --issue 或 --checkout 同时使用");
+      }
       const raw = one(f, "--timeout");
       const timeoutSeconds = raw === null ? 1800 : Number(raw);
       if (!Number.isFinite(timeoutSeconds) || timeoutSeconds <= 0) throw new UsageError("--timeout 必须是正数秒");
       const ref = parseRefArg(f.positional[0], "PR 或树根");
-      if (f.bools.has("--tree")) return landTree(ref, { pollSeconds: 20, timeoutSeconds });
-      return landPr(ref, {
-        issue: parseRefArg(one(f, "--issue") ?? undefined, "--issue"),
+      return landCommand(ref, {
+        tree: isTree,
+        issue: isTree ? null : parseRefArg(one(f, "--issue") ?? undefined, "--issue"),
         checkout: one(f, "--checkout"),
         pollSeconds: 20,
         timeoutSeconds,
+        json,
       });
     }
     default:
-      throw new UsageError(`未知命令 ${cmd}；ghc help 查看用法`);
+      throw new UsageError(`未知命令 ${cmd}；运行 ghc help 查看用法`);
   }
 }
 
+const rawArgs = process.argv.slice(2);
+const { json, rest } = splitJsonFlag(rawArgs);
+const cmdLabel = commandName(rest);
+
 try {
-  process.exitCode = await main(process.argv.slice(2));
+  process.exitCode = await main(rest, json);
 } catch (e) {
-  if (e instanceof UsageError || e instanceof EnvError) {
-    process.stderr.write(`ghc: ${e.message}\n`);
-    process.exitCode = 2;
-  } else throw e;
+  const kind: "usage" | "env" = e instanceof UsageError ? "usage" : "env";
+  const message = e instanceof Error ? e.message : String(e);
+  const diagnostics = e instanceof UsageError || e instanceof EnvError ? e.diagnostics : [];
+  const nextSteps = e instanceof UsageError || e instanceof EnvError ? e.nextSteps : [];
+  if (json) {
+    const envelope: JsonEnvelope = {
+      ok: false,
+      command: cmdLabel,
+      status: "error",
+      summary: message,
+      reasons: diagnostics.length > 0 ? diagnostics : [message],
+      warnings: [],
+      nextSteps,
+    };
+    writeJson(envelope);
+  } else {
+    process.stderr.write(formatErrorText(cmdLabel, kind, message, diagnostics, nextSteps));
+  }
+  process.exitCode = 2;
 }

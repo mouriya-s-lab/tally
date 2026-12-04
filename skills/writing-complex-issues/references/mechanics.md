@@ -1,22 +1,35 @@
-# GitHub 发布与图维护
+# 离线检查、发布与图维护
+
+## 发布前离线检查
+
+整棵树先写成一个目录里的草稿文件：`root.md` 是树根，其余每个 `.md` 是一个 child。child 之间、child 与树根的引用写成 `{文件名}`（不带 `.md`），例如 `- Depends on: {cli-owner}`、`结果 1 [新]；经由 {cli-owner} {docs}：…`。
+
+```bash
+ghc lint --dir <草稿目录> --repo <owner/repo>
+```
+
+它按发布后的 `ghc lint <树根> --tree` 检查整棵树：树根模板、每个 child 的模板、角色是否符合树形、跟随是否 Depends on 本树的 owner、恰好一个总体验收 issue 及其组合对象、依赖与「经由」覆盖。诊断里的位置用原文件名。退出码非零就改草稿后重跑。
 
 ## 发布顺序
 
-先创建树根（umbrella，或充当树根的 audit）取得编号，再按依赖图创建 children：先无依赖的（通常是 owner），再有依赖的（消费者），最后创建总体验收 issue；Depends 引用真实编号后挂接并验证。编号取创建响应 URL，不预设连续；草稿占位符发布前替换成真实链接。「总体验收」一节指向的编号在总体验收 issue 创建后编辑树根正文填入（区块见 umbrella-body「总体验收」）。
+1. 创建树根取得编号。树根正文不含 child 编号，children 发布后不必回填树根。
+2. 按依赖创建 children：先没有上游的（通常是 owner），再有依赖的；每创建一个，把草稿里指向它的 `{文件名}` 换成真实引用 `owner/repo#N`。编号取创建响应的 URL，不预设连续。
+3. 最后创建总体验收 issue。
+4. 把每个 child 挂成树根的 sub-issue，然后 `ghc lint <树根> --tree`。
 
-label 遵守目标 repo/preset 分类契约，不把别的 repo 的 `kind:code`、`kind:comment` 等当成通用分类。
+label 遵守目标 repo 的分类契约，不把别的 repo 的 label 当成通用分类。
 
-读取前用 `ghc fetch` 完整落盘。挂接、re-parent、GraphQL 示例与失败恢复统一见 `writing-issue` skill 的 `references/sub-issue-api.md`（相对本文件为 `../../writing-issue/references/sub-issue-api.md`），不另用窄 ID 查询或 count-only 验证。每次变更后核对本地完整 payload 中的具体关系。
+读取前用 `ghc fetch` 完整落盘。挂接、re-parent、GraphQL 示例与失败恢复统一见 `writing-issue` skill 的 `references/sub-issue-api.md`（相对本文件为 `../../writing-issue/references/sub-issue-api.md`）。每次变更后核对本地完整 payload 中的具体关系。
 
 ## 发布前核对
 
-- SKILL.md「成树判据」已过：同方向 ≥2 个相关 issue 时有树根——umbrella，或充当树根的 audit（契约/设计在其决策 comment）；树根承载契约 / 总体验收指向 / 依赖图，不是按严重度分组的范围索引。下文「umbrella」对 audit 树根同样适用。
-- 全树没有编排内容：由谁或哪个 agent、模型实现，实现顺序、并行、分支安排都不在 issue 里。
-- 切分按 SKILL.md「切分轴」：children 是实现责任单元而非功能；每项权威契约在 umbrella 有语义、唯一 owner 与落地 owner child；消费者 Depends on owner 后置条件且不本地重定义契约；没有只能 typecheck 的空基座 child。`ghc lint <树根> --tree` 通过：恰好一个总体验收 issue、组合对象与依赖完整、没有 child 的测试形态是 e2e、每个实现 child 出现在总体验收某条功能结果的「经由」里、每个 child 自身合契约。
-- 每个 child 的目标可追溯到方向 / 契约 / repo 既有承诺；追溯不到的进口目标未立 child。
-- 单个 issue 满足 `writing-issue` skill 的现场、原子性、中文正文和带类型、可证伪的预期结果；没有内部脚手架，引用都在完整来源中核实。
-- 方向各槽已落位：现场有写作期取到的原样记录；指称有证据；目标是自包含的结果陈述，没有贴操作员原话；动机有来源，操作员独有事实已在写作期问得；交付约束转绝对日期并入契约。
-- umbrella 系统定位在契约之前；总体验收 issue 的每条结果是一项用户功能、可证伪并写了「经由」，没有按 child 复述的结果；残留及例外有 owner。
-- child 继承的树内新裁决条款以契约引用写入，且 `ghc fetch` 能展开；权威文档已承载的内容以必读章节（路径 + 章节锚点 + 用途）引用，没有复写或摘抄；结果用性质描述；最省事的交付不能钻过预期结果；只能实现后观察的已定方案结果写成具名 child 的一条预期结果，没有预写的失败备选方案；正文里没有验证方法、命令或指派给人的步骤。
-- 全文没有未决问题、待定、unknown、「归 PR / 再说」、「清点后再开」占位或指向未来结论的 Depends：写作期缺口都经 decision-closure 取得事实或裁决，master record 有裁决、依据与被否方案。
-- 完整 thread 的 comment 层已交付，作者自审已做完且发现都已改进正文；issue 里没有审查记录。仅草稿任务可按入口规则延后，但不宣称树完成。
+`ghc lint --dir` 检查模板与图结构；下面这些它判断不了，自己核对：
+
+- 树形选对了：现场与原因真的是一个原因扩散到多处、外部变更、新能力、成组发现或追溯；child 的角色和场景各只有一个。
+- 切分按 SKILL.md「切分轴」：children 是实现责任单元而非功能；每项权威契约在树根有语义、唯一 owner 与落地它的 owner child；跟随 child 不本地重定义契约；没有只能 typecheck 的空基座 child。
+- 全树没有编排：由谁或哪个 agent、模型实现，实现顺序、并行、分支安排都不在 issue 里。
+- 每个 child 的目标能追溯到原始意图、契约或 repo 既有承诺；每条观察是写作者取到的经过；结果用性质描述，最省事的交付钻不过去；正文里没有验证方法、命令或指派给人的步骤。
+- 总体验收的每条结果是一项用户功能、可证伪，没有按 child 复述的结果。
+- 继承的树内新裁决以契约引用写入且 `ghc fetch` 能展开；权威文档已承载的内容以必读章节引用，没有复写。
+- 全文没有未决问题、待定、unknown、「归 PR / 再说」、「清点后再开」占位或指向未来结论的 Depends：写作期缺口都经 decision-closure 取得事实或裁决。
+- comment 层已交付，作者自审已做完且发现都已改进正文；issue 里没有审查记录。仅草稿任务可延后，但不宣称树完成。

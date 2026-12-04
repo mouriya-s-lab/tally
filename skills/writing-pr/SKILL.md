@@ -14,7 +14,7 @@ PR 承载实现说明与证明：正文说明 diff 怎样兑现 issue 的原因�
 - 一个 PR 交付一个 issue，正文第一行 `Closes #<N>` 或 `Closes <owner>/<repo>#<N>`。
 - base 由 issue 的位置决定，`ghc lint <PR>` 检查：独立 issue 合入默认分支；树内 child 合入缓冲分支 `tree/<树根 owner>-<树根 repo>-<树根编号>`，到 tree PR 合并时才关闭。每个 issue 有自己的分支和 HEAD，PR 的 diff 只含本 issue 的改动。
 - 标题和正文用中文；代码、路径、命令与工具输出原样。conventional-commit 前缀仅在 repo 已有惯例时用。
-- 只修改尚未通过 review 的 open PR。每个 PR 只有一轮只读审查，结论对当前 patch 生效：无冲突 rebase 让 HEAD 变化而 patch 不变时结论仍然有效；改动本 PR 的 hunk 或追加提交会改变 patch，之前的结论失效，需要再次审查。review 通过前如需重试，续用原 branch 和 PR：同步更新实现说明，需要证据包时按 `ghc ev check` 列出的过期项在新 patch 上重新采集并发布，再发重试评论。通过后 PR 只经 `ghc land` 落盘，落盘途中 patch 变化同样要复核。合入之后再出现什么问题必须开新的 issue 和 PR。
+- 只修改尚未通过 review 的 open PR。review 结论绑定 patch（`review-pr`「结论与有效性」）。重试时续用原 branch 和 PR：同步更新实现说明，按 `ghc ev check` 列出的过期项重采并发布，再发重试评论。通过后只经 `ghc land` 落盘；合入之后的问题开新的 issue 和 PR。
 
 ## 实现说明（标准 PR）
 
@@ -62,7 +62,7 @@ PR 承载实现说明与证明：正文说明 diff 怎样兑现 issue 的原因�
    - 命令行能读到的：`ghc ev run <issue> --result N [--step S] --shows "<看点>" --quote "<输出原文>" -- <命令>`。一条记录同时证明多条结果时用 `--result N,M`。
    - 界面上的：Web 界面按 `ego-browser` skill、Tern 界面按 `tern` skill 操作到该状态并截图，再 `ghc ev attach <issue> --result N [--step S] --shows "<看点>" <图片>`。
    - issue 声明了多个面时用 `--face` 指明这条记录经哪个面观察；每个需要记录的面至少有一条结果经它观察。
-3. 需要证据包时，`ghc ev check <issue>` 退出码 0 才开 PR；它列出的缺失、过期、无效项就是待办。工作区有未提交改动时 `ghc` 拒绝采集。记录按 patch 判定：HEAD 变了而 patch 不变（无冲突 rebase 追平 base）时记录照常有效；patch 变了才在新 patch 上重采。
+3. 需要证据包时，`ghc ev check <issue>` 退出码 0 才开 PR；它列出的缺失、过期、无效项就是待办。先提交再采集。
 
 **证据成立的两条规则。**
 
@@ -71,7 +71,7 @@ PR 承载实现说明与证明：正文说明 diff 怎样兑现 issue 的原因�
 
 准备动作（造数据、起依赖、切换设置）和多条命令可以在同一条记录里，只要看点指向的读数来自真实入口。输出不手写、不挪用别次的；PR 正文不贴日志或截图。
 
-**`test` 检查与证据包的边界。** 构建与 lint 说明不了任何一条结果达到了，不进证据包：它们是 PR 的 checks，`ghc merge-ready` 要求全部通过。名为 `test` 的检查对可测试面是证明，对外部面不是，外部面照常交 `ghc ev` 记录。仓库没有 `test` 检查时，按回退采集全部结果，每条结果由当前补丁的 `ghc ev` 记录证明；构建、lint 与测试在送审的 HEAD 上作为本地自查跑一次，输出不写进 PR 正文、comment 或报告。
+构建与 lint 说明不了任何一条结果，不进证据包：它们是 PR 的 checks，由 `ghc merge-ready` 要求全部通过。没有 `test` 检查的仓库，构建、lint 与测试在送审的 HEAD 上作为本地自查跑一次，输出不写进 PR 正文、comment 或报告。
 
 **观察不到时。** 先分清是观察方式的问题还是结果本身的问题：
 

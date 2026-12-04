@@ -38,12 +38,8 @@ issue 写什么、PR 交什么、证据与合并前提怎样判定，在 `writin
 写第一行代码之前，对每个要交付的 issue（树还包括总体验收 issue）按证明分层定好每条结果由什么证明：
 
 1. 跑 `ghc ev plan <issue>`：列出每条预期结果的类型、对应的证据模板，以及按面要交的步骤。
-2. 按面分层（`gh-contract` skill「证据的规矩」）：
-   - 可测试面（`library`、`cli`、`service`、`data`）：由随 PR 提交、经真实入口或真实本地依赖运行、去掉本次改动即失败的测试证明；该 repo 的 PR 上必须有成功的 `test` 检查，PR 的 `## 实现说明` 写明测试文件与用例名。定下每条结果由哪个测试用例驱动哪个入口。issue 的影响范围只含可测试面时，不采集 `ghc ev`。
-   - 外部观察面（`gui`、`iac`、`agent-config`）：由 `ghc ev` 记录证明，每个面至少有一条结果经它观察。逐条定下从哪个真实入口观察、在哪个环境、需要哪些前置（部署目标、依赖服务、数据、凭据、登录态），由哪个切片交出这个入口。
-   - repo 的 PR 上还没有 `test` 检查时回退：全部结果都要有当前补丁的 `ghc ev` 记录。
-3. 不存在改动前的第二次检出：改动前的现场由 issue 的 `## 现场` 承载；`[保持]` 由 repo 既有测试与 diff 的不变边界守住，不为它采改动前的观察。
-4. 某条结果在本 issue 这一层没有入口，或环境不可达，现在就按「契约问题」处理，不留到实现之后。
+2. 按 `writing-pr`「证据」的分层逐条定下：由测试证明的，哪个测试用例驱动哪个入口；由 `ghc ev` 证明的，从哪个真实入口、在哪个环境观察，需要哪些前置（部署目标、依赖服务、数据、凭据、登录态），由哪个切片交出这个入口。
+3. 某条结果在本 issue 这一层没有入口，或环境不可达，现在就按「契约问题」处理，不留到实现之后。
 
 证据计划约束切分：每条结果的入口都要有切片负责交出，采集所需的环境在实现期间备好。具体用什么输入、读哪个数在实现完成后定（`writing-pr` skill「证据」）。计划记在会话的本地计划里，不写进 issue。
 
@@ -76,17 +72,15 @@ issue 写什么、PR 交什么、证据与合并前提怎样判定，在 `writin
 
 - 构建、测试与证据采集由会话执行；证据的逐条采集可以作为一个切片派出，采集计划仍是会话开工前定下的那一份。review 由不继承本会话上下文的只读 reviewer 按 `review-pr` skill 执行，一个 PR 只有一轮。
 - 实现切片不测，review 不重跑证据，合并后不重跑。
-- 代码问题在这一轮 review 一次审出、一次改完。review 的结论与它所审的补丁绑定：补丁不变时 `PASS` 一直有效，哪怕为追平 base 的 rebase 让 HEAD 变了；改动本 PR 的 hunk（解冲突时的修改、追加提交）使补丁变化，`PASS` 失效，在新补丁上增量复核。证据同样按补丁判定：补丁变化或自记录以来又改了代码文件时，只对过期项在新补丁上重采。
+- 代码问题在这一轮 review 一次审出、一次改完。review 结论与证据都绑定补丁（`review-pr`「结论与有效性」）；补丁变了只对 `ghc ev check` 报过期的项重采。
 - 实现途中要确认某段行为，跑针对这个疑点的一次探针，不跑整套。
 
 ## 合并纪律
 
 - **一个 issue，一个分支，一个 PR。** PR 的 diff 只含本 issue 的改动；base 是树的缓冲分支（树内 child）或默认分支（独立 issue）。只有会话把切片整合进 issue 分支。
-- **实现方不审自己的代码与 PR。** 每个 PR 只做一轮只读 review，由不继承本会话上下文的 reviewer 按 `review-pr` skill 执行，review 期间不向该分支推送。review 在切片整合、repo 检查通过并提交、PR 已开出、证据按分层齐全（`ghc lint <PR>` 与有记录时的 `ghc ev publish` 通过）之后进行；reviewer 不重复确认 `ghc` 已经检查过的东西，一次列出全部发现。结论 comment 发在 PR thread，第一行是 `ghc gate header <PR> --result PASS|FAIL` 的输出。未通过则在原分支一次改完、重跑 repo 检查、按需重采过期证据，再送同一轮 review 的增量复核。
+- **实现方不审自己的代码与 PR。** 每个 PR 只做一轮只读 review，由不继承本会话上下文的 reviewer 按 `review-pr` skill 执行，review 期间不向该分支推送。未通过则在原分支一次改完，送同一轮 review 的增量复核。
 - **核实发现。** 会话逐条核实 reviewer 提出的发现；驳回或改判的写明判定、依据和核实所用的命令与输出。
-- **补丁不变即有效，补丁一变就增量复核。** review 结论与它所审的补丁绑定，由 `ghc gate list` 与 `ghc merge-ready` 判定：结论要求 base 与当前一致；`PASS` 还按补丁判定，补丁不变时一直有效，哪怕为追平 base 的 rebase 让 HEAD 变了；改动本 PR 的 hunk 使补丁变化，`PASS` 失效，在新补丁上增量复核。`FAIL` 另在 issue 正文修订后失效。
-- **只经 `ghc land` 以 squash 合并。** 合并统一执行 `ghc land <PR> --issue <issue>`：它 fetch、必要时把分支 rebase 到最新 base；干净 rebase 让补丁变了，它推送后退出 1，等增量复核通过后再 land；补丁不变则等待新 HEAD 的检查、复验合并前提，然后 squash 合并、删除分支并读回状态。不用 `gh pr merge`，不用 merge commit 或 rebase 合并。
-- **冲突在分支上用 rebase 解决。** 分支落后于 base 时由 `ghc land` rebase；rebase 冲突时它 abort、退出 1 并列出冲突文件，会话在 PR 分支上自行 rebase、解决并提交，补丁变化就取得增量复核，再重新 `ghc land`。不把 base 合入分支。
+- **只经 `ghc land` 以 squash 合并**，不用 `gh pr merge`、merge commit 或把 base 合入分支；rebase 冲突与补丁变化的处理见 `review-pr`「合并」。
 - **后续问题必须开新的 issue 和 PR。** 取得 `PASS` 之后发生的任何问题（包括合入 base 分支或后续组合验收时暴露的缺陷、遗漏与回归），必须用 `writing-issue` skill 开新的 issue 和新的 PR（树内的作为 sub-issue 挂到树下，加入总体验收 issue 的组合对象与依赖），绝不在已通过的 PR 上重采或重审。单个 issue 的证据不证明组合，组合由总体验收负责。
 
 ### 树
@@ -103,8 +97,7 @@ stateDiagram-v2
 
 - 缓冲分支名由 `ghc` 决定：`tree/<树根 owner>-<树根 repo>-<树根编号>`。child PR 只合入缓冲分支；GitHub 不为合入非默认分支的 PR 关闭 issue，child 到 tree PR 合并时才关闭。child PR 与 tree PR 都只经 `ghc land` 合并。
 - 全部 child 合入、且没有尚未进入缓冲分支的设计修正之后，在各 repo 缓冲分支的当前提交上采集总体验收（`ghc ev run <总体验收 issue> --checkout <各 repo 检出>`），`ghc ev publish <总体验收 issue>` 发布。不复用 child 的证据。
-- 集成证据与缓冲分支的补丁绑定：缓冲分支的补丁不变时有效；新 child 合入或修复提交改变了补丁，证据失效，在新的缓冲分支提交上重采。
-- 发现组合缺陷时用 `writing-issue` 开修复 issue 挂到树下，加入总体验收 issue 的组合对象与依赖；它交付后，在新的缓冲分支提交上重采总体验收。
+- 发现组合缺陷时开修复 issue 挂到树下，加入总体验收 issue 的组合对象与依赖；缓冲分支补丁一变，`ghc ev check` 会报总体验收过期，在新提交上重采。
 - 证据包齐全后每个涉及的 repo 开一个 tree PR（`writing-pr`「tree PR」）。`ghc land <树根> --tree` 先落盘树根之外 repo 的 tree PR，最后落盘树根所在 repo 的那个，并读回树内 issue 全部关闭。
 
 独立 issue 合并后确认它经 closing link 关闭。

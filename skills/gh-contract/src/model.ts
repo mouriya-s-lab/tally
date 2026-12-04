@@ -24,6 +24,33 @@ export function templateOf(kind: Kind): string {
   }
 }
 
+export const SHAPES = ["根因扩散", "外部变更", "新能力", "发现成组", "追溯"] as const;
+export type Shape = (typeof SHAPES)[number];
+
+export const ROLES = ["owner", "跟随", "迁移", "发现"] as const;
+export type Role = (typeof ROLES)[number];
+
+export const SCENES = ["界面", "工具行为", "契约与状态", "规则与配置", "基础设施"] as const;
+export type Scene = (typeof SCENES)[number];
+
+export const isShape = (s: string): s is Shape => (SHAPES as readonly string[]).includes(s);
+export const isRole = (s: string): s is Role => (ROLES as readonly string[]).includes(s);
+export const isScene = (s: string): s is Scene => (SCENES as readonly string[]).includes(s);
+
+export function rolesFor(shape: Shape): readonly Role[] {
+  switch (shape) {
+    case "根因扩散":
+    case "新能力":
+      return ["owner", "跟随"];
+    case "外部变更":
+      return ["迁移"];
+    case "发现成组":
+      return ["发现"];
+    case "追溯":
+      return [];
+  }
+}
+
 export type Family = "应用" | "基础设施" | "agent 配置";
 
 export function familyOf(face: Face): Family {

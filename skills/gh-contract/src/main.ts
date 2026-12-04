@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { evAttach, evRun } from "./evidence/capture.ts";
 import { evPlan } from "./evidence/plan.ts";
 import { evCheck, evPublish } from "./evidence/publish.ts";
-import { fetchWithReport } from "./fetch.ts";
+import { fetchWithReport, sceneLines, sceneWarnings } from "./fetch.ts";
 import { gateEntries, headerFor, latestValid, verdictText } from "./gate.ts";
 import { getIssue, getPr } from "./github.ts";
 import { landCommand } from "./land.ts";
@@ -16,10 +16,17 @@ import { prPatchId } from "./patch.ts";
 import { checkIdentity } from "./pr.ts";
 import { EnvError, UsageError } from "./proc.ts";
 import { parseRefArg, refKey } from "./ref.ts";
+import { commitCommand, createCommand, publishCommand } from "./scene.ts";
 
 const HELP = `ghc — GitHub issue/PR 内容契约
 
-  ghc fetch <ref> [--out DIR] [--json]        完整抓取 issue/PR 到本地（默认 /tmp/ghc/<owner>-<repo>-<N>）
+  ghc fetch <ref> [--out DIR] [--checkout PATH]... [--json]
+                                              完整抓取 issue/PR 到本地（默认 /tmp/ghc/<owner>-<repo>-<N>）；
+                                              issue 还取回原始意图、现场包（解包并对比检出的差异）和 Session 日志位置
+  ghc scene create <name> --repo owner/repo [--json]
+                                              新建现场包暂存区（调查时用）
+  ghc scene commit <name> <path>... [--json]  把调查用到的文件/目录存入暂存区（同仓库同路径后者覆盖）
+  ghc scene publish <name> [--json]           发布到公开 Silo bucket，输出要写进 issue body 前言的 现场包/Session 行
   ghc lint <ref> [--tree] [--json]            检查 issue / PR / 整棵 issue 树
   ghc ev plan <issue> [--json]                列出该 issue 要采集的证据
   ghc ev run <issue> --result N[,M] --shows "<看点>" [--face F] [--kind 改|新|删|保持] [--step S]
@@ -99,7 +106,7 @@ function captureOptions(f: Flags) {
 function commandName(argv: readonly string[]): string {
   const [cmd, sub] = argv;
   if (cmd === undefined || cmd === "help" || cmd === "--help" || cmd === "-h") return "help";
-  if (cmd === "ev" || cmd === "gate") return sub === undefined ? cmd : `${cmd} ${sub}`;
+  if (cmd === "ev" || cmd === "gate" || cmd === "scene") return sub === undefined ? cmd : `${cmd} ${sub}`;
   return cmd;
 }
 
@@ -126,16 +133,17 @@ async function main(argv: readonly string[], json: boolean): Promise<number> {
       }
       return 0;
     case "fetch": {
-      const f = parseFlags(tailArgs(sub, rest), ["--out"], []);
+      const f = parseFlags(tailArgs(sub, rest), ["--out", "--checkout"], []);
       ensureMaxPositional(f, 1, "fetch");
       const outDir = one(f, "--out");
       if (outDir === "") throw new UsageError("--out 不能为空");
-      const report = await fetchWithReport(parseRefArg(f.positional[0], "ref"), outDir);
+      const report = await fetchWithReport(parseRefArg(f.positional[0], "ref"), outDir, f.values.get("--checkout") ?? []);
       const failedAttachments = report.attachments.filter((a) => a.error !== null);
       const failedRefs = report.contractRefs.filter((c) => c.error !== null);
       const warnings = [
         ...failedAttachments.map((a) => `附件下载失败：${a.url}（${a.error}）`),
         ...failedRefs.map((c) => `契约引用展开失败：${c.ref}（${c.error}）`),
+        ...sceneWarnings(report),
       ];
       const attOk = report.attachments.length - failedAttachments.length;
       const refOk = report.contractRefs.length - failedRefs.length;
@@ -163,10 +171,37 @@ async function main(argv: readonly string[], json: boolean): Promise<number> {
       } else {
         process.stdout.write(`${report.dir}\n`);
         process.stderr.write(`ghc fetch: ${summary}\n`);
+        for (const l of sceneLines(report)) process.stderr.write(`  ${l}\n`);
         for (const w of warnings) process.stderr.write(`WARN  ${w}\n`);
         for (const s of nextSteps) process.stderr.write(`下一步：${s}\n`);
       }
       return 0;
+    }
+    case "scene": {
+      const f = parseFlags(rest, ["--repo"], []);
+      switch (sub) {
+        case "create": {
+          ensureMaxPositional(f, 1, "scene create");
+          const name = f.positional[0];
+          const repo = one(f, "--repo");
+          if (name === undefined) throw new UsageError("scene create 缺少 <name>");
+          if (repo === null) throw new UsageError("scene create 缺少 --repo owner/repo");
+          return createCommand(name, repo, json);
+        }
+        case "commit": {
+          const [name, ...paths] = f.positional;
+          if (name === undefined) throw new UsageError("scene commit 缺少 <name>");
+          return commitCommand(name, paths, json);
+        }
+        case "publish": {
+          ensureMaxPositional(f, 1, "scene publish");
+          const name = f.positional[0];
+          if (name === undefined) throw new UsageError("scene publish 缺少 <name>");
+          return publishCommand(name, json);
+        }
+        default:
+          throw new UsageError(`未知子命令 scene ${sub ?? ""}；可用 create、commit、publish`);
+      }
     }
     case "lint": {
       const f = parseFlags(tailArgs(sub, rest), [], ["--tree"]);

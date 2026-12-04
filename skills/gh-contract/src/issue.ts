@@ -39,6 +39,67 @@ export type IssueBody =
       readonly deps: Deps;
     };
 
+export type SessionRef = { readonly harness: "omp"; readonly id: string };
+export type SceneBundle = { readonly url: string; readonly sha256: string };
+export type IssueMeta = {
+  readonly sessions: readonly SessionRef[];
+  readonly scene: SceneBundle | null;
+  readonly intent: string | null;
+};
+
+export type PreambleField = { readonly n: number; readonly value: string };
+
+export function preambleField(doc: Doc, name: string): PreambleField | null {
+  for (const l of doc.preamble) {
+    const m = /^([^\s：:]+)\s*[：:]\s*(.*)$/.exec(l.text.trim());
+    if (m !== null && m[1] === name) return { n: l.n, value: (m[2] as string).trim() };
+  }
+  return null;
+}
+
+const SESSION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const BUNDLE_URL = /^https:\/\/\S+\/([0-9a-f]{64})\.tar\.gz$/;
+
+export function parseSessions(field: PreambleField, d: Diagnostic[]): SessionRef[] {
+  const out: SessionRef[] = [];
+  for (const item of field.value.split(/[,，、]/).map((x) => x.trim()).filter((x) => x !== "")) {
+    const m = /^omp\s+(\S+)$/.exec(item);
+    if (m === null || !SESSION_ID.test(m[1] as string)) {
+      d.push(err(at(field.n), `Session「${item}」格式无效，应写成「omp <会话 id>」`));
+      continue;
+    }
+    if (!out.some((s) => s.id === m[1])) out.push({ harness: "omp", id: m[1] as string });
+  }
+  if (out.length === 0 && !d.some((x) => x.where === at(field.n))) d.push(err(at(field.n), "Session 至少写一个「omp <会话 id>」"));
+  return out;
+}
+
+export function parseBundle(field: PreambleField, d: Diagnostic[]): SceneBundle | null {
+  const m = BUNDLE_URL.exec(field.value);
+  if (m === null) {
+    d.push(err(at(field.n), `现场包「${field.value}」不是 ghc scene publish 输出的链接（https://…/<sha256>.tar.gz）`));
+    return null;
+  }
+  return { url: field.value, sha256: m[1] as string };
+}
+
+export function sectionText(doc: Doc, title: string): string | null {
+  const sec = findSection(doc, title);
+  if (sec === undefined) return null;
+  const text = sec.lines.map((l) => l.text).join("\n").trim();
+  return text === "" ? null : text;
+}
+
+export function parseMeta(text: string): Parsed<IssueMeta> {
+  const doc = parseDoc(text);
+  const d: Diagnostic[] = [];
+  const sessionField = preambleField(doc, "Session");
+  const bundleField = preambleField(doc, "现场包");
+  const sessions = sessionField === null ? [] : parseSessions(sessionField, d);
+  const scene = bundleField === null ? null : parseBundle(bundleField, d);
+  return { value: { sessions, scene, intent: sectionText(doc, "原始意图") }, diagnostics: d };
+}
+
 export type IssueKind = IssueBody["kind"];
 export type Parsed<T> = { readonly value: T | null; readonly diagnostics: readonly Diagnostic[] };
 

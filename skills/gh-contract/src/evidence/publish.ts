@@ -303,6 +303,7 @@ export async function evPublish(ref: Ref, opts: PublishOptions = {}): Promise<nu
   const hits = det.flatMap((x) => [
     ...(x.record.capture.kind === "run" ? scanSecrets(`${x.record.id} command`, x.record.capture.command) : []),
     ...scanSecrets(`${x.record.id} shows`, x.record.shows),
+    ...(x.record.capture.kind === "run" ? scanSecrets(`${x.record.id} quotes`, x.record.capture.quotes.join("\n")) : []),
     ...scanSecrets(`${x.record.id} stdout`, x.stdout.text),
     ...scanSecrets(`${x.record.id} stderr`, x.stderr.text),
   ]);

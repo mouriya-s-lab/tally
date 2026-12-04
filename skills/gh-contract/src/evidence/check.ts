@@ -189,6 +189,9 @@ async function judge(r: EvidenceRecord, rule: StepRule, outcome: TypedOutcome, m
       reason: r.capture.completion.kind === "timeout" ? `命令超时（${r.capture.completion.seconds}s）` : `命令被信号 ${r.capture.completion.signal} 终止`,
     };
   }
+  if (r.capture.kind === "run" && r.capture.quotes.length === 0) {
+    return { kind: "invalid", reason: "记录没有引文：用 --quote 引用输出里能看出结果的原文重新采集" };
+  }
   if (rule.needsImage && !r.attachments.some((x) => Object.values(IMAGE_TYPES).includes(x.contentType))) {
     return { kind: "invalid", reason: "缺截图（需要 png/jpg/gif/webp 附件）" };
   }

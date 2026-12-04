@@ -1,9 +1,9 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { type CheckResult, checkEvidence, describe as describeCheck, type OutcomeStatus, outcomeVerdict, type Proof, type StepStatus } from "./evidence/check.ts";
-import { type EvidenceRecord, loadRecords, loadRecordsDetailed } from "./evidence/record.ts";
+import { type EvidenceRecord, loadRecords, loadRecordsDetailed, missingQuotes } from "./evidence/record.ts";
 import { packComplete, parsePack, renderPack, toPack } from "./evidence/render.ts";
 import { scanSecrets } from "./evidence/secrets.ts";
 import { clauseText } from "./fetch.ts";
@@ -498,7 +498,7 @@ function recordFor(o: TypedOutcome, over: Partial<EvidenceRecord> = {}): Evidenc
     kind: o.kind,
     step: "run",
     shows: "输出第二行出现 `new_field`",
-    capture: { kind: "run", command: "app run | grep `x`", shell: "/bin/zsh", cwd: "/w", completion: { kind: "exited", code: 0 }, stdoutLines: 1, stderrLines: 0 },
+    capture: { kind: "run", command: "app run | grep `x`", shell: "/bin/zsh", cwd: "/w", completion: { kind: "exited", code: 0 }, stdoutLines: 1, stderrLines: 0, quotes: ["new_field: 3"] },
     startedAt: "2026-11-03T00:00:00.000Z",
     endedAt: "2026-11-03T00:00:01.500Z",
     checkouts: [{ repo: "acme/app", path: "/w", head: HEAD, patchId: null, cleanBefore: true, cleanAfter: true }],
@@ -521,6 +521,21 @@ describe("evidence check", () => {
     const body = standardBody(text);
     return checkEvidence(issueData(text), body, records(body), mode);
   };
+
+  test("a run record without a verified quote proves nothing", async () => {
+    const r = await check(standard({ outcomes: ["- 结果 1 [新]：a"] }), (b) => {
+      const rec = recordFor(firstOutcome(b));
+      return [{ ...rec, capture: rec.capture.kind === "run" ? { ...rec.capture, quotes: [] } : rec.capture }];
+    });
+    expect(r.complete).toBe(false);
+    expect(describeCheck(r)).toContain("记录没有引文：用 --quote 引用输出里能看出结果的原文重新采集");
+  });
+
+  test("a quote matches the output verbatim up to whitespace and colour codes, nothing looser", () => {
+    const output = "\u001b[32mok\u001b[0m  field:\n   3 rows\n";
+    expect(missingQuotes(output, ["ok field: 3 rows"])).toEqual([]);
+    expect(missingQuotes(output, ["ok field: 4 rows", "   "])).toEqual(["ok field: 4 rows", "   "]);
+  });
 
   test("a record proves the result it was taken for", async () => {
     const r = await check(standard({ outcomes: ["- 结果 1 [新]：a"] }), (b) => [recordFor(firstOutcome(b))]);
@@ -992,7 +1007,7 @@ describe("evidence pack", () => {
     expect(pack.unseenFaces).toEqual(["gui"]);
     expect(packComplete(pack)).toBe(false);
     expect(rendered).toContain("### 结果 1 · 新功能 · cli");
-    expect(rendered).toContain("看点：输出第二行出现 `new_field`");
+    expect(rendered).toContain("看点：输出第二行出现 `new_field`\n  > new_field: 3");
     expect(rendered).toContain("### 结果 2 · 删功能 · cli");
   });
 
@@ -1611,10 +1626,19 @@ describe("ghc cli", () => {
     const env = { ...process.env, PATH: `${fakeBin}:${process.env.PATH}`, XDG_STATE_HOME: state };
 
     const jsonRun = Bun.spawnSync(
-      [process.execPath, join(import.meta.dir, "main.ts"), "ev", "run", "acme/app#7", "--result", "1", "--shows", "打印 ok", "--json", "--", "echo", "child-stdout"],
+      [process.execPath, join(import.meta.dir, "main.ts"), "ev", "run", "acme/app#7", "--result", "1", "--shows", "打印 ok", "--quote", "child-stdout", "--json", "--", "echo", "child-stdout"],
       { cwd: dir, env },
     );
     expect(jsonRun.exitCode).toBe(0);
+    const storeDir = join(state, "ghc", "acme", "app", "7");
+    const before = readdirSync(storeDir).length;
+    const wrongQuote = Bun.spawnSync(
+      [process.execPath, join(import.meta.dir, "main.ts"), "ev", "run", "acme/app#7", "--result", "1", "--shows", "打印 ok", "--quote", "child-stderr", "--", "echo", "child-stdout"],
+      { cwd: dir, env },
+    );
+    expect(wrongQuote.exitCode).toBe(2);
+    expect(wrongQuote.stderr.toString()).toContain("找不到：child-stderr");
+    expect(readdirSync(storeDir).length).toBe(before);
     const parsed = JSON.parse(jsonRun.stdout.toString()) as {
       ok: boolean;
       target: { kind: string; ref: string; evidenceKind: string };
@@ -1626,7 +1650,7 @@ describe("ghc cli", () => {
     expect(parsed.data.recordValid).toBe(true);
 
     const timeoutRun = Bun.spawnSync(
-      [process.execPath, join(import.meta.dir, "main.ts"), "ev", "run", "acme/app#7", "--result", "1", "--shows", "超时测试", "--timeout", "0.1", "--", "sleep", "2"],
+      [process.execPath, join(import.meta.dir, "main.ts"), "ev", "run", "acme/app#7", "--result", "1", "--shows", "超时测试", "--quote", "done", "--timeout", "0.1", "--", "sleep", "2"],
       { cwd: dir, env },
     );
     expect(timeoutRun.exitCode).toBe(124);

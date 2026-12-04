@@ -24,6 +24,7 @@ export type Capture =
       readonly completion: Completion;
       readonly stdoutLines: number;
       readonly stderrLines: number;
+      readonly quotes: readonly string[];
     }
   | { readonly kind: "attach" };
 
@@ -100,7 +101,15 @@ function parseCapture(o: Obj): Capture {
     completion: parseCompletion(obj(field(o, "completion"), "completion")),
     stdoutLines: num(field(o, "stdoutLines"), "capture.stdoutLines"),
     stderrLines: num(field(o, "stderrLines"), "capture.stderrLines"),
+    quotes: field(o, "quotes") === undefined ? [] : arr(field(o, "quotes"), "capture.quotes").map((q) => str(q, "capture.quotes[]")),
   };
+}
+
+const plain = (s: string): string => s.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "").replace(/\s+/g, " ").trim();
+
+export function missingQuotes(output: string, quotes: readonly string[]): string[] {
+  const haystack = plain(output);
+  return quotes.filter((q) => plain(q) === "" || !haystack.includes(plain(q)));
 }
 
 export function parseRecord(v: unknown): EvidenceRecord {

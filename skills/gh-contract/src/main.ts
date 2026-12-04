@@ -33,7 +33,7 @@ const HELP = `ghc — GitHub issue/PR 内容契约
   ghc lint --dir <草稿目录> [--repo owner/repo] [--json]
                                               发布前离线检查一棵树：root.md + 每个 child 一个 <名字>.md，用 {名字} 互相引用
   ghc ev plan <issue> [--json]                列出该 issue 要采集的证据
-  ghc ev run <issue> --result N[,M] --shows "<看点>" [--face F] [--kind 改|新|删|保持] [--step S]
+  ghc ev run <issue> --result N[,M] --shows "<看点>" --quote "<输出原文>"... [--face F] [--kind 改|新|删|保持] [--step S]
              [--artifacts DIR] [--checkout PATH]... [--timeout SEC] [--json] -- <command>
   ghc ev attach <issue> --result N[,M] --shows "<看点>" [--face F] [--kind 改|新|删|保持] [--step S] [--checkout PATH]... [--json] <image|dir>...
   ghc ev check <issue|PR> [--checkout PATH] [--json]
@@ -93,7 +93,7 @@ function resultsOf(f: Flags): number[] {
   });
 }
 
-const CAPTURE_FLAGS = ["--result", "--face", "--kind", "--step", "--shows", "--checkout"];
+const CAPTURE_FLAGS = ["--result", "--face", "--kind", "--step", "--shows", "--quote", "--checkout"];
 
 function captureOptions(f: Flags) {
   return {
@@ -103,6 +103,7 @@ function captureOptions(f: Flags) {
     kind: one(f, "--kind"),
     step: one(f, "--step"),
     shows: one(f, "--shows"),
+    quotes: f.values.get("--quote") ?? [],
     checkouts: f.values.get("--checkout") ?? [],
   };
 }
@@ -233,7 +234,7 @@ async function main(argv: readonly string[], json: boolean): Promise<number> {
           const f = parseFlags(rest, [...CAPTURE_FLAGS, "--artifacts", "--timeout"], []);
           if (f.positional.length > 1) {
             throw new UsageError(`多余的位置参数「${f.positional.slice(1).join(" ")}」：要执行的命令必须放在 -- 之后`, {
-              nextSteps: ['用法：ghc ev run <issue> --result N --shows "<看点>" -- <command>'],
+              nextSteps: ['用法：ghc ev run <issue> --result N --shows "<看点>" --quote "<输出原文>" -- <command>'],
             });
           }
           const t = one(f, "--timeout");

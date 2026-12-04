@@ -1,7 +1,7 @@
 // `ghc ev run` and `ghc ev attach`: observe one command (or files) and store the record.
 
 import { createWriteStream } from "node:fs";
-import { readdir, stat } from "node:fs/promises";
+import { readdir, rm, stat } from "node:fs/promises";
 import { extname, join, resolve } from "node:path";
 import { getIssue } from "../github.ts";
 import { type Checkout, checkoutAt, headOf, isClean } from "../git.ts";
@@ -14,7 +14,7 @@ import { type Ref, type Repo, refKey, repoKey, sameRepo } from "../ref.ts";
 import { defaultStep, isStep, requirementFor, type Step } from "../requirements.ts";
 import { uploadAttachment } from "../upload.ts";
 import { baseRefFor } from "./publish.ts";
-import { type Attachment, type CheckoutState, type Completion, type EvidenceRecord, newRecordDir, saveRecord } from "./record.ts";
+import { type Attachment, type CheckoutState, type Completion, type EvidenceRecord, missingQuotes, newRecordDir, saveRecord } from "./record.ts";
 
 export type CaptureOptions = {
   readonly issue: Ref;
@@ -23,6 +23,7 @@ export type CaptureOptions = {
   readonly kind: string | null;
   readonly step: string | null;
   readonly shows: string | null;
+  readonly quotes: readonly string[];
   readonly checkouts: readonly string[];
 };
 
@@ -225,7 +226,12 @@ export type RunOptions = CaptureOptions & {
 
 /** Run the command, tee its output, store the record. Returns the command's exit status. */
 export async function evRun(o: RunOptions): Promise<number> {
-  if (o.argv.length === 0) throw new UsageError('缺少要执行的命令：ghc ev run <issue> --result N --shows "<看点>" [--step S] -- <command>');
+  if (o.argv.length === 0) throw new UsageError('缺少要执行的命令：ghc ev run <issue> --result N --shows "<看点>" --quote "<输出原文>" [--step S] -- <command>');
+  if (o.quotes.length === 0) {
+    throw new UsageError('缺少 --quote：从命令输出里原样引用能看出结果的那一段（可重复），ghc 会核对它确实出现在输出里', {
+      nextSteps: ['用法：ghc ev run <issue> --result N --shows "<看点>" --quote "<输出原文>" -- <command>'],
+    });
+  }
   const t = await resolveTarget(o);
   const cos = await openCheckouts(o.checkouts);
   const warnings = repoWarnings(cos, t.expectedRepo);
@@ -272,6 +278,17 @@ export async function evRun(o: RunOptions): Promise<number> {
     : proc.signalCode !== null
       ? { kind: "signal", signal: String(proc.signalCode) }
       : { kind: "exited", code };
+  if (completion.kind === "exited") {
+    const output = `${await Bun.file(join(dir, "stdout.txt")).text()}\n${await Bun.file(join(dir, "stderr.txt")).text()}`;
+    const missing = missingQuotes(output, o.quotes);
+    if (missing.length > 0) {
+      await rm(dir, { recursive: true, force: true });
+      throw new UsageError("引文不在命令输出里，没有保存这条记录", {
+        diagnostics: missing.map((q) => `找不到：${q}`),
+        nextSteps: ["--quote 只写输出里原样出现的文字（空白差异不计），改正后重新采集"],
+      });
+    }
+  }
   const post = await snapshot(artifactsDir);
   if (post.warning !== null && pre.warning === null) warnings.push(post.warning);
   const fresh = [...post.files].filter(([p, m]) => pre.files.get(p) !== m).map(([p]) => p).sort();
@@ -289,7 +306,7 @@ export async function evRun(o: RunOptions): Promise<number> {
     kind: t.kind,
     step: t.step,
     shows: t.shows,
-    capture: { kind: "run", command, shell, cwd: process.cwd(), completion, stdoutLines, stderrLines },
+    capture: { kind: "run", command, shell, cwd: process.cwd(), completion, stdoutLines, stderrLines, quotes: o.quotes },
     startedAt,
     endedAt,
     checkouts: after.checkouts,
@@ -357,6 +374,7 @@ export type AttachOptions = CaptureOptions & {
 };
 
 export async function evAttach(o: AttachOptions): Promise<number> {
+  if (o.quotes.length > 0) throw new UsageError("ghc ev attach 登记截图，不写 --quote：图里能看出什么写在 --shows");
   const t = await resolveTarget(o);
   const cos = await openCheckouts(o.checkouts);
   const warnings = repoWarnings(cos, t.expectedRepo);

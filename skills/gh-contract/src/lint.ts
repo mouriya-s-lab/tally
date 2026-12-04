@@ -1,12 +1,15 @@
 // `ghc lint`: the contract checks for one issue, one PR, or a whole issue tree.
 
+import { readdir } from "node:fs/promises";
+import { basename, join, resolve } from "node:path";
 import { getIssue, getPr, type IssueData, objectKind } from "./github.ts";
-import { type IssueBody, issueKindOf, parseIssue, umbrellaIntegrationRef } from "./issue.ts";
+import { type IssueBody, isRootText, issueKindOf, parseIssue, parseRoot, roleOf } from "./issue.ts";
 import { parseDoc } from "./markdown.ts";
-import { type Diagnostic, err } from "./model.ts";
+import { type Diagnostic, err, rolesFor } from "./model.ts";
 import { type CommandStatus, type JsonEnvelope, writeJson } from "./output.ts";
 import { checkBody, checkIdentity, checkNoCode, checkPlacement, checkTreePr } from "./pr.ts";
-import { type Ref, refKey, sameRef } from "./ref.ts";
+import { run, UsageError } from "./proc.ts";
+import { type Ref, type Repo, refKey, repoFromRemote, sameRef } from "./ref.ts";
 
 export type LintSummary = {
   readonly kind: "issue" | "pr" | "tree";
@@ -29,34 +32,35 @@ export function printDiagnostics(d: readonly Diagnostic[]): number {
 
 const prefixed = (prefix: string, d: readonly Diagnostic[]): Diagnostic[] => d.map((x) => ({ ...x, where: `${prefix} ${x.where}` }));
 
-export function lintIssue(issue: IssueData): Diagnostic[] {
-  if (issue.subIssues.length > 0) return [...umbrellaIntegrationRef(issue.body, issue.ref.repo).diagnostics];
-  return [...parseIssue(issue.body, { repo: issue.ref.repo, hasParent: issue.parent !== null }).diagnostics];
+type Node = { readonly ref: Ref; readonly repo: Repo; readonly label: string; readonly text: string };
+
+function summarizeText(node: Node, hasParent: boolean, isRoot: boolean): LintSummary {
+  if (isRoot) {
+    const parsed = parseRoot(node.text, node.repo);
+    const checked = parsed.value === null ? ["头部「树形：」"] : [`树形 ${parsed.value.shape}`, "头部", "段落", "现场观察", "范围不引用 child 编号"];
+    return { kind: "issue", ref: node.label, subkind: "root", checked, diagnostics: [...parsed.diagnostics] };
+  }
+  const parsed = parseIssue(node.text, { repo: node.repo, hasParent });
+  const kind = parsed.value?.kind ?? issueKindOf(parseDoc(node.text)).kind;
+  const role = roleOf(node.text);
+  const position = hasParent ? `child${role === null ? "" : ` ${role}`}` : "独立";
+  const checked =
+    parsed.value?.kind === "standard"
+      ? [`${position}`, "头部与段落", "现场观察", `预期结果 (${parsed.value.outcomes.length} 条)`, `影响范围 (${parsed.value.scope.faces.join(", ")})`, `测试形态 (${parsed.value.form})`]
+      : parsed.value?.kind === "no-code"
+        ? [`${position}`, "头部与段落", "现场观察", `预期结果 (${parsed.value.outcomes.length} 条)`, `范围 (${parsed.value.paths.length} 个路径)`]
+        : parsed.value?.kind === "integration"
+          ? ["头部与段落", `组合对象 (${parsed.value.composed.length})`, `影响范围 (${parsed.value.scope.faces.join(", ")})`, `预期结果 (${parsed.value.outcomes.length} 条)`, "依赖关系"]
+          : ["头部与段落", "正文解析"];
+  return { kind: "issue", ref: node.label, subkind: kind, checked, diagnostics: [...parsed.diagnostics] };
 }
 
 function summarizeIssue(issue: IssueData): LintSummary {
-  const ref = refKey(issue.ref);
-  if (issue.subIssues.length > 0) {
-    const pointer = umbrellaIntegrationRef(issue.body, issue.ref.repo);
-    return {
-      kind: "issue",
-      ref,
-      subkind: "umbrella",
-      checked: ["## 总体验收 引用", `sub-issues (${issue.subIssues.length})`],
-      diagnostics: [...pointer.diagnostics],
-    };
-  }
-  const parsed = parseIssue(issue.body, { repo: issue.ref.repo, hasParent: issue.parent !== null });
-  const kind = parsed.value?.kind ?? issueKindOf(parseDoc(issue.body)).kind;
-  const checked =
-    parsed.value?.kind === "standard"
-      ? ["必需段", "现场", `预期结果 (${parsed.value.outcomes.length} 条)`, `影响范围 (${parsed.value.scope.faces.join(", ")})`, `测试形态 (${parsed.value.form})`]
-      : parsed.value?.kind === "no-code"
-        ? ["必需段", "现场", `预期结果 (${parsed.value.outcomes.length} 条)`, `范围 (${parsed.value.paths.length} 个路径)`]
-        : parsed.value?.kind === "integration"
-          ? ["必需段", `组合对象 (${parsed.value.composed.length})`, `影响范围 (${parsed.value.scope.faces.join(", ")})`, `预期结果 (${parsed.value.outcomes.length} 条)`, "依赖关系"]
-          : ["必需段", "正文解析"];
-  return { kind: "issue", ref, subkind: kind, checked, diagnostics: [...parsed.diagnostics] };
+  return summarizeText(
+    { ref: issue.ref, repo: issue.ref.repo, label: refKey(issue.ref), text: issue.body },
+    issue.parent !== null,
+    issue.subIssues.length > 0 || isRootText(issue.body),
+  );
 }
 
 export async function lintPr(ref: Ref): Promise<Diagnostic[]> {
@@ -93,7 +97,7 @@ async function summarizePr(ref: Ref): Promise<LintSummary> {
   if (parsed.value === null) {
     const inferredKind = issueKindOf(parseDoc(issue.body)).kind;
     if (inferredKind === "standard" || inferredKind === "no-code") {
-      d.push(...checkBody(pr, { kind: inferredKind, outcomes: [], scope: { faces: [], packReason: null }, form: "e2e", contractRefs: [], deps: { dependsOn: [], blocks: [] }, paths: [] } as IssueBody));
+      d.push(...checkBody(pr, { kind: inferredKind, outcomes: [], scope: { faces: [], packReason: null }, form: "e2e", contractRefs: [], deps: { dependsOn: [] }, paths: [] } as IssueBody));
       checked.push("PR 正文段落（issue 正文有错误，按推断类型检查）");
     }
     d.push(err(refKey(issue.ref), "关闭的 issue 正文不合契约，先修 issue（ghc lint 该 issue）"));
@@ -109,7 +113,63 @@ async function summarizePr(ref: Ref): Promise<LintSummary> {
   return { kind: "pr", ref: key, subkind: parsed.value.kind, checked, diagnostics: d };
 }
 
-type Child = { data: IssueData; body: IssueBody | null; diagnostics: readonly Diagnostic[] };
+type Child = { node: Node; body: IssueBody | null };
+
+export function checkTree(root: Node, nodes: readonly Node[], name: (r: Ref) => string): { checked: string[]; diagnostics: Diagnostic[] } {
+  const d: Diagnostic[] = [];
+  const parsedRoot = parseRoot(root.text, root.repo);
+  d.push(...prefixed(root.label, parsedRoot.diagnostics));
+  const shape = parsedRoot.value?.shape ?? null;
+  const checked = [`树根${shape === null ? "" : `（${shape}）`}`];
+  if (shape === null) return { checked, diagnostics: d };
+  if (shape === "追溯") return { checked: [...checked, "追溯树只检查树根"], diagnostics: d };
+  const children: Child[] = [];
+  for (const node of nodes) {
+    const p = parseIssue(node.text, { repo: node.repo, hasParent: true });
+    children.push({ node, body: p.value });
+    d.push(...prefixed(node.label, p.diagnostics));
+  }
+  checked.push(`${children.length} 个 child 正文`);
+  const allowed = rolesFor(shape);
+  const owners = children.filter((c) => roleOf(c.node.text) === "owner");
+  for (const c of children) {
+    const role = roleOf(c.node.text);
+    if (c.body?.kind !== "standard" || role === null) continue;
+    if (!allowed.includes(role)) d.push(err(c.node.label, `树形 ${shape} 的 child 角色只能是 ${allowed.join("、")}（当前 ${role}）`));
+    if (role === "跟随" && !c.body.deps.dependsOn.some((r) => owners.some((o) => sameRef(o.node.ref, r)))) {
+      d.push(err(c.node.label, "跟随的 child 要 Depends on 本树的一个 owner child"));
+    }
+  }
+  if ((shape === "根因扩散" || shape === "新能力") && owners.length === 0) d.push(err(root.label, `树形 ${shape} 至少要有一个角色为 owner 的 child`));
+  checked.push(`角色符合树形 ${shape}`);
+  const integrations = children.filter((c) => c.body?.kind === "integration");
+  if (integrations.length !== 1) {
+    d.push(err(root.label, `树里必须恰好有一个总体验收 issue（类型：总体验收），现有 ${integrations.length} 个`));
+    return { checked, diagnostics: d };
+  }
+  const integ = integrations[0];
+  const ib = integ?.body;
+  if (integ === undefined || ib === null || ib === undefined || ib.kind !== "integration") return { checked, diagnostics: d };
+  const others = children.filter((c) => c !== integ);
+  const il = integ.node.label;
+  for (const c of others) {
+    if (!ib.deps.dependsOn.some((r) => sameRef(r, c.node.ref))) d.push(err(il, `Depends on 缺少 ${name(c.node.ref)}：总体验收要排在所有 child 之后`));
+  }
+  const runnable = others.filter((c) => c.body !== null && c.body.kind !== "no-code");
+  for (const c of runnable) {
+    if (!ib.composed.some((r) => sameRef(r, c.node.ref))) d.push(err(il, `组合对象缺少 ${name(c.node.ref)}`));
+  }
+  for (const r of ib.composed) {
+    if (!runnable.some((c) => sameRef(c.node.ref, r))) d.push(err(il, `组合对象 ${name(r)} 不是本树的实现 child`));
+  }
+  for (const c of runnable) {
+    if (!ib.outcomes.some((o) => o.via.some((v) => sameRef(v, c.node.ref)))) {
+      d.push(err(il, `${name(c.node.ref)} 不在总体验收任何一条结果的「经由」里：每个实现 child 都要由某项功能 e2e 覆盖`));
+    }
+  }
+  checked.push(`总体验收 ${name(integ.node.ref)} 依赖与覆盖 (${runnable.length} 个实现 child)`);
+  return { checked, diagnostics: d };
+}
 
 export async function lintTree(umbrella: Ref): Promise<Diagnostic[]> {
   return (await summarizeTree(umbrella)).diagnostics as Diagnostic[];
@@ -118,94 +178,99 @@ export async function lintTree(umbrella: Ref): Promise<Diagnostic[]> {
 async function summarizeTree(umbrella: Ref): Promise<LintSummary> {
   const root = await getIssue(umbrella);
   const key = refKey(umbrella);
-  const d: Diagnostic[] = [];
   if (root.subIssues.length === 0) {
-    return {
-      kind: "tree",
-      ref: key,
-      subkind: "tree",
-      checked: ["sub-issues"],
-      diagnostics: [err(key, "没有 sub-issue：--tree 只用于 umbrella")],
-    };
+    return { kind: "tree", ref: key, subkind: "tree", checked: ["sub-issues"], diagnostics: [err(key, "没有 sub-issue：--tree 只用于树根")] };
   }
-  const pointer = umbrellaIntegrationRef(root.body, root.ref.repo);
-  d.push(...prefixed(key, pointer.diagnostics));
-  const children: Child[] = [];
+  const nodes: Node[] = [];
   for (const s of root.subIssues) {
     const data = await getIssue(s.ref);
-    const p = parseIssue(data.body, { repo: data.ref.repo, hasParent: true });
-    children.push({ data, body: p.value, diagnostics: p.diagnostics });
-    d.push(...prefixed(refKey(s.ref), p.diagnostics));
+    nodes.push({ ref: data.ref, repo: data.ref.repo, label: refKey(data.ref), text: data.body });
   }
-  const checked = ["umbrella ## 总体验收", `${children.length} 个 sub-issue 正文`];
-  const integrations = children.filter((c) => c.body?.kind === "integration");
-  if (integrations.length !== 1) {
-    d.push(err(key, `树里必须恰好有一个总体验收 issue（类型：总体验收），现有 ${integrations.length} 个`));
-    return { kind: "tree", ref: key, subkind: "tree", checked, diagnostics: d };
-  }
-  const integ = integrations[0];
-  const ib = integ?.body;
-  if (integ === undefined || ib === null || ib === undefined || ib.kind !== "integration") {
-    return { kind: "tree", ref: key, subkind: "tree", checked, diagnostics: d };
-  }
-  if (pointer.value !== null && !sameRef(pointer.value, integ.data.ref)) {
-    d.push(err(key, `「## 总体验收」指向 ${refKey(pointer.value)}，但树里的总体验收是 ${refKey(integ.data.ref)}`));
-  }
-  const others = children.filter((c) => c !== integ);
-  for (const c of others) {
-    if (!ib.deps.dependsOn.some((r) => sameRef(r, c.data.ref))) d.push(err(refKey(integ.data.ref), `Depends on 缺少 ${refKey(c.data.ref)}：总体验收要排在所有 child 之后`));
-  }
-  const runnable = others.filter((c) => c.body !== null && c.body.kind !== "no-code");
-  for (const c of runnable) {
-    if (!ib.composed.some((r) => sameRef(r, c.data.ref))) d.push(err(refKey(integ.data.ref), `组合对象缺少 ${refKey(c.data.ref)}`));
-  }
-  for (const r of ib.composed) {
-    if (!runnable.some((c) => sameRef(c.data.ref, r))) d.push(err(refKey(integ.data.ref), `组合对象 ${refKey(r)} 不是本树的实现 child`));
-  }
-  for (const c of runnable) {
-    if (!ib.outcomes.some((o) => o.via.some((v) => sameRef(v, c.data.ref)))) {
-      d.push(err(refKey(integ.data.ref), `${refKey(c.data.ref)} 不在总体验收任何一条结果的「经由」里：每个实现 child 都要由某项功能 e2e 覆盖`));
-    }
-  }
-  checked.push(`总体验收 ${refKey(integ.data.ref)} 依赖与覆盖 (${runnable.length} 个实现 child)`);
-  return { kind: "tree", ref: key, subkind: "tree", checked, diagnostics: d };
+  const res = checkTree({ ref: root.ref, repo: root.ref.repo, label: key, text: root.body }, nodes, refKey);
+  return { kind: "tree", ref: key, subkind: "tree", checked: res.checked, diagnostics: res.diagnostics };
 }
 
-export async function lint(ref: Ref, tree: boolean, opts: { readonly json?: boolean } = {}): Promise<number> {
-  const res = tree
-    ? await summarizeTree(ref)
-    : (await objectKind(ref)) === "PullRequest"
-      ? await summarizePr(ref)
-      : summarizeIssue(await getIssue(ref));
+const DRAFT_OWNER = "ghc-draft";
+const draftRef = (n: number): Ref => ({ repo: { owner: DRAFT_OWNER, name: "draft" }, number: n });
+
+function withPlaceholders(texts: readonly string[], names: readonly string[]): { texts: string[]; restore: (s: string) => string; name: (r: Ref) => string } {
+  const index = new Map<string, number>(names.map((n, i) => [n, i + 1]));
+  const replaced = texts.map((t) =>
+    t.replace(/\{([^{}\s]+)\}/g, (_, n: string) => {
+      if (!index.has(n)) index.set(n, index.size + 1);
+      return refKey(draftRef(index.get(n) as number));
+    }),
+  );
+  const byNumber = new Map([...index].map(([n, i]) => [i, n]));
+  const restore = (s: string): string => s.replace(new RegExp(`${DRAFT_OWNER}/draft#(\\d+)`, "g"), (_, k: string) => `{${byNumber.get(Number(k)) ?? k}}`);
+  return { texts: replaced, restore, name: (r) => restore(refKey(r)) };
+}
+
+const restored = (d: readonly Diagnostic[], restore: (s: string) => string): Diagnostic[] => d.map((x) => ({ ...x, where: restore(x.where), message: restore(x.message) }));
+
+async function readDraft(path: string): Promise<string> {
+  const f = Bun.file(path);
+  if (!(await f.exists())) throw new UsageError(`草稿 ${path} 不存在`);
+  return f.text();
+}
+
+export async function draftRepo(explicit: string | null): Promise<Repo> {
+  if (explicit !== null) {
+    const r = /^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)$/.exec(explicit);
+    if (r === null) throw new UsageError(`--repo ${explicit}：应写成 owner/repo`);
+    return { owner: r[1] as string, name: r[2] as string };
+  }
+  const remote = await run(["git", "remote", "get-url", "origin"]);
+  const repo = remote.code === 0 ? repoFromRemote(remote.stdout) : null;
+  if (repo === null) throw new UsageError("草稿要发布到哪个 repo？用 --repo owner/repo 指定（当前目录没有可识别的 origin）");
+  return repo;
+}
+
+export async function summarizeDraftFile(path: string, repo: Repo, child: boolean): Promise<LintSummary> {
+  const abs = resolve(path);
+  const label = basename(abs);
+  const ph = withPlaceholders([await readDraft(abs)], []);
+  const text = ph.texts[0] as string;
+  const res = summarizeText({ ref: draftRef(0), repo, label, text }, child, isRootText(text));
+  return { ...res, diagnostics: restored(res.diagnostics, ph.restore).map((x) => ({ ...x, where: x.where.startsWith(label) ? x.where : `${label} ${x.where}` })) };
+}
+
+export async function summarizeDraftDir(dir: string, repo: Repo): Promise<LintSummary> {
+  const abs = resolve(dir);
+  const files = (await readdir(abs).catch(() => {
+    throw new UsageError(`草稿目录 ${dir} 不存在`);
+  })).filter((f) => f.endsWith(".md")).sort();
+  if (!files.includes("root.md")) throw new UsageError(`草稿目录 ${dir} 里没有 root.md：树根草稿写在 root.md，每个 child 一个 <名字>.md，用 {名字} 互相引用`);
+  const childFiles = files.filter((f) => f !== "root.md");
+  const names = ["root", ...childFiles.map((f) => f.replace(/\.md$/, ""))];
+  const raw = await Promise.all(["root.md", ...childFiles].map((f) => readDraft(join(abs, f))));
+  const ph = withPlaceholders(raw, names);
+  const nodes: Node[] = ph.texts.map((text, i) => ({ ref: draftRef(i + 1), repo, label: i === 0 ? "root.md" : (childFiles[i - 1] as string), text }));
+  const res = checkTree(nodes[0] as Node, nodes.slice(1), ph.name);
+  return { kind: "tree", ref: `${dir}（草稿，repo ${repo.owner}/${repo.name}）`, subkind: "draft-tree", checked: res.checked, diagnostics: restored(res.diagnostics, ph.restore) };
+}
+
+function report(res: LintSummary, command: string, rerun: string, json: boolean): number {
   const errors = res.diagnostics.filter((x) => x.severity === "error");
   const warnings = res.diagnostics.filter((x) => x.severity === "warn");
   const status: CommandStatus = errors.length > 0 ? "fail" : warnings.length > 0 ? "warn" : "pass";
   const nextSteps =
-    errors.length > 0
-      ? [`按上述位置修正后重跑 ghc lint ${res.ref}${tree ? " --tree" : ""}`]
-      : warnings.length > 0
-        ? [`如有需要，处理上述 ${warnings.length} 条警告后再继续交付`]
-        : [];
+    errors.length > 0 ? [`按上述位置修正后重跑 ${rerun}`] : warnings.length > 0 ? [`如有需要，处理上述 ${warnings.length} 条警告后再继续交付`] : [];
   const summary =
     errors.length === 0
       ? `PASS ${res.ref} (${res.kind}/${res.subkind})：已检查 ${res.checked.join("、")}，0 个错误，${warnings.length} 条警告`
       : `FAIL ${res.ref} (${res.kind}/${res.subkind})：${errors.length} 个错误，${warnings.length} 条警告`;
-  if (opts.json) {
+  if (json) {
     const envelope: JsonEnvelope = {
       ok: errors.length === 0,
-      command: tree ? "lint --tree" : "lint",
+      command,
       status,
       target: { kind: res.kind, ref: res.ref, subkind: res.subkind },
       summary,
       reasons: errors.map(formatDiagnostic),
       warnings: warnings.map(formatDiagnostic),
       nextSteps,
-      data: {
-        checked: res.checked,
-        errorCount: errors.length,
-        warningCount: warnings.length,
-        diagnostics: res.diagnostics,
-      },
+      data: { checked: res.checked, errorCount: errors.length, warningCount: warnings.length, diagnostics: res.diagnostics },
     };
     writeJson(envelope);
     return errors.length === 0 ? 0 : 1;
@@ -214,4 +279,24 @@ export async function lint(ref: Ref, tree: boolean, opts: { readonly json?: bool
   process.stdout.write(`${summary}\n`);
   for (const s of nextSteps) process.stdout.write(`下一步：${s}\n`);
   return errors.length === 0 ? 0 : 1;
+}
+
+export async function lint(ref: Ref, tree: boolean, opts: { readonly json?: boolean } = {}): Promise<number> {
+  const res = tree
+    ? await summarizeTree(ref)
+    : (await objectKind(ref)) === "PullRequest"
+      ? await summarizePr(ref)
+      : summarizeIssue(await getIssue(ref));
+  return report(res, tree ? "lint --tree" : "lint", `ghc lint ${res.ref}${tree ? " --tree" : ""}`, opts.json === true);
+}
+
+export async function lintDraft(o: { readonly file: string | null; readonly dir: string | null; readonly repo: string | null; readonly child: boolean; readonly json: boolean }): Promise<number> {
+  const repo = await draftRepo(o.repo);
+  if (o.file !== null) {
+    const res = await summarizeDraftFile(o.file, repo, o.child);
+    return report(res, "lint --file", `ghc lint --file ${o.file}${o.child ? " --child" : ""}`, o.json);
+  }
+  if (o.dir === null) throw new UsageError("lint 需要 <ref>、--file <草稿> 或 --dir <草稿目录>");
+  const res = await summarizeDraftDir(o.dir, repo);
+  return report(res, "lint --dir", `ghc lint --dir ${o.dir}`, o.json);
 }

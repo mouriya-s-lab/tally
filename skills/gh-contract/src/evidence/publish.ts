@@ -309,7 +309,7 @@ export async function evPublish(ref: Ref, opts: PublishOptions = {}): Promise<nu
   ]);
   if (hits.length > 0) {
     const hitReasons = hits.map((h) => `疑似凭据（${h.kind}）在 ${h.where} 第 ${h.line} 行`);
-    const hitNext = ["改用不打印凭据的命令重新采集（ghc ev run）或修改 --shows，再发布"];
+    const hitNext = ["改用不打印凭据的命令重新采集（ghc ev run），或重新采集时改写 --shows 与 --quote，再发布"];
     if (opts.json) {
       writeJson({
         ok: false,
@@ -324,7 +324,7 @@ export async function evPublish(ref: Ref, opts: PublishOptions = {}): Promise<nu
       });
     } else {
       for (const r of hitReasons) process.stderr.write(`ghc: ${r}\n`);
-      process.stderr.write("ghc: 拒绝发布。改用不打印凭据的命令重新采集（ghc ev run）或修改 --shows，再发布。\n");
+      process.stderr.write("ghc: 拒绝发布。改用不打印凭据的命令重新采集（ghc ev run），或重新采集时改写 --shows 与 --quote，再发布。\n");
     }
     return 1;
   }

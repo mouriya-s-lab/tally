@@ -99,7 +99,7 @@ export async function evPlan(ref: Ref, opts: PlanOptions = {}): Promise<number> 
           const flags = `--result ${o.id}${faceFlag ? ` --face ${face}` : ""}${req.steps.length > 1 ? ` --step ${s.step}` : ""} --shows "<reviewer 能看出什么>"`;
           const commandHint = s.needsImage
             ? `ghc ev attach ${refKey(ref)} ${flags} <真实会话里截的图>`
-            : `ghc ev run ${refKey(ref)} ${flags} -- <经真实入口的观察>`;
+            : `ghc ev run ${refKey(ref)} ${flags} --quote "<输出里能看出结果的原文>" -- <经真实入口的观察>`;
           return { step: s.step, needsImage: s.needsImage, where, commandHint };
         }),
       };

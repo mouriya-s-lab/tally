@@ -333,7 +333,7 @@ function captureHint(issueRef: string, outcomeId: number, face: Face, kind: Kind
   const flags = `--result ${outcomeId}${faceFlag} --kind ${kind}${stepFlag} --shows "<reviewer 能看出什么>"`;
   return rule.needsImage
     ? `ghc ev attach ${issueRef} ${flags} <真实会话截图>`
-    : `ghc ev run ${issueRef} ${flags} -- <经真实入口的观察>`;
+    : `ghc ev run ${issueRef} ${flags} --quote "<输出里能看出结果的原文>" -- <经真实入口的观察>`;
 }
 
 export async function checkEvidence(

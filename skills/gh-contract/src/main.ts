@@ -9,7 +9,7 @@ import { fetchWithReport, sceneLines, sceneWarnings } from "./fetch.ts";
 import { gateEntries, headerFor, latestValid, verdictText } from "./gate.ts";
 import { getIssue, getPr } from "./github.ts";
 import { landCommand } from "./land.ts";
-import { lint } from "./lint.ts";
+import { lint, lintDraft } from "./lint.ts";
 import { mergeReadyCommand } from "./merge.ts";
 import { type CommandStatus, formatErrorText, type JsonEnvelope, splitJsonFlag, writeJson } from "./output.ts";
 import { prPatchId } from "./patch.ts";
@@ -28,6 +28,10 @@ const HELP = `ghc — GitHub issue/PR 内容契约
   ghc scene commit <name> <path>... [--json]  把调查用到的文件/目录存入暂存区（同仓库同路径后者覆盖）
   ghc scene publish <name> [--json]           发布到公开 Silo bucket，输出要写进 issue body 前言的 现场包/Session 行
   ghc lint <ref> [--tree] [--json]            检查 issue / PR / 整棵 issue 树
+  ghc lint --file <草稿.md> [--child] [--repo owner/repo] [--json]
+                                              发布前离线检查一份 issue 草稿（--child：树内 child）
+  ghc lint --dir <草稿目录> [--repo owner/repo] [--json]
+                                              发布前离线检查一棵树：root.md + 每个 child 一个 <名字>.md，用 {名字} 互相引用
   ghc ev plan <issue> [--json]                列出该 issue 要采集的证据
   ghc ev run <issue> --result N[,M] --shows "<看点>" [--face F] [--kind 改|新|删|保持] [--step S]
              [--artifacts DIR] [--checkout PATH]... [--timeout SEC] [--json] -- <command>
@@ -179,6 +183,7 @@ async function main(argv: readonly string[], json: boolean): Promise<number> {
     }
     case "scene": {
       const f = parseFlags(rest, ["--repo"], []);
+      if (sub !== "create" && one(f, "--repo") !== null) throw new UsageError(`scene ${sub ?? ""} 不接受 --repo：现场包的 repo 在 create 时定下`);
       switch (sub) {
         case "create": {
           ensureMaxPositional(f, 1, "scene create");
@@ -204,8 +209,17 @@ async function main(argv: readonly string[], json: boolean): Promise<number> {
       }
     }
     case "lint": {
-      const f = parseFlags(tailArgs(sub, rest), [], ["--tree"]);
+      const f = parseFlags(tailArgs(sub, rest), ["--file", "--dir", "--repo"], ["--tree", "--child"]);
       ensureMaxPositional(f, 1, "lint");
+      const file = one(f, "--file");
+      const dir = one(f, "--dir");
+      if (file !== null || dir !== null) {
+        if (file !== null && dir !== null) throw new UsageError("--file 与 --dir 只能选一个");
+        if (f.positional.length > 0 || f.bools.has("--tree")) throw new UsageError("离线检查草稿时不写 <ref> 或 --tree");
+        if (dir !== null && f.bools.has("--child")) throw new UsageError("--child 只用于 --file：--dir 里除 root.md 外都是 child");
+        return lintDraft({ file, dir, repo: one(f, "--repo"), child: f.bools.has("--child"), json });
+      }
+      if (one(f, "--repo") !== null || f.bools.has("--child")) throw new UsageError("--repo 与 --child 只用于 --file / --dir 草稿检查");
       return lint(parseRefArg(f.positional[0], "ref"), f.bools.has("--tree"), { json });
     }
     case "ev": {

@@ -9,8 +9,9 @@ import { scanSecrets } from "./evidence/secrets.ts";
 import { clauseText } from "./fetch.ts";
 import { type GateHeader, gateEntries, headerFor, latestValid, parseHeader, renderHeader } from "./gate.ts";
 import type { Comment, IssueData, PrData, PrState } from "./github.ts";
-import { codeRepo, type IssueBody, parseIssue, type TypedOutcome } from "./issue.ts";
+import { codeRepo, type IssueBody, parseIssue, parseRoot, type TypedOutcome } from "./issue.ts";
 import { checkWaitDecision, type LandDeps, landOrder, landPipeline, type Pipeline, readbackIssue, readbackTree, type ReadbackDeps, rebaseOnto, type RebaseOutcome } from "./land.ts";
+import { checkTree, summarizeDraftDir, summarizeDraftFile } from "./lint.ts";
 import { checkPrMergeReady } from "./merge.ts";
 import { err, FACES, templateOf } from "./model.ts";
 import { splitJsonFlag } from "./output.ts";
@@ -24,31 +25,41 @@ const errors = (text: string, hasParent = false) =>
   parseIssue(text, { repo, hasParent }).diagnostics.filter((d) => d.severity === "error").map((d) => d.message);
 const warnings = (text: string) => parseIssue(text, { repo, hasParent: false }).diagnostics.filter((d) => d.severity === "warn").map((d) => d.message);
 
-const SCENE = ["运行 `app run` 得到：", "```text", "error: field missing", "```"];
+const SESSION = "Session：omp 01a2426c-b9b9-732e-a936-0f577e60011f";
+const OBSERVATION = ["### 观察 1", "- 入口：运行 `app run`", "- 看到：", "  ```text", "  error: field missing", "  ```", "- 本该：输出包含该字段"];
 
-function standard(opts: { faces?: string[]; form?: string; outcomes?: string[]; extraScope?: string; scene?: string[]; extra?: string[] } = {}): string {
+type Fixture = {
+  role?: "owner" | "跟随" | "迁移" | "发现";
+  scene?: string;
+  faces?: string[];
+  form?: string;
+  outcomes?: string[];
+  extraScope?: string;
+  observation?: string[];
+  context?: string[];
+  deps?: string[];
+  head?: string[];
+};
+
+function standard(opts: Fixture = {}): string {
   const faces = opts.faces ?? ["cli"];
+  const child = opts.role !== undefined;
+  const section = (title: string, lines: readonly string[]): string[] => [`## ${title}`, ...lines];
+  const deps = opts.deps ?? (opts.role === "跟随" ? ["- Depends on: #12"] : ["- Depends on: 无"]);
   return [
-    "# 标题",
+    ...(opts.head ?? [...(child ? [`角色：${opts.role}`] : []), `场景：${opts.scene ?? "工具行为"}`, SESSION]),
     "",
-    "## 现场",
-    ...(opts.scene ?? SCENE),
-    "## 目标",
-    "x",
-    "## 原因",
-    "x",
-    "## 责任与必要决策",
-    "x",
-    "## 预期结果",
-    ...(opts.outcomes ?? ["- 结果 1 [改]：输出包含新字段"]),
-    "## 范围边界",
-    "x",
-    "## 影响范围",
-    ...faces.map((f) => `- ${f}`),
-    ...(opts.extraScope === undefined ? [] : [opts.extraScope]),
-    "## 测试形态",
-    opts.form ?? "e2e",
-    ...(opts.extra ?? []),
+    ...(child ? section("必须先读", ["- acme/app#1 原始意图与现场"]) : section("原始意图", ["x"])),
+    ...section("现场", opts.observation ?? OBSERVATION),
+    ...section("目标", ["x"]),
+    ...section("上下文", opts.context ?? ["- **Repo**: acme/app", "- **Anchors**: `src/run.ts` 的 `run`"]),
+    ...(opts.role === "owner" ? section("责任", ["x"]) : []),
+    ...(!child || opts.role === "发现" ? section("原因", ["x"]) : []),
+    ...section("预期结果", opts.outcomes ?? ["- 结果 1 [改]：输出包含新字段"]),
+    ...section("范围边界", ["- **不应残留**: x", "- **不在范围**: y"]),
+    ...section("影响范围", [...faces.map((f) => `- ${f}`), ...(opts.extraScope === undefined ? [] : [opts.extraScope])]),
+    ...section("测试形态", [opts.form ?? (child ? "集成" : "e2e")]),
+    ...(opts.role === "owner" || opts.role === "跟随" ? section("依赖关系", deps) : []),
   ].join("\n");
 }
 
@@ -64,25 +75,104 @@ const firstOutcome = (body: Extract<IssueBody, { kind: "standard" }>): TypedOutc
   return o;
 };
 
+const integrationText = (composed: string[], via: string, deps: string): string =>
+  [
+    "类型：总体验收",
+    SESSION,
+    "## 目标",
+    "x",
+    "## 组合对象",
+    ...composed.map((c) => `- ${c}`),
+    "## 影响范围",
+    "- gui",
+    "## 预期结果",
+    `- 结果 1 [新]；经由 ${via}：提交后可读`,
+    "## 依赖关系",
+    `- Depends on: ${deps}`,
+  ].join("\n");
+
+const rootText = (shape: string, scope = ["- 参数归一化入口（owner，契约与状态）", "- 各插件接入（跟随，工具行为）"]): string => {
+  const sections: Record<string, string[]> = {
+    原始意图: ["x"],
+    现场: OBSERVATION,
+    原因: ["x"],
+    契约: ["§1 x"],
+    系统定位: ["x"],
+    守则: ["x"],
+    范围: scope,
+    依赖图: ["```mermaid", "graph TD; A-->B", "```"],
+    不在范围内: ["x"],
+    时间线: ["x"],
+  };
+  const order: Record<string, string[]> = {
+    根因扩散: ["原始意图", "现场", "原因", "契约", "范围", "依赖图", "不在范围内"],
+    外部变更: ["原始意图", "现场", "原因", "范围", "不在范围内"],
+    新能力: ["原始意图", "现场", "系统定位", "契约", "范围", "依赖图", "不在范围内"],
+    发现成组: ["原始意图", "现场", "守则", "范围", "不在范围内"],
+    追溯: ["原始意图", "范围", "时间线"],
+  };
+  return [`树形：${shape}`, SESSION, "", ...(order[shape] ?? []).flatMap((t) => [`## ${t}`, ...(sections[t] ?? [])])].join("\n");
+};
+
+const rootErrors = (text: string) => parseRoot(text, repo).diagnostics.filter((d) => d.severity === "error").map((d) => d.message);
+
 describe("issue contract", () => {
-  test("a well-formed standard issue has no errors", () => {
+  test("a well-formed standalone issue, and a well-formed child of every role, have no errors", () => {
     expect(errors(standard())).toEqual([]);
+    for (const role of ["owner", "跟随", "迁移", "发现"] as const) expect([role, errors(standard({ role }), true)]).toEqual([role, []]);
   });
 
-  test("the scene must carry the thing itself, not only a retelling", () => {
-    expect(errors(standard({ scene: ["用户说导出很慢，体验不好。"] }))).toEqual(["现场没有原样记录：贴出当时的输出、日志或截图，或引用原文并给出链接"]);
-    expect(errors(standard({ scene: ["> 导出 3 万行用了 4 分钟", "见 https://example.com/run/1"] }))).toEqual([]);
-    expect(errors(standard({ scene: [""] }))).toEqual(["现场是空的：写提出这条 issue 时已经发生的事"]);
+  test("a template is closed: a section it does not list, a missing one, or a reordered one is an error", () => {
+    expect(errors(`${standard()}\n## 约束\nx`)).toContain("「## 约束」不在这份模板里：这份模板的段落是 原始意图、现场、目标、上下文、原因、预期结果、范围边界、影响范围、测试形态");
+    expect(errors(`${standard()}\n## 验收标准\n| a |`)).toHaveLength(1);
+    expect(errors(standard().replace("## 原因\nx\n", ""))).toEqual(["缺少「## 原因」段"]);
+    expect(errors(standard({ role: "迁移" }).replace("## 现场", "## 原因\nx\n## 现场"), true)).toContain("「## 原因」不在这份模板里：这份模板的段落是 必须先读、现场、目标、上下文、预期结果、范围边界、影响范围、测试形态");
+    const swapped = standard().replace("## 目标\nx\n", "").replace("## 原因\nx", "## 原因\nx\n## 目标\nx");
+    expect(errors(swapped)).toEqual(["段落顺序应为 原始意图 → 现场 → 目标 → 上下文 → 原因 → 预期结果 → 范围边界 → 影响范围 → 测试形态"]);
   });
 
-  test("an issue without a scene is rejected", () => {
-    expect(errors(standard().replace("## 现场", "## 背景"))).toContain("缺少「## 现场」段");
+  test("the head names the route and the session: missing, misplaced or unknown lines are errors", () => {
+    expect(errors(standard({ head: ["场景：工具行为"] }))).toEqual(["头部缺少「Session：」行"]);
+    expect(errors(standard({ head: [SESSION] }))).toEqual(["头部缺少「场景：」行"]);
+    expect(errors(standard({ head: ["场景：杂项", SESSION] }))).toEqual(["未知的场景「杂项」，可选：界面、工具行为、契约与状态、规则与配置、基础设施"]);
+    expect(errors(standard({ head: ["角色：owner", "场景：工具行为", SESSION] }))).toEqual(["头部只能写 「场景：」「Session：」「现场包：」 这几行，不写「角色：」"]);
+    expect(errors(standard({ role: "迁移", head: ["场景：工具行为", SESSION] }), true)).toEqual(["头部缺少「角色：」行"]);
+    expect(errors(standard({ head: ["场景：工具行为", "Session：claude abc"] }))).toEqual(["Session「claude abc」格式无效，应写成「omp <会话 id>」"]);
+    const bundle = "现场包：https://s3.237575.xyz/gh-issue/scenes/" + "a".repeat(64) + ".tar.gz";
+    expect(errors(standard({ head: ["场景：工具行为", SESSION, bundle] }))).toEqual([]);
+    expect(errors(standard({ role: "迁移", head: ["角色：迁移", "场景：工具行为", SESSION, bundle] }), true)).toEqual(["头部只能写 「角色：」「场景：」「Session：」 这几行，不写「现场包：」"]);
+  });
+
+  test("every observation names its entry, what was seen and what should have been, with the record itself", () => {
+    expect(errors(standard({ observation: ["用户说导出很慢。"] }))).toEqual(["现场至少要有一条「### 观察 N」：写入口、看到、本该，并带原样记录"]);
+    expect(errors(standard({ observation: ["### 观察 1", "- 入口：导出", "- 看到：用了 4 分钟，见 https://example.com/run/1", "- 本该：几秒内完成"] }))).toEqual([
+      "观察 1 没有原样记录：引用当时的原文（引用块、代码块或行内代码）或贴图",
+    ]);
+    expect(errors(standard({ observation: ["### 观察 1", "- 入口：导出", "  > 导出 3 万行用了 4 分钟"] }))).toEqual(["观察 1 缺少「- 看到：…」", "观察 1 缺少「- 本该：…」"]);
+    expect(errors(standard({ observation: [...OBSERVATION, "### 背景", "x"] }))).toContain("现场的小节只能是「### 观察 N」，不是「### 背景」");
+  });
+
+  test("an interface observation carries a picture", () => {
+    expect(errors(standard({ scene: "界面" }))).toEqual(["观察 1 没有图：界面场景的每条观察都要贴图"]);
+    expect(errors(standard({ scene: "界面", observation: [...OBSERVATION, "![预览](https://github.com/user-attachments/assets/x)"] }))).toEqual([]);
+  });
+
+  test("dependencies point upstream only: Blocks is refused, a follower depends on its owner", () => {
+    expect(errors(standard({ role: "owner", deps: ["- Depends on: 无", "- Blocks: #13"] }), true)).toEqual(["不写 Blocks：依赖只由下游 issue 的 Depends on 表达，发布时不回填上游"]);
+    expect(errors(standard({ role: "跟随", deps: ["- Depends on: 无"] }), true)).toEqual(["跟随的 child 要 Depends on 它所跟随的 owner child"]);
+    expect(errors(standard({ role: "owner", deps: ["- Depends on: not a ref"] }), true)).toContain("Depends on「not a ref」没有可解析的 issue 引用");
   });
 
   test("every result carries a kind tag, and without one no evidence can be planned", () => {
     const text = standard({ outcomes: ["- 结果 1 [改]：a", "- 结果 2：b", "- 结果 3 [修]：c"] });
     expect(errors(text)).toEqual(["结果 2 要标类型：[改]、[新]、[删] 或 [保持]", "结果 3 要标类型：[改]、[新]、[删] 或 [保持]（现在是 [修]）"]);
     expect(parseIssue(text, { repo, hasParent: false }).value).toBeNull();
+  });
+
+  test("a contract error in the layout leaves the body usable for delivery", () => {
+    const legacy = standard({ head: [] }).replace("## 原始意图\nx\n", "");
+    expect(errors(legacy).length).toBeGreaterThan(0);
+    expect(parseIssue(legacy, { repo, hasParent: false }).value?.kind).toBe("standard");
   });
 
   test("results parse their kind, and only an integration issue names children a result passes through", () => {
@@ -99,20 +189,16 @@ describe("issue contract", () => {
     expect(digest(base.replace("[改]", "[新]"))).not.toBe(digest(base));
   });
 
-  test("an acceptance table is not part of an issue", () => {
-    const text = standard({ extra: ["## 验收标准", "| # | 面 | Check | Env | Expect |", "|---|---|---|---|---|", "| 1 | cli | 覆盖 结果 1：x | 本地 | ok |"] });
-    expect(errors(text)).toEqual(["issue 不写「## 验收标准」：怎样观察由采集证据的人在实现后决定，证据挂在预期结果上"]);
-  });
-
-  test("a standalone issue must be e2e; a tree child never is, its feature e2e belongs to the integration issue", () => {
+  test("a standalone issue must be e2e; a tree child never is, and only an owner may take the thinnest entry", () => {
     expect(errors(standard({ form: "集成" }))).toContain("不在 issue 树里的 issue 只能是 e2e（当前 集成）：没有总体验收接手");
-    expect(errors(standard({ form: "集成" }), true)).toEqual([]);
-    expect(errors(standard({ form: "e2e" }), true)).toEqual(["树内 child 不做 e2e：选 集成 或 最薄入口，功能 e2e 由总体验收 issue 在缓冲分支上做"]);
+    expect(errors(standard({ role: "owner", form: "最薄入口" }), true)).toEqual([]);
+    expect(errors(standard({ role: "owner", form: "e2e" }), true)).toEqual(["树内 child 不做 e2e：选 集成 或 最薄入口，功能 e2e 由总体验收 issue 在缓冲分支上做"]);
+    expect(errors(standard({ role: "迁移", form: "最薄入口" }), true)).toEqual(["角色 迁移 的测试形态是 集成（当前 最薄入口）"]);
   });
 
-  test("iac and agent-config have no thinnest entry, so a tree child on them is 集成", () => {
-    expect(errors(standard({ faces: ["iac"], form: "集成" }), true)).toEqual([]);
-    expect(errors(standard({ faces: ["agent-config"], form: "最薄入口" }), true)).toContain("面 agent-config 不允许测试形态 最薄入口，可选：e2e、集成");
+  test("iac and agent-config have no thinnest entry, so an owner on them is 集成", () => {
+    expect(errors(standard({ role: "owner", faces: ["iac"], form: "集成" }), true)).toEqual([]);
+    expect(errors(standard({ role: "owner", faces: ["agent-config"], form: "最薄入口" }), true)).toContain("面 agent-config 不允许测试形态 最薄入口，可选：e2e、集成");
   });
 
   test("crossing families needs a packaging reason, and is still warned", () => {
@@ -122,44 +208,111 @@ describe("issue contract", () => {
     expect(warnings(packed)).toContain("打包 issue：跨 应用/基础设施，不推荐，应拆分");
   });
 
-  test("integration results must name the children they pass through", () => {
-    const text = [
-      "# 总体验收",
-      "类型：总体验收",
-      "## 目标",
-      "x",
-      "## 组合对象",
-      "- acme/app#12",
-      "- acme/infra#40",
-      "## 影响范围",
-      "- gui",
-      "## 预期结果",
-      "- 结果 1 [新]；经由 #12 acme/infra#40：提交后可读",
-      "- 结果 2 [新]：缺经由",
-      "## 依赖关系",
-      "- Depends on: #12, acme/infra#40",
-    ].join("\n");
+  test("integration results must name the children they pass through, and the issue lives in a tree", () => {
+    const text = integrationText(["acme/app#12", "acme/infra#40"], "#12 acme/infra#40", "#12, acme/infra#40").replace("提交后可读", "提交后可读\n- 结果 2 [新]：缺经由");
     const parsed = parseIssue(text, { repo, hasParent: true });
     const body = parsed.value;
     expect(body?.kind).toBe("integration");
     const outcomes: readonly TypedOutcome[] = body?.kind === "integration" ? body.outcomes : [];
     expect(outcomes[0]?.via.map((r) => `${r.repo.name}#${r.number}`)).toEqual(["app#12", "infra#40"]);
     expect(parsed.diagnostics.map((d) => d.message)).toEqual(["结果 2 缺少「经由」：总体验收的每条结果写明经过哪些 child"]);
+    expect(errors(integrationText(["#12"], "#12", "#12"))).toContain("总体验收 issue 只在树里：挂到树根下");
   });
 
   test("a no-code issue lists exact paths, never globs, and its results carry no kind", () => {
     const text = (outcome: string) =>
-      ["# t", "类型：无代码变更", "## 现场", "> 旧说法", "## 目标", "x", "## 范围", "- docs/a.md", "- docs/*.md", "## 预期结果", outcome, "## 范围边界", "x"].join("\n");
+      ["类型：无代码变更", SESSION, "## 原始意图", "x", "## 现场", "### 观察 1", "- 入口：读 docs/a.md", "- 看到：", "  > 旧说法", "- 本该：新说法", "## 目标", "x", "## 范围", "- docs/a.md", "- docs/*.md", "## 预期结果", outcome, "## 范围边界", "x"].join("\n");
     expect(errors(text("- 结果 1：x"))).toEqual(["范围「docs/*.md」含通配符；无代码变更 issue 只列确切路径"]);
     expect(errors(text("- 结果 1 [改]：x"))).toContain("结果 1：无代码变更 issue 的结果不标类型，也不写「经由」");
   });
 
-  test("malformed **Repo** and dependency lines produce explicit diagnostics", () => {
-    const badRepo = standard({ extra: ["## 上下文", "- **Repo**: not-a-repo"] });
-    expect(errors(badRepo)).toContain("上下文 **Repo**「not-a-repo」格式无效，应写成 owner/repo");
-    const badDeps = standard({ extra: ["## 依赖关系", "- Depends on: not a ref", "- Blocks: none", "- 其他条目"] });
-    expect(errors(badDeps)).toContain("Depends on「not a ref」没有可解析的 issue 引用");
-    expect(warnings(badDeps)).toContain("依赖关系条目「其他条目」无法识别，应写成「- Depends on: …」或「- Blocks: …」");
+  test("the context names the code repo and the anchors, and nothing else", () => {
+    expect(errors(standard({ context: ["- **Repo**: not-a-repo", "- **Anchors**: x"] }))).toEqual(["上下文 **Repo**「not-a-repo」格式无效，应写成 owner/repo"]);
+    expect(errors(standard({ context: ["- **Repo**: acme/app", "- **Anchors**: x", "- **Conventions**: y"] }))).toEqual(["上下文只写「- **Repo**: owner/repo」和「- **Anchors**: …」两行"]);
+  });
+});
+
+describe("tree root contract", () => {
+  test("each shape has its own closed template", () => {
+    for (const shape of ["根因扩散", "外部变更", "新能力", "发现成组", "追溯"]) expect([shape, rootErrors(rootText(shape))]).toEqual([shape, []]);
+    expect(rootErrors(`${rootText("外部变更")}\n## 契约\nx`)).toEqual(["「## 契约」不在这份模板里：这份模板的段落是 原始意图、现场、原因、范围、不在范围内"]);
+    expect(rootErrors(`${rootText("根因扩散")}\n## 总体验收\nacme/app#9`)).toHaveLength(1);
+  });
+
+  test("the root never names its children's numbers, so it is never edited after publishing", () => {
+    expect(rootErrors(rootText("根因扩散", ["- 参数归一化入口：acme/app#3"]))).toEqual(["树根的范围按责任单元列 child，不写 issue 编号：child 以 sub-issue 关系挂到树根，树根发布后不再回填"]);
+    expect(rootErrors(rootText("追溯", ["- 已合入 acme/app#3"]))).toEqual([]);
+  });
+
+  test("a root without a shape is refused", () => {
+    expect(rootErrors(rootText("根因扩散").replace("树形：根因扩散", ""))).toEqual(["头部缺少「树形：」行"]);
+  });
+});
+
+describe("tree check", () => {
+  const node = (n: number, text: string) => ({ ref: { repo, number: n }, repo, label: `#${n}`, text });
+  const treeErrors = (shape: string, children: [number, string][]) =>
+    checkTree(node(1, rootText(shape)), children.map(([n, t]) => node(n, t)), (r) => `#${r.number}`).diagnostics.filter((d) => d.severity === "error").map((d) => `${d.where.split(" ")[0]} ${d.message}`);
+
+  test("a root-cause tree has an owner, followers depend on it, and one integration covers every child", () => {
+    expect(
+      treeErrors("根因扩散", [
+        [2, standard({ role: "owner" })],
+        [3, standard({ role: "跟随", deps: ["- Depends on: #2"] })],
+        [4, integrationText(["#2", "#3"], "#2 #3", "#2, #3")],
+      ]),
+    ).toEqual([]);
+  });
+
+  test("roles outside the shape, a follower without its owner, and a missing owner are errors", () => {
+    expect(treeErrors("外部变更", [[2, standard({ role: "owner" })], [3, integrationText(["#2"], "#2", "#2")]])).toEqual(["#2 树形 外部变更 的 child 角色只能是 迁移（当前 owner）"]);
+    expect(treeErrors("根因扩散", [[3, standard({ role: "跟随", deps: ["- Depends on: #9"] })], [4, integrationText(["#3"], "#3", "#3")]])).toEqual([
+      "#3 跟随的 child 要 Depends on 本树的一个 owner child",
+      "#1 树形 根因扩散 至少要有一个角色为 owner 的 child",
+    ]);
+  });
+
+  test("the integration issue depends on and covers every implementation child", () => {
+    expect(treeErrors("外部变更", [[2, standard({ role: "迁移" })], [3, standard({ role: "迁移" })], [4, integrationText(["#2"], "#2", "#2")]])).toEqual([
+      "#4 Depends on 缺少 #3：总体验收要排在所有 child 之后",
+      "#4 组合对象缺少 #3",
+      "#4 #3 不在总体验收任何一条结果的「经由」里：每个实现 child 都要由某项功能 e2e 覆盖",
+    ]);
+  });
+
+  test("a retroactive tree checks only its root", () => {
+    expect(treeErrors("追溯", [[2, "不合任何模板"]])).toEqual([]);
+  });
+});
+
+describe("draft lint", () => {
+  test("a draft tree resolves {name} placeholders between files and reports problems in those names", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "ghc-draft-"));
+    writeFileSync(join(dir, "root.md"), rootText("根因扩散"));
+    writeFileSync(join(dir, "core.md"), standard({ role: "owner" }).replace("acme/app#1 原始意图", "{root} 原始意图"));
+    writeFileSync(join(dir, "plugin.md"), standard({ role: "跟随", deps: ["- Depends on: {core}"] }));
+    writeFileSync(join(dir, "accept.md"), integrationText(["{core}", "{plugin}"], "{core}", "{core}, {plugin}"));
+    const res = await summarizeDraftDir(dir, repo);
+    expect(res.diagnostics.filter((d) => d.severity === "error").map((d) => `${d.where.split(" ")[0]} ${d.message}`)).toEqual([
+      "accept.md {plugin} 不在总体验收任何一条结果的「经由」里：每个实现 child 都要由某项功能 e2e 覆盖",
+    ]);
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  test("a single child draft lints offline with its placeholders standing for unpublished issues", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "ghc-draft-"));
+    const file = join(dir, "plugin.md");
+    writeFileSync(file, standard({ role: "跟随", deps: ["- Depends on: {core}", "- Blocks: {accept}"] }));
+    const res = await summarizeDraftFile(file, repo, true);
+    expect(res.diagnostics.map((d) => d.message)).toEqual(["不写 Blocks：依赖只由下游 issue 的 Depends on 表达，发布时不回填上游"]);
+    rmSync(dir, { recursive: true, force: true });
+  });
+});
+
+describe("issue context", () => {
+  test("dependency lines other than Depends on are rejected", () => {
+    const badDeps = standard({ role: "owner", deps: ["- Depends on: 无", "- 其他条目"] });
+    expect(errors(badDeps, true)).toEqual(["依赖关系条目「其他条目」无法识别，只写「- Depends on: …」"]);
   });
 });
 
@@ -466,7 +619,7 @@ describe("evidence check", () => {
     const text = standard({
       faces: ["cli"],
       outcomes: ["- 结果 1 [新]：a"],
-      extra: ["## 上下文", "- **Repo**: acme/other"],
+      context: ["- **Repo**: acme/other", "- **Anchors**: x"],
     });
     const { dir } = newRepo();
     const r = await checkLocal(dir, text, []);

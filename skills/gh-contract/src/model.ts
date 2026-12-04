@@ -33,9 +33,7 @@ export type Role = (typeof ROLES)[number];
 export const SCENES = ["界面", "工具行为", "契约与状态", "规则与配置", "基础设施"] as const;
 export type Scene = (typeof SCENES)[number];
 
-export const isShape = (s: string): s is Shape => (SHAPES as readonly string[]).includes(s);
 export const isRole = (s: string): s is Role => (ROLES as readonly string[]).includes(s);
-export const isScene = (s: string): s is Scene => (SCENES as readonly string[]).includes(s);
 
 export function rolesFor(shape: Shape): readonly Role[] {
   switch (shape) {

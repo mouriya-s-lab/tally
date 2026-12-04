@@ -1,7 +1,25 @@
 // Issue body contract: parse the markdown an author wrote into a typed body, collecting line-anchored diagnostics.
 
 import { bullets, type Doc, findSection, type Line, nonEmpty, parseDoc, type Section } from "./markdown.ts";
-import { type Diagnostic, err, type Face, type Form, familyOf, formsFor, isFace, isForm, isKind, type Kind, warn } from "./model.ts";
+import {
+  type Diagnostic,
+  err,
+  type Face,
+  type Form,
+  familyOf,
+  formsFor,
+  isFace,
+  isForm,
+  isKind,
+  isRole,
+  type Kind,
+  ROLES,
+  type Role,
+  SCENES,
+  SHAPES,
+  type Shape,
+  warn,
+} from "./model.ts";
 import { parseRef, parseRepo, type Ref, type Repo, scanRefs } from "./ref.ts";
 
 /** One expected result. `digest` identifies its wording: evidence taken for one wording does not prove another. */
@@ -11,7 +29,7 @@ export type Outcome = { readonly id: number; readonly text: string; readonly lin
 export type TypedOutcome = Outcome & { readonly kind: Kind; readonly via: readonly Ref[] };
 
 export type ContractRef = { readonly issue: Ref; readonly commentId: number; readonly clause: number; readonly line: number };
-export type Deps = { readonly dependsOn: readonly Ref[]; readonly blocks: readonly Ref[] };
+export type Deps = { readonly dependsOn: readonly Ref[] };
 export type Scope = { readonly faces: readonly Face[]; readonly packReason: string | null };
 
 export type IssueBody =
@@ -91,13 +109,9 @@ export function sectionText(doc: Doc, title: string): string | null {
 }
 
 export function parseMeta(text: string): Parsed<IssueMeta> {
-  const doc = parseDoc(text);
   const d: Diagnostic[] = [];
-  const sessionField = preambleField(doc, "Session");
-  const bundleField = preambleField(doc, "现场包");
-  const sessions = sessionField === null ? [] : parseSessions(sessionField, d);
-  const scene = bundleField === null ? null : parseBundle(bundleField, d);
-  return { value: { sessions, scene, intent: sectionText(doc, "原始意图") }, diagnostics: d };
+  const value = checkMeta(parseDoc(text), d);
+  return { value, diagnostics: d };
 }
 
 export type IssueKind = IssueBody["kind"];
@@ -107,11 +121,182 @@ const at = (line: number): string => `body:${line}`;
 
 const KIND_MARKERS: Record<string, IssueKind> = { 无代码变更: "no-code", 总体验收: "integration" };
 
-const REQUIRED: Record<IssueKind, readonly string[]> = {
-  standard: ["现场", "目标", "原因", "责任与必要决策", "预期结果", "范围边界", "影响范围", "测试形态"],
-  "no-code": ["现场", "目标", "范围", "预期结果", "范围边界"],
-  integration: ["目标", "组合对象", "影响范围", "预期结果", "依赖关系"],
-};
+function roleSections(role: Role): readonly string[] {
+  switch (role) {
+    case "owner":
+      return ["必须先读", "现场", "目标", "上下文", "责任", "预期结果", "范围边界", "影响范围", "测试形态", "依赖关系"];
+    case "跟随":
+      return ["必须先读", "现场", "目标", "上下文", "预期结果", "范围边界", "影响范围", "测试形态", "依赖关系"];
+    case "迁移":
+      return ["必须先读", "现场", "目标", "上下文", "预期结果", "范围边界", "影响范围", "测试形态"];
+    case "发现":
+      return ["必须先读", "现场", "目标", "上下文", "原因", "预期结果", "范围边界", "影响范围", "测试形态"];
+  }
+}
+
+function shapeSections(shape: Shape): readonly string[] {
+  switch (shape) {
+    case "根因扩散":
+      return ["原始意图", "现场", "原因", "契约", "范围", "依赖图", "不在范围内"];
+    case "外部变更":
+      return ["原始意图", "现场", "原因", "范围", "不在范围内"];
+    case "新能力":
+      return ["原始意图", "现场", "系统定位", "契约", "范围", "依赖图", "不在范围内"];
+    case "发现成组":
+      return ["原始意图", "现场", "守则", "范围", "不在范围内"];
+    case "追溯":
+      return ["原始意图", "范围", "时间线"];
+  }
+}
+
+const STANDALONE_SECTIONS = ["原始意图", "现场", "目标", "上下文", "原因", "预期结果", "范围边界", "影响范围", "测试形态"] as const;
+const CHILD_COMMON = ["必须先读", "现场", "目标", "上下文", "预期结果", "范围边界", "影响范围", "测试形态"] as const;
+
+type Layout = { readonly sections: readonly string[]; readonly fields: readonly string[]; readonly requiredFields: readonly string[] };
+
+function layoutOf(kind: IssueKind, hasParent: boolean, role: Role | null): Layout {
+  switch (kind) {
+    case "standard":
+      if (!hasParent) return { sections: STANDALONE_SECTIONS, fields: ["场景", "Session", "现场包"], requiredFields: ["场景", "Session"] };
+      return { sections: role === null ? CHILD_COMMON : roleSections(role), fields: ["角色", "场景", "Session"], requiredFields: ["角色", "场景", "Session"] };
+    case "no-code":
+      return hasParent
+        ? { sections: ["必须先读", "现场", "目标", "范围", "预期结果", "范围边界"], fields: ["类型", "Session"], requiredFields: ["类型", "Session"] }
+        : { sections: ["原始意图", "现场", "目标", "范围", "预期结果", "范围边界"], fields: ["类型", "Session", "现场包"], requiredFields: ["类型", "Session"] };
+    case "integration":
+      return { sections: ["目标", "组合对象", "影响范围", "预期结果", "依赖关系"], fields: ["类型", "Session"], requiredFields: ["类型", "Session"] };
+  }
+}
+
+const FIELD_LINE = /^([^\s：:]+)\s*[：:]\s*(.*)$/;
+
+function checkPreamble(doc: Doc, fields: readonly string[], required: readonly string[], d: Diagnostic[]): void {
+  const seen = new Set<string>();
+  for (const l of nonEmpty(doc.preamble)) {
+    const t = l.text.trim();
+    if (/^#\s/.test(t)) continue;
+    const m = FIELD_LINE.exec(t);
+    const key = m?.[1];
+    if (key === undefined || !fields.includes(key)) {
+      d.push(err(at(l.n), `头部只能写 ${fields.map((f) => `「${f}：」`).join("")} 这几行${key === undefined ? "" : `，不写「${key}：」`}`));
+      continue;
+    }
+    if (seen.has(key)) d.push(err(at(l.n), `「${key}：」重复`));
+    seen.add(key);
+  }
+  for (const f of required) if (!seen.has(f)) d.push(err("body", `头部缺少「${f}：」行`));
+}
+
+function checkSections(doc: Doc, expected: readonly string[], d: Diagnostic[]): void {
+  const present: string[] = [];
+  for (const s of doc.sections) {
+    if (!expected.includes(s.title)) {
+      d.push(err(at(s.line), `「## ${s.title}」不在这份模板里：这份模板的段落是 ${expected.join("、")}`));
+      continue;
+    }
+    if (present.includes(s.title)) d.push(err(at(s.line), `「## ${s.title}」重复`));
+    else present.push(s.title);
+    if (nonEmpty(s.lines).length === 0) d.push(err(at(s.line), `「## ${s.title}」是空的`));
+  }
+  for (const title of expected) if (!present.includes(title)) d.push(err("body", `缺少「## ${title}」段`));
+  const order = expected.filter((t) => present.includes(t));
+  if (order.join("|") !== present.join("|")) d.push(err("body", `段落顺序应为 ${order.join(" → ")}`));
+}
+
+function enumField<T extends string>(doc: Doc, name: string, values: readonly T[], d: Diagnostic[]): T | null {
+  const f = preambleField(doc, name);
+  if (f === null) return null;
+  const value = values.find((v) => v === f.value) ?? null;
+  if (value === null) d.push(err(at(f.n), `未知的${name}「${f.value}」，可选：${values.join("、")}`));
+  return value;
+}
+
+export function roleOf(text: string): Role | null {
+  const f = preambleField(parseDoc(text), "角色");
+  return f !== null && isRole(f.value) ? f.value : null;
+}
+
+export function isRootText(text: string): boolean {
+  return preambleField(parseDoc(text), "树形") !== null;
+}
+
+const VERBATIM = (t: string): boolean => /^\s*(```|~~~)/.test(t) || /^\s*>/.test(t) || /!\[[^\]]*\]\(|<img\s/.test(t) || /`[^`]+`/.test(t);
+const IMAGE = (t: string): boolean => /!\[[^\]]*\]\(|<img\s/.test(t);
+
+function checkObservations(sec: Section, requireImage: boolean, d: Diagnostic[]): void {
+  type Block = { n: number; id: number | null; lines: Line[] };
+  const blocks: Block[] = [];
+  for (const l of sec.lines) {
+    const h = /^###\s+(.+?)\s*$/.exec(l.text);
+    if (h !== null) {
+      const m = /^观察\s*(\d+)$/.exec(h[1] as string);
+      if (m === null) d.push(err(at(l.n), `现场的小节只能是「### 观察 N」，不是「### ${h[1]}」`));
+      blocks.push({ n: l.n, id: m === null ? null : Number(m[1]), lines: [] });
+      continue;
+    }
+    blocks.at(-1)?.lines.push(l);
+  }
+  const observations = blocks.filter((b) => b.id !== null);
+  if (observations.length === 0) {
+    d.push(err(at(sec.line), "现场至少要有一条「### 观察 N」：写入口、看到、本该，并带原样记录"));
+    return;
+  }
+  const ids = new Set<number>();
+  for (const b of observations) {
+    const label = `观察 ${b.id}`;
+    if (ids.has(b.id as number)) d.push(err(at(b.n), `${label} 编号重复`));
+    ids.add(b.id as number);
+    for (const key of ["入口", "看到", "本该"]) {
+      const i = b.lines.findIndex((x) => new RegExp(`^[-*]\\s+${key}\\s*[：:]`).test(x.text));
+      const inline = i >= 0 && new RegExp(`^[-*]\\s+${key}\\s*[：:]\\s*\\S`).test((b.lines[i] as Line).text);
+      const continued = i >= 0 && /^\s+\S/.test(b.lines[i + 1]?.text ?? "");
+      if (!inline && !continued) d.push(err(at(b.n), `${label} 缺少「- ${key}：…」`));
+    }
+    const texts = b.lines.map((x) => x.text);
+    if (!texts.some(VERBATIM)) d.push(err(at(b.n), `${label} 没有原样记录：引用当时的原文（引用块、代码块或行内代码）或贴图`));
+    if (requireImage && !texts.some(IMAGE)) d.push(err(at(b.n), `${label} 没有图：界面场景的每条观察都要贴图`));
+  }
+}
+
+function checkContext(sec: Section, d: Diagnostic[]): void {
+  let repo = false;
+  let anchors = false;
+  for (const b of bullets(sec.lines)) {
+    const rm = /^\*\*Repo\*\*\s*[：:]\s*`?([^`\s（(]+)/.exec(b.text);
+    if (rm !== null) {
+      repo = true;
+      if (parseRepo(rm[1] as string) === null) d.push(err(at(b.n), `上下文 **Repo**「${rm[1]}」格式无效，应写成 owner/repo`));
+      continue;
+    }
+    if (/^\*\*Anchors\*\*\s*[：:]\s*\S/.test(b.text)) {
+      anchors = true;
+      continue;
+    }
+    d.push(err(at(b.n), "上下文只写「- **Repo**: owner/repo」和「- **Anchors**: …」两行"));
+  }
+  if (!repo) d.push(err(at(sec.line), "上下文缺少「- **Repo**: owner/repo」"));
+  if (!anchors) d.push(err(at(sec.line), "上下文缺少「- **Anchors**: …」"));
+}
+
+function checkBoundary(sec: Section, d: Diagnostic[]): void {
+  const items = bullets(sec.lines);
+  for (const key of ["不应残留", "不在范围"]) {
+    if (!items.some((b) => new RegExp(`^\\*\\*${key}\\*\\*\\s*[：:]\\s*\\S`).test(b.text))) d.push(err(at(sec.line), `范围边界缺少「- **${key}**: …」`));
+  }
+  for (const b of items) {
+    if (!/^\*\*(不应残留|不在范围)\*\*/.test(b.text)) d.push(err(at(b.n), "范围边界只写「- **不应残留**: …」和「- **不在范围**: …」两行"));
+  }
+}
+
+function checkMeta(doc: Doc, d: Diagnostic[]): IssueMeta {
+  const sessionField = preambleField(doc, "Session");
+  const bundleField = preambleField(doc, "现场包");
+  return {
+    sessions: sessionField === null ? [] : parseSessions(sessionField, d),
+    scene: bundleField === null ? null : parseBundle(bundleField, d),
+    intent: sectionText(doc, "原始意图"),
+  };
+}
 
 export function issueKindOf(doc: Doc): { kind: IssueKind; diagnostics: Diagnostic[] } {
   const typeLine = doc.preamble.find((l) => /^类型\s*[：:]/.test(l.text.trim()));
@@ -133,17 +318,6 @@ function digestOf(parts: readonly string[]): string {
 
 /** One digest for a whole result list: a published evidence pack names the wording it was taken for. */
 export const outcomesDigest = (outcomes: readonly Outcome[]): string => digestOf(outcomes.map((o) => `${o.id} ${o.digest}`));
-
-/** What happened that raised the issue. The record must be the thing itself, not a retelling. */
-function checkScene(sec: Section, d: Diagnostic[]): void {
-  const lines = sec.lines.map((l) => l.text);
-  if (lines.every((t) => t.trim() === "")) {
-    d.push(err(at(sec.line), "现场是空的：写提出这条 issue 时已经发生的事"));
-    return;
-  }
-  const verbatim = lines.some((t) => /^\s*(```|~~~)/.test(t) || /^\s*>/.test(t) || /!\[[^\]]*\]\(|<img\s/.test(t) || /https?:\/\//.test(t));
-  if (!verbatim) d.push(err(at(sec.line), "现场没有原样记录：贴出当时的输出、日志或截图，或引用原文并给出链接"));
-}
 
 const OUTCOME_RE = /^结果\s*(\d+)\s*(?:\[([^\]]*)\])?\s*(?:[；;]\s*经由\s+([^：:]+?))?\s*[：:]\s*(.+)$/;
 
@@ -255,31 +429,24 @@ function parseForm(sec: Section, d: Diagnostic[]): Form | null {
 }
 
 function parseDeps(sec: Section | undefined, repo: Repo, d?: Diagnostic[]): Deps {
-  if (sec === undefined) return { dependsOn: [], blocks: [] };
+  if (sec === undefined) return { dependsOn: [] };
   const dependsOn: Ref[] = [];
-  const blocks: Ref[] = [];
   for (const b of bullets(sec.lines)) {
     const dm = /^Depends on\s*[：:]\s*(.*)$/i.exec(b.text);
-    const bm = /^Blocks\s*[：:]\s*(.*)$/i.exec(b.text);
     if (dm !== null) {
       const raw = (dm[1] as string).trim();
       const refs = scanRefs(raw, repo);
-      if (raw !== "" && refs.length === 0 && !/^(无|none)$/i.test(raw)) {
+      if (refs.length === 0 && !/^(无|none)$/i.test(raw)) {
         d?.push(err(at(b.n), `Depends on「${raw}」没有可解析的 issue 引用`));
       }
       dependsOn.push(...refs);
-    } else if (bm !== null) {
-      const raw = (bm[1] as string).trim();
-      const refs = scanRefs(raw, repo);
-      if (raw !== "" && refs.length === 0 && !/^(无|none)$/i.test(raw)) {
-        d?.push(err(at(b.n), `Blocks「${raw}」没有可解析的 issue 引用`));
-      }
-      blocks.push(...refs);
+    } else if (/^Blocks\s*[：:]/i.test(b.text)) {
+      d?.push(err(at(b.n), "不写 Blocks：依赖只由下游 issue 的 Depends on 表达，发布时不回填上游"));
     } else {
-      d?.push(warn(at(b.n), `依赖关系条目「${b.text}」无法识别，应写成「- Depends on: …」或「- Blocks: …」`));
+      d?.push(err(at(b.n), `依赖关系条目「${b.text}」无法识别，只写「- Depends on: …」`));
     }
   }
-  return { dependsOn, blocks };
+  return { dependsOn };
 }
 
 function parseContractRefs(lines: readonly Line[], repo: Repo): ContractRef[] {
@@ -311,23 +478,20 @@ export function parseIssue(text: string, ctx: IssueContext): Parsed<IssueBody> {
   const doc = parseDoc(text);
   const k = issueKindOf(doc);
   const d: Diagnostic[] = [...k.diagnostics];
-  for (const title of REQUIRED[k.kind]) {
-    if (findSection(doc, title) === undefined) d.push(err("body", `缺少「## ${title}」段`));
-  }
-  if (findSection(doc, "验收标准") !== undefined) {
-    d.push(err("body", "issue 不写「## 验收标准」：怎样观察由采集证据的人在实现后决定，证据挂在预期结果上"));
-  }
+  if (preambleField(doc, "树形") !== null) d.push(err("body", "写了「树形：」的是树根，按树根模板检查"));
+  const role = k.kind === "standard" && ctx.hasParent ? enumField(doc, "角色", ROLES, d) : null;
+  const layout = layoutOf(k.kind, ctx.hasParent, role);
+  checkPreamble(doc, layout.fields, layout.requiredFields, d);
+  checkSections(doc, layout.sections, d);
+  checkMeta(doc, d);
+  const scene = k.kind === "standard" ? enumField(doc, "场景", SCENES, d) : null;
+  if (k.kind === "integration" && !ctx.hasParent) d.push(err("body", "总体验收 issue 只在树里：挂到树根下"));
   const sceneSec = findSection(doc, "现场");
-  if (sceneSec !== undefined) checkScene(sceneSec, d);
+  if (sceneSec !== undefined) checkObservations(sceneSec, scene === "界面", d);
   const ctxSec = findSection(doc, "上下文");
-  if (ctxSec !== undefined) {
-    for (const b of bullets(ctxSec.lines)) {
-      const m = /^\*\*Repo\*\*\s*[：:]\s*`?([^`\s（(]+)/.exec(b.text);
-      if (m !== null && parseRepo(m[1] as string) === null) {
-        d.push(err(at(b.n), `上下文 **Repo**「${m[1]}」格式无效，应写成 owner/repo`));
-      }
-    }
-  }
+  if (ctxSec !== undefined) checkContext(ctxSec, d);
+  const boundSec = k.kind === "standard" ? findSection(doc, "范围边界") : undefined;
+  if (boundSec !== undefined) checkBoundary(boundSec, d);
   const allLines = [...doc.preamble, ...doc.sections.flatMap((s) => [{ n: s.line, text: s.title }, ...s.lines])];
   const contractRefs = parseContractRefs(allLines, ctx.repo);
   const deps = parseDeps(findSection(doc, "依赖关系"), ctx.repo, d);
@@ -353,21 +517,18 @@ export function parseIssue(text: string, ctx: IssueContext): Parsed<IssueBody> {
       if (form !== null) {
         if (!ctx.hasParent && form !== "e2e") d.push(err("测试形态", `不在 issue 树里的 issue 只能是 e2e（当前 ${form}）：没有总体验收接手`));
         if (ctx.hasParent && form === "e2e") d.push(err("测试形态", "树内 child 不做 e2e：选 集成 或 最薄入口，功能 e2e 由总体验收 issue 在缓冲分支上做"));
+        if (role !== null && role !== "owner" && form !== "集成") d.push(err("测试形态", `角色 ${role} 的测试形态是 集成（当前 ${form}）`));
         for (const f of scope.faces) {
           if (!formsFor(f).includes(form)) d.push(err("测试形态", `面 ${f} 不允许测试形态 ${form}，可选：${formsFor(f).join("、")}`));
         }
       }
+      if (role === "跟随" && deps.dependsOn.length === 0) d.push(err("依赖关系", "跟随的 child 要 Depends on 它所跟随的 owner child"));
       if (form === null || outcomes === null) return { value: null, diagnostics: d };
       return { value: { kind: "standard", outcomes, scope, form, contractRefs, deps }, diagnostics: d };
     }
     case "integration": {
       const scopeSec = findSection(doc, "影响范围");
       const scope = scopeSec === undefined ? { faces: [], packReason: null } : parseScope(scopeSec, d);
-      const formSec = findSection(doc, "测试形态");
-      if (formSec !== undefined) {
-        const form = parseForm(formSec, d);
-        if (form !== null && form !== "e2e") d.push(err("测试形态", "总体验收 issue 只能是 e2e"));
-      }
       const compSec = findSection(doc, "组合对象");
       const composed = compSec === undefined ? [] : bullets(compSec.lines).flatMap((b) => scanRefs(b.text, ctx.repo).slice(0, 1));
       if (compSec !== undefined && composed.length === 0) d.push(err(at(compSec.line), "组合对象至少列出一个 issue 引用"));
@@ -393,12 +554,23 @@ export function codeRepo(text: string, repo: Repo): Repo {
   return repo;
 }
 
-/** The umbrella's pointer to its integration issue (`## 总体验收` section). */
-export function umbrellaIntegrationRef(text: string, repo: Repo): Parsed<Ref> {
+export type RootBody = { readonly shape: Shape; readonly meta: IssueMeta };
+
+export function parseRoot(text: string, repo: Repo): Parsed<RootBody> {
   const doc = parseDoc(text);
-  const sec = findSection(doc, "总体验收");
-  if (sec === undefined) return { value: null, diagnostics: [err("body", "umbrella 缺少「## 总体验收」段（指向总体验收 issue）")] };
-  const refs = scanRefs(sec.lines.map((l) => l.text).join("\n"), repo);
-  if (refs.length !== 1) return { value: null, diagnostics: [err(`body:${sec.line}`, "「## 总体验收」段必须恰好引用一个 issue")] };
-  return { value: refs[0] as Ref, diagnostics: [] };
+  const d: Diagnostic[] = [];
+  checkPreamble(doc, ["树形", "Session", "现场包"], ["树形", "Session"], d);
+  const shape = enumField(doc, "树形", SHAPES, d);
+  const meta = checkMeta(doc, d);
+  if (shape === null) return { value: null, diagnostics: d };
+  checkSections(doc, shapeSections(shape), d);
+  const sceneSec = findSection(doc, "现场");
+  if (sceneSec !== undefined) checkObservations(sceneSec, false, d);
+  const scopeSec = findSection(doc, "范围");
+  if (shape !== "追溯" && scopeSec !== undefined) {
+    for (const l of scopeSec.lines) {
+      if (scanRefs(l.text, repo).length > 0) d.push(err(at(l.n), "树根的范围按责任单元列 child，不写 issue 编号：child 以 sub-issue 关系挂到树根，树根发布后不再回填"));
+    }
+  }
+  return { value: { shape, meta }, diagnostics: d };
 }

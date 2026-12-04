@@ -249,7 +249,7 @@ function checkObservations(sec: Section, requireImage: boolean, d: Diagnostic[])
     for (const key of ["入口", "看到", "本该"]) {
       const i = b.lines.findIndex((x) => new RegExp(`^[-*]\\s+${key}\\s*[：:]`).test(x.text));
       const inline = i >= 0 && new RegExp(`^[-*]\\s+${key}\\s*[：:]\\s*\\S`).test((b.lines[i] as Line).text);
-      const continued = i >= 0 && /^\s+\S/.test(b.lines[i + 1]?.text ?? "");
+      const continued = i >= 0 && /^\s+\S/.test(b.lines.slice(i + 1).find((x) => x.text.trim() !== "")?.text ?? "");
       if (!inline && !continued) d.push(err(at(b.n), `${label} 缺少「- ${key}：…」`));
     }
     const texts = b.lines.map((x) => x.text);

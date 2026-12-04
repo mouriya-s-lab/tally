@@ -31,7 +31,7 @@ issue 写什么、PR 交什么、证据与合并前提怎样判定，在 `writin
 | open，但已满足、重复、无效或失去意义 | 取证后按 `review-pr`「关闭资格」在 issue 上发布理由并关闭 |
 | 已关闭，没有合并的 PR 也没有理由 | 重新打开，再按本表分类 |
 
-实现中发现某个 issue 无需代码或需要拆分时，同样先取证：前者走 no-code 关闭；后者用 `writing-issue` 写出新 issue 并改写原 issue 的范围；树内的新 issue 按 `writing-complex-issues` 的 child 模板选角色，挂到树下、加入总体验收 issue 的组合对象与依赖。
+实现中发现某个 issue 无需代码或需要拆分时，同样先取证：前者走 no-code 关闭；后者用 `writing-issue` 写出新 issue 并改写原 issue 的范围；树内的新 issue 用 `ghc template --role <角色> --scene <场景>` 起草，挂到树下、加入总体验收 issue 的组合对象与依赖。
 
 ## 开工前：证据计划
 

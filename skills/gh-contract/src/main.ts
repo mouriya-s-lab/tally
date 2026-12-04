@@ -16,7 +16,9 @@ import { prPatchId } from "./patch.ts";
 import { checkIdentity } from "./pr.ts";
 import { EnvError, UsageError } from "./proc.ts";
 import { parseRefArg, refKey } from "./ref.ts";
+import { ROLES, type Role, SCENES, type Scene, SHAPES, type Shape } from "./model.ts";
 import { commitCommand, createCommand, publishCommand } from "./scene.ts";
+import { renderTemplate, type TemplateSpec } from "./template.ts";
 
 const HELP = `ghc — GitHub issue/PR 内容契约
 
@@ -27,6 +29,8 @@ const HELP = `ghc — GitHub issue/PR 内容契约
                                               新建现场包暂存区（调查时用）
   ghc scene commit <name> <path>... [--json]  把调查用到的文件/目录存入暂存区（同仓库同路径后者覆盖）
   ghc scene publish <name> [--json]           发布到公开 Silo bucket，输出要写进 issue 头部的 现场包/Session 行
+  ghc template --scene <场景> | --role <角色> --scene <场景> | --shape <树形> | --no-code [--child] | --integration
+                                              输出这条路由的 issue 空模板：独立 issue、树内 child、树根、无代码变更、总体验收
   ghc lint <ref> [--tree] [--json]            检查 issue / PR / 整棵 issue 树
   ghc lint --file <草稿.md> [--child] [--repo owner/repo] [--json]
                                               发布前离线检查一份 issue 草稿（--child：树内 child）
@@ -106,6 +110,30 @@ function captureOptions(f: Flags) {
     quotes: f.values.get("--quote") ?? [],
     checkouts: f.values.get("--checkout") ?? [],
   };
+}
+
+function pick<T extends string>(flag: string, value: string | null, values: readonly T[]): T | null {
+  if (value === null) return null;
+  const hit = values.find((v) => v === value);
+  if (hit === undefined) throw new UsageError(`${flag} ${value}：可选 ${values.join("、")}`);
+  return hit;
+}
+
+function templateSpec(f: Flags): TemplateSpec {
+  const scene: Scene | null = pick("--scene", one(f, "--scene"), SCENES);
+  const role: Role | null = pick("--role", one(f, "--role"), ROLES);
+  const shape: Shape | null = pick("--shape", one(f, "--shape"), SHAPES);
+  const noCode = f.bools.has("--no-code");
+  const integration = f.bools.has("--integration");
+  const child = f.bools.has("--child");
+  const routes = [scene !== null || role !== null, shape !== null, noCode, integration].filter(Boolean).length;
+  if (routes !== 1) throw new UsageError("template 只选一条路由：--scene [--role]、--shape、--no-code [--child] 或 --integration");
+  if (child && !noCode) throw new UsageError("--child 只用于 --no-code：实现 child 用 --role");
+  if (shape !== null) return { kind: "root", shape };
+  if (noCode) return { kind: "no-code", child };
+  if (integration) return { kind: "integration" };
+  if (scene === null) throw new UsageError("template 缺少 --scene：child 也要选场景");
+  return role === null ? { kind: "standalone", scene } : { kind: "child", role, scene };
 }
 
 function commandName(argv: readonly string[]): string {
@@ -208,6 +236,17 @@ async function main(argv: readonly string[], json: boolean): Promise<number> {
         default:
           throw new UsageError(`未知子命令 scene ${sub ?? ""}；可用 create、commit、publish`);
       }
+    }
+    case "template": {
+      const f = parseFlags(tailArgs(sub, rest), ["--scene", "--role", "--shape"], ["--no-code", "--child", "--integration"]);
+      ensureMaxPositional(f, 0, "template");
+      const text = renderTemplate(templateSpec(f), process.env.PI_SESSION_ID || "<会话 id>");
+      if (json) {
+        writeJson({ ok: true, command: "template", status: "pass", summary: "issue 模板", reasons: [], warnings: [], nextSteps: [], data: { text } });
+      } else {
+        process.stdout.write(text);
+      }
+      return 0;
     }
     case "lint": {
       const f = parseFlags(tailArgs(sub, rest), ["--file", "--dir", "--repo"], ["--tree", "--child"]);

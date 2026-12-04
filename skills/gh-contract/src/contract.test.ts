@@ -282,6 +282,12 @@ describe("tree check", () => {
     ]);
   });
 
+  test("a child whose own body has errors is reported once, not again as a stranger to the integration issue", () => {
+    expect(treeErrors("根因扩散", [[2, standard({ role: "owner", form: "行为测试" })], [3, integrationText(["#2"], "#2", "#2")]])).toEqual([
+      "#2 未知的测试形态「行为测试」，可选：e2e、集成、最薄入口",
+    ]);
+  });
+
   test("a retroactive tree checks only its root", () => {
     expect(treeErrors("追溯", [[2, "不合任何模板"]])).toEqual([]);
   });

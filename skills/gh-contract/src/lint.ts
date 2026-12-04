@@ -155,7 +155,7 @@ export function checkTree(root: Node, nodes: readonly Node[], name: (r: Ref) => 
   for (const c of others) {
     if (!ib.deps.dependsOn.some((r) => sameRef(r, c.node.ref))) d.push(err(il, `Depends on 缺少 ${name(c.node.ref)}：总体验收要排在所有 child 之后`));
   }
-  const runnable = others.filter((c) => c.body !== null && c.body.kind !== "no-code");
+  const runnable = others.filter((c) => issueKindOf(parseDoc(c.node.text)).kind === "standard");
   for (const c of runnable) {
     if (!ib.composed.some((r) => sameRef(r, c.node.ref))) d.push(err(il, `组合对象缺少 ${name(c.node.ref)}`));
   }

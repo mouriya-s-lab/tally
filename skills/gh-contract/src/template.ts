@@ -40,7 +40,7 @@ function headLines(spec: TemplateSpec, session: string): string[] {
 function testForm(spec: TemplateSpec): string {
   switch (spec.kind) {
     case "child":
-      return spec.role === "owner" ? "<最薄入口；面是 gui、iac、agent-config 时写 集成>" : "集成";
+      return spec.role === "owner" ? "最薄入口" : "集成";
     default:
       return "e2e";
   }
@@ -84,7 +84,7 @@ function sectionBody(title: string, spec: TemplateSpec): string[] {
     case "系统定位":
       return ["<结构模型及选它的理由；域清单：值空间、owner 部件、信任级、准入边界；全局守则>"];
     case "契约":
-      return ["- §1 <被多个单元依赖的状态或规则：语义、owner 部件、落地它的 owner 单元、依赖它的单元；沿用的既有契约写必读章节>"];
+      return ["- <被多个单元依赖的状态或规则：语义、owner 部件、落地它的 owner 单元、依赖它的单元；沿用的既有契约写必读章节>"];
     case "守则":
       return ["- <按结构根因聚出的一条守则：要求什么、为什么>"];
     case "范围":

@@ -1,12 +1,15 @@
 // `ghc fetch`: the complete issue/PR to local files, attachments downloaded, contract references expanded.
 
-import { mkdir } from "node:fs/promises";
+import { mkdir, rm } from "node:fs/promises";
+import { homedir } from "node:os";
 import { join } from "node:path";
+import { type Checkout, checkoutAt } from "./git.ts";
 import { type Comment, getIssue, getPr, type IssueData, objectKind, type PrData } from "./github.ts";
-import { parseIssue } from "./issue.ts";
+import { type IssueMeta, parseIssue, parseMeta, type SceneBundle, type SessionRef } from "./issue.ts";
 import { arr, bool, field, obj, str } from "./json.ts";
-import { graphql, run } from "./proc.ts";
+import { EnvError, graphql, run } from "./proc.ts";
 import { type Ref, refKey, repoKey } from "./ref.ts";
+import { countDrift, type DriftCounts, driftOf, parseManifest } from "./scene.ts";
 
 const PAGE = "pageInfo { hasNextPage endCursor }";
 
@@ -153,6 +156,149 @@ async function writeComments(dir: string, comments: readonly Comment[]): Promise
   }
 }
 
+const MAX_PARENT_DEPTH = 5;
+
+type Held = { readonly from: string; readonly meta: IssueMeta };
+
+async function metaChain(core: IssueData): Promise<{ readonly chain: readonly Held[]; readonly notes: readonly string[] }> {
+  const chain: Held[] = [];
+  const notes: string[] = [];
+  const seen = new Set<string>();
+  let cur: IssueData = core;
+  for (let depth = 0; depth <= MAX_PARENT_DEPTH; depth++) {
+    const key = refKey(cur.ref);
+    if (seen.has(key)) {
+      notes.push(`parent 链在 ${key} 处成环，停止向上追溯`);
+      break;
+    }
+    seen.add(key);
+    const parsed = parseMeta(cur.body);
+    for (const d of parsed.diagnostics) notes.push(`${key} ${d.where}：${d.message}`);
+    if (parsed.value !== null) chain.push({ from: key, meta: parsed.value });
+    const parent = cur.parent;
+    if (parent === null) break;
+    try {
+      cur = await getIssue(parent);
+    } catch (e) {
+      notes.push(`无法读取 parent ${refKey(parent)}：${e instanceof Error ? e.message : String(e)}`);
+      break;
+    }
+  }
+  return { chain, notes };
+}
+
+export type IntentReport = { readonly from: string; readonly file: string };
+export type ChangedFile = { readonly label: string; readonly diffFile: string };
+export type SceneOutcome =
+  | { readonly kind: "extracted"; readonly dir: string; readonly drift: DriftCounts; readonly changed: readonly ChangedFile[] }
+  | { readonly kind: "failed"; readonly error: string };
+export type SceneReport = { readonly url: string; readonly sha256: string; readonly from: string; readonly outcome: SceneOutcome };
+export type SessionReport = { readonly id: string; readonly from: string; readonly log: string | null };
+
+async function writeIntent(chain: readonly Held[], dir: string): Promise<IntentReport | null> {
+  for (const h of chain) {
+    if (h.meta.intent === null) continue;
+    const file = join(dir, "intent.md");
+    await Bun.write(file, `<!-- 原始意图 · ${h.from} -->\n${h.meta.intent}\n`);
+    return { from: h.from, file };
+  }
+  return null;
+}
+
+async function listTar(tarPath: string, verbose: boolean): Promise<string[]> {
+  const r = await run(["tar", verbose ? "-tvzf" : "-tzf", tarPath]);
+  if (r.code !== 0) throw new EnvError(`现场包不是合法的 tar.gz：${r.stderr.trim()}`);
+  return r.stdout.split("\n").filter((l) => l !== "");
+}
+
+async function assertSafeTar(tarPath: string): Promise<void> {
+  for (const name of await listTar(tarPath, false)) {
+    if (name.startsWith("/") || name.split("/").includes("..")) throw new EnvError(`现场包含不安全的路径「${name}」，未解包`);
+  }
+  for (const line of await listTar(tarPath, true)) {
+    if (!"-d".includes(line[0] ?? "?")) throw new EnvError(`现场包含非普通文件条目「${line}」，未解包`);
+  }
+}
+
+export async function fetchScene(args: {
+  readonly bundle: SceneBundle;
+  readonly from: string;
+  readonly dir: string;
+  readonly checkouts: readonly Checkout[];
+}): Promise<SceneReport> {
+  const { bundle, from, dir, checkouts } = args;
+  const outcome = await (async (): Promise<SceneOutcome> => {
+    try {
+      await mkdir(dir, { recursive: true });
+      const tarPath = join(dir, "scene.tar.gz");
+      const got = await run(["curl", "-fsSL", "--max-time", "120", "-o", tarPath, bundle.url]);
+      if (got.code !== 0) throw new EnvError(`下载现场包失败：${got.stderr.trim() || `curl exit ${got.code}`}`);
+      const actual = new Bun.CryptoHasher("sha256").update(await Bun.file(tarPath).bytes()).digest("hex");
+      if (actual !== bundle.sha256) throw new EnvError(`现场包 sha256 ${actual} 与链接声明的 ${bundle.sha256} 不符，未解包`);
+      await assertSafeTar(tarPath);
+      const sceneDir = join(dir, "scene");
+      await rm(sceneDir, { recursive: true, force: true });
+      await mkdir(sceneDir, { recursive: true });
+      const x = await run(["tar", "-xzf", tarPath, "-C", sceneDir]);
+      if (x.code !== 0) throw new EnvError(`解包现场包失败：${x.stderr.trim()}`);
+      const manifest = parseManifest(JSON.parse(await Bun.file(join(sceneDir, "manifest.json")).text()));
+      const drifts = await driftOf(manifest, sceneDir, checkouts);
+      const changed: ChangedFile[] = [];
+      for (const d of drifts) {
+        if (d.drift.kind !== "changed") continue;
+        const diffFile = join(sceneDir, "drift", d.entry.repo.replaceAll("/", "-"), `${d.entry.relPath}.diff`);
+        await Bun.write(diffFile, d.drift.diff);
+        changed.push({ label: `${d.entry.repo}:${d.entry.relPath}`, diffFile });
+      }
+      const counts = countDrift(manifest, drifts);
+      await Bun.write(
+        join(sceneDir, "drift.json"),
+        `${JSON.stringify(
+          {
+            counts,
+            entries: drifts.map((d) => ({
+              repo: d.entry.repo,
+              relPath: d.entry.relPath,
+              commit: d.entry.commit,
+              verdict: d.drift.kind,
+              reason: d.drift.kind === "unchecked" ? d.drift.reason : null,
+              diffFile: changed.find((c) => c.label === `${d.entry.repo}:${d.entry.relPath}`)?.diffFile ?? null,
+            })),
+            reference: manifest.entries.filter((e) => e.kind === "external").map((e) => ({ name: e.kind === "external" ? e.name : "", stored: e.stored })),
+          },
+          null,
+          2,
+        )}\n`,
+      );
+      return { kind: "extracted", dir: sceneDir, drift: counts, changed };
+    } catch (e) {
+      return { kind: "failed", error: e instanceof Error ? e.message : String(e) };
+    }
+  })();
+  return { url: bundle.url, sha256: bundle.sha256, from, outcome };
+}
+
+async function sessionLog(id: string): Promise<string | null> {
+  const root = join(homedir(), ".omp", "agent", "sessions");
+  for await (const hit of new Bun.Glob(`*/*_${id}.jsonl`).scan({ cwd: root, absolute: true })) return hit;
+  return null;
+}
+
+async function reportSessions(chain: readonly Held[]): Promise<SessionReport[]> {
+  const seen = new Map<string, { ref: SessionRef; from: string }>();
+  for (const h of chain) for (const s of h.meta.sessions) if (!seen.has(s.id)) seen.set(s.id, { ref: s, from: h.from });
+  return Promise.all([...seen.values()].map(async (s) => ({ id: s.ref.id, from: s.from, log: await sessionLog(s.ref.id) })));
+}
+
+async function resolveCheckouts(paths: readonly string[]): Promise<Checkout[]> {
+  if (paths.length > 0) return Promise.all(paths.map(checkoutAt));
+  try {
+    return [await checkoutAt(process.cwd())];
+  } catch {
+    return [];
+  }
+}
+
 export type FetchReport = {
   readonly dir: string;
   readonly kind: "Issue" | "PullRequest";
@@ -163,9 +309,13 @@ export type FetchReport = {
   readonly timeline: number;
   readonly attachments: readonly { url: string; file: string | null; error: string | null }[];
   readonly contractRefs: readonly { ref: string; file: string | null; error: string | null }[];
+  readonly intent: IntentReport | null;
+  readonly scene: SceneReport | null;
+  readonly sessions: readonly SessionReport[];
+  readonly notes: readonly string[];
 };
 
-export async function fetchWithReport(ref: Ref, outDir: string | null): Promise<FetchReport> {
+export async function fetchWithReport(ref: Ref, outDir: string | null, checkoutPaths: readonly string[] = []): Promise<FetchReport> {
   const dir = outDir ?? join("/tmp", "ghc", `${ref.repo.owner}-${ref.repo.name}-${ref.number}`);
   await mkdir(dir, { recursive: true });
   const kind = await objectKind(ref);
@@ -175,11 +325,23 @@ export async function fetchWithReport(ref: Ref, outDir: string | null): Promise<
   let reviewsCount = 0;
   let threadsCount = 0;
   let contractRefs: { ref: string; file: string | null; error: string | null }[] = [];
+  let intent: IntentReport | null = null;
+  let scene: SceneReport | null = null;
+  let sessions: SessionReport[] = [];
+  let notes: readonly string[] = [];
   if (kind === "Issue") {
-    core = await getIssue(ref);
+    const checkouts = await resolveCheckouts(checkoutPaths);
+    const issue = await getIssue(ref);
+    core = issue;
     extras = await issueExtras(ref);
-    contractRefs = await expandRefs(core, join(dir, "refs"));
+    contractRefs = await expandRefs(issue, join(dir, "refs"));
     extras.contractRefs = contractRefs;
+    const walked = await metaChain(issue);
+    notes = walked.notes;
+    intent = await writeIntent(walked.chain, dir);
+    const held = walked.chain.find((h) => h.meta.scene !== null);
+    if (held?.meta.scene) scene = await fetchScene({ bundle: held.meta.scene, from: held.from, dir, checkouts });
+    sessions = await reportSessions(walked.chain);
   } else {
     core = await getPr(ref);
     extras = await prExtras(ref);
@@ -209,7 +371,32 @@ export async function fetchWithReport(ref: Ref, outDir: string | null): Promise<
     timeline,
     attachments,
     contractRefs,
+    intent,
+    scene,
+    sessions,
+    notes,
   };
+}
+
+export function sceneWarnings(report: FetchReport): string[] {
+  const out = [...report.notes];
+  if (report.scene?.outcome.kind === "failed") out.push(`现场包 ${report.scene.url} 未能展开：${report.scene.outcome.error}`);
+  return out;
+}
+
+export function sceneLines(report: FetchReport): string[] {
+  const lines: string[] = [];
+  if (report.intent !== null) lines.push(`原始意图：${report.intent.file}（来自 ${report.intent.from}）`);
+  const s = report.scene;
+  if (s !== null && s.outcome.kind === "extracted") {
+    const d = s.outcome.drift;
+    lines.push(`现场包：${s.outcome.dir}（来自 ${s.from}；与检出对比：相同 ${d.same}、改动 ${d.changed}、已删 ${d.deleted}、未核对 ${d.unchecked}，参考文件 ${d.reference}；明细 ${join(s.outcome.dir, "drift.json")}）`);
+    for (const c of s.outcome.changed) lines.push(`  改动 ${c.label}：${c.diffFile}`);
+  }
+  for (const x of report.sessions) {
+    lines.push(x.log === null ? `Session omp ${x.id}（来自 ${x.from}）：本机没有日志` : `Session omp ${x.id}（来自 ${x.from}）：${x.log}，可用 session://${x.id} 读取`);
+  }
+  return lines;
 }
 
 export async function fetchAll(ref: Ref, outDir: string | null): Promise<string> {

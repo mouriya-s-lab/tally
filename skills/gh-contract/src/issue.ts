@@ -134,7 +134,7 @@ function roleSections(role: Role): readonly string[] {
   }
 }
 
-function shapeSections(shape: Shape): readonly string[] {
+export function shapeSections(shape: Shape): readonly string[] {
   switch (shape) {
     case "根因扩散":
       return ["原始意图", "现场", "原因", "契约", "范围", "依赖图", "不在范围内"];
@@ -152,9 +152,9 @@ function shapeSections(shape: Shape): readonly string[] {
 const STANDALONE_SECTIONS = ["原始意图", "现场", "目标", "上下文", "原因", "预期结果", "范围边界", "影响范围", "测试形态"] as const;
 const CHILD_COMMON = ["必须先读", "现场", "目标", "上下文", "预期结果", "范围边界", "影响范围", "测试形态"] as const;
 
-type Layout = { readonly sections: readonly string[]; readonly fields: readonly string[]; readonly requiredFields: readonly string[] };
+export type Layout = { readonly sections: readonly string[]; readonly fields: readonly string[]; readonly requiredFields: readonly string[] };
 
-function layoutOf(kind: IssueKind, hasParent: boolean, role: Role | null): Layout {
+export function layoutOf(kind: IssueKind, hasParent: boolean, role: Role | null): Layout {
   switch (kind) {
     case "standard":
       if (!hasParent) return { sections: STANDALONE_SECTIONS, fields: ["场景", "Session", "现场包"], requiredFields: ["场景", "Session"] };

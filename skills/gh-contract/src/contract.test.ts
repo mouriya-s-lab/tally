@@ -150,6 +150,8 @@ describe("issue contract", () => {
     ]);
     expect(errors(standard({ observation: ["### 观察 1", "- 入口：导出", "  > 导出 3 万行用了 4 分钟"] }))).toEqual(["观察 1 缺少「- 看到：…」", "观察 1 缺少「- 本该：…」"]);
     expect(errors(standard({ observation: [...OBSERVATION, "### 背景", "x"] }))).toContain("现场的小节只能是「### 观察 N」，不是「### 背景」");
+    expect(errors(standard({ observation: ["### 观察 1", "- 入口：导出", "- 看到：", "", "  ```", "  exported 30000 rows in 241s", "  ```", "", "- 本该：几秒内完成"] }))).toEqual([]);
+    expect(errors(standard({ observation: ["### 观察 1", "- 入口：导出", "- 看到：", "", "- 本该：几秒内完成", "  > 导出 3 万行用了 4 分钟"] }))).toEqual(["观察 1 缺少「- 看到：…」"]);
   });
 
   test("an interface observation carries a picture", () => {

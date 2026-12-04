@@ -26,7 +26,7 @@ const HELP = `ghc — GitHub issue/PR 内容契约
   ghc scene create <name> --repo owner/repo [--json]
                                               新建现场包暂存区（调查时用）
   ghc scene commit <name> <path>... [--json]  把调查用到的文件/目录存入暂存区（同仓库同路径后者覆盖）
-  ghc scene publish <name> [--json]           发布到公开 Silo bucket，输出要写进 issue body 前言的 现场包/Session 行
+  ghc scene publish <name> [--json]           发布到公开 Silo bucket，输出要写进 issue 头部的 现场包/Session 行
   ghc lint <ref> [--tree] [--json]            检查 issue / PR / 整棵 issue 树
   ghc lint --file <草稿.md> [--child] [--repo owner/repo] [--json]
                                               发布前离线检查一份 issue 草稿（--child：树内 child）

@@ -466,7 +466,7 @@ export async function publishCommand(name: string, json: boolean, deps: PublishD
         ok: true,
         status: "pass",
         summary: `已发布现场包 ${name}（${result.bytes} 字节）：${result.url}`,
-        nextSteps: ["把下面两行写进 issue body 的前言（第一个 ## 之前）"],
+        nextSteps: ["把下面两行写进 issue 头部（第一个 ## 之前）"],
         data: { url: result.url, sha256: result.sha256, bytes: result.bytes, lines: result.lines },
         text: () => process.stdout.write(`${result.lines.join("\n")}\n`),
       });

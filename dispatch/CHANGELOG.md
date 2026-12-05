@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.4.2] - 2026-12-06
+
 ### Changed
 
 - The `dispatch-attention` and `dispatch-start` messages carry typed details and render as native sections: the transcript lists each open item for Main (ready to launch, awaits a ruling, effect failed, ready to finish) and the coordinated issue with its resumable agendas, in the interface language, while the text the model reads is unchanged

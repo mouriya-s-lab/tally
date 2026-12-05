@@ -16,15 +16,16 @@ import { discoverAgents, getAgent } from "@oh-my-pi/pi-coding-agent/task/discove
 import { followMCPTools, type MCPToolFollower } from "@oh-my-pi/pi-coding-agent/task/executor";
 import { cfgTaskAgentModelOverrides, cfgTaskDisabledAgents } from "@oh-my-pi/pi-coding-agent/task/settings";
 import { USER_TODO_EDIT_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/tools/todo";
-import { tr } from "../../omomp-shared/i18n.ts";
 import { omompTool } from "../../omomp-shared/tool-entry.ts";
 import type { Caller, ParseError, PortInput, Result } from "../domain/model.ts";
 import { parseSeatEscalateParameters, parseSeatSubmitParameters, parseSeatVerdictParameters } from "../domain/parse.ts";
 import { buildPublicGrammar } from "../domain/public-grammar.ts";
 import { ASKING } from "../domain/workflow.ts";
 import type { ControllerOutput, RuntimeError } from "../runtime/controller.ts";
+import { type ToolResponse, toolCard, toolLabel } from "../view/tool-cards.ts";
 import { checkout, git, lockBare, type Worktree } from "./bare-cache.ts";
 import type { HostPort, SeatExit, SeatLaunch } from "./contracts.ts";
+import { registerSeatJob, seatJobs } from "./host-jobs.ts";
 
 const contractSchema = z
 	.object({ systemPrompt: z.array(z.string()), tools: z.array(z.string()), mountedTools: z.array(z.string()) })
@@ -32,6 +33,10 @@ const contractSchema = z
 const handoffSchema = z
 	.object({ ticketId: z.string(), notes: z.number().int().nonnegative(), rulings: z.number().int().nonnegative() })
 	.strict();
+function refused(text: string, error: Extract<ToolResponse, { ok: false }>["error"]) {
+	const details: ToolResponse = { ok: false, error };
+	return { content: [{ type: "text" as const, text }], details, isError: true };
+}
 type LiveSeat = { input: SeatLaunch; session: AgentSession | null; done: Promise<void> };
 export type HostOptions = {
 	dataDir: string;
@@ -175,7 +180,7 @@ export function createHostPort(options: HostOptions): HostPort {
 			const fork = input.workspace.kind === "fork" ? input.workspace.sessionFile : null;
 			try {
 				const parent = main();
-				if (!parent.asyncJobManager) throw new Error("Dispatch requires the native async job manager");
+				const jobs = seatJobs(parent);
 				if (parent.getPlanModeState()?.enabled) throw new Error("Dispatch seats require an executing Main");
 				const agent = await seatAgent(parent, input.cwd, input.agent);
 				const sessionDir = join(sessionsDir, input.agendaId);
@@ -225,12 +230,11 @@ export function createHostPort(options: HostOptions): HostPort {
 				const nativeManager = manager;
 				const grammar = buildPublicGrammar(z);
 				const runHandoff = async (parsed: Result<PortInput, ParseError>) => {
-					if (handedOff)
-						return { content: [{ type: "text" as const, text: "This seat has already handed off." }], details: null, isError: true };
+					if (handedOff) return refused("This seat has already handed off.", { kind: "seat", reason: "handedOff" });
 					const current = registry.get(id);
 					if (!current?.session || current.session !== seat.session)
-						return { content: [{ type: "text" as const, text: "Native seat identity changed." }], details: null, isError: true };
-					if (!parsed.ok) return { content: [{ type: "text" as const, text: JSON.stringify(parsed.error) }], details: null, isError: true };
+						return refused("Native seat identity changed.", { kind: "seat", reason: "identityChanged" });
+					if (!parsed.ok) return refused(JSON.stringify(parsed.error), { kind: "parse", error: parsed.error });
 					const response = await options.execute(caller, parsed.value);
 					if (response.ok) {
 						handedOff = true;
@@ -247,7 +251,7 @@ export function createHostPort(options: HostOptions): HostPort {
 				};
 				const escalateDefinition: ToolDefinition = {
 					name: "dispatch_escalate",
-					label: tr("Dispatch Escalate", "调度升级"),
+					label: toolLabel("dispatch_escalate"),
 					description:
 						"Escalate a question, blocker, proposed split, or no-code finding for your bound ticket (use read dispatch://seat for context). A successful call ends this seat.",
 					loadMode: "essential",
@@ -255,10 +259,11 @@ export function createHostPort(options: HostOptions): HostPort {
 					async execute(_id, params) {
 						return runHandoff(parseSeatEscalateParameters(params, { ticketId: input.ticketId, revision: input.revision }));
 					},
+					...toolCard("dispatch_escalate"),
 				};
 				const submitDefinition: ToolDefinition = {
 					name: "dispatch_submit",
-					label: tr("Dispatch Submit", "调度提交"),
+					label: toolLabel("dispatch_submit"),
 					description:
 						"Hand off your pushed branch for the bound ticket (use read dispatch://seat for context). A successful submit ends this seat.",
 					loadMode: "essential",
@@ -266,10 +271,11 @@ export function createHostPort(options: HostOptions): HostPort {
 					async execute(_id, params) {
 						return runHandoff(parseSeatSubmitParameters(params, { ticketId: input.ticketId, revision: input.revision }));
 					},
+					...toolCard("dispatch_submit"),
 				};
 				const verdictDefinition: ToolDefinition = {
 					name: "dispatch_verdict",
-					label: tr("Dispatch Verdict", "调度裁决"),
+					label: toolLabel("dispatch_verdict"),
 					description:
 						"Hand off your independent gate verdict for the bound ticket or closure (use read dispatch://seat for context). A successful verdict ends this seat.",
 					loadMode: "essential",
@@ -277,6 +283,7 @@ export function createHostPort(options: HostOptions): HostPort {
 					async execute(_id, params) {
 						return runHandoff(parseSeatVerdictParameters(params, { ticketId: input.ticketId, revision: input.revision, role: input.role }));
 					},
+					...toolCard("dispatch_verdict"),
 				};
 				const seatToolNames = input.seat === "work" ? ["dispatch_submit", "dispatch_escalate"] : ["dispatch_verdict", "dispatch_escalate"];
 				const settings = (await parent.settings.cloneForCwd(workspace)).overlay({
@@ -395,8 +402,8 @@ export function createHostPort(options: HostOptions): HostPort {
 				});
 				const completion = Promise.withResolvers<void>();
 				seat.done = completion.promise;
-				const jobId = parent.asyncJobManager.register(
-					"task",
+				const jobId = registerSeatJob(
+					jobs,
 					`${input.role}: ${input.ticketId}`,
 					async ({ signal }) => {
 						const abort = () => {
@@ -440,7 +447,6 @@ export function createHostPort(options: HostOptions): HostPort {
 					},
 					{ ownerId: MAIN_AGENT_ID, agentId: id },
 				);
-				parent.asyncJobManager.acknowledgeDeliveries([jobId]);
 				return { ok: true, value: { agentId: id, sessionId: caller.sessionId, sessionFile, jobId } };
 			} catch (error) {
 				seats.delete(id);

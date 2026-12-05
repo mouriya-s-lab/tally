@@ -6,7 +6,7 @@ import dispatch from "../index.ts";
 import { parseRuntimeSettings, readRuntimeSettings } from "../src/ports/runtime-settings.ts";
 
 const VARIABLES = ["OMP_DISPATCH_DIR", "OMP_DISPATCH_RECOMPUTE_SECONDS", "OMP_DISPATCH_MEERKAT_CONFIG"] as const;
-const stubApi = { registerFlag() {}, registerTool() {}, registerCommand() {}, on() {} } as never;
+const stubApi = { registerFlag() {}, registerTool() {}, registerCommand() {}, registerMessageRenderer() {}, on() {} } as never;
 
 describe("dispatch runtime settings", () => {
 	test("the extension registers no root settings", () => {

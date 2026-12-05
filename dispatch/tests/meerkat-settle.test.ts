@@ -11,7 +11,7 @@ import { type MarkerFact, parseMarker } from "../src/meerkat/markers.ts";
 import { settlement } from "../src/meerkat/settlement.ts";
 import type { GitHubPort, HostPort, SeatLaunch } from "../src/ports/contracts.ts";
 import { createAgendaFiles } from "../src/ports/state.ts";
-import { Attention } from "../src/runtime/attention.ts";
+import { Attention, attentionKey } from "../src/runtime/attention.ts";
 import { type AgendaView, DispatchController } from "../src/runtime/controller.ts";
 import { ProcessTable } from "./process-fixture.ts";
 
@@ -249,7 +249,7 @@ test("a reply returns the ticket to Coding within one recompute and forks the as
 		});
 		await drain(h.controller);
 		expect(impls(facts)).toEqual(["session-1", "session-2"]);
-		expect(new Attention().observe(h.controller.snapshot()!, h.host.active)).toEqual([]);
+		expect(new Attention().observe(h.controller.snapshot()!, h.host.active).map(attentionKey)).toEqual([]);
 		expect(h.controller.snapshot()!.tickets[0]!.resumeMessage).toBeNull();
 		expect(h.errors).toEqual([]);
 	} finally {
@@ -275,7 +275,7 @@ test("a replaced ask ends the ticket in Replaced with no new seat, and Main can 
 		});
 		expect(h.launches).toHaveLength(1);
 		expect(state.effects.every((effect) => effect.state.kind === "confirmed" || effect.state.kind === "cancelled")).toBe(true);
-		expect(new Attention().observe(state, h.host.active)).toEqual(["finish"]);
+		expect(new Attention().observe(state, h.host.active).map(attentionKey)).toEqual(["finish"]);
 		expect(parseAgenda(JSON.parse(JSON.stringify(encodeAgenda(draftAgenda(state))))).ok).toBe(true);
 		const finished = await h.controller.execute(MAIN, { op: "finish", summary: "The issue was replaced." });
 		expect(finished.ok).toBe(true);
@@ -301,7 +301,7 @@ test("an escalated ask keeps waiting with its council agenda in status, then a r
 			{ ticketId: "one", question: QUESTION, comment: ask, agenda: "test/agenda#4" },
 		]);
 		expect(h.launches).toHaveLength(1);
-		expect(new Attention().observe(waiting, h.host.active)).toEqual([]);
+		expect(new Attention().observe(waiting, h.host.active).map(attentionKey)).toEqual([]);
 		facts.issues[0]!.meerkat!.markers.push(reply(9004, ask, ANSWER));
 		await h.controller.run();
 		expect(h.controller.snapshot()!.tickets[0]).toMatchObject({ state: "Coding", ask: null });

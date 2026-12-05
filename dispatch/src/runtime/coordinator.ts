@@ -1,5 +1,6 @@
 import { parseIssueReference, refKey } from "../domain/identity.ts";
 import type { IssueRef, Result } from "../domain/model.ts";
+import type { RuntimeError } from "./controller.ts";
 
 export type CoordinatorIdentity = { issue: IssueRef; reference: string };
 export function parseCoordinatorFlag(value: unknown): Result<CoordinatorIdentity, string> {
@@ -7,12 +8,40 @@ export function parseCoordinatorFlag(value: unknown): Result<CoordinatorIdentity
 	const parsed = parseIssueReference(value.trim());
 	return parsed.ok ? { ok: true, value: { issue: parsed.value, reference: refKey(parsed.value) } } : parsed;
 }
-export type SavedAgendas = { kind: "listed"; active: readonly string[] } | { kind: "unreadable"; error: string };
+export type SavedAgendas = { kind: "listed"; active: readonly string[] } | { kind: "unreadable"; error: RuntimeError };
 export type StartupCheck = { reference: string; saved: SavedAgendas };
+export type StartupDetails = {
+	readonly reference: string;
+	readonly saved:
+		| { readonly kind: "listed"; readonly active: readonly string[] }
+		| { readonly kind: "unreadable"; readonly category: RuntimeError["kind"]; readonly code: string };
+};
+function errorCode(error: RuntimeError): string {
+	switch (error.kind) {
+		case "workflow":
+			return error.error.source;
+		case "domain":
+		case "storage":
+		case "source":
+		case "host":
+		case "process":
+			return error.error.kind;
+	}
+}
+export function startupDetails(check: StartupCheck): StartupDetails {
+	const saved = check.saved;
+	switch (saved.kind) {
+		case "listed":
+			return { reference: check.reference, saved: { kind: "listed", active: [...saved.active] } };
+		case "unreadable":
+			return { reference: check.reference, saved: { kind: "unreadable", category: saved.error.kind, code: errorCode(saved.error) } };
+	}
+}
 export function coordinatorBriefing(check: StartupCheck): string {
 	const saved = check.saved;
 	const resumable = saved.kind === "listed" && saved.active.length > 0;
-	const summary = saved.kind === "unreadable" ? saved.error : resumable ? `active: ${saved.active.join(", ")}` : "no saved active agenda";
+	const summary =
+		saved.kind === "unreadable" ? JSON.stringify(saved.error) : resumable ? `active: ${saved.active.join(", ")}` : "no saved active agenda";
 	return [
 		`You are the persistent Dispatch Main coordinator for ${check.reference}. Saved agendas: ${summary}.`,
 		`Read ${check.reference} completely, including comments and sub-issues. You decide serial/parallel topology and exceptional rulings. The state machine owns GitHub PR/issue writes, merge checks, and effects; do not perform those writes manually. Inspect live dispatch state with read: \`dispatch://status\` (full agenda, launchable/asking/seated), \`dispatch://tickets\` (supports optional \`?repo=<owner/repo>&project=<owner/num>&limit=<n>\`), and \`dispatch://<ticketId>\` (one ticket or closure).`,

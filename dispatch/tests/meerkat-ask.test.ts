@@ -12,7 +12,7 @@ import { parseMarker } from "../src/meerkat/markers.ts";
 import type { AskRequest, GitHubPort, GuardiansPort, HostPort, SeatLaunch } from "../src/ports/contracts.ts";
 import { createGuardiansPort } from "../src/ports/guardians.ts";
 import { createAgendaFiles } from "../src/ports/state.ts";
-import { Attention } from "../src/runtime/attention.ts";
+import { Attention, attentionKey } from "../src/runtime/attention.ts";
 import { type AgendaView, DispatchController } from "../src/runtime/controller.ts";
 import { ProcessTable } from "./process-fixture.ts";
 import { checkedReconcile as reconcile } from "./reconcile-check.ts";
@@ -141,7 +141,7 @@ test("under Meerkat an Owner question waits in Asking with an ask comment; Meerk
 			},
 		},
 	]);
-	expect(new Attention().observe(asked, () => false)).toEqual([]);
+	expect(new Attention().observe(asked, () => false).map(attentionKey)).toEqual([]);
 	expect(parseAgenda(JSON.parse(JSON.stringify(encodeAgenda(asked)))).ok).toBe(true);
 	const tiered = applied(applyOperation(agenda, { ...question, tier: "complex" }, owner(revision), facts, 2, MEERKAT.ask));
 	expect(tiered.tickets[0]!.ask?.tier).toBe("complex");
@@ -340,7 +340,7 @@ test("the guardians receive the ask comment once; a request cut by a restart is 
 			{ ticketId: "one", question: QUESTION, comment: comment.id, agenda: null },
 		]);
 		expect(second.launches).toEqual([]);
-		expect(new Attention().observe(state, second.host.active)).toEqual([]);
+		expect(new Attention().observe(state, second.host.active).map(attentionKey)).toEqual([]);
 		expect(second.errors).toEqual([]);
 		await second.controller.shutdown();
 	} finally {
@@ -383,7 +383,7 @@ test("unreachable guardians fail the request with their connection error, wake M
 		expect(request.state.kind === "failed" && request.state.error.message).toStartWith(`POST http://127.0.0.1:${port}/v1/asks: `);
 		expect(request.attempt).toBe(1);
 		expect(state.tickets[0]).toMatchObject({ state: "Asking" });
-		expect(new Attention().observe(state, h.host.active)).toEqual([`failed:one:${request.id}`]);
+		expect(new Attention().observe(state, h.host.active).map(attentionKey)).toEqual([`failed:one:${request.id}`]);
 		expect(h.launches).toHaveLength(1);
 		expect(h.errors).toEqual([]);
 	} finally {
@@ -430,7 +430,7 @@ test("Main retries a failed guardians request by resolving to Asking; the reques
 		const failed = h.controller.snapshot()!,
 			request = failed.effects.find((effect) => effect.action.kind === "requestAnswer")!;
 		expect(request).toMatchObject({ attempt: 1, state: { kind: "failed" } });
-		expect(new Attention().observe(failed, h.host.active)).toEqual([`failed:one:${request.id}`]);
+		expect(new Attention().observe(failed, h.host.active).map(attentionKey)).toEqual([`failed:one:${request.id}`]);
 		const asking = failed.tickets[0]!;
 		expect(asking.state).toBe("Asking");
 		const resolved = await h.controller.execute(MAIN, {
@@ -455,7 +455,7 @@ test("Main retries a failed guardians request by resolving to Asking; the reques
 			{ issue, comment: asking.ask!.comment!, question: QUESTION, tier: "simple" },
 			{ issue, comment: asking.ask!.comment!, question: QUESTION, tier: "simple" },
 		]);
-		expect(new Attention().observe(state, h.host.active)).toEqual([]);
+		expect(new Attention().observe(state, h.host.active).map(attentionKey)).toEqual([]);
 		expect(h.launches).toHaveLength(1);
 		expect(h.errors).toEqual([]);
 	} finally {

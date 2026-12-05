@@ -8,7 +8,7 @@ import type { Caller, Facts, PortError, PrSnapshot, Result, Role, Workflow } fro
 import { parseWorkflow } from "../src/domain/workflow.ts";
 import type { GitHubPort, HostPort, PrWrite, SeatLaunch } from "../src/ports/contracts.ts";
 import { createAgendaFiles } from "../src/ports/state.ts";
-import { Attention } from "../src/runtime/attention.ts";
+import { Attention, attentionKey } from "../src/runtime/attention.ts";
 import { DispatchController } from "../src/runtime/controller.ts";
 import { ProcessTable } from "./process-fixture.ts";
 
@@ -169,7 +169,7 @@ function harness(root: string, workflow: Workflow = defaultWorkflow) {
 		const agenda = controller?.snapshot();
 		if (!agenda) return;
 		const fresh = attention.observe(agenda, host.active);
-		if (fresh.length) wakes.push(fresh);
+		if (fresh.length) wakes.push(fresh.map(attentionKey));
 	}
 	const processes = new ProcessTable();
 	controller = new DispatchController({

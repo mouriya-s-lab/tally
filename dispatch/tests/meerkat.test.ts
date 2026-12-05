@@ -11,7 +11,7 @@ import { loadMeerkatConfig } from "../src/meerkat/config.ts";
 import { formatMarker, parseMarker } from "../src/meerkat/markers.ts";
 import type { GitHubPort, HostPort, SeatLaunch } from "../src/ports/contracts.ts";
 import { createAgendaFiles } from "../src/ports/state.ts";
-import { Attention } from "../src/runtime/attention.ts";
+import { Attention, attentionKey } from "../src/runtime/attention.ts";
 import { DispatchController } from "../src/runtime/controller.ts";
 import { ProcessTable } from "./process-fixture.ts";
 
@@ -399,7 +399,7 @@ test("a Meerkat record write never escalates its ticket or supersedes the live O
 		});
 		expect(dispatch.snapshot()!.tickets[0]).toMatchObject({ state: "Coding", revision: launches[1]!.revision });
 		expect(host.active("one", "owner")).toBe(true);
-		expect(new Attention().observe(dispatch.snapshot()!, host.active)).toEqual([`failed:one:${failed.id}`]);
+		expect(new Attention().observe(dispatch.snapshot()!, host.active).map(attentionKey)).toEqual([`failed:one:${failed.id}`]);
 		expect(errors).toEqual([]);
 	} finally {
 		await dispatch.shutdown();
@@ -569,7 +569,10 @@ async function lostFirstWrites(name: string) {
 		"setProjectField",
 		"failed",
 	]);
-	expect(new Attention().observe(dispatch.snapshot()!, host.active)).toEqual([`failed:one:${comment!.id}`, `failed:one:${field!.id}`]);
+	expect(new Attention().observe(dispatch.snapshot()!, host.active).map(attentionKey)).toEqual([
+		`failed:one:${comment!.id}`,
+		`failed:one:${field!.id}`,
+	]);
 	expect(await dispatch.execute(main, { op: "finish", summary: "Too early." })).toMatchObject({
 		ok: false,
 		error: { kind: "domain", error: { kind: "invalidTransition" } },
@@ -589,7 +592,7 @@ async function lostFirstWrites(name: string) {
 		});
 	const effect = (id: string) => dispatch.snapshot()!.effects.find((item) => item.id === id);
 	const finish = async (): Promise<void> => {
-		expect(new Attention().observe(dispatch.snapshot()!, host.active)).toEqual(["finish"]);
+		expect(new Attention().observe(dispatch.snapshot()!, host.active).map(attentionKey)).toEqual(["finish"]);
 		expect(await dispatch.execute(main, { op: "finish", summary: "Delivered." })).toMatchObject({ ok: true });
 		expect(dispatch.snapshot()!.lifecycle).toBe("completed");
 	};

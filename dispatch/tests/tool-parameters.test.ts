@@ -510,16 +510,29 @@ test("omompTool normalizes empty values and refuses empty array elements across 
 	for (const [field, value] of [
 		["dependsOn", [" "]],
 		["remove", [""]],
-		["add", [{}]],
-		["effects", [{}]],
-		["githubActions", [{}]],
+	] as const) {
+		const omitted = required(
+			stepTool.execute("9a", {
+				ticketId: "A",
+				resolve: { revision: 3, ruling: "Ruling.", to: "Coding", [field]: value },
+			}),
+		);
+		expect(field in omitted).toBe(false);
+	}
+
+	for (const [field, value, index] of [
+		["dependsOn", ["B", " "], 1],
+		["remove", ["B", ""], 1],
+		["add", [{}], 0],
+		["effects", [{}], 0],
+		["githubActions", [{}], 0],
 	] as const) {
 		expect(() =>
 			stepTool.execute("9", {
 				ticketId: "A",
 				resolve: { revision: 3, ruling: "Ruling.", to: "Coding", [field]: value },
 			}),
-		).toThrow(`resolve.${field}[0]: array element must not be empty`);
+		).toThrow(`resolve.${field}[${index}]: array element must not be empty`);
 	}
 
 	const noCodeOmitted = required(

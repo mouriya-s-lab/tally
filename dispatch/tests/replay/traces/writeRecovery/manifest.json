@@ -1,0 +1,212 @@
+{
+	"quint": "0.35.0",
+	"module": "tests/replay/writeRecoverySerial.qnt",
+	"main": "writeRecoverySerial",
+	"step": "serialStep",
+	"traces": [
+		{
+			"file": "witnessConfirmed-0x1.itf.json",
+			"kind": "witness",
+			"witness": "witnessConfirmed",
+			"seed": "0x1",
+			"maxSteps": 30,
+			"states": 11
+		},
+		{
+			"file": "witnessConfirmed-0x2.itf.json",
+			"kind": "witness",
+			"witness": "witnessConfirmed",
+			"seed": "0x2",
+			"maxSteps": 30,
+			"states": 13
+		},
+		{
+			"file": "witnessConfirmed-0x3.itf.json",
+			"kind": "witness",
+			"witness": "witnessConfirmed",
+			"seed": "0x3",
+			"maxSteps": 30,
+			"states": 11
+		},
+		{
+			"file": "witnessFailed-0x1.itf.json",
+			"kind": "witness",
+			"witness": "witnessFailed",
+			"seed": "0x1",
+			"maxSteps": 30,
+			"states": 11
+		},
+		{
+			"file": "witnessFailed-0x2.itf.json",
+			"kind": "witness",
+			"witness": "witnessFailed",
+			"seed": "0x2",
+			"maxSteps": 30,
+			"states": 11
+		},
+		{
+			"file": "witnessFailed-0x3.itf.json",
+			"kind": "witness",
+			"witness": "witnessFailed",
+			"seed": "0x3",
+			"maxSteps": 30,
+			"states": 11
+		},
+		{
+			"file": "witnessCrashAfterApply-0x1.itf.json",
+			"kind": "witness",
+			"witness": "witnessCrashAfterApply",
+			"seed": "0x1",
+			"maxSteps": 30,
+			"states": 6
+		},
+		{
+			"file": "witnessCrashAfterApply-0x2.itf.json",
+			"kind": "witness",
+			"witness": "witnessCrashAfterApply",
+			"seed": "0x2",
+			"maxSteps": 30,
+			"states": 6
+		},
+		{
+			"file": "witnessCrashAfterApply-0x3.itf.json",
+			"kind": "witness",
+			"witness": "witnessCrashAfterApply",
+			"seed": "0x3",
+			"maxSteps": 30,
+			"states": 6
+		},
+		{
+			"file": "witnessLateApplyAfterUncertain-0x1.itf.json",
+			"kind": "witness",
+			"witness": "witnessLateApplyAfterUncertain",
+			"seed": "0x1",
+			"maxSteps": 30,
+			"states": 11
+		},
+		{
+			"file": "witnessLateApplyAfterUncertain-0x2.itf.json",
+			"kind": "witness",
+			"witness": "witnessLateApplyAfterUncertain",
+			"seed": "0x2",
+			"maxSteps": 30,
+			"states": 13
+		},
+		{
+			"file": "witnessLateApplyAfterUncertain-0x3.itf.json",
+			"kind": "witness",
+			"witness": "witnessLateApplyAfterUncertain",
+			"seed": "0x3",
+			"maxSteps": 30,
+			"states": 13
+		},
+		{
+			"file": "witnessReconciledAfterCrash-0x1.itf.json",
+			"kind": "witness",
+			"witness": "witnessReconciledAfterCrash",
+			"seed": "0x1",
+			"maxSteps": 40,
+			"states": 7
+		},
+		{
+			"file": "witnessReconciledAfterCrash-0x2.itf.json",
+			"kind": "witness",
+			"witness": "witnessReconciledAfterCrash",
+			"seed": "0x2",
+			"maxSteps": 40,
+			"states": 8
+		},
+		{
+			"file": "witnessReconciledAfterCrash-0x3.itf.json",
+			"kind": "witness",
+			"witness": "witnessReconciledAfterCrash",
+			"seed": "0x3",
+			"maxSteps": 40,
+			"states": 8
+		},
+		{
+			"file": "random-0x2a-0.itf.json",
+			"kind": "random",
+			"seed": "0x2a",
+			"maxSteps": 30,
+			"states": 13
+		},
+		{
+			"file": "random-0x2a-1.itf.json",
+			"kind": "random",
+			"seed": "0x2a",
+			"maxSteps": 30,
+			"states": 13
+		},
+		{
+			"file": "random-0x2a-2.itf.json",
+			"kind": "random",
+			"seed": "0x2a",
+			"maxSteps": 30,
+			"states": 11
+		},
+		{
+			"file": "random-0x2a-3.itf.json",
+			"kind": "random",
+			"seed": "0x2a",
+			"maxSteps": 30,
+			"states": 11
+		},
+		{
+			"file": "random-0x2a-4.itf.json",
+			"kind": "random",
+			"seed": "0x2a",
+			"maxSteps": 30,
+			"states": 11
+		},
+		{
+			"file": "random-0x2a-5.itf.json",
+			"kind": "random",
+			"seed": "0x2a",
+			"maxSteps": 30,
+			"states": 11
+		},
+		{
+			"file": "random-0x2a-6.itf.json",
+			"kind": "random",
+			"seed": "0x2a",
+			"maxSteps": 30,
+			"states": 11
+		},
+		{
+			"file": "random-0x2a-7.itf.json",
+			"kind": "random",
+			"seed": "0x2a",
+			"maxSteps": 30,
+			"states": 11
+		},
+		{
+			"file": "random-0x2a-8.itf.json",
+			"kind": "random",
+			"seed": "0x2a",
+			"maxSteps": 30,
+			"states": 9
+		},
+		{
+			"file": "random-0x2a-9.itf.json",
+			"kind": "random",
+			"seed": "0x2a",
+			"maxSteps": 30,
+			"states": 9
+		},
+		{
+			"file": "random-0x2a-10.itf.json",
+			"kind": "random",
+			"seed": "0x2a",
+			"maxSteps": 30,
+			"states": 8
+		},
+		{
+			"file": "random-0x2a-11.itf.json",
+			"kind": "random",
+			"seed": "0x2a",
+			"maxSteps": 30,
+			"states": 8
+		}
+	]
+}

@@ -20,7 +20,7 @@ import {
 	seatVerdictParametersSchema,
 	type Target,
 } from "./model.ts";
-import { ASKING, ESCALATED, encodeWorkflow, parseWorkflow, REPLACED, verdictsMatch } from "./workflow.ts";
+import { ASKING, ESCALATED, encodeWorkflow, parseWorkflow, REPLACED, UNIMPLEMENTED, verdictsMatch } from "./workflow.ts";
 
 type TicketParams = z.infer<typeof dispatchTicketParametersSchema>;
 type StepParams = z.infer<typeof dispatchStepParametersSchema>;
@@ -268,13 +268,26 @@ export function parseDispatchTicketParameters(value: unknown): Result<PortInput,
 export function parseDispatchStepParameters(value: unknown): Result<PortInput, ParseError> {
 	const wire = parse(dispatchStepParametersSchema, value);
 	if (!wire.ok) return wire;
-	const { ticketId, launch, role, resolve } = wire.value;
-	const chosen = [launch === true, resolve !== undefined].filter(Boolean).length;
-	if (chosen !== 1) return failure("", "Specify exactly one of launch or resolve");
+	const { ticketId, launch, role, resolve, unimplemented } = wire.value;
+	const chosen = [launch === true, resolve !== undefined, unimplemented !== undefined].filter(Boolean).length;
+	if (chosen !== 1) return failure("", "Specify exactly one of launch, resolve, or unimplemented");
 	if (launch === true) {
 		return parse(portInputSchema, compact({ op: "launch", ticketId, role }));
 	}
 	if (role !== undefined) return failure("role", "role is only allowed when launch is true");
+	if (unimplemented) {
+		return parse(
+			portInputSchema,
+			compact({
+				op: "unimplemented",
+				ticketId,
+				revision: unimplemented.revision,
+				cause: unimplemented.cause,
+				reason: unimplemented.reason,
+				effects: unimplemented.effects,
+			}),
+		);
+	}
 	const r = resolve!;
 	if (r.clearAdoptPr === true && r.adoptPr !== undefined) {
 		return failure("resolve.adoptPr", "adoptPr and clearAdoptPr cannot be combined");
@@ -294,6 +307,7 @@ export function parseDispatchStepParameters(value: unknown): Result<PortInput, P
 			op: "resolve",
 			ticketId,
 			revision: r.revision,
+			kind: r.kind,
 			ruling: r.ruling,
 			to: r.to,
 			dependsOn,
@@ -344,6 +358,9 @@ export function parseSeatEscalateParameters(value: unknown, bound: { ticketId: s
 	if (wire.value.kind !== "question" && wire.value.tier !== undefined) {
 		return failure("tier", "tier is only allowed when kind is question");
 	}
+	if ((wire.value.kind === "blocked") !== (wire.value.cause !== undefined)) {
+		return failure("cause", "cause is required when kind is blocked and only allowed then");
+	}
 	return parse(
 		portInputSchema,
 		compact({
@@ -351,6 +368,7 @@ export function parseSeatEscalateParameters(value: unknown, bound: { ticketId: s
 			ticketId: bound.ticketId,
 			revision: wire.value.revision ?? bound.revision,
 			kind: wire.value.kind,
+			cause: wire.value.cause,
 			reason: wire.value.reason,
 			tier: wire.value.tier,
 		}),
@@ -416,12 +434,24 @@ export function parseAgenda(value: unknown): Result<Agenda, ParseError> {
 			ok: false,
 			error: { path: "tickets", reason: `Ticket ${ticket.id} ${reason}` },
 		});
-		if (ticket.state !== ESCALATED && ticket.state !== ASKING && ticket.state !== REPLACED && !(ticket.state in ticketStates))
+		if (
+			ticket.state !== ESCALATED &&
+			ticket.state !== ASKING &&
+			ticket.state !== REPLACED &&
+			ticket.state !== UNIMPLEMENTED &&
+			!(ticket.state in ticketStates)
+		)
 			return fail(`is in ${ticket.state}, which the agenda workflow does not define`);
 		if ((ticket.state === ASKING) !== (ticket.ask !== null))
 			return fail(ticket.ask ? `records a question outside ${ASKING}` : `is ${ASKING} without its question`);
 		if ((ticket.state === REPLACED) !== (ticket.terminal?.kind === "replaced"))
 			return fail(ticket.state === REPLACED ? `is ${REPLACED} without the replacement` : `records a replacement outside ${REPLACED}`);
+		if ((ticket.state === UNIMPLEMENTED) !== (ticket.terminal?.kind === "unimplemented"))
+			return fail(
+				ticket.state === UNIMPLEMENTED
+					? `is ${UNIMPLEMENTED} without the declaration`
+					: `records an unimplemented declaration outside ${UNIMPLEMENTED}`,
+			);
 		if (ticket.ask && ticket.ask.from !== null && ticketStates[ticket.ask.from]?.kind !== "work")
 			return fail(`asked from ${ticket.ask.from}, which is not a work state of the agenda workflow`);
 		for (const [name, gate] of Object.entries(ticket.gates)) {

@@ -18,6 +18,8 @@ export const {
 	targetSchema,
 	roleSchema,
 	tierSchema,
+	escalationCauseSchema,
+	rulingKindSchema,
 	entrySchema,
 	conveneSchema,
 	actionSchema,
@@ -47,6 +49,8 @@ export type ConveneInput = z.infer<typeof conveneSchema>;
 export type PortInput = z.infer<typeof portInputSchema>;
 export type Role = z.infer<typeof roleSchema>;
 export type Tier = z.infer<typeof tierSchema>;
+export type EscalationCause = z.infer<typeof escalationCauseSchema>;
+export type RulingKind = z.infer<typeof rulingKindSchema>;
 
 import type { Workflow } from "./workflow.ts";
 
@@ -234,6 +238,7 @@ export const terminalSchema = z.union([
 	object({ kind: z.literal("merged"), pr: prRefSchema, mergeSha: shaSchema, at: millisSchema }),
 	object({ kind: z.literal("noCode"), bodyHash: hashSchema, reason: text, at: millisSchema }),
 	object({ kind: z.literal("replaced"), by: text, comment: revision, at: millisSchema }),
+	object({ kind: z.literal("unimplemented"), cause: escalationCauseSchema, reason: text, at: millisSchema }),
 ]);
 export type Terminal = z.infer<typeof terminalSchema>;
 export const pullRequestStampSchema = object({
@@ -292,6 +297,7 @@ export const ticketSchema = object({
 	contract: object({ revision, bodyHash: hashSchema, body: z.string() }),
 	state: text,
 	started: z.boolean(),
+	attempts: ordinal.default(0),
 	visits: visitsSchema,
 	sessions: z.record(z.string(), text),
 	pr: object({
@@ -402,6 +408,7 @@ export type Caller =
 	| { agentId: string; sessionId: string; sessionFile: string | null; kind: "main" }
 	| { agentId: string; sessionId: string; sessionFile: string; kind: "seat"; ticketId: string; role: Role; revision: number };
 export type WorkerStarted = { ticketId: string; revision: number; role: Role; sessionId: string; sessionFile: string };
+export type SeatBinding = { ticketId: string; role: Role; revision: number };
 export type MeerkatAsk = { defaultTier: Tier; tierHelp: string; resumePrompt: string };
 export type MeerkatContext = { host: string; pid: number; status: { inProgress: string; done: string }; ask: MeerkatAsk };
 export type DomainError = {
@@ -414,6 +421,8 @@ export type DomainError = {
 		| "notFound"
 		| "ownershipBlocked"
 		| "invalidTopology"
+		| "infrastructureFault"
+		| "attemptsRemaining"
 		| "agenda_attached";
 	message: string;
 };

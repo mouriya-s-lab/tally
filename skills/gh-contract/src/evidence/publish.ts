@@ -75,18 +75,27 @@ export async function bufferMerge(child: IssueData, cache: Map<string, MergedPr[
   return mine.sort((a, b) => (a.mergedAt < b.mergedAt ? 1 : -1))[0] ?? null;
 }
 
-/** Merge commits of an integration issue's composed children in the tree's buffer branch; unmerged children are problems. */
-export async function integrationMerges(body: Extract<IssueBody, { kind: "integration" }>): Promise<{ merges: ChildMerge[]; problems: Diagnostic[] }> {
+export type IntegrationMergeDeps = {
+  readonly getIssue: (ref: Ref) => Promise<IssueData>;
+  readonly bufferMerge: (child: IssueData, cache: Map<string, MergedPr[]>) => Promise<MergedPr | null>;
+};
+
+export async function integrationMerges(
+  body: Extract<IssueBody, { kind: "integration" }>,
+  deps: IntegrationMergeDeps = { getIssue, bufferMerge },
+): Promise<{ merges: ChildMerge[]; problems: Diagnostic[] }> {
   const merges: ChildMerge[] = [];
   const problems: Diagnostic[] = [];
   const cache = new Map<string, MergedPr[]>();
   for (const c of body.composed) {
-    const m = await bufferMerge(await getIssue(c), cache);
+    const issue = await deps.getIssue(c);
+    const m = await deps.bufferMerge(issue, cache);
     if (m === null) {
+      if (issue.state === "CLOSED") continue;
       problems.push(err(refKey(c), "组合对象还没有合入缓冲分支的 PR：总体验收要在全部 child 合入缓冲分支后进行"));
       continue;
     }
-    merges.push({ child: refKey(c), repo: m.ref.repo, commit: m.mergeCommit, mergedAt: m.mergedAt });
+    merges.push({ child: refKey(c), prNumber: m.ref.number, repo: m.ref.repo, commit: m.mergeCommit, mergedAt: m.mergedAt });
   }
   return { merges, problems };
 }

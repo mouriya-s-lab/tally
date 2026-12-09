@@ -1,7 +1,7 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { z } from "@oh-my-pi/omptype/zod";
+import type { z } from "@oh-my-pi/omptype/zod";
 import { YAML } from "bun";
 import { bodyHash } from "../../src/domain/identity.ts";
 import type { Action, Caller, CreatedIssueObservation, Facts, IssueRef, PortError, PortInput, Result } from "../../src/domain/model.ts";
@@ -10,6 +10,22 @@ import type { GitHubPort, HostPort } from "../../src/ports/contracts.ts";
 import { createAgendaFiles } from "../../src/ports/state.ts";
 import { DispatchController } from "../../src/runtime/controller.ts";
 import { ProcessTable } from "../process-fixture.ts";
+import {
+	actionTaken,
+	field,
+	ItfShapeError,
+	itfBool,
+	itfInt,
+	itfMap,
+	itfPair,
+	itfSet,
+	itfStates,
+	itfString,
+	itfTag,
+	manifestSchemaOf,
+	pick,
+	TraceCompileError,
+} from "./itf.ts";
 
 export const EFFECTS = ["e1", "e2"] as const;
 export type EffectName = (typeof EFFECTS)[number];
@@ -34,46 +50,6 @@ export type Step =
 export type CompiledStep = { readonly step: Step; readonly expected: ModelState };
 export type WriteTrace = { readonly name: string; readonly initial: ModelState; readonly steps: readonly CompiledStep[] };
 
-export class ItfShapeError extends Error {
-	override readonly name = "ItfShapeError";
-}
-
-export class TraceCompileError extends Error {
-	override readonly name = "TraceCompileError";
-}
-
-function field(value: unknown, key: string): unknown {
-	if (typeof value !== "object" || value === null || !Object.hasOwn(value, key)) throw new ItfShapeError(`ITF value has no ${key}`);
-	return Reflect.get(value, key);
-}
-
-function itfString(value: unknown): string {
-	if (typeof value !== "string") throw new ItfShapeError(`Expected an ITF string, got ${JSON.stringify(value)}`);
-	return value;
-}
-
-function itfBool(value: unknown): boolean {
-	if (typeof value !== "boolean") throw new ItfShapeError(`Expected an ITF boolean, got ${JSON.stringify(value)}`);
-	return value;
-}
-
-function itfList(value: unknown): readonly unknown[] {
-	if (!Array.isArray(value)) throw new ItfShapeError(`Expected an ITF list, got ${JSON.stringify(value)}`);
-	return value;
-}
-
-function itfInt(value: unknown): number {
-	const parsed = Number(itfString(field(value, "#bigint")));
-	if (!Number.isSafeInteger(parsed)) throw new ItfShapeError(`ITF integer ${JSON.stringify(value)} is out of range`);
-	return parsed;
-}
-
-function itfPair(value: unknown): readonly [unknown, unknown] {
-	const items = Array.isArray(value) ? value : itfList(field(value, "#tup"));
-	if (items.length !== 2) throw new ItfShapeError(`Expected a pair, got ${JSON.stringify(value)}`);
-	return [items[0], items[1]];
-}
-
 function effectName(value: unknown): EffectName {
 	const name = itfString(value);
 	const known = EFFECTS.find((effect) => effect === name);
@@ -88,7 +64,7 @@ const OUTCOMES = new Map<string, Outcome>([
 ]);
 
 function outcome(value: unknown): Outcome {
-	const tag = itfString(field(value, "tag"));
+	const tag = itfTag(value);
 	const known = OUTCOMES.get(tag);
 	if (!known) throw new ItfShapeError(`Unknown outcome ${tag}`);
 	return known;
@@ -100,11 +76,11 @@ function request(value: unknown): Request {
 }
 
 function effects(value: unknown): EffectName[] {
-	return itfList(field(value, "#set")).map(effectName).sort();
+	return itfSet(value).map(effectName).sort();
 }
 
 function requests(value: unknown): Request[] {
-	return itfList(field(value, "#set")).map(request).sort(byRequest);
+	return itfSet(value).map(request).sort(byRequest);
 }
 
 function byRequest(left: Request, right: Request): number {
@@ -114,15 +90,9 @@ function byRequest(left: Request, right: Request): number {
 function modelState(state: unknown): ModelState {
 	const agenda = field(state, "agenda");
 	const outcomes: Partial<Record<EffectName, Outcome>> = {};
-	for (const entry of itfList(field(field(agenda, "outcomes"), "#map"))) {
-		const [key, value] = itfPair(entry);
-		outcomes[effectName(key)] = outcome(value);
-	}
+	for (const [key, value] of itfMap(field(agenda, "outcomes"))) outcomes[effectName(key)] = outcome(value);
 	const applied: Record<EffectName, number> = { e1: 0, e2: 0 };
-	for (const entry of itfList(field(field(state, "applied"), "#map"))) {
-		const [key, value] = itfPair(entry);
-		applied[effectName(key)] = itfInt(value);
-	}
+	for (const [key, value] of itfMap(field(state, "applied"))) applied[effectName(key)] = itfInt(value);
 	return {
 		epoch: itfInt(field(state, "epoch")),
 		executing: effects(field(agenda, "executing")),
@@ -136,14 +106,8 @@ function modelState(state: unknown): ModelState {
 	};
 }
 
-function pick(state: unknown, name: string): unknown {
-	const option = field(field(state, "mbt::nondetPicks"), name);
-	if (itfString(field(option, "tag")) !== "Some") throw new ItfShapeError(`The step did not pick ${name}`);
-	return field(option, "value");
-}
-
 function stepOf(state: unknown): Step {
-	const action = itfString(field(state, "mbt::actionTaken"));
+	const action = actionTaken(state);
 	const effectStep = EFFECT_STEPS.find((kind) => kind === action);
 	if (effectStep) return { kind: effectStep, effect: effectName(pick(state, "e")) };
 	if (action === "githubHandle")
@@ -183,13 +147,11 @@ function misalignment(before: ModelState, step: Step): string | null {
 }
 
 export function compileWriteRecovery(name: string, document: unknown): WriteTrace {
-	const [first, ...rest] = itfList(field(document, "states"));
-	if (first === undefined || itfString(field(first, "mbt::actionTaken")) !== "init")
-		throw new ItfShapeError(`${name} does not start at init`);
-	const initial = modelState(first);
+	const states = itfStates(name, document);
+	const initial = modelState(states.initial);
 	let before = initial;
 	const steps: CompiledStep[] = [];
-	for (const [index, state] of rest.entries()) {
+	for (const [index, state] of states.rest.entries()) {
 		const step = stepOf(state);
 		const reason = misalignment(before, step);
 		if (reason) throw new TraceCompileError(`${name} state ${index + 1}: ${step.kind} is outside the serial executor schedule: ${reason}`);
@@ -260,19 +222,7 @@ export const WITNESSES: Readonly<Record<WitnessName, (seen: Observation) => bool
 		EFFECTS.some((effect) => seen.outcomes[effect] === "confirmed" && seen.replies.some((reply) => reply.effect === effect)),
 };
 
-const sampled = { file: z.string(), seed: z.string(), maxSteps: z.number().int(), states: z.number().int() };
-export const manifestSchema = z.object({
-	quint: z.string(),
-	module: z.string(),
-	main: z.string(),
-	step: z.string(),
-	traces: z.array(
-		z.union([
-			z.object({ ...sampled, kind: z.literal("witness"), witness: z.enum(WITNESS_NAMES) }),
-			z.object({ ...sampled, kind: z.literal("random") }),
-		]),
-	),
-});
+export const manifestSchema = manifestSchemaOf(WITNESS_NAMES);
 export type TraceManifest = z.infer<typeof manifestSchema>;
 
 const REPOSITORY = { owner: "test", name: "dispatch" };

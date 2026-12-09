@@ -1,0 +1,236 @@
+{
+	"quint": "0.35.0",
+	"module": "tests/replay/seatArbitrationSerial.qnt",
+	"main": "seatArbitrationSerial",
+	"step": "serialStep",
+	"traces": [
+		{
+			"file": "witnessBlockedStopThenExit-0x1.itf.json",
+			"kind": "witness",
+			"witness": "witnessBlockedStopThenExit",
+			"seed": "0x1",
+			"maxSteps": 30,
+			"states": 9
+		},
+		{
+			"file": "witnessBlockedStopThenExit-0x2.itf.json",
+			"kind": "witness",
+			"witness": "witnessBlockedStopThenExit",
+			"seed": "0x2",
+			"maxSteps": 30,
+			"states": 16
+		},
+		{
+			"file": "witnessBlockedStopThenExit-0x3.itf.json",
+			"kind": "witness",
+			"witness": "witnessBlockedStopThenExit",
+			"seed": "0x3",
+			"maxSteps": 30,
+			"states": 8
+		},
+		{
+			"file": "witnessOperationalRetryPreservesApproval-0x1.itf.json",
+			"kind": "witness",
+			"witness": "witnessOperationalRetryPreservesApproval",
+			"seed": "0x1",
+			"maxSteps": 40,
+			"states": 28
+		},
+		{
+			"file": "witnessOperationalRetryPreservesApproval-0x2.itf.json",
+			"kind": "witness",
+			"witness": "witnessOperationalRetryPreservesApproval",
+			"seed": "0x2",
+			"maxSteps": 40,
+			"states": 23
+		},
+		{
+			"file": "witnessOperationalRetryPreservesApproval-0x3.itf.json",
+			"kind": "witness",
+			"witness": "witnessOperationalRetryPreservesApproval",
+			"seed": "0x3",
+			"maxSteps": 40,
+			"states": 19
+		},
+		{
+			"file": "witnessStaleJudgeRejected-0x1.itf.json",
+			"kind": "witness",
+			"witness": "witnessStaleJudgeRejected",
+			"seed": "0x1",
+			"maxSteps": 45,
+			"states": 21
+		},
+		{
+			"file": "witnessStaleJudgeRejected-0x2.itf.json",
+			"kind": "witness",
+			"witness": "witnessStaleJudgeRejected",
+			"seed": "0x2",
+			"maxSteps": 45,
+			"states": 17
+		},
+		{
+			"file": "witnessStaleJudgeRejected-0x3.itf.json",
+			"kind": "witness",
+			"witness": "witnessStaleJudgeRejected",
+			"seed": "0x3",
+			"maxSteps": 45,
+			"states": 10
+		},
+		{
+			"file": "witnessMergedOnRevisedContract-0x1.itf.json",
+			"kind": "witness",
+			"witness": "witnessMergedOnRevisedContract",
+			"seed": "0x1",
+			"maxSteps": 50,
+			"states": 31
+		},
+		{
+			"file": "witnessMergedOnRevisedContract-0x2.itf.json",
+			"kind": "witness",
+			"witness": "witnessMergedOnRevisedContract",
+			"seed": "0x2",
+			"maxSteps": 50,
+			"states": 31
+		},
+		{
+			"file": "witnessMergedOnRevisedContract-0x3.itf.json",
+			"kind": "witness",
+			"witness": "witnessMergedOnRevisedContract",
+			"seed": "0x3",
+			"maxSteps": 50,
+			"states": 46
+		},
+		{
+			"file": "witnessUnimplementedAfterExhaustion-0x1.itf.json",
+			"kind": "witness",
+			"witness": "witnessUnimplementedAfterExhaustion",
+			"seed": "0x1",
+			"maxSteps": 50,
+			"states": 30
+		},
+		{
+			"file": "witnessUnimplementedAfterExhaustion-0x2.itf.json",
+			"kind": "witness",
+			"witness": "witnessUnimplementedAfterExhaustion",
+			"seed": "0x2",
+			"maxSteps": 50,
+			"states": 37
+		},
+		{
+			"file": "witnessUnimplementedAfterExhaustion-0x3.itf.json",
+			"kind": "witness",
+			"witness": "witnessUnimplementedAfterExhaustion",
+			"seed": "0x3",
+			"maxSteps": 50,
+			"states": 39
+		},
+		{
+			"file": "witnessInfraRejected-0x1.itf.json",
+			"kind": "witness",
+			"witness": "witnessInfraRejected",
+			"seed": "0x1",
+			"maxSteps": 30,
+			"states": 15
+		},
+		{
+			"file": "witnessInfraRejected-0x2.itf.json",
+			"kind": "witness",
+			"witness": "witnessInfraRejected",
+			"seed": "0x2",
+			"maxSteps": 30,
+			"states": 10
+		},
+		{
+			"file": "witnessInfraRejected-0x3.itf.json",
+			"kind": "witness",
+			"witness": "witnessInfraRejected",
+			"seed": "0x3",
+			"maxSteps": 30,
+			"states": 4
+		},
+		{
+			"file": "random-0x2a-0.itf.json",
+			"kind": "random",
+			"seed": "0x2a",
+			"maxSteps": 30,
+			"states": 31
+		},
+		{
+			"file": "random-0x2a-1.itf.json",
+			"kind": "random",
+			"seed": "0x2a",
+			"maxSteps": 30,
+			"states": 31
+		},
+		{
+			"file": "random-0x2a-2.itf.json",
+			"kind": "random",
+			"seed": "0x2a",
+			"maxSteps": 30,
+			"states": 31
+		},
+		{
+			"file": "random-0x2a-3.itf.json",
+			"kind": "random",
+			"seed": "0x2a",
+			"maxSteps": 30,
+			"states": 31
+		},
+		{
+			"file": "random-0x2a-4.itf.json",
+			"kind": "random",
+			"seed": "0x2a",
+			"maxSteps": 30,
+			"states": 31
+		},
+		{
+			"file": "random-0x2a-5.itf.json",
+			"kind": "random",
+			"seed": "0x2a",
+			"maxSteps": 30,
+			"states": 31
+		},
+		{
+			"file": "random-0x2a-6.itf.json",
+			"kind": "random",
+			"seed": "0x2a",
+			"maxSteps": 30,
+			"states": 31
+		},
+		{
+			"file": "random-0x2a-7.itf.json",
+			"kind": "random",
+			"seed": "0x2a",
+			"maxSteps": 30,
+			"states": 31
+		},
+		{
+			"file": "random-0x2a-8.itf.json",
+			"kind": "random",
+			"seed": "0x2a",
+			"maxSteps": 30,
+			"states": 31
+		},
+		{
+			"file": "random-0x2a-9.itf.json",
+			"kind": "random",
+			"seed": "0x2a",
+			"maxSteps": 30,
+			"states": 24
+		},
+		{
+			"file": "random-0x2a-10.itf.json",
+			"kind": "random",
+			"seed": "0x2a",
+			"maxSteps": 30,
+			"states": 22
+		},
+		{
+			"file": "random-0x2a-11.itf.json",
+			"kind": "random",
+			"seed": "0x2a",
+			"maxSteps": 30,
+			"states": 17
+		}
+	]
+}

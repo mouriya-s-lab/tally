@@ -10,7 +10,7 @@ function protocol(seat: SeatSpec): string {
 			: seat.subject === "mergeCommit"
 				? "a detached checkout of exactly the merge commit under judgment"
 				: "a checkout of the target branch after every child ticket was delivered";
-	return `Your working directory is ${checkout}. Judge it against the complete current contract and the exact gate stamp. Submit \`dispatch_verdict\` with \`ok\` and a concrete evidence \`note\` (your ticket id, revision, and role ${seat.role} are bound to this seat); the workflow decides where a pass or a failure leads. Do not modify code. Use \`dispatch_escalate\` for a non-programmatic question or blocker.`;
+	return `Your working directory is ${checkout}. Judge it against the complete current contract and the exact gate stamp. Submit \`dispatch_verdict\` with \`ok\` and a concrete evidence \`note\` (your ticket id, revision, and role ${seat.role} are bound to this seat); the workflow decides where a pass or a failure leads. Do not modify code. Use \`dispatch_escalate\` for a non-programmatic question or blocker; a \`blocked\` escalation names its \`cause\` (\`contract\` or \`external\`), and infrastructure faults are refused as blockers. Ending your turn without a verdict only brings a reminder to continue.`;
 }
 
 function askProtocol(ask: MeerkatAsk): string {

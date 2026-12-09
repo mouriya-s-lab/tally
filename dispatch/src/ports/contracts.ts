@@ -19,7 +19,6 @@ import type {
 	Repo,
 	Result,
 	Role,
-	SeatBinding,
 	Sha,
 	SourceScope,
 	Target,

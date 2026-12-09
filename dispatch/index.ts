@@ -266,7 +266,7 @@ export default function dispatch(pi: ExtensionAPI): void {
 			name: "dispatch_step",
 			label: toolLabel("dispatch_step"),
 			description:
-				"Launch a Dispatch ticket once (Dispatch relays its seats automatically) or resolve a ticket/closure with an exceptional ruling, topology edit, effect disposition, or GitHub write actions. Read state via read dispatch://status or dispatch://<ticketId>.",
+				"Launch a Dispatch ticket once (Dispatch relays its seats automatically), resolve a ticket/closure with an operational or normative ruling, topology edit, effect disposition, or GitHub write actions, or declare an exhausted Escalated ticket unimplemented. Read state via read dispatch://status or dispatch://<ticketId>.",
 			loadMode: "essential",
 			parameters: grammar.dispatchStepParametersSchema,
 			defaultInactive: true,

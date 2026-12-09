@@ -172,9 +172,10 @@ const stepArgs = z.object({
 	ticketId: z.string().optional(),
 	launch: z.boolean().optional(),
 	role: z.string().optional(),
-	resolve: z.object({ revision: z.number().optional(), to: z.string().optional() }).optional(),
+	resolve: z.object({ revision: z.number().optional(), kind: z.string().optional(), to: z.string().optional() }).optional(),
+	unimplemented: z.object({ revision: z.number().optional(), cause: z.string().optional() }).optional(),
 });
-const escalateArgs = z.object({ kind: z.string().optional(), reason: z.string().optional() });
+const escalateArgs = z.object({ kind: z.string().optional(), cause: z.string().optional(), reason: z.string().optional() });
 const submitArgs = z.object({ branch: z.string().optional(), head: z.string().optional(), title: z.string().optional() });
 const verdictArgs = z.object({ ok: z.boolean().optional(), note: z.string().optional() });
 
@@ -203,13 +204,21 @@ function ticketSummary(args: unknown): string {
 function stepSummary(args: unknown): string {
 	const parsed = stepArgs.safeParse(args);
 	if (!parsed.success) return "";
-	const { ticketId, launch, role, resolve } = parsed.data;
+	const { ticketId, launch, role, resolve, unimplemented } = parsed.data;
 	if (resolve)
 		return joined([
 			ticketId,
 			tr("resolve", "裁决"),
+			resolve.kind,
 			resolve.to === undefined ? undefined : `→ ${resolve.to}`,
 			resolve.revision === undefined ? undefined : `r${resolve.revision}`,
+		]);
+	if (unimplemented)
+		return joined([
+			ticketId,
+			tr("unimplemented", "判定无法实现"),
+			unimplemented.cause,
+			unimplemented.revision === undefined ? undefined : `r${unimplemented.revision}`,
 		]);
 	if (launch) return joined([ticketId, tr("launch", "启动"), role]);
 	return joined([ticketId]);
@@ -217,7 +226,7 @@ function stepSummary(args: unknown): string {
 
 function escalateSummary(args: unknown): string {
 	const parsed = escalateArgs.safeParse(args);
-	return parsed.success ? joined([parsed.data.kind, parsed.data.reason]) : "";
+	return parsed.success ? joined([parsed.data.kind, parsed.data.cause, parsed.data.reason]) : "";
 }
 
 function submitSummary(args: unknown): string {

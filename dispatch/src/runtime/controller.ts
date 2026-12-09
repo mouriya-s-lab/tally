@@ -36,8 +36,10 @@ import {
 	type ReadonlyAgenda,
 	type Result,
 	type Role,
+	type SeatBinding,
 	type Workflow,
 } from "../domain/model.ts";
+import { type SeatStop, seatStop } from "../domain/seat-stop.ts";
 import { parentSeatRoles, ticketSeatRoles, workflowAgents } from "../domain/workflow.ts";
 import type {
 	AgendaFiles,
@@ -45,7 +47,6 @@ import type {
 	GuardiansPort,
 	HostPort,
 	ProcessPort,
-	SeatExit,
 	SeatHandle,
 	SeatLaunch,
 	SeatWorkspace,
@@ -343,7 +344,10 @@ export class DispatchController {
 	private unexpected(error: unknown): void {
 		this.options.onError({ kind: "host", error: { kind: "unavailable", message: error instanceof Error ? error.message : String(error) } });
 	}
-	seatExited(seat: SeatExit, handedOff: boolean, error: string | null): void {
+	seatStopping(seat: SeatBinding, handedOff: boolean, reminders: number): SeatStop {
+		return this.closed ? { kind: "release" } : seatStop(this.state, seat, handedOff, reminders);
+	}
+	seatExited(seat: SeatBinding, handedOff: boolean, error: string | null): void {
 		if (this.closed) return;
 		if (!handedOff)
 			void this.serial(async () => {

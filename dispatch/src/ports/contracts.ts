@@ -19,6 +19,7 @@ import type {
 	Repo,
 	Result,
 	Role,
+	SeatBinding,
 	Sha,
 	SourceScope,
 	Target,
@@ -80,7 +81,6 @@ export type SeatLaunch = {
 	workspace: SeatWorkspace;
 };
 export type SeatHandle = { agentId: string; sessionId: string; sessionFile: string; jobId: string };
-export type SeatExit = { ticketId: string; role: Role; revision: number };
 export type BoundSeatInfo = { caller: Extract<Caller, { kind: "seat" }>; brief: string };
 export type ResolvedUrlCaller = { kind: "main"; caller: Extract<Caller, { kind: "main" }> } | { kind: "seat"; seat: BoundSeatInfo };
 export interface HostPort {

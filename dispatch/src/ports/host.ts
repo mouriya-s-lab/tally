@@ -17,14 +17,15 @@ import { followMCPTools, type MCPToolFollower } from "@oh-my-pi/pi-coding-agent/
 import { cfgTaskAgentModelOverrides, cfgTaskDisabledAgents } from "@oh-my-pi/pi-coding-agent/task/settings";
 import { USER_TODO_EDIT_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/tools/todo";
 import { omompTool } from "../../omomp-shared/tool-entry.ts";
-import type { Caller, ParseError, PortInput, Result } from "../domain/model.ts";
+import type { Caller, ParseError, PortInput, Result, SeatBinding } from "../domain/model.ts";
 import { parseSeatEscalateParameters, parseSeatSubmitParameters, parseSeatVerdictParameters } from "../domain/parse.ts";
 import { buildPublicGrammar } from "../domain/public-grammar.ts";
+import type { SeatStop } from "../domain/seat-stop.ts";
 import { ASKING } from "../domain/workflow.ts";
 import type { ControllerOutput, RuntimeError } from "../runtime/controller.ts";
 import { type ToolResponse, toolCard, toolLabel } from "../view/tool-cards.ts";
 import { checkout, git, lockBare, type Worktree } from "./bare-cache.ts";
-import type { HostPort, SeatExit, SeatLaunch } from "./contracts.ts";
+import type { HostPort, SeatLaunch } from "./contracts.ts";
 import { registerSeatJob, seatJobs } from "./host-jobs.ts";
 
 const contractSchema = z
@@ -42,7 +43,8 @@ export type HostOptions = {
 	dataDir: string;
 	ticketRevision: (ticketId: string) => number | null;
 	execute: (caller: Caller, input: PortInput) => Promise<Result<ControllerOutput, RuntimeError>>;
-	onExit: (seat: SeatExit, handedOff: boolean, error: string | null) => void;
+	stopping: (seat: SeatBinding, handedOff: boolean, reminders: number) => SeatStop;
+	onExit: (seat: SeatBinding, handedOff: boolean, error: string | null) => void;
 	onSeatError: (ticketId: string, message: string) => void;
 };
 
@@ -411,15 +413,28 @@ export function createHostPort(options: HostOptions): HostPort {
 						};
 						signal.addEventListener("abort", abort, { once: true });
 						let error: string | null = null;
+						const binding: SeatBinding = { ticketId: input.ticketId, role: input.role, revision: input.revision };
 						try {
 							if (signal.aborted) throw new Error("Seat was cancelled before dispatch");
 							await session.prompt(prompt);
 							await session.waitForRunEnd();
-							if (signal.aborted) throw new Error("Seat was cancelled while descendant work settled");
-							if (!handedOff) {
-								const last = session.messages.filter((message) => message.role === "assistant").at(-1);
-								if (last?.role === "assistant" && last.stopReason === "error")
-									error = `the model request failed: ${last.errorMessage || "unknown error"}`;
+							for (let reminders = 0; ; reminders++) {
+								if (signal.aborted) throw new Error("Seat was cancelled while descendant work settled");
+								if (!handedOff) {
+									const last = session.messages.filter((message) => message.role === "assistant").at(-1);
+									if (last?.role === "assistant" && last.stopReason === "error") {
+										error = `the model request failed: ${last.errorMessage || "unknown error"}`;
+										break;
+									}
+								}
+								const stop = options.stopping(binding, handedOff, reminders);
+								if (stop.kind === "release") break;
+								if (stop.kind === "abandon") {
+									error = stop.reason;
+									break;
+								}
+								await session.prompt(stop.text);
+								await session.waitForRunEnd();
 							}
 							return handedOff ? `Ticket ${input.ticketId} handed off.` : `Ticket ${input.ticketId} exited without handoff.`;
 						} catch (cause) {

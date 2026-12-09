@@ -91,7 +91,9 @@
 		}
 	},
 	"scripts": {
-		"check": "biome check . && tsc --noEmit",
+		"typecheck": "tsc --noEmit",
+		"lint": "biome check .",
+		"check": "bun run lint && bun run typecheck",
 		"test": "bun test",
 		"sim": "bun tests/sim/run.ts"
 	},
@@ -110,6 +112,7 @@
 	},
 	"peerDependencies": {
 		"@oh-my-pi/omptype": "*",
+		"@oh-my-pi/pi-ai": "*",
 		"@oh-my-pi/pi-coding-agent": "*",
 		"@oh-my-pi/pi-tui": "*",
 		"@oh-my-pi/pi-utils": "*"

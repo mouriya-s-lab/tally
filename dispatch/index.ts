@@ -143,6 +143,7 @@ class ProcessRuntime {
 					return { ok: false, error: { kind: "domain", error: { kind: "ownershipBlocked", message: "Coordinator has not started" } } };
 				return this.controller.execute(caller, input);
 			},
+			stopping: (seat, handedOff, reminders) => this.controller?.seatStopping(seat, handedOff, reminders) ?? { kind: "release" },
 			onExit: (seat, handedOff, error) => {
 				if (handedOff && error)
 					this.report({

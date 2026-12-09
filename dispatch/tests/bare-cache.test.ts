@@ -210,6 +210,40 @@ describe("bare repository cache shared by coordinator processes", () => {
 		}
 	}, 60_000);
 
+	test("a cache an interrupted clone left without HEAD is cloned again from scratch", async () => {
+		const f = await fixture();
+		try {
+			const head = advance(f);
+			await mkdir(join(bareOf(f), "objects"), { recursive: true });
+			await writeFile(join(bareOf(f), "config"), "[core]\n\tbare = true\n");
+			const tree = await inProcess(f, () => checkout(f.reposDir, join(f.worktreesDir, "agenda-a", "owner"), f.root, base()));
+			expect(tree.bare).toBe(bareOf(f));
+			expect(await git(["-C", tree.path, "rev-parse", "HEAD"])).toBe(head);
+			await intact(bareOf(f));
+		} finally {
+			await rm(f.root, { recursive: true, force: true });
+		}
+	}, 60_000);
+
+	test("a commit checkout of a pull request fetches the pull head that no branch reaches", async () => {
+		const f = await fixture();
+		try {
+			const head = advance(f);
+			await inProcess(f, () => checkout(f.reposDir, join(f.worktreesDir, "seed", "owner"), f.root, base()));
+			const origin = join(f.origins, repo.owner, `${repo.name}.git`);
+			const tree = originGit(f, ["-C", origin, "hash-object", "-w", "-t", "tree", "/dev/null"]);
+			const pull = originGit(f, ["-C", origin, "commit-tree", tree, "-p", head, "-m", "pull request head"]);
+			originGit(f, ["-C", origin, "update-ref", "refs/pull/7/head", pull]);
+			const checkedOut = await inProcess(f, () =>
+				checkout(f.reposDir, join(f.worktreesDir, "agenda-a", "owner"), f.root, { kind: "commit", repo, sha: pull, pull: 7 }),
+			);
+			expect(await git(["-C", checkedOut.path, "rev-parse", "HEAD"])).toBe(pull);
+			await intact(bareOf(f));
+		} finally {
+			await rm(f.root, { recursive: true, force: true });
+		}
+	}, 60_000);
+
 	test("a lock held by a killed process is free at once and leaves nothing in the cache", async () => {
 		const f = await fixture();
 		try {

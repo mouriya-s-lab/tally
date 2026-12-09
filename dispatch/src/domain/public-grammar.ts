@@ -28,6 +28,8 @@ export function buildPublicGrammar(z: PublicZ) {
 	});
 	const conveneSchema = object({ op: z.literal("convene"), parent: issueRefSchema.nullable(), tickets: z.array(entrySchema).min(1) });
 	const tierSchema = z.enum(["simple", "complex"]);
+	const escalationCauseSchema = z.enum(["infrastructure", "contract", "external"]);
+	const rulingKindSchema = z.enum(["operational", "normative"]);
 	const actionSchema = z.union([
 		object({
 			kind: z.literal("publishPr"),
@@ -76,6 +78,7 @@ export function buildPublicGrammar(z: PublicZ) {
 		op: z.literal("resolve"),
 		ticketId: idSchema,
 		revision,
+		kind: rulingKindSchema,
 		ruling: text,
 		to: z.string().regex(/^[A-Za-z][A-Za-z0-9_-]*$/),
 		dependsOn: z.array(idSchema).optional(),
@@ -104,8 +107,24 @@ export function buildPublicGrammar(z: PublicZ) {
 			reason: text,
 			tier: tierSchema.optional(),
 		}),
-		object({ op: z.literal("escalate"), ticketId: idSchema, revision, kind: z.enum(["blocked", "split", "noCode"]), reason: text }),
+		object({
+			op: z.literal("escalate"),
+			ticketId: idSchema,
+			revision,
+			kind: z.literal("blocked"),
+			cause: escalationCauseSchema,
+			reason: text,
+		}),
+		object({ op: z.literal("escalate"), ticketId: idSchema, revision, kind: z.enum(["split", "noCode"]), reason: text }),
 		resolveSchema,
+		object({
+			op: z.literal("unimplemented"),
+			ticketId: idSchema,
+			revision,
+			cause: escalationCauseSchema,
+			reason: text,
+			effects: z.array(effectResolutionSchema).optional(),
+		}),
 		object({ op: z.literal("finish"), summary: text }),
 	]);
 
@@ -272,7 +291,9 @@ export function buildPublicGrammar(z: PublicZ) {
 		launch: z
 			.literal(true)
 			.optional()
-			.describe("true launches this ticket once so Dispatch relays its seats along the workflow. Set exactly one of launch or resolve."),
+			.describe(
+				"true launches this ticket once so Dispatch relays its seats along the workflow. Set exactly one of launch, resolve, or unimplemented.",
+			),
 		role: roleSchema
 			.optional()
 			.describe("Only with launch: the seat role to start; omit to launch the ticket's currently executable seats."),
@@ -280,7 +301,12 @@ export function buildPublicGrammar(z: PublicZ) {
 			revision: revision.describe(
 				"The ticket revision returned by read dispatch://<ticketId> or read dispatch://status. A stale revision is refused.",
 			),
-			ruling: text.describe("The ruling sentence recorded in the ticket history and carried by its seats."),
+			kind: rulingKindSchema.describe(
+				"operational keeps the normative contract and every judge approval on it (retrying a failed GitHub write, re-running checks, re-routing a seat, adding a repair dependency) and is refused while the issue body differs from the contract; normative adopts the current issue body, adds the ruling to the contract every seat carries, and voids approvals recorded under the previous contract.",
+			),
+			ruling: text.describe(
+				"The ruling sentence recorded in the ticket history; a normative ruling is also carried by the ticket's seats as part of its contract.",
+			),
 			to: z
 				.string()
 				.regex(/^[A-Za-z][A-Za-z0-9_-]*$/)
@@ -314,6 +340,20 @@ export function buildPublicGrammar(z: PublicZ) {
 		})
 			.optional()
 			.describe("Record a ruling, edit topology, settle effects, or enqueue GitHub writes."),
+		unimplemented: object({
+			revision: revision.describe(
+				"The revision of the Escalated ticket, as returned by read dispatch://<ticketId>. A stale revision is refused.",
+			),
+			cause: escalationCauseSchema.describe(
+				"Why the ticket cannot be implemented. infrastructure (broken CI, flaky tests, upstream code bugs, merge conflicts, tool or environment errors) is never accepted; contract: the issue contract is contradictory or infeasible as written; external: a genuine external or architectural impossibility outside this repository.",
+			),
+			reason: text.describe("The impossibility and the distinct verified alternatives already exhausted, with evidence."),
+			effects: wireEffectsSchema.optional(),
+		})
+			.optional()
+			.describe(
+				"Declare an Escalated delivery ticket unimplemented, a terminal settlement. Refused for infrastructure faults and before the ticket has two accepted work handoffs.",
+			),
 	});
 
 	const seatSubmitParametersSchema = object({
@@ -337,6 +377,11 @@ export function buildPublicGrammar(z: PublicZ) {
 				"question asks the intent guardians or Main; blocked, split, and noCode report why this ticket cannot be delivered as scoped.",
 			),
 		reason: text.describe("The blocker, question, split, or no-code reason, with the evidence and the decision needed."),
+		cause: escalationCauseSchema
+			.optional()
+			.describe(
+				"Only for kind='blocked', and required there. infrastructure: broken CI, flaky tests, upstream code bugs, merge conflicts, tool or environment errors (never accepted: fix them, or propose a repair ticket with kind split); contract: the issue contract is contradictory or infeasible as written; external: a genuine external or architectural impossibility outside this repository.",
+			),
 		tier: tierField,
 		revision: revision.optional().describe("Optional ticket revision guard; defaults to this seat's bound revision."),
 	});
@@ -357,6 +402,8 @@ export function buildPublicGrammar(z: PublicZ) {
 		targetSchema,
 		roleSchema,
 		tierSchema,
+		escalationCauseSchema,
+		rulingKindSchema,
 		entrySchema,
 		conveneSchema,
 		actionSchema,

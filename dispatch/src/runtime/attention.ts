@@ -1,4 +1,4 @@
-import { awaitsLaunch, delivered, ESCALATES_ON_FAILURE, parentDefinition } from "../domain/engine.ts";
+import { agendaConcluded, awaitsLaunch, ESCALATES_ON_FAILURE } from "../domain/engine.ts";
 import type { Action, ReadonlyAgenda, Role } from "../domain/model.ts";
 import { ESCALATED, parentSeatRoles, ticketSeatRoles } from "../domain/workflow.ts";
 
@@ -37,9 +37,7 @@ export function attentionItems(agenda: ReadonlyAgenda, active: (ticketId: string
 			items.push({ kind: "failed", ticket: effect.ticketId, effect: effect.id, action: effect.action.kind });
 	const ticketRoles = ticketSeatRoles(agenda.workflow);
 	const settled =
-		agenda.tickets.every((ticket) => delivered(agenda, ticket)) &&
-		(!agenda.parent || (closure !== null && parentDefinition(agenda.workflow, closure)?.kind === "final")) &&
-		agenda.effects.every((effect) => effect.state.kind === "confirmed" || effect.state.kind === "cancelled") &&
+		agendaConcluded(agenda) &&
 		!agenda.tickets.some((ticket) => ticketRoles.some((role) => active(ticket.id, role))) &&
 		!(closure && parentSeatRoles(agenda.workflow).some((role) => active(closure.id, role)));
 	if (settled) items.push({ kind: "finish" });

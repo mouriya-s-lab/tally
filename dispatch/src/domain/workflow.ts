@@ -7,6 +7,7 @@ export const ESCALATED = "Escalated";
 export const ASKING = "Asking";
 /** No workflow state may take its name. */
 export const REPLACED = "Replaced";
+export const UNIMPLEMENTED = "Unimplemented";
 
 export type Condition =
 	| { kind: "checks"; is: ChecksSnapshot["kind"] }
@@ -318,6 +319,7 @@ function states<S>(value: unknown, path: string, parse: (value: unknown, path: s
 		if (key === ESCALATE || key === ESCALATED) throw new Invalid(`${path}.${key}`, `${key} is reserved for Main's escalation`);
 		if (key === ASKING) throw new Invalid(`${path}.${key}`, `${key} is reserved for a worker question the intent guardians settle`);
 		if (key === REPLACED) throw new Invalid(`${path}.${key}`, `${key} is reserved for a ticket whose issue was replaced while it asked`);
+		if (key === UNIMPLEMENTED) throw new Invalid(`${path}.${key}`, `${key} is reserved for a ticket Main declared unimplemented`);
 		result[key] = parse(item, `${path}.${key}`);
 	}
 	if (!Object.keys(result).length) throw new Invalid(path, "must define at least one state");

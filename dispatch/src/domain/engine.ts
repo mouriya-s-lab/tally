@@ -13,6 +13,7 @@ import {
 	type Effect,
 	type EffectResult,
 	type Entry,
+	type EscalationCause,
 	type Facts,
 	type IssueRef,
 	type MeerkatAsk,
@@ -27,6 +28,7 @@ import {
 	type ReadonlyAgenda,
 	type Result,
 	type Role,
+	type RulingKind,
 	type Ticket,
 	type Tier,
 	type WorkerStarted,
@@ -47,6 +49,7 @@ import {
 	routeTarget,
 	stagePassed,
 	type TicketState,
+	UNIMPLEMENTED,
 } from "./workflow.ts";
 
 const SYSTEM: NoteAuthor = { kind: "system" },
@@ -63,7 +66,6 @@ function note(ticket: Ticket, author: NoteAuthor, kind: NoteKind, text: string, 
 }
 function escalateTicket(ticket: Ticket, text: string, at: number, kind: NoteKind): void {
 	ticket.revision++;
-	ticket.gates = {};
 	ticket.state = ESCALATED;
 	ticket.ask = null;
 	note(ticket, SYSTEM, kind, text, at);
@@ -81,7 +83,7 @@ export function enqueue(state: Agenda, ticketId: string, action: Action, origin:
 }
 
 export function ticketDefinition(workflow: DeepReadonly<Workflow>, ticket: ReadonlyTicket): DeepReadonly<TicketState> | null {
-	return ticket.state === ESCALATED || ticket.state === ASKING || ticket.state === REPLACED
+	return ticket.state === ESCALATED || ticket.state === ASKING || ticket.state === REPLACED || ticket.state === UNIMPLEMENTED
 		? null
 		: (workflow.ticket.states[ticket.state] ?? null);
 }
@@ -280,6 +282,8 @@ function finalProblem(ticket: ReadonlyTicket, facts: Facts): string | null {
 			return terminal.bodyHash === issue.bodyHash ? null : "the noCode ruling no longer matches the issue contract";
 		case "replaced":
 			return `the issue was replaced by ${terminal.by}, not delivered through this workflow`;
+		case "unimplemented":
+			return `Main declared the ticket unimplemented (${terminal.cause}), not delivered through this workflow`;
 		case "merged": {
 			const head = targetHead(facts, ticket.target);
 			return head && contains(facts, ticket.target.repo, terminal.mergeSha, head) ? null : "the merge is no longer in the target";
@@ -801,6 +805,7 @@ function ticketFrom(state: Agenda, entry: Entry, facts: Facts, at: number): Resu
 		contract: { revision: 1, bodyHash: source.bodyHash, body: source.body },
 		state: initial,
 		started: false,
+		attempts: 0,
 		visits: entry.adoptPr ? {} : { [initial]: 1 },
 		sessions: {},
 		pr: null,
@@ -855,6 +860,15 @@ export function createAgenda(input: ConveneInput, workflow: Workflow, facts: Fac
 	}
 	reconcile(state, facts, at);
 	return { ok: true, value: state };
+}
+export function agendaConcluded(state: ReadonlyAgenda): boolean {
+	const closure = state.closure,
+		unimplemented = state.tickets.some((ticket) => ticket.state === UNIMPLEMENTED);
+	return (
+		state.tickets.every((ticket) => delivered(state, ticket) || ticket.state === UNIMPLEMENTED) &&
+		(!state.parent || unimplemented || (closure !== null && parentDefinition(state.workflow, closure)?.kind === "final")) &&
+		state.effects.every((effect) => effect.state.kind === "confirmed" || effect.state.kind === "cancelled")
+	);
 }
 export function belongsTo(state: ReadonlyAgenda, issue: IssueRef): boolean {
 	return (state.parent !== null && sameRef(state.parent, issue)) || state.tickets.some((ticket) => sameRef(ticket.issue, issue));
@@ -942,6 +956,12 @@ export const REPLAYABLE: Readonly<Record<Action["kind"], boolean>> = {
 	setProjectField: false,
 	requestAnswer: true,
 };
+
+export const ADMISSIBLE_CAUSE: Readonly<Record<EscalationCause, boolean>> = { infrastructure: false, contract: true, external: true };
+export const ATTEMPT_BUDGET: { readonly unimplemented: number } = { unimplemented: 2 };
+export const RENEWS_CONTRACT: Readonly<Record<RulingKind, boolean>> = { operational: false, normative: true };
+const INFRASTRUCTURE_ESCALATION =
+	"Infrastructure faults (broken CI, flaky tests, upstream code bugs, merge conflicts, tool or environment errors) are not grounds for escalation. Fix a fault inside this repository yourself and hand off; for a fault outside this ticket's scope, escalate with kind split proposing the prerequisite repair ticket.";
 
 const RETRY_RESENDS: Readonly<Record<Action["kind"], boolean>> = {
 	publishPr: false,
@@ -1296,7 +1316,7 @@ export function statusOnDone(previous: ReadonlyAgenda, next: Agenda, meerkat: Me
 const RESOLVE_ACTIONS: readonly Action["kind"][] = ["replaceBody", "createIssue", "attachChild", "rerunChecks"];
 function settleEffects(
 	next: Agenda,
-	operation: Extract<PortInput, { op: "resolve" }>,
+	operation: Pick<Extract<PortInput, { op: "resolve" }>, "ticketId" | "ruling" | "effects">,
 	facts: Facts,
 	at: number,
 ): Result<null, DomainError> {
@@ -1354,11 +1374,14 @@ function resolveClosure(
 		);
 	if (!(operation.to in next.workflow.parent.states))
 		return reject("invalidTransition", `${operation.to} is not a state of the parent workflow`);
-	closure.rulings.push({ at, summary: operation.ruling });
+	if (RENEWS_CONTRACT[operation.kind]) {
+		closure.rulings.push({ at, summary: operation.ruling });
+		closure.gates = {};
+	}
+	closure.notes.push(`${operation.kind} ruling: ${operation.ruling}`);
 	const stamp = parentStamp(next, facts);
 	if (!stamp) return reject("sourceChanged", "Children are not complete at source");
 	closure.stamp = stamp;
-	closure.gates = {};
 	const settled = settleEffects(next, operation, facts, at);
 	if (!settled.ok) return settled;
 	enterParent(next, closure, operation.to, facts, at);
@@ -1410,11 +1433,13 @@ function resolveTicket(
 	}
 	const source = facts.issues.find((issue) => sameRef(issue.ref, ticket.issue));
 	if (!source) return reject("sourceUnavailable", "Issue contract is unavailable");
-	if (source.bodyHash !== ticket.contract.bodyHash)
+	if (RENEWS_CONTRACT[operation.kind]) {
 		ticket.contract = { revision: ticket.contract.revision + 1, bodyHash: source.bodyHash, body: source.body };
-	ticket.rulings.push({ at, summary: operation.ruling });
-	note(ticket, MAIN, "ruling", operation.ruling, at);
-	ticket.gates = {};
+		ticket.rulings.push({ at, summary: operation.ruling });
+		ticket.gates = {};
+	} else if (source.bodyHash !== ticket.contract.bodyHash)
+		return reject("sourceChanged", "The issue body differs from the ticket contract; only a normative ruling adopts it");
+	note(ticket, MAIN, "ruling", `${operation.kind}: ${operation.ruling}`, at);
 	if (operation.dependsOn) ticket.dependsOn = operation.dependsOn;
 	if (operation.target) {
 		if (!sameTarget(operation.target, ticket.target)) ticket.sessions = {};
@@ -1435,7 +1460,8 @@ function resolveTicket(
 			ticket.pr = { ref: pr.ref, headRepo: pr.headRepo, branch: pr.headBranch, head: pr.head, title: pr.title, body: pr.body };
 	}
 	if (operation.noCode) ticket.terminal = { kind: "noCode", bodyHash: source.bodyHash, reason: operation.noCode, at };
-	else if (ticket.terminal?.kind === "noCode" || ticket.terminal?.kind === "replaced") ticket.terminal = null;
+	else if (ticket.terminal?.kind === "noCode" || ticket.terminal?.kind === "replaced" || ticket.terminal?.kind === "unimplemented")
+		ticket.terminal = null;
 	const settled = settleEffects(next, operation, facts, at);
 	if (!settled.ok) return settled;
 	if (!staysAsking) enterTicket(next, ticket, operation.to, facts, at);
@@ -1470,14 +1496,11 @@ export function applyOperation(
 	if (operation.op === "finish") {
 		if (!main) return reject("unauthorized", "Only the attached Main may finish");
 		reconcile(next, facts, at);
-		const closure = next.closure,
-			closed = closure ? parentDefinition(next.workflow, closure)?.kind === "final" : false;
-		if (
-			next.tickets.some((ticket) => !delivered(next, ticket)) ||
-			(next.parent && !closed) ||
-			next.effects.some((effect) => effect.state.kind !== "confirmed" && effect.state.kind !== "cancelled")
-		)
-			return reject("invalidTransition", "All tickets, effects, and parent closure must be complete");
+		if (!agendaConcluded(next))
+			return reject(
+				"invalidTransition",
+				"Every ticket must be delivered or declared unimplemented, every effect settled, and the parent closure complete unless a ticket is unimplemented",
+			);
 		next.summary = operation.summary;
 		next.lifecycle = "completed";
 		next.version++;
@@ -1515,6 +1538,27 @@ export function applyOperation(
 		if (!main) return reject("unauthorized", "Only the attached Main may resolve");
 		const resolved = closure ? resolveClosure(next, closure, operation, facts, at) : resolveTicket(next, ticket!, operation, facts, at);
 		if (!resolved.ok) return resolved;
+	} else if (operation.op === "unimplemented") {
+		if (!main) return reject("unauthorized", "Only the attached Main may declare a ticket unimplemented");
+		if (!ticket || ticket.state !== ESCALATED)
+			return reject("invalidTransition", "Only an Escalated delivery ticket can be declared unimplemented");
+		if (!ADMISSIBLE_CAUSE[operation.cause])
+			return reject(
+				"infrastructureFault",
+				"An infrastructure fault is never grounds for an unimplemented declaration; rule so the fault is fixed in this ticket or in a prerequisite repair ticket",
+			);
+		if (ticket.attempts < ATTEMPT_BUDGET.unimplemented)
+			return reject(
+				"attemptsRemaining",
+				`Ticket ${ticket.id} has ${ticket.attempts} accepted work handoff(s); an unimplemented declaration needs ${ATTEMPT_BUDGET.unimplemented} distinct verified attempts, so resolve it into another attempt first`,
+			);
+		const settled = settleEffects(next, { ticketId: ticket.id, ruling: operation.reason, effects: operation.effects }, facts, at);
+		if (!settled.ok) return settled;
+		ticket.revision++;
+		ticket.gates = {};
+		ticket.state = UNIMPLEMENTED;
+		ticket.terminal = { kind: "unimplemented", cause: operation.cause, reason: operation.reason, at };
+		note(ticket, MAIN, "ruling", `unimplemented (${operation.cause}): ${operation.reason}`, at);
 	} else if (operation.op === "submit") {
 		const definition = ticket ? ticketDefinition(next.workflow, ticket) : null;
 		if (
@@ -1539,14 +1583,17 @@ export function applyOperation(
 			body: operation.body,
 		};
 		ticket.sessions[caller.role] = caller.sessionFile;
+		ticket.attempts++;
 		enterTicket(next, ticket, routeTarget(definition.on.submitted, ticketHolds(ticket, facts)), facts, at);
 	} else if (operation.op === "escalate") {
 		if (!seat || caller.kind !== "seat") return reject("unauthorized", "Only the active ticket seat may escalate");
+		if (operation.kind === "blocked" && !ADMISSIBLE_CAUSE[operation.cause]) return reject("infrastructureFault", INFRASTRUCTURE_ESCALATION);
+		const raised = operation.kind === "blocked" ? `blocked (${operation.cause})` : operation.kind;
 		if (ticket) {
 			const definition = ticketDefinition(next.workflow, ticket);
 			if (!definition || !availableRoles(next, ticket).includes(caller.role))
 				return reject("invalidTransition", "Seat is no longer actionable");
-			note(ticket, { kind: "seat", role: caller.role }, "escalation", `${operation.kind}: ${operation.reason}`, at);
+			note(ticket, { kind: "seat", role: caller.role }, "escalation", `${raised}: ${operation.reason}`, at);
 			if (definition.kind === "work") {
 				ticket.sessions[caller.role] = caller.sessionFile;
 				if (ask && operation.kind === "question")
@@ -1563,7 +1610,7 @@ export function applyOperation(
 			}
 		} else if (closure && closureRoles(next).includes(caller.role)) {
 			const definition = parentDefinition(next.workflow, closure);
-			closure.notes.push(`${caller.role} ${operation.kind}: ${operation.reason}`);
+			closure.notes.push(`${caller.role} ${raised}: ${operation.reason}`);
 			if (definition?.kind === "judge") {
 				delete closure.gates[closure.state];
 				enterParent(next, closure, routeTarget(definition.on.escalated, parentHolds(closure)), facts, at);

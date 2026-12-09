@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import path from "node:path";
-import { type BoundaryFailure, type BoundaryReport, domainScope, openBoundaryChecker } from "./structure/domain-boundary.ts";
+import { type BoundaryFailure, type BoundaryReport, checkDomainBoundary, domainScope } from "./structure/domain-boundary.ts";
+import { openTsProjects, relativePosix } from "./structure/ts-project.ts";
 
 const ROOT = path.resolve(import.meta.dir, "..");
 const FIXTURES = path.join(ROOT, ".domain-boundary-fixtures");
@@ -181,7 +182,7 @@ function caseDir(name: string): string {
 }
 
 function describeFailure(dir: string, failure: BoundaryFailure): string {
-	const local = (file: string) => path.relative(dir, path.join(ROOT, file)).split(path.sep).join("/");
+	const local = (file: string) => relativePosix(dir, path.join(ROOT, file));
 	const subject = failure.kind === "banned-module" ? failure.banned : failure.text;
 	const via = failure.via.length === 0 ? "" : ` via ${failure.via.map((hop) => `${local(hop.file)}:${hop.line}`).join(" > ")}`;
 	return `${failure.kind} ${local(failure.file)}:${failure.line} ${failure.form} ${subject}${via}`;
@@ -192,31 +193,33 @@ const virtualFiles = new Map(
 		Object.entries(fixture.files).map(([file, lines]) => [path.join(caseDir(fixture.name), file), lines.join("\n")] as const),
 	),
 );
-const checker = openBoundaryChecker(ROOT, virtualFiles);
+const projects = openTsProjects(ROOT, virtualFiles);
 let fixtureReport: BoundaryReport;
 
 beforeAll(async () => {
-	fixtureReport = await checker.check(
+	fixtureReport = await checkDomainBoundary(
+		projects,
+		ROOT,
 		[...virtualFiles.keys()].filter((file) => file.includes(`${path.sep}src${path.sep}domain${path.sep}`)),
 	);
 });
 
 afterAll(async () => {
-	await checker.close();
+	await projects.close();
 });
 
 test("no src/domain file reaches the host session package, node:fs or node:child_process, directly or through repository files", async () => {
 	const scope = domainScope(ROOT);
-	const report = await checker.check(scope);
+	const report = await checkDomainBoundary(projects, ROOT, scope);
 	expect(report.failures).toEqual([]);
-	expect(report.scanned).toEqual(expect.arrayContaining(scope.map((file) => path.relative(ROOT, file).split(path.sep).join("/"))));
+	expect(report.scanned).toEqual(expect.arrayContaining(scope.map((file) => relativePosix(ROOT, file))));
 });
 
 describe("domain boundary gate against adversarial fixtures", () => {
 	for (const fixture of CASES) {
 		test(fixture.name, () => {
 			const dir = caseDir(fixture.name);
-			const prefix = `${path.relative(ROOT, dir).split(path.sep).join("/")}/`;
+			const prefix = `${relativePosix(ROOT, dir)}/`;
 			const failures = fixtureReport.failures.filter((failure) => failure.file.startsWith(prefix));
 			expect(failures.map((failure) => describeFailure(dir, failure))).toEqual([...fixture.expected]);
 		});

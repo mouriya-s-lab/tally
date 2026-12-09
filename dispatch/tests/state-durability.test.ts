@@ -127,6 +127,72 @@ console.log(JSON.stringify({result,directories}));`,
 		}
 	});
 
+	test("a save publishes only by renaming a synced temporary file, then syncs the directory; an unchanged save syncs both in place", async () => {
+		const root = await mkdtemp(join(tmpdir(), "dispatch-publish-"));
+		try {
+			const driver = join(root, "trace.ts"),
+				source = resolve("src/ports/state.ts");
+			await writeFile(
+				driver,
+				`import {syncBuiltinESMExports} from 'node:module';
+const fs=require('node:fs/promises');
+const original={open:fs.open,rename:fs.rename};
+const trace:string[][]=[];
+fs.open=async (...args:Parameters<typeof original.open>)=>{
+  const handle=await original.open(...args);
+  const path=String(args[0]),sync=handle.sync.bind(handle);
+  trace.push(['open',path,String(args[1]??'r')]);
+  handle.sync=async()=>{trace.push(['sync',path]);return sync();};
+  return handle;
+};
+fs.rename=async (from:string,to:string)=>{trace.push(['rename',from,to]);return original.rename(from,to);};
+syncBuiltinESMExports();
+const {createAgendaFiles}=await import(${JSON.stringify(source)});
+const files=createAgendaFiles(${JSON.stringify(root)});
+const state=${JSON.stringify(agenda())};
+const advanced=structuredClone(state);
+advanced.version=2;
+advanced.tickets[0].notes.push({at:2,author:{kind:'main'},kind:'ruling',text:'Advance.'});
+const saves=[];
+for(const [expected,value] of [[null,state],[null,state],[1,advanced]]){
+  const from=trace.length;
+  saves.push({result:await files.save(expected,value),trace:trace.slice(from)});
+}
+console.log(JSON.stringify(saves));`,
+			);
+			const child = Bun.spawn([process.execPath, driver], { stdout: "pipe", stderr: "pipe" });
+			const output = await new Response(child.stdout).text(),
+				errors = await new Response(child.stderr).text();
+			expect(await child.exited).toBe(0);
+			if (errors) throw new Error(errors);
+			const saves = z
+				.array(z.object({ result: z.object({ ok: z.literal(true), value: z.literal(null) }), trace: z.array(z.array(z.string())) }))
+				.parse(JSON.parse(output));
+			const directory = join(root, "state"),
+				target = join(directory, `${agenda().id}.json`);
+			const at = (trace: string[][], step: string[]) => trace.findIndex((entry) => Bun.deepEquals(entry, step));
+			for (const save of [saves[0]!, saves[2]!]) {
+				const renames = save.trace.filter(([kind]) => kind === "rename");
+				expect(renames).toHaveLength(1);
+				const [, temporary = "", renamedTo] = renames[0]!;
+				expect(renamedTo).toBe(target);
+				expect(temporary.startsWith(`${directory}/.`) && temporary.endsWith(".tmp")).toBe(true);
+				expect(save.trace.filter(([kind, path, flags]) => kind === "open" && path === target && flags !== "r")).toEqual([]);
+				const renamed = at(save.trace, renames[0]!);
+				expect(at(save.trace, ["open", temporary, "wx"])).toBeGreaterThanOrEqual(0);
+				expect(at(save.trace, ["sync", temporary])).toBeGreaterThanOrEqual(0);
+				expect(at(save.trace, ["sync", temporary])).toBeLessThan(renamed);
+				expect(save.trace.slice(renamed + 1)).toContainEqual(["sync", directory]);
+			}
+			const unchanged = saves[1]!.trace;
+			expect(unchanged.filter(([kind]) => kind === "rename")).toEqual([]);
+			expect(at(unchanged, ["sync", target])).toBeGreaterThanOrEqual(0);
+			expect(unchanged.slice(at(unchanged, ["sync", target]) + 1)).toContainEqual(["sync", directory]);
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	});
+
 	test("an unchanged save repairs durability without replacing, whatever expectedVersion was passed", async () => {
 		const root = await mkdtemp(join(tmpdir(), "dispatch-retry-"));
 		try {

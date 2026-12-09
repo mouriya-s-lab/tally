@@ -149,10 +149,17 @@ test("under Meerkat an Owner question waits in Asking with an ask comment; Meerk
 		state: "Escalated",
 		ask: null,
 	});
-	for (const kind of ["blocked", "split", "noCode"] as const)
+	for (const escalation of [{ kind: "blocked", cause: "contract" }, { kind: "split" }, { kind: "noCode" }] as const)
 		expect(
 			applied(
-				applyOperation(agenda, { op: "escalate", ticketId: "one", revision, kind, reason: "r" }, owner(revision), facts, 2, MEERKAT.ask),
+				applyOperation(
+					agenda,
+					{ op: "escalate", ticketId: "one", revision, ...escalation, reason: "r" },
+					owner(revision),
+					facts,
+					2,
+					MEERKAT.ask,
+				),
 			).tickets[0],
 		).toMatchObject({ state: "Escalated", ask: null });
 });
@@ -185,7 +192,7 @@ test("a confirmed ask comment records its id and asks the guardians exactly once
 	const ruled = applied(
 		applyOperation(
 			asked,
-			{ op: "resolve", ticketId: "one", revision: revision + 1, ruling: "Main rules instead.", to: "Coding" },
+			{ op: "resolve", kind: "normative", ticketId: "one", revision: revision + 1, ruling: "Main rules instead.", to: "Coding" },
 			{ kind: "main", agentId: "Main", sessionId: "main", sessionFile: null },
 			facts,
 			6,

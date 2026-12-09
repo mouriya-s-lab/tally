@@ -127,7 +127,7 @@ describe("dispatch tool cards", () => {
 					props: {
 						items: [
 							{ k: "Error", v: [{ t: "parse", s: "error" }] },
-							{ k: "Reason", v: "Specify exactly one of launch or resolve" },
+							{ k: "Reason", v: "Specify exactly one of launch, resolve, or unimplemented" },
 						],
 					},
 					children: [],

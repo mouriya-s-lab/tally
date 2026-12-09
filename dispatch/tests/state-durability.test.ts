@@ -37,6 +37,7 @@ function agenda(): Agenda {
 				state: "Coding",
 				sessions: {},
 				visits: { Coding: 1 },
+				attempts: 0,
 				started: false,
 				pr: null,
 				gates: {},

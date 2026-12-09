@@ -2,6 +2,22 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- `dispatch_step` `resolve` requires `kind`: `normative` adopts the current issue body as a new contract revision, records the ruling and drops every approval, while `operational` keeps the contract, the rulings and every approval, records only a note, and is refused while the issue body differs from the ticket contract
+- `dispatch_escalate` with `kind: "blocked"` requires `cause` (`infrastructure`, `contract` or `external`), and `cause` is refused on other kinds; a blocked escalation with cause `infrastructure` is refused with `infrastructureFault` and tells the seat to fix the fault or propose a repair ticket with `split`
+- Workflow files may no longer name a state `Unimplemented`, which is reserved for tickets Main declared unimplemented
+
+### Added
+
+- A seat whose turn ends without a handoff is prompted to continue up to three times before its ticket escalates; seats on a superseded revision or a state that no longer offers their role are let go without a prompt
+- Every accepted `dispatch_submit` counts as an attempt on its ticket, and `dispatch_step` `unimplemented` declares an Escalated delivery ticket with at least two attempts unimplemented for a `contract` or `external` cause; the ticket ends in the reserved state `Unimplemented`, does not count as delivered, and lets `finish` complete without the parent closure
+- `tests/seat-arbitration-replay.test.ts` replays every `seatArbitration.qnt` witness and seeded random traces against the real controller, with tamper counterexamples for each arbitration rule
+
+### Changed
+
+- Escalations keep the approvals already given, so an operational ruling back to a merge state merges on them without seating the judges again
+
 ## [0.4.3] - 2026-12-08
 
 ### Changed

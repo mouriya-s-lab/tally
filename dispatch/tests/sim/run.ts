@@ -19,6 +19,7 @@ import { createAgendaFiles } from "../../src/ports/state.ts";
 import { askCases } from "./ask.ts";
 import { git, remotePath, type SimState, seedGitHub, withState } from "./github-sim.ts";
 import type { Expect, Scenario, TicketSpec } from "./scenario.ts";
+import { concernName, describeEntry, REGISTER } from "./witnesses.ts";
 
 const ROOT = resolve(import.meta.dir, "../..");
 const MEERKAT_CONFIG = join(ROOT, "tests/sim/meerkat-config");
@@ -1467,10 +1468,21 @@ cases.push({
 });
 cases.push(...askCases({ agenda, waitUntil, start, kill, modelLog, seatSessions, simState, commonChecks }));
 
-const selected = process.argv.slice(2);
+const known = new Set(cases.map((item) => item.name));
+for (const entry of REGISTER)
+	if (entry.kind === "scenario")
+		for (const name of entry.cases)
+			if (!known.has(name)) throw new Error(`The witness register maps ${concernName(entry.concern)} to the missing sim case ${name}`);
+const requested = process.argv.slice(2);
+const selected = requested.flatMap((name) => {
+	const concerned = REGISTER.filter((entry) => concernName(entry.concern) === name);
+	for (const entry of concerned) console.log(`${name} ${describeEntry(entry)}`);
+	const mapped = concerned.flatMap((entry) => (entry.kind === "scenario" ? entry.cases : []));
+	return concerned.length ? mapped : [name];
+});
 let failed = false;
 for (const spec of cases.filter(
-	(item) => !selected.length || selected.some((name) => item.name === name || item.name.startsWith(`${name}/`)),
+	(item) => !requested.length || selected.some((name) => item.name === name || item.name.startsWith(`${name}/`)),
 )) {
 	const run = setup(spec);
 	const began = Date.now();

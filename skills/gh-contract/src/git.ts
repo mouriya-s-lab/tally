@@ -1,6 +1,6 @@
 // Local git facts for a checkout.
 
-import { type Changes, changedFilesRemote, isAncestorRemote } from "./github.ts";
+import { type Changes, changedFilesRemote, compareCommitSubjects, isAncestorRemote } from "./github.ts";
 import { EnvError, run, runOk, UsageError } from "./proc.ts";
 import { type Repo, repoFromRemote } from "./ref.ts";
 
@@ -61,6 +61,17 @@ export async function defaultBranchRef(path: string): Promise<string> {
     if ((await run(["git", "-C", path, "rev-parse", "--verify", "--quiet", b])).code === 0) return b;
   }
   throw new EnvError(`${path}: cannot determine origin default branch`);
+}
+
+export async function commitSubjectsFromDefault(co: Checkout | null, repo: Repo, head: string): Promise<readonly string[]> {
+  if (co !== null && (await hasCommit(co.path, head))) {
+    const base = await defaultBranchRef(co.path).catch(() => null);
+    if (base !== null) {
+      const r = await run(["git", "-C", co.path, "log", "--format=%s", `${base}..${head}`]);
+      if (r.code === 0) return r.stdout.split("\n").filter((l) => l !== "");
+    }
+  }
+  return compareCommitSubjects(repo, head);
 }
 
 export async function fetchRefs(path: string, remote: string, refs: readonly string[]): Promise<void> {

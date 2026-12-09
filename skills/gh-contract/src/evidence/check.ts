@@ -1,7 +1,7 @@
 // Evidence completeness: for every expected result and every step it owes, is there a record valid for the current inputs?
 
 import { type Changes, type Check, type IssueData, mergeBaseRemote, type PrData } from "../github.ts";
-import { type Checkout, changedFiles, checkoutAt, headOf, isAncestor, mergeBase } from "../git.ts";
+import { type Checkout, changedFiles, checkoutAt, commitSubjectsFromDefault, headOf, isAncestor, mergeBase } from "../git.ts";
 import { codeRepo, type IssueBody, type TypedOutcome } from "../issue.ts";
 import { type Diagnostic, type Face, IMAGE_TYPES, type Kind, proofOf } from "../model.ts";
 import { localPatchId, type PatchId, prPatchId } from "../patch.ts";
@@ -16,7 +16,24 @@ export type Mode =
   | { readonly kind: "local"; readonly checkout: Checkout; readonly baseRef: string }
   | { readonly kind: "integration"; readonly merges: readonly ChildMerge[] };
 
-export type ChildMerge = { readonly child: string; readonly repo: Repo; readonly commit: string; readonly mergedAt: string };
+export type ChildMerge = {
+  readonly child: string;
+  readonly repo: Repo;
+  readonly commit: string;
+  readonly mergedAt: string;
+  readonly prNumber?: number;
+};
+
+export function hasReplayedPrSubject(subjects: readonly string[], prNumber: number): boolean {
+  const suffix = `(#${prNumber})`;
+  return subjects.some((s) => s.trimEnd().endsWith(suffix));
+}
+
+async function containsMergedPr(co: Checkout | null, m: ChildMerge, head: string): Promise<boolean> {
+  if (await isAncestor(co, m.repo, m.commit, head)) return true;
+  if (m.prNumber === undefined) return false;
+  return hasReplayedPrSubject(await commitSubjectsFromDefault(co, m.repo, head), m.prNumber);
+}
 
 export type NearMiss = {
   readonly recordId: string;
@@ -212,7 +229,7 @@ async function judge(r: EvidenceRecord, rule: StepRule, outcome: TypedOutcome, m
           return repo !== null && sameRepo(repo, m.repo);
         });
         if (co === undefined) return { kind: "stale", reason: `没有 ${m.repo.owner}/${m.repo.name} 的检出（${m.child}）` };
-        if (!(await isAncestor(await localCheckout(co.path), m.repo, m.commit, co.head))) {
+        if (!(await containsMergedPr(await localCheckout(co.path), m, co.head))) {
           return { kind: "stale", reason: `${m.repo.owner}/${m.repo.name}@${co.head.slice(0, 7)} 不含 ${m.child} 的合并提交` };
         }
         if (r.startedAt <= m.mergedAt) return { kind: "stale", reason: `采集时间 ${r.startedAt} 早于 ${m.child} 合并时间 ${m.mergedAt}` };

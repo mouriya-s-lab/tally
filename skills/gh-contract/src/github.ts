@@ -315,6 +315,15 @@ export async function compareDiff(repo: Repo, base: string, head: string): Promi
   return runOk(["gh", "api", `repos/${repoKey(repo)}/compare/${base}...${head}`, "-H", "Accept: application/vnd.github.diff"]);
 }
 
+export async function compareCommitSubjects(repo: Repo, head: string): Promise<readonly string[]> {
+  const base = await repoDefaultBranch(repo);
+  const rows = arr(
+    await ghJson(["api", `repos/${repoKey(repo)}/compare/${base}...${head}`, "--jq", '[.commits[].commit.message | split("\\n")[0]]']),
+    "compare.commits",
+  );
+  return rows.map((x) => str(x, "compare.commit.subject"));
+}
+
 export async function repoDefaultBranch(repo: Repo): Promise<string> {
   const res = obj(await ghJson(["api", `repos/${repoKey(repo)}`, "--jq", "{branch: .default_branch}"]), "repo");
   return str(field(res, "branch"), "repo.default_branch");

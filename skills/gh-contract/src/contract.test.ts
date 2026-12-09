@@ -2,7 +2,8 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { chmodSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { type CheckResult, checkEvidence, describe as describeCheck, type OutcomeStatus, outcomeVerdict, type Proof, type StepStatus } from "./evidence/check.ts";
+import { type CheckResult, checkEvidence, describe as describeCheck, hasReplayedPrSubject, type OutcomeStatus, outcomeVerdict, type Proof, type StepStatus } from "./evidence/check.ts";
+import { integrationMerges } from "./evidence/publish.ts";
 import { type EvidenceRecord, loadRecords, loadRecordsDetailed, missingQuotes } from "./evidence/record.ts";
 import { packComplete, parsePack, renderPack, toPack } from "./evidence/render.ts";
 import { scanSecrets } from "./evidence/secrets.ts";
@@ -453,7 +454,7 @@ describe("patch identity", () => {
   });
 });
 
-const issueData = (body = ""): IssueData => ({
+const issueData = (body = "", over: Partial<IssueData> = {}): IssueData => ({
   ref: { repo, number: 7 },
   nodeId: "I_test",
   title: "t",
@@ -466,6 +467,7 @@ const issueData = (body = ""): IssueData => ({
   parent: null,
   subIssues: [],
   comments: [],
+  ...over,
 });
 
 const HEAD = "a".repeat(40);
@@ -677,6 +679,69 @@ describe("evidence check", () => {
     expect(out).toContain("ERROR acme/app#12: 组合对象还没有合入缓冲分支的 PR");
     expect(out).toContain("未通过原因：");
     expect(out).toContain("下一步：");
+  });
+
+  test("integration mode accepts a replayed PR squash-merge commit after buffer rebase and rejects missing or substring PR numbers", async () => {
+    const { dir, first } = newRepo({ "a.txt": "1\n" });
+    git(dir, "update-ref", "refs/remotes/origin/main", first);
+    git(dir, "checkout", "-b", "tree/acme-app-1");
+    writeFileSync(join(dir, "engine.txt"), "v1\n");
+    git(dir, "add", "-A");
+    git(dir, "commit", "-m", "feat: engine (#83) (#87)");
+    const origMerge = git(dir, "rev-parse", "HEAD");
+    git(dir, "checkout", "main");
+    const advancedMain = commit(dir, { "main.txt": "2\n" });
+    git(dir, "update-ref", "refs/remotes/origin/main", advancedMain);
+    git(dir, "checkout", "tree/acme-app-1");
+    git(dir, "rebase", "main");
+    const rebasedHead = git(dir, "rev-parse", "HEAD");
+    expect(rebasedHead).not.toBe(origMerge);
+
+    const text = integrationText(["acme/app#83"], "acme/app#83", "acme/app#83").replace("- gui", "- cli");
+    const parsed = parseIssue(text, { repo, hasParent: true }).value;
+    if (parsed?.kind !== "integration") throw new Error("expected integration body");
+    const o = parsed.outcomes[0]!;
+    const rec = recordFor(o, {
+      checkouts: [{ repo: "acme/app", path: dir, head: rebasedHead, patchId: null, cleanBefore: true, cleanAfter: true }],
+      startedAt: "2026-11-03T00:00:00.000Z",
+    });
+
+    const ok = await checkEvidence(issueData(text, { parent: { repo, number: 1 } }), parsed, [rec], {
+      kind: "integration",
+      merges: [{ child: "acme/app#83", prNumber: 87, repo, commit: origMerge, mergedAt: "2026-11-02T00:00:00.000Z" }],
+    });
+    expect(ok.complete).toBe(true);
+
+    const wrongPr = await checkEvidence(issueData(text, { parent: { repo, number: 1 } }), parsed, [rec], {
+      kind: "integration",
+      merges: [{ child: "acme/app#83", prNumber: 8, repo, commit: origMerge, mergedAt: "2026-11-02T00:00:00.000Z" }],
+    });
+    expect(wrongPr.complete).toBe(false);
+    expect(wrongPr.reasons.some((x) => x.includes("不含 acme/app#83 的合并提交"))).toBe(true);
+
+    expect(hasReplayedPrSubject(["feat: engine (#83) (#87)"], 87)).toBe(true);
+    expect(hasReplayedPrSubject(["feat: engine (#83) (#87)"], 8)).toBe(false);
+    expect(hasReplayedPrSubject(["feat: engine (#83) (#87)"], 83)).toBe(false);
+  });
+
+  test("integrationMerges skips CLOSED composed children without a buffer PR and keeps failing OPEN ones", async () => {
+    const text = integrationText(["acme/app#83", "acme/app#96", "acme/app#99"], "acme/app#83、acme/app#96、acme/app#99", "acme/app#83");
+    const parsed = parseIssue(text, { repo, hasParent: true }).value;
+    if (parsed?.kind !== "integration") throw new Error("expected integration body");
+    const issues = new Map<number, IssueData>([
+      [83, issueData(standard({ role: "owner" }), { ref: { repo, number: 83 }, state: "OPEN", parent: { repo, number: 82 } })],
+      [96, issueData(standard({ role: "跟随" }), { ref: { repo, number: 96 }, state: "CLOSED", parent: { repo, number: 82 } })],
+      [99, issueData(standard({ role: "跟随" }), { ref: { repo, number: 99 }, state: "OPEN", parent: { repo, number: 82 } })],
+    ]);
+    const res = await integrationMerges(parsed, {
+      getIssue: async (r) => issues.get(r.number)!,
+      bufferMerge: async (child) =>
+        child.ref.number === 83
+          ? { ref: { repo, number: 87 }, body: "Closes acme/app#83", headRefOid: HEAD, mergeCommit: H2, mergedAt: "2026-11-02T00:00:00Z" }
+          : null,
+    });
+    expect(res.merges).toEqual([{ child: "acme/app#83", prNumber: 87, repo, commit: H2, mergedAt: "2026-11-02T00:00:00Z" }]);
+    expect(res.problems.map((p) => p.where)).toEqual(["acme/app#99"]);
   });
 });
 

@@ -199,15 +199,15 @@ test("dispatch_step maps launch and resolve with every structured githubAction a
 	const cleared = required(
 		parseDispatchStepParameters({
 			ticketId: "A",
-			resolve: { revision: 3, ruling: "Clear.", to: "Coding", clearAdoptPr: true },
+			resolve: { revision: 3, kind: "normative", ruling: "Clear.", to: "Coding", clearAdoptPr: true },
 		}),
 	);
-	expect(cleared).toEqual({ op: "resolve", ticketId: "A", revision: 3, ruling: "Clear.", to: "Coding", adoptPr: null });
+	expect(cleared).toEqual({ op: "resolve", kind: "normative", ticketId: "A", revision: 3, ruling: "Clear.", to: "Coding", adoptPr: null });
 
 	const untouched = required(
 		parseDispatchStepParameters({
 			ticketId: "A",
-			resolve: { revision: 3, ruling: "Keep.", to: "Coding" },
+			resolve: { revision: 3, kind: "normative", ruling: "Keep.", to: "Coding" },
 		}),
 	);
 	expect("adoptPr" in untouched).toBe(false);
@@ -216,7 +216,7 @@ test("dispatch_step maps launch and resolve with every structured githubAction a
 	const depsCleared = required(
 		parseDispatchStepParameters({
 			ticketId: "A",
-			resolve: { revision: 3, ruling: "Independent.", to: "Coding", clearDependsOn: true },
+			resolve: { revision: 3, kind: "normative", ruling: "Independent.", to: "Coding", clearDependsOn: true },
 		}),
 	);
 	expect(depsCleared).toEqual({ op: "resolve", ticketId: "A", revision: 3, ruling: "Independent.", to: "Coding", dependsOn: [] });
@@ -236,7 +236,7 @@ test("dispatch_step maps launch and resolve with every structured githubAction a
 	expect(
 		parseDispatchStepParameters({
 			ticketId: "A",
-			resolve: { revision: 3, ruling: "Conflict.", to: "Coding", dependsOn: ["B"], clearDependsOn: true },
+			resolve: { revision: 3, kind: "normative", ruling: "Conflict.", to: "Coding", dependsOn: ["B"], clearDependsOn: true },
 		}).ok,
 	).toBe(false);
 	expect(parseDispatchStepParameters({ ticketId: "A", role: "review", resolve: { revision: 3, ruling: "Ruling.", to: "Coding" } }).ok).toBe(
@@ -250,7 +250,7 @@ test("dispatch_step refuses empty, combined, or malformed githubActions", () => 
 		parseDispatchStepParameters({
 			ticketId: "A",
 			launch: true,
-			resolve: { revision: 1, ruling: "Ruling.", to: "Coding" },
+			resolve: { revision: 1, kind: "normative", ruling: "Ruling.", to: "Coding" },
 		}).ok,
 	).toBe(false);
 	expect(
@@ -304,6 +304,37 @@ test("dispatch_step refuses empty, combined, or malformed githubActions", () => 
 	).toBe(false);
 });
 
+test("dispatch_step requires a ruling kind and maps an unimplemented declaration exclusive of launch and resolve", () => {
+	expect(parseDispatchStepParameters({ ticketId: "A", resolve: { revision: 3, ruling: "Ruling.", to: "Coding" } }).ok).toBe(false);
+	expect(
+		required(
+			parseDispatchStepParameters({
+				ticketId: "A",
+				unimplemented: {
+					revision: 4,
+					cause: "external",
+					reason: "No supported API remains.",
+					effects: [{ effectId: "run/merge/1", disposition: "cancel" }],
+				},
+			}),
+		),
+	).toEqual({
+		op: "unimplemented",
+		ticketId: "A",
+		revision: 4,
+		cause: "external",
+		reason: "No supported API remains.",
+		effects: [{ effectId: "run/merge/1", disposition: "cancel" }],
+	});
+	expect(
+		parseDispatchStepParameters({
+			ticketId: "A",
+			unimplemented: { revision: 4, cause: "contract", reason: "Contradictory." },
+			resolve: { revision: 4, kind: "normative", ruling: "Ruling.", to: "Coding" },
+		}).ok,
+	).toBe(false);
+});
+
 test("replaceBody clears the body with clearBody or replaces it with body, refusing both or neither", () => {
 	expect(
 		required(
@@ -332,7 +363,7 @@ test("replaceBody clears the body with clearBody or replaces it with body, refus
 	]) {
 		const refused = parseDispatchStepParameters({
 			ticketId: "A",
-			resolve: { revision: 3, ruling: "Ruling.", to: "Coding", githubActions: [action] },
+			resolve: { revision: 3, kind: "normative", ruling: "Ruling.", to: "Coding", githubActions: [action] },
 		});
 		expect(refused.ok).toBe(false);
 	}
@@ -396,7 +427,7 @@ test("zero-op seat tools map flat parameters using bound seat identity", () => {
 		reason: "Which one?",
 		tier: "complex",
 	});
-	for (const kind of ["blocked", "split", "noCode"] as const) {
+	for (const kind of ["split", "noCode"] as const) {
 		expect(required(parseSeatEscalateParameters({ kind, reason: `${kind} reason` }, { ticketId: "A", revision: 2 }))).toEqual({
 			op: "escalate",
 			ticketId: "A",
@@ -404,6 +435,7 @@ test("zero-op seat tools map flat parameters using bound seat identity", () => {
 			kind,
 			reason: `${kind} reason`,
 		});
+		expect(parseSeatEscalateParameters({ kind, cause: "contract", reason: "R" }, { ticketId: "A", revision: 2 }).ok).toBe(false);
 	}
 	expect(
 		parseSeatSubmitParameters({ branch: "feature", head: sha, title: "T", body: "B", op: "submit" }, { ticketId: "A", revision: 2 }).ok,
@@ -481,7 +513,7 @@ test("omompTool normalizes empty values and refuses empty array elements across 
 		required(
 			stepTool.execute("5", { ticketId: "A", resolve: { revision: 3, ruling: "Independent.", to: "Coding", clearDependsOn: true } }),
 		),
-	).toEqual({ op: "resolve", ticketId: "A", revision: 3, ruling: "Independent.", to: "Coding", dependsOn: [] });
+	).toEqual({ op: "resolve", kind: "normative", ticketId: "A", revision: 3, ruling: "Independent.", to: "Coding", dependsOn: [] });
 	expect(
 		stepTool.execute("6", {
 			ticketId: "A",
@@ -514,7 +546,7 @@ test("omompTool normalizes empty values and refuses empty array elements across 
 		const omitted = required(
 			stepTool.execute("9a", {
 				ticketId: "A",
-				resolve: { revision: 3, ruling: "Ruling.", to: "Coding", [field]: value },
+				resolve: { revision: 3, kind: "normative", ruling: "Ruling.", to: "Coding", [field]: value },
 			}),
 		);
 		expect(field in omitted).toBe(false);
@@ -530,7 +562,7 @@ test("omompTool normalizes empty values and refuses empty array elements across 
 		expect(() =>
 			stepTool.execute("9", {
 				ticketId: "A",
-				resolve: { revision: 3, ruling: "Ruling.", to: "Coding", [field]: value },
+				resolve: { revision: 3, kind: "normative", ruling: "Ruling.", to: "Coding", [field]: value },
 			}),
 		).toThrow(`resolve.${field}[${index}]: array element must not be empty`);
 	}
@@ -557,7 +589,7 @@ test("omompTool normalizes empty values and refuses empty array elements across 
 	});
 
 	expect(() => stepTool.execute("13", { ticketId: "  ", launch: true })).toThrow('Validation failed for tool "dispatch_step"');
-	expect(() => stepTool.execute("14", { ticketId: "A", resolve: { revision: 3, ruling: "  ", to: "Coding" } })).toThrow(
+	expect(() => stepTool.execute("14", { ticketId: "A", resolve: { revision: 3, kind: "normative", ruling: "  ", to: "Coding" } })).toThrow(
 		'Validation failed for tool "dispatch_step"',
 	);
 	expect(() => escalateTool.execute("15", { kind: "blocked", reason: "  " })).toThrow('Validation failed for tool "dispatch_escalate"');

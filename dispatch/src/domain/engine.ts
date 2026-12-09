@@ -64,15 +64,19 @@ function reject(kind: DomainError["kind"], message: string): { ok: false; error:
 function note(ticket: Ticket, author: NoteAuthor, kind: NoteKind, text: string, at: number): void {
 	ticket.notes.push({ at, author, kind, text });
 }
+function approvals<Gate extends { verdicts: readonly { status: string }[] }>(gates: Record<string, Gate>): Record<string, Gate> {
+	return Object.fromEntries(Object.entries(gates).filter(([, gate]) => gate.verdicts.every((verdict) => verdict.status === "passed")));
+}
 function escalateTicket(ticket: Ticket, text: string, at: number, kind: NoteKind): void {
 	ticket.revision++;
+	ticket.gates = approvals(ticket.gates);
 	ticket.state = ESCALATED;
 	ticket.ask = null;
 	note(ticket, SYSTEM, kind, text, at);
 }
 function escalateClosure(closure: ClosureGate, text: string): void {
 	closure.revision++;
-	closure.gates = {};
+	closure.gates = approvals(closure.gates);
 	closure.state = ESCALATED;
 	closure.notes.push(text);
 }

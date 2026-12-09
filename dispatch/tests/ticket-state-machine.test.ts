@@ -30,6 +30,7 @@ import type {
 	Workflow,
 } from "../src/domain/model.ts";
 import { encodeAgenda, parseAgenda } from "../src/domain/parse.ts";
+import { STOP_REMINDERS, seatStop } from "../src/domain/seat-stop.ts";
 import { encodeWorkflow, parseWorkflow, type TicketState } from "../src/domain/workflow.ts";
 import { checkedReconcile as reconcile } from "./reconcile-check.ts";
 
@@ -693,7 +694,8 @@ test("GitHub draft and behind observations cannot authorize a merge or masquerad
 		reconcile(agenda, facts, AT);
 		const ticket = ticketOf(agenda);
 		expect(ticket.state).toBe(status === "behind" ? "Coding" : "Escalated");
-		expect(ticket.gates.Reviewing).toBeUndefined();
+		if (status === "behind") expect(ticket.gates.Reviewing).toBeUndefined();
+		else expect(ticket.gates.Reviewing?.verdicts.map((verdict) => verdict.status)).toEqual(["passed", "passed"]);
 		expect(ticket.notes.at(-1)?.text).not.toBe("PR conflicts with the target.");
 		expect(
 			effectPrecondition(
@@ -1743,5 +1745,195 @@ describe("reconcile writes reached only by source changes", () => {
 		reconcile(agenda, source, AT + 1);
 		expect(agenda.closure).toMatchObject({ state: "Escalated" });
 		expect(agenda.closure!.revision).toBeGreaterThan(revision);
+	});
+});
+
+describe("arbitration edges outside the seat arbitration model", () => {
+	const main: Caller = { kind: "main", agentId: "Main", sessionId: "arbitration-main", sessionFile: null };
+	function attach(agenda: Agenda): Agenda {
+		agenda.run = {
+			kind: "attached",
+			id: "run",
+			mainAgentId: main.agentId,
+			mainSessionId: main.sessionId,
+			pid: 101,
+			startedAt: "Sat Nov 7 06:00:00 2026",
+		};
+		return agenda;
+	}
+	function escalatedAfter(attempts: number): { agenda: Agenda; facts: Facts } {
+		const facts = openSource();
+		let agenda = attach(conveneTicket());
+		for (let attempt = 1; attempt <= attempts; attempt++) {
+			const revision = ticketOf(agenda).revision;
+			agenda = unwrap(
+				applyOperation(
+					agenda,
+					{ op: "submit", ticketId: TICKET, revision, branch: BRANCH, head: HEAD, title: PR_TITLE, body: PR_BODY },
+					seat("owner", OWNER_SESSION, revision),
+					facts,
+					AT + attempt,
+					null,
+				),
+				`submit ${attempt}`,
+			);
+			agenda = unwrap(
+				applyOperation(
+					agenda,
+					{
+						op: "resolve",
+						kind: "normative",
+						ticketId: TICKET,
+						revision: ticketOf(agenda).revision,
+						ruling: `Rework attempt ${attempt}.`,
+						to: "Coding",
+					},
+					main,
+					facts,
+					AT + attempt,
+					null,
+				),
+				`rework ${attempt}`,
+			);
+		}
+		const revision = ticketOf(agenda).revision;
+		agenda = unwrap(
+			applyOperation(
+				agenda,
+				{ op: "escalate", ticketId: TICKET, revision, kind: "blocked", cause: "external", reason: "The vendor API was retired." },
+				seat("owner", OWNER_SESSION, revision),
+				facts,
+				AT + 10,
+				null,
+			),
+			"blocked escalation",
+		);
+		return { agenda, facts };
+	}
+
+	test("an operational ruling is refused once the issue body changed; a normative ruling adopts it as a new contract", () => {
+		const { agenda, facts } = driveToMerging();
+		attach(agenda);
+		const merge = effectOf(agenda, (item) => item.action.kind === "merge");
+		failEffect(agenda, merge, { kind: "unavailable", message: "merge API down" }, false, AT + 1);
+		const revision = ticketOf(agenda).revision;
+		expect(ticketOf(agenda).gates.Reviewing?.verdicts.map((verdict) => verdict.status)).toEqual(["passed", "passed"]);
+		facts.issues[0] = issueSnapshot("open", null, DRIFTED_CONTRACT);
+		expect(
+			applyOperation(
+				agenda,
+				{ op: "resolve", kind: "operational", ticketId: TICKET, revision, ruling: "Retry the merge.", to: "Merging" },
+				main,
+				facts,
+				AT + 2,
+				null,
+			),
+		).toMatchObject({ ok: false, error: { kind: "sourceChanged" } });
+		const adopted = unwrap(
+			applyOperation(
+				agenda,
+				{
+					op: "resolve",
+					kind: "normative",
+					ticketId: TICKET,
+					revision,
+					ruling: "Deliver the rewritten contract.",
+					to: "Coding",
+					effects: [{ effectId: merge.id, disposition: "cancel" }],
+				},
+				main,
+				facts,
+				AT + 2,
+				null,
+			),
+			"normative ruling",
+		);
+		expect(ticketOf(adopted)).toMatchObject({
+			state: "Coding",
+			contract: { revision: 2, body: DRIFTED_CONTRACT },
+			rulings: [{ summary: "Deliver the rewritten contract." }],
+			gates: {},
+		});
+	});
+
+	test("an unimplemented declaration needs an admissible cause and two attempts, lets finish complete, and a later ruling reopens it", () => {
+		const early = escalatedAfter(1);
+		expect(
+			applyOperation(
+				early.agenda,
+				{ op: "unimplemented", ticketId: TICKET, revision: ticketOf(early.agenda).revision, cause: "external", reason: "No API." },
+				main,
+				early.facts,
+				AT + 11,
+				null,
+			),
+		).toMatchObject({ ok: false, error: { kind: "attemptsRemaining" } });
+		const { agenda, facts } = escalatedAfter(2);
+		const revision = ticketOf(agenda).revision;
+		expect(ticketOf(agenda)).toMatchObject({ state: "Escalated", attempts: 2 });
+		expect(
+			applyOperation(
+				agenda,
+				{ op: "unimplemented", ticketId: TICKET, revision, cause: "infrastructure", reason: "CI is down." },
+				main,
+				facts,
+				AT + 11,
+				null,
+			),
+		).toMatchObject({ ok: false, error: { kind: "infrastructureFault" } });
+		const declared = unwrap(
+			applyOperation(
+				agenda,
+				{ op: "unimplemented", ticketId: TICKET, revision, cause: "external", reason: "No supported API remains." },
+				main,
+				facts,
+				AT + 11,
+				null,
+			),
+			"unimplemented declaration",
+		);
+		expect(ticketOf(declared)).toMatchObject({
+			state: "Unimplemented",
+			terminal: { kind: "unimplemented", cause: "external", reason: "No supported API remains." },
+		});
+		const stored = { ...JSON.parse(JSON.stringify(encodeAgenda(declared))), id: "aaaabbbb-1111-4111-8111-111111111111" };
+		expect(parseAgenda(stored)).toMatchObject({ ok: true, value: { tickets: [{ state: "Unimplemented", attempts: 2 }] } });
+		expect(
+			unwrap(applyOperation(declared, { op: "finish", summary: "T1 cannot be delivered." }, main, facts, AT + 12, null), "finish")
+				.lifecycle,
+		).toBe("completed");
+		const reopened = unwrap(
+			applyOperation(
+				declared,
+				{
+					op: "resolve",
+					kind: "normative",
+					ticketId: TICKET,
+					revision: ticketOf(declared).revision,
+					ruling: "A replacement API shipped.",
+					to: "Coding",
+				},
+				main,
+				facts,
+				AT + 12,
+				null,
+			),
+			"reopen",
+		);
+		expect(ticketOf(reopened)).toMatchObject({ state: "Coding", terminal: null });
+	});
+
+	test("a stopping seat is nudged until its reminders run out and released once handed off, superseded, or no longer offered", () => {
+		const agenda = conveneTicket();
+		const binding = { ticketId: TICKET, role: "owner", revision: ticketOf(agenda).revision };
+		expect(seatStop(agenda, binding, false, STOP_REMINDERS - 1)).toMatchObject({ kind: "nudge" });
+		expect(seatStop(agenda, binding, false, STOP_REMINDERS)).toMatchObject({ kind: "abandon" });
+		expect(seatStop(agenda, binding, true, 0)).toEqual({ kind: "release" });
+		expect(seatStop(agenda, { ...binding, revision: binding.revision - 1 }, false, 0)).toEqual({ kind: "release" });
+		expect(seatStop(agenda, { ...binding, role: "review" }, false, 0)).toEqual({ kind: "release" });
+		const { agenda: reviewing } = publishTicket();
+		const judge = { ticketId: TICKET, role: "review", revision: ticketOf(reviewing).revision };
+		const nudge = seatStop(reviewing, judge, false, 0);
+		expect(nudge.kind === "nudge" && nudge.text.includes("dispatch_verdict")).toBe(true);
 	});
 });

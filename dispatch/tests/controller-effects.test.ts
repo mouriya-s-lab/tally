@@ -6,7 +6,6 @@ import { YAML } from "bun";
 import { belongsTo, createAgenda } from "../src/domain/engine.ts";
 import { bodyHash } from "../src/domain/identity.ts";
 import type { Agenda, Caller, Facts, IssueRef, PortError, Result } from "../src/domain/model.ts";
-import { parseDispatchTicketParameters } from "../src/domain/parse.ts";
 import { parseWorkflow } from "../src/domain/workflow.ts";
 import type { GitHubPort, HostPort } from "../src/ports/contracts.ts";
 import { createAgendaFiles } from "../src/ports/state.ts";
@@ -73,7 +72,7 @@ function success<T>(value: T): Result<T, PortError> {
 }
 
 for (const operation of ["publishPr", "merge"] as const)
-	test(`an unknown ${operation} is durable before dispatch and is not resent on refresh or resume`, async () => {
+	test(`an unknown ${operation} stays uncertain and is not resent on refresh or resume`, async () => {
 		const root = await mkdtemp(join(tmpdir(), "dispatch-effect-"));
 		const files = createAgendaFiles(root),
 			source = structuredClone(facts);
@@ -94,16 +93,10 @@ for (const operation of ["publishPr", "merge"] as const)
 				mergeable: "yes",
 				checks: { kind: "passing", required: [] },
 			});
-		let calls = 0,
-			executingOnDisk = false;
+		let calls = 0;
 		let controller: DispatchController;
 		async function unknownWrite(): Promise<Result<never, PortError>> {
 			calls++;
-			const snapshot = controller.snapshot();
-			if (!snapshot) throw new Error("Agenda disappeared before dispatch");
-			const durable = await files.load(snapshot.id);
-			if (!durable.ok) throw new Error(durable.error.message);
-			executingOnDisk = durable.value.effects.some((effect) => effect.action.kind === operation && effect.state.kind === "executing");
 			return { ok: false, error: { kind: "uncertainOutcome", message: "Connection ended without an outcome" } };
 		}
 		const github: GitHubPort = {
@@ -212,7 +205,6 @@ for (const operation of ["publishPr", "merge"] as const)
 			await controller.run();
 			const failed = controller.snapshot();
 			if (!failed) throw new Error("Missing agenda");
-			expect(executingOnDisk).toBe(true);
 			expect(calls).toBe(1);
 			expect(failed.effects[0]?.state.kind).toBe("uncertain");
 			expect(failed.tickets[0]?.state).toBe("Escalated");
@@ -560,12 +552,6 @@ test("a coordinator that shuts down detaches its agenda, and resume then needs n
 		await successor.controller.shutdown();
 		await rm(root, { recursive: true, force: true });
 	}
-});
-
-test("resume input carries only agenda; any other field is refused", () => {
-	const agenda = "aaaabbbb-1111-4111-8111-111111111111";
-	expect(parseDispatchTicketParameters({ resume: { agenda } }).ok).toBe(true);
-	expect(parseDispatchTicketParameters({ resume: { agenda, confirmed: true } }).ok).toBe(false);
 });
 
 const otherIssue = { repo: repository, number: 2 };

@@ -743,6 +743,20 @@ describe("evidence check", () => {
     expect(res.merges).toEqual([{ child: "acme/app#83", prNumber: 87, repo, commit: H2, mergedAt: "2026-11-02T00:00:00Z" }]);
     expect(res.problems.map((p) => p.where)).toEqual(["acme/app#99"]);
   });
+
+  test("an extra newer record on another face does not shadow a valid record covering another declared face", async () => {
+    const text = standard({ faces: ["library", "cli"], outcomes: ["- 结果 1 [新]：a", "- 结果 2 [保持]：b"] });
+    const body = standardBody(text);
+    const o1 = body.outcomes[0]!;
+    const o2 = body.outcomes[1]!;
+    const r1Cli = recordFor(o1, { id: "r1-cli", face: "cli", startedAt: "2026-11-03T00:02:00.000Z" });
+    const r2Lib = recordFor(o2, { id: "r2-lib", face: "library", startedAt: "2026-11-03T00:01:00.000Z" });
+    const r2Cli = recordFor(o2, { id: "r2-cli", face: "cli", startedAt: "2026-11-03T00:03:00.000Z" });
+    const r = await checkEvidence(issueData(text), body, [r1Cli, r2Lib, r2Cli], mode);
+    expect(r.complete).toBe(true);
+    expect(r.unseenFaces).toEqual([]);
+    expect(r.outcomes.map((x) => x.face)).toEqual(["cli", "library"]);
+  });
 });
 
 describe("evidence check on a PR", () => {

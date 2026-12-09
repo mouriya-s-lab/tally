@@ -380,23 +380,14 @@ export async function checkEvidence(
     warnings.push("PR 上未发现名为 test 的检查，可测试面回退为要求 ghc ev 记录");
   }
 
-  for (const o of body.outcomes) {
-    // The issue's kind tag is a reference: the collector's newest record for this wording says which template applies.
-    const lead = records.filter((r) => takenFor(r, o) && body.scope.faces.includes(r.face)).sort(newestFirst)[0];
-    const face = lead?.face ?? fallbackFace;
-    if (face === undefined) {
-      skippedOutcomes.push({ id: o.id, text: o.text, reason: "issue 的「## 影响范围」未声明任何有效面，无法确定观察步骤" });
-      continue;
-    }
-    const kind = lead?.kind ?? o.kind;
+  async function evaluateOutcome(o: TypedOutcome, face: Face, kind: Kind): Promise<OutcomeStatus> {
     const testProof = testProofOf(face, test, integration);
     switch (testProof) {
       case "success":
       case "deferred":
       case "pending":
       case "failure":
-        outcomes.push({ outcome: o, face, kind, proof: { kind: "test", state: testProof } });
-        break;
+        return { outcome: o, face, kind, proof: { kind: "test", state: testProof } };
       case "records": {
         const req = requirementFor(face);
         const steps: { rule: StepRule; status: StepStatus }[] = [];
@@ -412,13 +403,47 @@ export async function checkEvidence(
             }
           }
         }
-        outcomes.push({ outcome: o, face, kind, proof: { kind: "records", steps, orderProblem } });
-        break;
+        return { outcome: o, face, kind, proof: { kind: "records", steps, orderProblem } };
       }
     }
   }
 
-  const unseenFaces = body.scope.faces.filter((f) => (proofOf(f) === "external" || test === "absent") && !outcomes.some((x) => x.face === f));
+  for (const o of body.outcomes) {
+    const lead = records.filter((r) => takenFor(r, o) && body.scope.faces.includes(r.face)).sort(newestFirst)[0];
+    const face = lead?.face ?? fallbackFace;
+    if (face === undefined) {
+      skippedOutcomes.push({ id: o.id, text: o.text, reason: "issue 的「## 影响范围」未声明任何有效面，无法确定观察步骤" });
+      continue;
+    }
+    const kind = lead?.kind ?? o.kind;
+    outcomes.push(await evaluateOutcome(o, face, kind));
+  }
+
+  const coveredExtraFaces = new Set<Face>();
+  for (const f of body.scope.faces) {
+    if (!(proofOf(f) === "external" || test === "absent")) continue;
+    if (outcomes.some((x) => x.face === f)) continue;
+    let reassigned = false;
+    for (let i = 0; i < outcomes.length; i++) {
+      const current = outcomes[i] as OutcomeStatus;
+      const candidateLead = records.filter((r) => takenFor(r, current.outcome) && r.face === f).sort(newestFirst)[0];
+      if (candidateLead === undefined) continue;
+      const alt = await evaluateOutcome(current.outcome, f, candidateLead.kind);
+      if (outcomeVerdict(alt) !== "linked") continue;
+      const faceAppearsElsewhere = outcomes.some((other, j) => j !== i && other.face === current.face);
+      if (faceAppearsElsewhere) {
+        outcomes[i] = alt;
+        reassigned = true;
+        break;
+      }
+      coveredExtraFaces.add(f);
+    }
+    if (reassigned) coveredExtraFaces.delete(f);
+  }
+
+  const unseenFaces = body.scope.faces.filter(
+    (f) => (proofOf(f) === "external" || test === "absent") && !outcomes.some((x) => x.face === f) && !coveredExtraFaces.has(f),
+  );
 
   if (body.outcomes.length === 0) {
     reasons.push(`${issueRef} 的「## 预期结果」为空或没有合法的结果条目`);

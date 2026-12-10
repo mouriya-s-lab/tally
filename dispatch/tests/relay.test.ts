@@ -368,6 +368,7 @@ test("one launch per ticket: the relay seats every later stage at its exact comm
 			(
 				await h.asMain({
 					op: "resolve",
+					kind: "normative",
 					ticketId: "B",
 					revision: 1,
 					ruling: "Already satisfied by A.",
@@ -404,9 +405,10 @@ test("a seat that exits without a handoff escalates its current revision instead
 		expect(h.launches).toHaveLength(1);
 		expect(h.wakes).toEqual([["launch:A"], ["escalated:A:2"]]);
 
-		expect((await h.asMain({ op: "resolve", ticketId: "A", revision: 2, ruling: "Retry the implementation.", to: "Coding" })).ok).toBe(
-			true,
-		);
+		expect(
+			(await h.asMain({ op: "resolve", kind: "normative", ticketId: "A", revision: 2, ruling: "Retry the implementation.", to: "Coding" }))
+				.ok,
+		).toBe(true);
 		await h.drain();
 		expect(h.launches[1]).toMatchObject({ role: "owner", revision: 3, workspace: { kind: "base", target } });
 	} finally {

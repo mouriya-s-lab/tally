@@ -124,6 +124,7 @@ test("dispatch_step maps launch and resolve with every structured githubAction a
 			ticketId: "A",
 			resolve: {
 				revision: 3,
+				kind: "normative",
 				ruling: "Ruling.",
 				to: "Coding",
 				dependsOn: ["B"],
@@ -182,6 +183,7 @@ test("dispatch_step maps launch and resolve with every structured githubAction a
 	);
 	expect(resolved).toEqual({
 		op: "resolve",
+		kind: "normative",
 		ticketId: "A",
 		revision: 3,
 		ruling: "Ruling.",
@@ -219,13 +221,22 @@ test("dispatch_step maps launch and resolve with every structured githubAction a
 			resolve: { revision: 3, kind: "normative", ruling: "Independent.", to: "Coding", clearDependsOn: true },
 		}),
 	);
-	expect(depsCleared).toEqual({ op: "resolve", ticketId: "A", revision: 3, ruling: "Independent.", to: "Coding", dependsOn: [] });
+	expect(depsCleared).toEqual({
+		op: "resolve",
+		kind: "normative",
+		ticketId: "A",
+		revision: 3,
+		ruling: "Independent.",
+		to: "Coding",
+		dependsOn: [],
+	});
 
 	expect(
 		parseDispatchStepParameters({
 			ticketId: "A",
 			resolve: {
 				revision: 3,
+				kind: "normative",
 				ruling: "Conflict.",
 				to: "Coding",
 				adoptPr: { owner: "oh-my-omp", repo: "omp-dispatch", number: 300 },
@@ -239,9 +250,13 @@ test("dispatch_step maps launch and resolve with every structured githubAction a
 			resolve: { revision: 3, kind: "normative", ruling: "Conflict.", to: "Coding", dependsOn: ["B"], clearDependsOn: true },
 		}).ok,
 	).toBe(false);
-	expect(parseDispatchStepParameters({ ticketId: "A", role: "review", resolve: { revision: 3, ruling: "Ruling.", to: "Coding" } }).ok).toBe(
-		false,
-	);
+	expect(
+		parseDispatchStepParameters({
+			ticketId: "A",
+			role: "review",
+			resolve: { revision: 3, kind: "normative", ruling: "Ruling.", to: "Coding" },
+		}).ok,
+	).toBe(false);
 });
 
 test("dispatch_step refuses empty, combined, or malformed githubActions", () => {
@@ -256,12 +271,7 @@ test("dispatch_step refuses empty, combined, or malformed githubActions", () => 
 	expect(
 		parseDispatchStepParameters({
 			ticketId: "A",
-			resolve: {
-				revision: 3,
-				ruling: "Ruling.",
-				to: "Coding",
-				githubActions: [{}],
-			},
+			resolve: { revision: 3, kind: "normative", ruling: "Ruling.", to: "Coding", githubActions: [{}] },
 		}).ok,
 	).toBe(false);
 	expect(
@@ -269,6 +279,7 @@ test("dispatch_step refuses empty, combined, or malformed githubActions", () => 
 			ticketId: "A",
 			resolve: {
 				revision: 3,
+				kind: "normative",
 				ruling: "Ruling.",
 				to: "Coding",
 				githubActions: [
@@ -285,6 +296,7 @@ test("dispatch_step refuses empty, combined, or malformed githubActions", () => 
 			ticketId: "A",
 			resolve: {
 				revision: 3,
+				kind: "normative",
 				ruling: "Ruling.",
 				to: "Coding",
 				githubActions: [
@@ -342,6 +354,7 @@ test("replaceBody clears the body with clearBody or replaces it with body, refus
 				ticketId: "A",
 				resolve: {
 					revision: 3,
+					kind: "normative",
 					ruling: "Clear body.",
 					to: "Coding",
 					githubActions: [{ replaceBody: { issue: wireIssue, expectedHash: hash, clearBody: true } }],
@@ -350,6 +363,7 @@ test("replaceBody clears the body with clearBody or replaces it with body, refus
 		),
 	).toEqual({
 		op: "resolve",
+		kind: "normative",
 		ticketId: "A",
 		revision: 3,
 		ruling: "Clear body.",
@@ -438,6 +452,12 @@ test("zero-op seat tools map flat parameters using bound seat identity", () => {
 		expect(parseSeatEscalateParameters({ kind, cause: "contract", reason: "R" }, { ticketId: "A", revision: 2 }).ok).toBe(false);
 	}
 	expect(
+		required(
+			parseSeatEscalateParameters({ kind: "blocked", cause: "external", reason: "Vendor API retired." }, { ticketId: "A", revision: 2 }),
+		),
+	).toEqual({ op: "escalate", ticketId: "A", revision: 2, kind: "blocked", cause: "external", reason: "Vendor API retired." });
+	expect(parseSeatEscalateParameters({ kind: "blocked", reason: "R" }, { ticketId: "A", revision: 2 }).ok).toBe(false);
+	expect(
 		parseSeatSubmitParameters({ branch: "feature", head: sha, title: "T", body: "B", op: "submit" }, { ticketId: "A", revision: 2 }).ok,
 	).toBe(false);
 	expect(parseSeatVerdictParameters({ ok: true, note: "N", branch: "feature" }, { ticketId: "A", revision: 2, role: "review" }).ok).toBe(
@@ -507,11 +527,16 @@ test("omompTool normalizes empty values and refuses empty array elements across 
 	).toEqual({ op: "launch", ticketId: "A" });
 	expect(stepTool.execute("3", { ticketId: "A", launch: null, resolve: {} }).ok).toBe(false);
 
-	const kept = required(stepTool.execute("4", { ticketId: "A", resolve: { revision: 3, ruling: "Keep.", to: "Coding", dependsOn: [] } }));
+	const kept = required(
+		stepTool.execute("4", { ticketId: "A", resolve: { revision: 3, kind: "normative", ruling: "Keep.", to: "Coding", dependsOn: [] } }),
+	);
 	expect("dependsOn" in kept).toBe(false);
 	expect(
 		required(
-			stepTool.execute("5", { ticketId: "A", resolve: { revision: 3, ruling: "Independent.", to: "Coding", clearDependsOn: true } }),
+			stepTool.execute("5", {
+				ticketId: "A",
+				resolve: { revision: 3, kind: "normative", ruling: "Independent.", to: "Coding", clearDependsOn: true },
+			}),
 		),
 	).toEqual({ op: "resolve", kind: "normative", ticketId: "A", revision: 3, ruling: "Independent.", to: "Coding", dependsOn: [] });
 	expect(
@@ -519,6 +544,7 @@ test("omompTool normalizes empty values and refuses empty array elements across 
 			ticketId: "A",
 			resolve: {
 				revision: 3,
+				kind: "normative",
 				ruling: "Add.",
 				to: "Coding",
 				add: [{ id: "C", issue: wireIssue, target: wireTarget, dependsOn: [] }],
@@ -568,7 +594,10 @@ test("omompTool normalizes empty values and refuses empty array elements across 
 	}
 
 	const noCodeOmitted = required(
-		stepTool.execute("10", { ticketId: "A", resolve: { revision: 3, ruling: "Ruling.", to: "Coding", noCode: "  ", clearAdoptPr: false } }),
+		stepTool.execute("10", {
+			ticketId: "A",
+			resolve: { revision: 3, kind: "normative", ruling: "Ruling.", to: "Coding", noCode: "  ", clearAdoptPr: false },
+		}),
 	);
 	expect("noCode" in noCodeOmitted).toBe(false);
 	expect("adoptPr" in noCodeOmitted).toBe(false);

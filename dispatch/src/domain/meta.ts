@@ -9,6 +9,7 @@ import {
 } from "./harness.ts";
 import { parseTargetReference } from "./identity.ts";
 import type { Result, Target } from "./model.ts";
+import { parseSeatProfile, type SeatProfile } from "./profile.ts";
 
 export const RISK_TIERS = ["fast", "standard", "critical"] as const;
 export type RiskTier = (typeof RISK_TIERS)[number];
@@ -52,6 +53,7 @@ export type SeatMeta = {
 	readonly effort?: string;
 	readonly forkMode?: ForkMode;
 	readonly cacheTtl?: CacheTtl;
+	readonly profile?: SeatProfile;
 };
 export type DispatchMeta = SeatMeta & {
 	readonly tier?: RiskTier;
@@ -69,10 +71,11 @@ export type MetaError =
 	| { readonly kind: "invalidType"; readonly path: string; readonly expected: string }
 	| { readonly kind: "invalidEnum"; readonly path: string; readonly value: unknown; readonly allowed: readonly string[] }
 	| { readonly kind: "invalidHarness"; readonly path: string; readonly error: HarnessError }
+	| { readonly kind: "invalidProfile"; readonly path: string; readonly reason: string }
 	| { readonly kind: "duplicateDependency"; readonly path: string; readonly issue: number }
 	| { readonly kind: "stanceViolation"; readonly path: string; readonly seat: "judge"; readonly forkMode: ForkMode };
 
-const SEAT_FIELDS = ["harness", "runtime", "agent", "model", "effort", "forkMode", "cacheTtl"] as const;
+const SEAT_FIELDS = ["harness", "runtime", "agent", "model", "effort", "forkMode", "cacheTtl", "profile"] as const;
 const META_FIELDS = [...SEAT_FIELDS, "tier", "dependsOn", "target", "judge"] as const;
 const OPENING = /<!--\s*dispatch:meta\b/g;
 const TOKEN = /^\S+$/;
@@ -126,6 +129,11 @@ function seatMeta(raw: Raw, prefix: string, errors: MetaError[]): Mutable<SeatMe
 		const cacheTtl = parseCacheTtl(raw.cacheTtl);
 		if (cacheTtl) seat.cacheTtl = cacheTtl;
 		else errors.push({ kind: "invalidEnum", path: `${prefix}cacheTtl`, value: raw.cacheTtl, allowed: CACHE_TTLS });
+	}
+	if (raw.profile !== undefined) {
+		const profile = parseSeatProfile(raw.profile, `${prefix}profile`);
+		if (profile.ok) seat.profile = profile.value;
+		else errors.push({ kind: "invalidProfile", path: profile.error.path, reason: profile.error.reason });
 	}
 	return seat;
 }
@@ -221,6 +229,8 @@ export function describeMetaError(error: MetaError): string {
 			return `${error.path} is ${JSON.stringify(error.value)}; expected one of ${error.allowed.join(", ")}`;
 		case "invalidHarness":
 			return `${error.path}: ${describeHarnessError(error.error)}`;
+		case "invalidProfile":
+			return `${error.path}: ${error.reason}`;
 		case "duplicateDependency":
 			return `${error.path} repeats dependency #${error.issue}`;
 		case "stanceViolation":

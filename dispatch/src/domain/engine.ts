@@ -16,6 +16,8 @@ import {
 	type Entry,
 	type EscalationCause,
 	type Facts,
+	type GhcGateFacts,
+	type GhcProbe,
 	type IssueRef,
 	type MeerkatAsk,
 	type MeerkatContext,
@@ -54,6 +56,7 @@ import {
 	SUSPENDED_ON_GRAPH,
 	stagePassed,
 	type TicketState,
+	ticketStateUsesGhc,
 	UNIMPLEMENTED,
 } from "./workflow.ts";
 
@@ -115,6 +118,10 @@ export function dependenciesDone(state: ReadonlyAgenda, ticket: ReadonlyTicket):
 function sourcePr(ticket: ReadonlyTicket, facts: Facts): PrSnapshot | undefined {
 	return ticket.pr?.ref ? facts.prs.find((pr) => sameRef(pr.ref, ticket.pr!.ref!)) : undefined;
 }
+function sourceGhc(ticket: ReadonlyTicket, facts: Facts): GhcGateFacts["result"] | undefined {
+	const pr = sourcePr(ticket, facts);
+	return pr ? facts.ghc?.find((gate) => sameRef(gate.pr, pr.ref) && gate.head === pr.head)?.result : undefined;
+}
 function ticketHolds(ticket: ReadonlyTicket, facts: Facts): Holds {
 	const holds: Holds = (condition) => {
 		switch (condition.kind) {
@@ -126,6 +133,8 @@ function ticketHolds(ticket: ReadonlyTicket, facts: Facts): Holds {
 				return (ticket.visits[condition.state] ?? 0) >= condition.atLeast;
 			case "tier":
 				return contractRiskTier(ticket.contract.body) === condition.is;
+			case "ghc":
+				return sourceGhc(ticket, facts)?.kind === condition.is;
 			case "all":
 				return condition.of.every(holds);
 			case "any":
@@ -142,6 +151,7 @@ function parentHolds(closure: DeepReadonly<ClosureGate>): Holds {
 			case "checks":
 			case "mergeable":
 			case "tier":
+			case "ghc":
 				return false;
 			case "visits":
 				return (closure.visits[condition.state] ?? 0) >= condition.atLeast;
@@ -545,17 +555,28 @@ function observePullRequest(pass: Pass, index: number, observe: Observe, facts: 
 		);
 		return true;
 	}
+	const ghc = observe.ghcFailed === undefined ? undefined : sourceGhc(ticket, facts);
+	if (ghc?.kind === "unknown") {
+		escalateTicket(pass.ticket(index).ticket, `The ghc gate cannot be verified: ${ghc.reason}`, at, "ghc");
+		return true;
+	}
+	const ghcFailed = ghc?.kind === "failing" && observe.ghcFailed !== undefined ? { route: observe.ghcFailed, gate: ghc } : null;
 	const drifted = pr.head !== ticket.pr.head || pr.body !== ticket.pr.body || pr.title !== ticket.pr.title;
-	if (!drifted && pr.checks.kind !== "failing" && pr.mergeable !== "no" && pr.mergeable !== "behind") return false;
+	if (!drifted && pr.checks.kind !== "failing" && !ghcFailed && pr.mergeable !== "no" && pr.mergeable !== "behind") return false;
 	const { state, ticket: writable } = pass.ticket(index);
 	if (drifted) {
 		writable.pr = { ...writable.pr!, head: pr.head, title: pr.title, body: pr.body };
 		for (const [name, gate] of Object.entries(writable.gates)) if (gate.stamp.kind === "pullRequest") delete writable.gates[name];
 		note(writable, SYSTEM, "sourceChange", `Open PR changed to head ${pr.head}; gates restart on the new fingerprint.`, at);
 	}
+	if (ghcFailed) note(writable, SYSTEM, "ghc", JSON.stringify(ghcFailed.gate), at);
 	if (pr.checks.kind === "failing") {
 		note(writable, SYSTEM, "checks", JSON.stringify(pr.checks), at);
 		enterTicket(state, writable, observe.checksFailed, facts, at);
+		return true;
+	}
+	if (ghcFailed) {
+		enterTicket(state, writable, ghcFailed.route, facts, at);
 		return true;
 	}
 	if (pr.mergeable === "no") {
@@ -801,12 +822,37 @@ export function currentSeat(state: ReadonlyAgenda, ticketId: string, role: Role)
 			return { ...seat, kind, state: ticket.state };
 		}
 		const judge = definition?.kind === "judge" ? definition.judges.find((item) => item.role === role) : undefined;
-		return definition?.kind === "judge" && judge ? { kind: "judge", state: ticket.state, subject: definition.subject, ...judge } : null;
+		return definition?.kind === "judge" && judge
+			? {
+					kind: "judge",
+					state: ticket.state,
+					subject: definition.subject,
+					...(definition.profile === undefined ? {} : { profile: definition.profile }),
+					...judge,
+				}
+			: null;
 	}
 	const closure = state.closure?.id === ticketId ? state.closure : null,
 		definition = closure ? parentDefinition(state.workflow, closure) : null;
 	const judge = definition?.kind === "judge" ? definition.judges.find((item) => item.role === role) : undefined;
-	return closure && judge ? { kind: "judge", state: closure.state, subject: "parent", ...judge } : null;
+	return closure && definition?.kind === "judge" && judge
+		? {
+				kind: "judge",
+				state: closure.state,
+				subject: "parent",
+				...(definition.profile === undefined ? {} : { profile: definition.profile }),
+				...judge,
+			}
+		: null;
+}
+export function ghcProbes(state: ReadonlyAgenda, facts: Facts): GhcProbe[] {
+	return state.tickets.flatMap((ticket) => {
+		const definition = ticketDefinition(state.workflow, ticket),
+			pr = sourcePr(ticket, facts);
+		return definition && ticketStateUsesGhc(definition) && !ticket.terminal && pr?.state.kind === "open"
+			? [{ pr: pr.ref, issue: ticket.issue, head: pr.head }]
+			: [];
+	});
 }
 
 function ticketFrom(state: Agenda, entry: Entry, facts: Facts, at: number): Result<Ticket, DomainError> {

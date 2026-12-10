@@ -12,6 +12,7 @@ import {
 	currentSeat,
 	effectPrecondition,
 	failEffect,
+	ghcProbes,
 	REPLAYABLE,
 	reconciled,
 	type SuspendRequest,
@@ -42,8 +43,9 @@ import {
 	type Suspension,
 	type Workflow,
 } from "../domain/model.ts";
+import { defaultSeatProfile } from "../domain/profile.ts";
 import { type SeatStop, seatStop } from "../domain/seat-stop.ts";
-import { parentSeatRoles, type SeatOptions, ticketSeatRoles, workflowAgents } from "../domain/workflow.ts";
+import { parentSeatRoles, type SeatOptions, ticketSeatRoles, workflowAgents, workflowUsesGhc } from "../domain/workflow.ts";
 import type {
 	AgendaFiles,
 	GitHubPort,
@@ -57,6 +59,7 @@ import type {
 	StateError,
 	WorkflowError,
 } from "../ports/contracts.ts";
+import { createGhcGate } from "../ports/ghc-gate.ts";
 import { createSourceReader, type SourceReceipt } from "./source.ts";
 
 export type RuntimeError =
@@ -94,6 +97,7 @@ function domain(kind: DomainError["kind"], message: string): { ok: false; error:
 export class DispatchController {
 	readonly runId = randomUUID();
 	private readonly source;
+	private readonly ghc = createGhcGate();
 	private state: ReadonlyAgenda | null = null;
 	private main: Extract<Caller, { kind: "main" }> | null = null;
 	private tail: Promise<void> = Promise.resolve();
@@ -419,6 +423,7 @@ export class DispatchController {
 			...(seat.model === undefined ? {} : { model: seat.model }),
 			...(seat.effort === undefined ? {} : { effort: seat.effort }),
 			...(seat.cacheTtl === undefined ? {} : { cacheTtl: seat.cacheTtl }),
+			...(seat.profile === undefined ? {} : { profile: seat.profile }),
 		};
 		return {
 			agendaId: state.id,
@@ -433,6 +438,7 @@ export class DispatchController {
 			ticket: ticket ?? closure!,
 			workspace,
 			options,
+			defaultProfile: defaultSeatProfile(state.workflow),
 			overlay: seat.kind === "work" && workspace.kind === "base" ? (ticket?.suspension?.overlay ?? null) : null,
 		};
 	}
@@ -495,11 +501,17 @@ export class DispatchController {
 				return;
 			}
 			if (this.closed || !this.state || this.state.lifecycle !== "active") return;
-			const observed = await this.source.read(this.state, null, "refresh");
-			if (!observed.ok) {
-				this.options.onError({ kind: "source", error: observed.error });
+			const read = await this.source.read(this.state, null, "refresh");
+			if (!read.ok) {
+				this.options.onError({ kind: "source", error: read.error });
 				return;
 			}
+			const observed = workflowUsesGhc(this.state.workflow)
+				? {
+						...read,
+						value: { ...read.value, ghc: await Promise.all(ghcProbes(this.state, read.value).map((probe) => this.ghc.probe(probe))) },
+					}
+				: read;
 			const settled = await this.settle(observed.value);
 			if (!settled.ok) {
 				this.options.onError(settled.error);

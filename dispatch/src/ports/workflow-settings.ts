@@ -1,14 +1,24 @@
 import { join, resolve } from "node:path";
 import { getPluginSettings } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/loader";
 import type { Result, Workflow } from "../domain/model.ts";
+import type { WorkflowPreset } from "../domain/profile.ts";
 import type { WorkflowError } from "./contracts.ts";
+import { parseWorkflowSelection } from "./runtime-settings.ts";
 import { loadWorkflow } from "./workflow.ts";
 
-export async function configuredWorkflow(cwd: string, dataDir: string): Promise<Result<Workflow, WorkflowError>> {
-	const settings = await getPluginSettings("omp-dispatch", cwd);
-	const file: unknown = process.env.OMP_DISPATCH_WORKFLOW ?? settings.workflowFile;
-	if (file === undefined) return loadWorkflow({ kind: "dataDir", path: join(dataDir, "workflow.yml") });
-	if (typeof file !== "string" || !file.trim())
-		return { ok: false, error: { source: "omp-dispatch.workflowFile", reason: "Dispatch workflowFile must be a nonempty string" } };
-	return loadWorkflow({ kind: "configured", path: resolve(cwd, file) });
+export async function configuredWorkflow(
+	cwd: string,
+	dataDir: string,
+	override: WorkflowPreset | null = null,
+): Promise<Result<Workflow, WorkflowError>> {
+	const selection = parseWorkflowSelection(await getPluginSettings("omp-dispatch", cwd), process.env, override);
+	if (!selection.ok) return selection;
+	switch (selection.value.kind) {
+		case "file":
+			return loadWorkflow({ kind: "configured", path: resolve(cwd, selection.value.file) });
+		case "preset":
+			return loadWorkflow({ kind: "preset", preset: selection.value.preset });
+		case "dataDir":
+			return loadWorkflow({ kind: "dataDir", path: join(dataDir, "workflow.yml") });
+	}
 }

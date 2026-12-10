@@ -1,6 +1,6 @@
 export { detectTouchSetCollisions, normalizeTouchPath, SUSPENDED_MANIFEST, SUSPENDED_OVERLAY_PATCH } from "./collision.ts";
 export { compileAgendaDAG, conveneOutcome, describeGraphDiagnostic, issueKey, proseDependencies } from "./dag.ts";
-export { applyOperation, availableRoles, createAgenda, effectPrecondition, reconcile, satisfiedResult } from "./engine.ts";
+export { applyOperation, availableRoles, createAgenda, effectPrecondition, ghcProbes, reconcile, satisfiedResult } from "./engine.ts";
 export {
 	CACHE_TTLS,
 	cachePolicy,
@@ -38,6 +38,18 @@ export {
 	parseSeatSubmitParameters,
 	parseSeatVerdictParameters,
 } from "./parse.ts";
+export {
+	DEFAULT_WORKFLOW_PRESET,
+	defaultSeatProfile,
+	encodeSeatProfile,
+	MINIMAL_ROLE_TOOLS,
+	PRESET_SEAT_PROFILES,
+	parseSeatProfile,
+	parseWorkflowPreset,
+	resolveSeatProfile,
+	SEAT_PROFILE_KINDS,
+	WORKFLOW_PRESETS,
+} from "./profile.ts";
 export { DEFAULT_RECOVERY_POLICY, decideSeatRecovery, SEAT_FAILURE_KINDS } from "./recovery.ts";
 export {
 	ASK_CONSTRAINTS,
@@ -48,4 +60,4 @@ export {
 	openBrokerAsk,
 	triageAsk,
 } from "./triage.ts";
-export { JUDGE_STANCES, SUSPENDED_ON_GRAPH } from "./workflow.ts";
+export { JUDGE_STANCES, SUSPENDED_ON_GRAPH, ticketStateUsesGhc, workflowUsesGhc } from "./workflow.ts";

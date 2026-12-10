@@ -4,6 +4,8 @@ import { getPluginSettings } from "@oh-my-pi/pi-coding-agent/extensibility/plugi
 import { getAgentDir } from "@oh-my-pi/pi-utils";
 import { describeHarnessError, type HarnessSpec, type HubHarnessSpec, parseHarnessChoice, parseHubHarness } from "../domain/harness.ts";
 import type { Repo, Result } from "../domain/model.ts";
+import { parseWorkflowPreset, WORKFLOW_PRESETS, type WorkflowPreset } from "../domain/profile.ts";
+import type { WorkflowError } from "./contracts.ts";
 
 export type RuntimeSettings = { dataDir: string; intervalSeconds: number; meerkat: string | null };
 export type HubSettings = { readonly harness: HubHarnessSpec; readonly model: string | null; readonly effort: string | null };
@@ -132,6 +134,45 @@ export function parseRuntimeSettings(
 		ok: true,
 		value: { dataDir: resolve(cwd, dataDir), intervalSeconds, meerkat: meerkatDir.trim() ? resolve(cwd, meerkatDir.trim()) : null },
 	};
+}
+
+export type WorkflowSelection =
+	| { readonly kind: "file"; readonly file: string }
+	| { readonly kind: "preset"; readonly preset: WorkflowPreset }
+	| { readonly kind: "dataDir" };
+
+export function parseWorkflowSelection(
+	raw: Readonly<Record<string, unknown>>,
+	env: Readonly<Record<string, string | undefined>>,
+	override: WorkflowPreset | null,
+): Result<WorkflowSelection, WorkflowError> {
+	if (override) return { ok: true, value: { kind: "preset", preset: override } };
+	const candidates = [
+		{ kind: "file", value: env.OMP_DISPATCH_WORKFLOW },
+		{ kind: "preset", value: env.OMP_DISPATCH_WORKFLOW_PRESET },
+		{ kind: "file", value: raw.workflowFile },
+		{ kind: "preset", value: raw.workflowPreset },
+	] as const;
+	for (const candidate of candidates) {
+		if (candidate.value === undefined) continue;
+		if (candidate.kind === "file") {
+			if (typeof candidate.value !== "string" || !candidate.value.trim())
+				return { ok: false, error: { source: "omp-dispatch.workflowFile", reason: "Dispatch workflowFile must be a nonempty string" } };
+			return { ok: true, value: { kind: "file", file: candidate.value } };
+		}
+		if (candidate.value === "") continue;
+		const preset = parseWorkflowPreset(candidate.value);
+		if (!preset)
+			return {
+				ok: false,
+				error: {
+					source: "omp-dispatch.workflowPreset",
+					reason: `Dispatch workflowPreset must be one of ${WORKFLOW_PRESETS.join(", ")}, not ${JSON.stringify(candidate.value)}`,
+				},
+			};
+		return { ok: true, value: { kind: "preset", preset } };
+	}
+	return { ok: true, value: { kind: "dataDir" } };
 }
 
 export async function readRuntimeSettings(cwd: string): Promise<Result<RuntimeSettings, string>> {

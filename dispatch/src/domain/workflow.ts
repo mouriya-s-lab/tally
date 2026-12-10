@@ -1,13 +1,11 @@
 import { CACHE_TTLS, type CacheTtl, describeHarnessError, type HarnessSpec, harnessFields, parseHarnessChoice } from "./harness.ts";
 import { RISK_TIERS, type RiskTier } from "./meta.ts";
-import type { ChecksSnapshot, DeepReadonly, ParseError, PrSnapshot, Result, Role, Verdict } from "./model.ts";
+import type { ChecksSnapshot, DeepReadonly, GhcGateFacts, ParseError, PrSnapshot, Result, Role, Verdict } from "./model.ts";
+import { encodeSeatProfile, parseSeatProfile, type SeatProfile, WORKFLOW_PRESETS, type WorkflowPreset } from "./profile.ts";
 
 export const ESCALATE = "escalate";
-/** No workflow state may take its name. */
 export const ESCALATED = "Escalated";
-/** No workflow state may take its name. */
 export const ASKING = "Asking";
-/** No workflow state may take its name. */
 export const REPLACED = "Replaced";
 export const UNIMPLEMENTED = "Unimplemented";
 export const SUSPENDED_ON_GRAPH = "SuspendedOnGraph";
@@ -17,6 +15,7 @@ export type Condition =
 	| { kind: "mergeable"; is: PrSnapshot["mergeable"] }
 	| { kind: "visits"; state: string; atLeast: number }
 	| { kind: "tier"; is: RiskTier }
+	| { kind: "ghc"; is: GhcGateFacts["result"]["kind"] }
 	| { kind: "all"; of: Condition[] }
 	| { kind: "any"; of: Condition[] }
 	| { kind: "not"; of: Condition };
@@ -26,9 +25,10 @@ export type Guard = { when: Condition; otherwise: string };
 export const JUDGE_STANCES = ["whiteBox", "blackBox", "postMerge", "contractVerifier"] as const;
 export type JudgeStance = (typeof JUDGE_STANCES)[number];
 export type JudgeSubject = "pullRequest" | "mergeCommit" | "parent";
-export type SeatOptions = { harness?: HarnessSpec; model?: string; effort?: string; cacheTtl?: CacheTtl };
+export type SeatOptions = { harness?: HarnessSpec; model?: string; effort?: string; cacheTtl?: CacheTtl; profile?: SeatProfile };
+export type StateProfile = { profile?: SeatProfile };
 export type Judge = { role: Role; agent: string; brief: string; stance?: JudgeStance } & SeatOptions;
-export type Observe = { checksFailed: string; conflict: string; behind: string; drift: string };
+export type Observe = { checksFailed: string; conflict: string; behind: string; drift: string; ghcFailed?: string };
 export type TicketAction =
 	| { kind: "publishPr" }
 	| { kind: "merge"; requires: string[]; observe: Observe }
@@ -43,30 +43,32 @@ export type TicketState =
 			guard: Guard | null;
 			on: { submitted: Route; escalated: Route };
 	  } & SeatOptions)
-	| {
+	| ({
 			kind: "judge";
 			subject: "pullRequest";
 			judges: Judge[];
 			guard: Guard | null;
 			observe: Observe;
 			on: { passed: Route; rejected: Route; escalated: Route };
-	  }
-	| {
+	  } & StateProfile)
+	| ({
 			kind: "judge";
 			subject: "mergeCommit";
 			judges: Judge[];
 			guard: Guard | null;
 			on: { passed: Route; rejected: Route; escalated: Route };
-	  }
+	  } & StateProfile)
 	| { kind: "action"; action: TicketAction; guard: Guard | null; on: { done: Route } }
 	| { kind: "decision"; guard: Guard | null; observe: Observe; branches: Branch[]; otherwise: string | null }
 	| { kind: "final"; guard: Guard | null };
 export type ParentState =
-	| { kind: "judge"; judges: Judge[]; guard: Guard | null; on: { passed: Route; rejected: Route; escalated: Route } }
+	| ({ kind: "judge"; judges: Judge[]; guard: Guard | null; on: { passed: Route; rejected: Route; escalated: Route } } & StateProfile)
 	| { kind: "action"; action: { kind: "closeParent"; requires: string[] }; guard: Guard | null; on: { done: Route } }
 	| { kind: "decision"; guard: Guard | null; branches: Branch[]; otherwise: string | null }
 	| { kind: "final"; guard: Guard | null };
 export type Workflow = {
+	workflowPreset?: WorkflowPreset;
+	seatProfile?: SeatProfile;
 	ticket: { initial: string; adopted: { pullRequest: string; mergeCommit: string }; states: Record<string, TicketState> };
 	parent: { initial: string; states: Record<string, ParentState> };
 };
@@ -83,7 +85,8 @@ type Raw = Record<string, unknown>;
 const NAME = /^[A-Za-z][A-Za-z0-9_-]*$/;
 const CHECKS = ["passing", "failing", "pending", "unknown"] as const satisfies readonly ChecksSnapshot["kind"][];
 const MERGEABLE = ["yes", "no", "behind", "draft", "unknown"] as const satisfies readonly PrSnapshot["mergeable"][];
-const SEAT = ["harness", "runtime", "model", "effort", "cacheTtl"] as const;
+const GHC = ["passing", "failing", "unknown"] as const satisfies readonly GhcGateFacts["result"]["kind"][];
+const SEAT = ["harness", "runtime", "model", "effort", "cacheTtl", "profile"] as const;
 const STANCE_SUBJECTS: { readonly [Stance in JudgeStance]: readonly JudgeSubject[] } = {
 	whiteBox: ["pullRequest"],
 	blackBox: ["pullRequest", "mergeCommit", "parent"],
@@ -115,10 +118,18 @@ function oneOf<const T extends readonly string[]>(value: unknown, path: string, 
 		throw new Invalid(path, `must be one of ${values.join(", ")} (quote yes/no in YAML)`);
 	return value;
 }
+function profile(value: unknown, path: string): SeatProfile {
+	const parsed = parseSeatProfile(value, path);
+	if (!parsed.ok) throw new Invalid(parsed.error.path, parsed.error.reason);
+	return parsed.value;
+}
+function stateProfile(raw: Raw, path: string): StateProfile {
+	return raw.profile === undefined ? {} : { profile: profile(raw.profile, `${path}.profile`) };
+}
 function condition(value: unknown, path: string): Condition {
-	const raw = record(value, path, ["checks", "mergeable", "visits", "tier", "all", "any", "not"]);
+	const raw = record(value, path, ["checks", "mergeable", "visits", "tier", "ghc", "all", "any", "not"]);
 	const keys = Object.keys(raw);
-	if (keys.length !== 1) throw new Invalid(path, "a condition has exactly one of checks, mergeable, visits, tier, all, any, not");
+	if (keys.length !== 1) throw new Invalid(path, "a condition has exactly one of checks, mergeable, visits, tier, ghc, all, any, not");
 	const key = keys[0]!;
 	switch (key) {
 		case "checks":
@@ -134,6 +145,8 @@ function condition(value: unknown, path: string): Condition {
 		}
 		case "tier":
 			return { kind: "tier", is: oneOf(raw.tier, `${path}.tier`, RISK_TIERS) };
+		case "ghc":
+			return { kind: "ghc", is: oneOf(raw.ghc, `${path}.ghc`, GHC) };
 		case "all":
 		case "any": {
 			const of = list(raw[key], `${path}.${key}`).map((item, index) => condition(item, `${path}.${key}[${index}]`));
@@ -192,6 +205,7 @@ function seatOptions(raw: Raw, path: string): SeatOptions {
 		...(raw.model === undefined ? {} : { model: text(raw.model, `${path}.model`) }),
 		...(raw.effort === undefined ? {} : { effort: text(raw.effort, `${path}.effort`) }),
 		...(raw.cacheTtl === undefined ? {} : { cacheTtl: oneOf(raw.cacheTtl, `${path}.cacheTtl`, CACHE_TTLS) }),
+		...stateProfile(raw, path),
 	};
 }
 function judges(value: unknown, path: string): Judge[] {
@@ -216,9 +230,15 @@ function outcomes<const K extends readonly string[]>(value: unknown, path: strin
 	return result;
 }
 function observe(value: unknown, path: string): Observe {
-	const raw = value === undefined ? {} : record(value, path, ["checksFailed", "conflict", "behind", "drift"]);
+	const raw = value === undefined ? {} : record(value, path, ["checksFailed", "conflict", "behind", "drift", "ghcFailed"]);
 	const target = (key: keyof Observe) => (raw[key] === undefined ? ESCALATE : name(raw[key], `${path}.${key}`));
-	return { checksFailed: target("checksFailed"), conflict: target("conflict"), behind: target("behind"), drift: target("drift") };
+	return {
+		checksFailed: target("checksFailed"),
+		conflict: target("conflict"),
+		behind: target("behind"),
+		drift: target("drift"),
+		...(raw.ghcFailed === undefined ? {} : { ghcFailed: name(raw.ghcFailed, `${path}.ghcFailed`) }),
+	};
 }
 function requires(value: unknown, path: string): string[] {
 	return value === undefined ? [] : list(value, path).map((item, index) => name(item, `${path}[${index}]`));
@@ -259,21 +279,23 @@ function ticketState(value: unknown, path: string): TicketState {
 			};
 		}
 		case "judge": {
-			const subject = oneOf(record(value, path, ["kind", ...GUARD, "subject", "judges", "observe", "on"]).subject, `${path}.subject`, [
-				"pullRequest",
-				"mergeCommit",
-			]);
+			const subject = oneOf(
+				record(value, path, ["kind", ...GUARD, "subject", "judges", "profile", "observe", "on"]).subject,
+				`${path}.subject`,
+				["pullRequest", "mergeCommit"],
+			);
 			const raw = record(
 				value,
 				path,
 				subject === "pullRequest"
-					? ["kind", ...GUARD, "subject", "judges", "observe", "on"]
-					: ["kind", ...GUARD, "subject", "judges", "on"],
+					? ["kind", ...GUARD, "subject", "judges", "profile", "observe", "on"]
+					: ["kind", ...GUARD, "subject", "judges", "profile", "on"],
 			);
 			const common = {
 				judges: judges(raw.judges, `${path}.judges`),
 				guard: guard(raw, path),
 				on: outcomes(raw.on, `${path}.on`, ["passed", "rejected", "escalated"]),
+				...stateProfile(raw, path),
 			};
 			return subject === "pullRequest"
 				? { kind, subject, ...common, observe: observe(raw.observe, `${path}.observe`) }
@@ -318,18 +340,19 @@ function ticketState(value: unknown, path: string): TicketState {
 }
 function parentState(value: unknown, path: string): ParentState {
 	const kind = oneOf(
-		record(value, path, ["kind", "when", "otherwise", "judges", "action", "requires", "branches", "on"]).kind,
+		record(value, path, ["kind", "when", "otherwise", "judges", "profile", "action", "requires", "branches", "on"]).kind,
 		`${path}.kind`,
 		["judge", "action", "decision", "final"],
 	);
 	switch (kind) {
 		case "judge": {
-			const raw = record(value, path, ["kind", ...GUARD, "judges", "on"]);
+			const raw = record(value, path, ["kind", ...GUARD, "judges", "profile", "on"]);
 			return {
 				kind,
 				judges: judges(raw.judges, `${path}.judges`),
 				guard: guard(raw, path),
 				on: outcomes(raw.on, `${path}.on`, ["passed", "rejected", "escalated"]),
+				...stateProfile(raw, path),
 			};
 		}
 		case "action": {
@@ -368,15 +391,15 @@ function states<S>(value: unknown, path: string, parse: (value: unknown, path: s
 }
 
 type AnyState = TicketState | ParentState;
-function conditions(state: AnyState): Condition[] {
-	const routes = [...("on" in state ? Object.values(state.on) : [])];
+function conditions(state: DeepReadonly<AnyState>): DeepReadonly<Condition>[] {
+	const routes: DeepReadonly<Route>[] = "on" in state ? Object.values(state.on) : [];
 	return [
 		...(state.guard ? [state.guard.when] : []),
 		...routes.flatMap((item) => item.branches.map((branch) => branch.when)),
 		...(state.kind === "decision" ? state.branches.map((branch) => branch.when) : []),
 	];
 }
-function flatten(condition: Condition): Condition[] {
+function flatten(condition: DeepReadonly<Condition>): DeepReadonly<Condition>[] {
 	switch (condition.kind) {
 		case "all":
 		case "any":
@@ -387,8 +410,22 @@ function flatten(condition: Condition): Condition[] {
 		case "mergeable":
 		case "visits":
 		case "tier":
+		case "ghc":
 			return [condition];
 	}
+}
+export function ticketStateUsesGhc(state: DeepReadonly<TicketState>): boolean {
+	const observe =
+		"observe" in state ? state.observe : state.kind === "action" && state.action.kind === "merge" ? state.action.observe : null;
+	return (
+		observe?.ghcFailed !== undefined ||
+		conditions(state)
+			.flatMap(flatten)
+			.some((item) => item.kind === "ghc")
+	);
+}
+export function workflowUsesGhc(workflow: DeepReadonly<Workflow>): boolean {
+	return Object.values(workflow.ticket.states).some(ticketStateUsesGhc);
 }
 function targets(state: AnyState): string[] {
 	const routes = "on" in state ? Object.values(state.on) : [];
@@ -418,6 +455,8 @@ function validateMachine(machine: Record<string, AnyState>, entries: string[], p
 				throw new Invalid(`${path}.states.${key}`, "the parent machine has no pull request; use visits, all, any or not");
 			if (parent && item.kind === "tier")
 				throw new Invalid(`${path}.states.${key}`, "the parent machine has no ticket tier; use visits, all, any or not");
+			if (parent && item.kind === "ghc")
+				throw new Invalid(`${path}.states.${key}`, "the parent machine has no pull request to gate with ghc; use visits, all, any or not");
 		}
 		const seen = new Set<string>([key]);
 		for (let next = state.guard?.otherwise; next && next !== ESCALATE; next = machine[next]?.guard?.otherwise) {
@@ -521,11 +560,13 @@ function validate(workflow: Workflow): void {
 
 export function parseWorkflow(value: unknown): Result<Workflow, ParseError> {
 	try {
-		const raw = record(value, "workflow", ["ticket", "parent"]);
+		const raw = record(value, "workflow", ["workflowPreset", "seatProfile", "ticket", "parent"]);
 		const ticketRaw = record(raw.ticket, "ticket", ["initial", "adopted", "states"]);
 		const adopted = record(ticketRaw.adopted, "ticket.adopted", ["pullRequest", "mergeCommit"]);
 		const parentRaw = record(raw.parent, "parent", ["initial", "states"]);
 		const workflow: Workflow = {
+			...(raw.workflowPreset === undefined ? {} : { workflowPreset: oneOf(raw.workflowPreset, "workflowPreset", WORKFLOW_PRESETS) }),
+			...(raw.seatProfile === undefined ? {} : { seatProfile: profile(raw.seatProfile, "seatProfile") }),
 			ticket: {
 				initial: name(ticketRaw.initial, "ticket.initial"),
 				adopted: {
@@ -594,6 +635,8 @@ export function encodeWorkflow(workflow: Workflow): unknown {
 				return { visits: { state: item.state, atLeast: item.atLeast } };
 			case "tier":
 				return { tier: item.is };
+			case "ghc":
+				return { ghc: item.is };
 			case "all":
 			case "any":
 				return { [item.kind]: item.of.map(condition) };
@@ -607,11 +650,13 @@ export function encodeWorkflow(workflow: Workflow): unknown {
 			: item.otherwise;
 	const on = (item: Record<string, Route>) => Object.fromEntries(Object.entries(item).map(([key, value]) => [key, route(value)]));
 	const guard = (item: Guard | null) => (item ? { when: condition(item.when), otherwise: item.otherwise } : {});
+	const stateProfile = (item: StateProfile) => (item.profile === undefined ? {} : { profile: encodeSeatProfile(item.profile) });
 	const seat = (item: SeatOptions) => ({
 		...(item.harness ? harnessFields(item.harness) : {}),
 		...(item.model === undefined ? {} : { model: item.model }),
 		...(item.effort === undefined ? {} : { effort: item.effort }),
 		...(item.cacheTtl === undefined ? {} : { cacheTtl: item.cacheTtl }),
+		...stateProfile(item),
 	});
 	const judges = (items: Judge[]) =>
 		items.map((item) => ({
@@ -643,6 +688,7 @@ export function encodeWorkflow(workflow: Workflow): unknown {
 					...guard(state.guard),
 					subject: state.subject,
 					judges: judges(state.judges),
+					...stateProfile(state),
 					...(state.subject === "pullRequest" ? { observe: state.observe } : {}),
 					on: on(state.on),
 				};
@@ -666,7 +712,7 @@ export function encodeWorkflow(workflow: Workflow): unknown {
 	const parent = (state: ParentState): unknown => {
 		switch (state.kind) {
 			case "judge":
-				return { kind: state.kind, ...guard(state.guard), judges: judges(state.judges), on: on(state.on) };
+				return { kind: state.kind, ...guard(state.guard), judges: judges(state.judges), ...stateProfile(state), on: on(state.on) };
 			case "action":
 				return { kind: state.kind, ...guard(state.guard), action: state.action.kind, requires: state.action.requires, on: on(state.on) };
 			case "decision":
@@ -676,6 +722,8 @@ export function encodeWorkflow(workflow: Workflow): unknown {
 		}
 	};
 	return {
+		...(workflow.workflowPreset === undefined ? {} : { workflowPreset: workflow.workflowPreset }),
+		...(workflow.seatProfile === undefined ? {} : { seatProfile: encodeSeatProfile(workflow.seatProfile) }),
 		ticket: {
 			initial: workflow.ticket.initial,
 			adopted: workflow.ticket.adopted,

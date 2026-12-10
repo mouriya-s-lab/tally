@@ -30,8 +30,14 @@
 		"settings": {
 			"workflowFile": {
 				"type": "string",
-				"description": "Workflow file path, relative to the coordinator working directory",
+				"description": "Workflow file path, relative to the coordinator working directory; takes precedence over workflowPreset",
 				"env": "OMP_DISPATCH_WORKFLOW"
+			},
+			"workflowPreset": {
+				"type": "string",
+				"default": "",
+				"description": "Built-in workflow preset: role-split (multi-seat rotation, minimal seat profile), ghc-pr (ghc deterministic gate before blank reviewers, minimal seat profile) or single-node (one Deliver seat with the default local omp profile); unset means <dataDir>/workflow.yml, then role-split",
+				"env": "OMP_DISPATCH_WORKFLOW_PRESET"
 			},
 			"dataDir": {
 				"type": "string",

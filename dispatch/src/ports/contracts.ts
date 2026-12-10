@@ -18,6 +18,7 @@ import type {
 	PrRef,
 	PrSnapshot,
 	Repo,
+	ResolvedSeatProfile,
 	Result,
 	Role,
 	Sha,
@@ -82,6 +83,7 @@ export type SeatLaunch = {
 	ticket: DeepReadonly<Ticket | ClosureGate>;
 	workspace: SeatWorkspace;
 	options: SeatOptions;
+	defaultProfile: ResolvedSeatProfile;
 	overlay: string | null;
 };
 export type SeatHandle = { agentId: string; sessionId: string; sessionFile: string; jobId: string };

@@ -3,7 +3,7 @@ import type { MeerkatAsk, ReadonlyAgenda } from "./model.ts";
 
 function protocol(seat: SeatSpec): string {
 	if (seat.kind === "work")
-		return "Push your code branch. Hand off with `dispatch_submit` passing `branch`, `head`, `title`, and a complete PR `body` closing exactly this issue (your ticket id and revision are bound to this seat). If blocked, ambiguous, split, or already satisfied, call `dispatch_escalate` with `kind` (`question`/`blocked`/`split`/`noCode`) and `reason` with evidence. The workflow publishes and merges; do not merge your branch into the target yourself.";
+		return 'Push your code branch. Hand off with `dispatch_submit` passing `branch`, `head`, `title`, and a complete PR `body` closing exactly this issue (your ticket id and revision are bound to this seat). If blocked, ambiguous, split, or already satisfied, call `dispatch_escalate` with `kind` (`question`/`blocked`/`split`/`noCode`) and `reason` with evidence; a `blocked` escalation also names its `cause` (`contract` or `external`). Infrastructure faults (broken CI, flaky tests, upstream bugs, merge conflicts, tool or environment errors) are refused as blockers: fix them, or propose a repair ticket with `kind: "split"`. Ending your turn without a handoff only brings a reminder to continue. The workflow publishes and merges; do not merge your branch into the target yourself.';
 	const checkout =
 		seat.subject === "pullRequest"
 			? "a detached checkout of exactly the pull request head under judgment"

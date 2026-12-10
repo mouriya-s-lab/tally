@@ -1,28 +1,38 @@
 // 担心：席位在交接或可受理上报尚未被 Seat Bridge 接纳前退出，或借 CI/上游代码等底层故障直接上报投降（REQ-120、REQ-122）；
 // 兜底代理做运维重试时误伤既有评审印记，或规范契约变更后仍凭旧契约上的评审印记放行合并（REQ-121、REQ-123）；
+// 高风险工单只集齐白盒评审与黑盒验收中的一个印记就被放行合并（REQ-126）；
 // 或者兜底代理在底层工程故障或尚未穷尽替代方案时终判工单不可实现（REQ-122）。
-// 盒子：工作流控制器与停机拦截钩子（下面的各步）、兜底仲裁（fallbackResolve / fallbackDeclareUnimplemented）、
-// 瞬时外部故障与并发规范变更环境，以及契约盒子 dispatch_coordinator_bridge。
+// 盒子：工作流控制器、工作席位、评审席位与停机拦截钩子（下面的各步）、兜底仲裁（fallbackResolve / fallbackDeclareUnimplemented）
+// 以及契约盒子 dispatch_coordinator_bridge；瞬时外部写入失败与并发规范变更分别由控制器的 escalateDuringMergeOrJudge 与兜底的规范裁决代表。
 // 工单交付是一串顺接的步骤（conveneTicket → launchWork → workHandoff → launchJudge → judgeApprove → attemptMerge），
-// 每一步从输入线取值、调用 Seat Bridge 端口、把凭据放到下一步的输入线上；席位仅在记入 handedOffSeats 后才能经停机钩子退出。
+// workHandoff 按工单风险层级为每个要求的评审角色各放一份待评审凭据；每一步从输入线取值、调用 Seat Bridge 端口、
+// 把凭据放到下一步的输入线上；席位仅在记入 handedOffSeats 后才能经停机钩子退出。
 module seatArbitration {
   import contract.* from "../.gen/contract"
   import Vdm.* from "../.gen/contract"
   import dispatch_coordinator_bridge as Bridge from "../.gen/contract"
 
   pure val TICKETS = Set("t1", "t2")
-  pure val SEATS = Set("s1", "s2", "s3", "s4", "s5", "s6")
+  pure val SEATS = Set("s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8")
+  pure val RISKS = Set(Bridge::Risk_LowRisk, Bridge::Risk_HighRisk)
+
+  // 每种风险层级在合并前要集齐的评审角色。
+  pure def rolesFor(r: Bridge::Risk): Set[Bridge::JudgeRole] =
+    if (r == Bridge::Risk_LowRisk) Set(Bridge::JudgeRole_Verifier)
+    else Set(Bridge::JudgeRole_Review, Bridge::JudgeRole_Accept)
 
   var bridge: Bridge::BridgeFacts
   // 控制器各步之间的传递线。
   var readyToWork: Set[Bridge::TicketId]
   var activeWork: Set[(Bridge::SeatId, Bridge::TicketId)]
-  var readyToJudge: Set[Bridge::TicketId]
-  var activeJudge: Set[(Bridge::SeatId, Bridge::TicketId, Bridge::ContractId)]
+  // 待开评审线：工单与它的风险层级要求的一个评审角色。
+  var readyToJudge: Set[(Bridge::TicketId, Bridge::JudgeRole)]
+  var activeJudge: Set[(Bridge::SeatId, Bridge::TicketId, Bridge::JudgeRole, Bridge::ContractId)]
   var readyToMerge: Set[Bridge::TicketId]
   var opRetryPending: Set[Bridge::TicketId]
-  // 停机钩子与流转门禁向仍在运行的席位发回的续跑提醒线，以及经停机钩子退出的席位集合。
+  // 停机钩子与流转门禁向仍在运行的席位发回的续跑提醒线、停机钩子放行退出的线，以及已退出的席位集合。
   var stopNudges: Set[Bridge::SeatId]
+  var exitReleased: Set[Bridge::SeatId]
   var exitedSeats: Set[Bridge::SeatId]
   // 通过合并门禁的工单及其合并时所锚定的规范契约。
   var merged: Set[(Bridge::TicketId, Bridge::ContractId)]
@@ -38,16 +48,18 @@ module seatArbitration {
     activeJudge.exists(p => p._1 == s)
 
   // ---------- 契约盒子的反馈线按 VDM post 前进 ----------
-  pure def removeKey(m: Bridge::TicketId -> Bridge::ContractId, k: Bridge::TicketId): Bridge::TicketId -> Bridge::ContractId =
-    m.keys().exclude(Set(k)).mapBy(x => m.get(x))
-
   pure def bridgeAfter(s: Bridge::BridgeFacts, call: Call): Bridge::BridgeFacts = match call {
     | dispatch_coordinator_bridge(op) => match op {
-        | registerTicket(a) => { ...s, contractOf: s.contractOf.put(a.t, a.c) }
+        | registerTicket(a) => { ...s,
+            contractOf: s.contractOf.put(a.t, a.c),
+            riskOf: s.riskOf.put(a.t, a.risk),
+            approvals: s.approvals.put(a.t, Map()) }
         | acceptWorkHandoff(a) => { ...s, handedOffSeats: s.handedOffSeats.union(Set(a.s)) }
         | recordJudgeApproval(a) =>
             if (a.result == Bridge::GateReply_Accepted)
-              { ...s, approvedContract: s.approvedContract.put(a.t, a.c), handedOffSeats: s.handedOffSeats.union(Set(a.s)) }
+              { ...s,
+                approvals: s.approvals.set(a.t, s.approvals.get(a.t).put(a.role, a.c)),
+                handedOffSeats: s.handedOffSeats.union(Set(a.s)) }
             else s
         | submitEscalation(a) =>
             if (a.result == Bridge::GateReply_Accepted)
@@ -60,13 +72,13 @@ module seatArbitration {
             else
               { ...s,
                 contractOf: s.contractOf.put(a.t, a.nextContract),
-                approvedContract: removeKey(s.approvedContract, a.t),
+                approvals: s.approvals.set(a.t, Map()),
                 openEscalations: s.openEscalations.exclude(Set(a.t)) }
         | authorizeMerge(_) => s
         | declareUnimplemented(a) =>
             if (a.result == Bridge::GateReply_Accepted)
               { ...s,
-                approvedContract: removeKey(s.approvedContract, a.t),
+                approvals: s.approvals.set(a.t, Map()),
                 openEscalations: s.openEscalations.exclude(Set(a.t)),
                 unimplemented: s.unimplemented.union(Set(a.t)) }
             else s
@@ -74,10 +86,13 @@ module seatArbitration {
     | _ => s
   }
 
-  action commit(call: Call): bool = all {
+  action settle(call: Call, released: Set[Bridge::SeatId]): bool = all {
     lastCall' = call,
     bridge' = bridgeAfter(bridge, call),
+    exitReleased' = released,
   }
+
+  action commit(call: Call): bool = settle(call, exitReleased)
 
   action init = all {
     bridge' = Bridge::initial,
@@ -88,6 +103,7 @@ module seatArbitration {
     readyToMerge' = Set(),
     opRetryPending' = Set(),
     stopNudges' = Set(),
+    exitReleased' = Set(),
     exitedSeats' = Set(),
     merged' = Set(),
     attempts' = TICKETS.mapBy(_ => 0),
@@ -95,14 +111,14 @@ module seatArbitration {
   }
 
   // ---------- 自动建图与工作席位 ----------
-  // REQ-121：自动为工单登记初始规范契约并放入待执行线。
-  action conveneTicket(t: Bridge::TicketId): bool = all {
+  // REQ-121, REQ-126：自动为工单登记初始规范契约与风险层级并放入待执行线。
+  action conveneTicket(t: Bridge::TicketId, risk: Bridge::Risk): bool = all {
     not(t.in(bridge.contractOf.keys())),
     readyToWork' = readyToWork.union(Set(t)),
     activeWork' = activeWork, readyToJudge' = readyToJudge, activeJudge' = activeJudge,
     readyToMerge' = readyToMerge, opRetryPending' = opRetryPending,
     stopNudges' = stopNudges, exitedSeats' = exitedSeats, merged' = merged, attempts' = attempts,
-    commit(dispatch_coordinator_bridge(Bridge::registerTicket({ t: t, c: "c1" }))),
+    commit(dispatch_coordinator_bridge(Bridge::registerTicket({ t: t, c: "c1", risk: risk }))),
   }
 
   action launchWork(s: Bridge::SeatId, t: Bridge::TicketId): bool = all {
@@ -119,12 +135,12 @@ module seatArbitration {
     commit(NoCall),
   }
 
-  // REQ-120：工作席位提交经验证的交接并记为一次独立尝试。
+  // REQ-120, REQ-126：工作席位提交经验证的交接并记为一次独立尝试；按风险层级为每个要求的评审角色放入待评审线。
   action workHandoff(s: Bridge::SeatId, t: Bridge::TicketId): bool = all {
     (s, t).in(activeWork),
     not(s.in(bridge.handedOffSeats)),
     not(t.in(bridge.unimplemented)),
-    readyToJudge' = readyToJudge.union(Set(t)),
+    readyToJudge' = readyToJudge.union(rolesFor(bridge.riskOf.get(t)).map(r => (t, r))),
     attempts' = attempts.set(t, attempts.get(t) + 1),
     readyToWork' = readyToWork, activeWork' = activeWork, activeJudge' = activeJudge,
     readyToMerge' = readyToMerge, opRetryPending' = opRetryPending,
@@ -158,29 +174,40 @@ module seatArbitration {
     commit(NoCall),
   }
 
-  // REQ-120：仅当 Seat Bridge 已接纳该席位的交接或上报，停机钩子才放行退出。
+  // REQ-120：原生停机钩子在席位结束一轮时，仅对 Seat Bridge 已接纳其交接或上报的席位放行退出。
+  action stopHookRelease(s: Bridge::SeatId): bool = all {
+    activeWork.exists(p => p._1 == s) or activeJudge.exists(p => p._1 == s),
+    s.in(bridge.handedOffSeats),
+    not(s.in(exitReleased)),
+    readyToWork' = readyToWork, activeWork' = activeWork, readyToJudge' = readyToJudge,
+    activeJudge' = activeJudge, readyToMerge' = readyToMerge, opRetryPending' = opRetryPending,
+    stopNudges' = stopNudges, exitedSeats' = exitedSeats, merged' = merged, attempts' = attempts,
+    settle(NoCall, exitReleased.union(Set(s))),
+  }
+
+  // 工作席位取走停机钩子的放行后退出。
   action seatExitWork(s: Bridge::SeatId, t: Bridge::TicketId): bool = all {
     (s, t).in(activeWork),
-    s.in(bridge.handedOffSeats),
+    s.in(exitReleased),
     activeWork' = activeWork.exclude(Set((s, t))),
     exitedSeats' = exitedSeats.union(Set(s)),
     readyToWork' = readyToWork, readyToJudge' = readyToJudge, activeJudge' = activeJudge,
     readyToMerge' = readyToMerge, opRetryPending' = opRetryPending,
     stopNudges' = stopNudges, merged' = merged, attempts' = attempts,
-    commit(NoCall),
+    settle(NoCall, exitReleased.exclude(Set(s))),
   }
 
   // ---------- 评审席位与过期契约竞争 ----------
-  action launchJudge(s: Bridge::SeatId, t: Bridge::TicketId): bool = all {
-    t.in(readyToJudge),
+  action launchJudge(s: Bridge::SeatId, t: Bridge::TicketId, role: Bridge::JudgeRole): bool = all {
+    (t, role).in(readyToJudge),
     not(seatUsed(s)),
     t.in(bridge.contractOf.keys()),
     not(t.in(bridge.unimplemented)),
     not(isMerged(t)),
     val c = bridge.contractOf.get(t)
     all {
-      readyToJudge' = readyToJudge.exclude(Set(t)),
-      activeJudge' = activeJudge.union(Set((s, t, c))),
+      readyToJudge' = readyToJudge.exclude(Set((t, role))),
+      activeJudge' = activeJudge.union(Set((s, t, role, c))),
       readyToWork' = readyToWork, activeWork' = activeWork,
       readyToMerge' = readyToMerge, opRetryPending' = opRetryPending,
       stopNudges' = stopNudges, exitedSeats' = exitedSeats, merged' = merged, attempts' = attempts,
@@ -188,32 +215,33 @@ module seatArbitration {
     }
   }
 
-  // REQ-121, REQ-123：在途评审提交通过结论；若期间发生规范契约变更，旧契约印记被拒绝且不进入合并线。
-  action judgeApprove(s: Bridge::SeatId, t: Bridge::TicketId, c: Bridge::ContractId): bool = all {
-    (s, t, c).in(activeJudge),
+  // REQ-121, REQ-123, REQ-126：在途评审以一个评审角色提交通过结论；若期间发生规范契约变更，旧契约印记被拒绝且不进入合并线。
+  action judgeApprove(s: Bridge::SeatId, t: Bridge::TicketId, role: Bridge::JudgeRole, c: Bridge::ContractId): bool = all {
+    (s, t, role, c).in(activeJudge),
     not(s.in(bridge.handedOffSeats)),
     not(t.in(bridge.unimplemented)),
     val fresh = bridge.contractOf.get(t) == c
     val res = if (fresh) Bridge::GateReply_Accepted else Bridge::GateReply_Rejected
     all {
       readyToMerge' = if (fresh) readyToMerge.union(Set(t)) else readyToMerge,
-      activeJudge' = if (fresh) activeJudge else activeJudge.exclude(Set((s, t, c))),
+      activeJudge' = if (fresh) activeJudge else activeJudge.exclude(Set((s, t, role, c))),
       readyToWork' = readyToWork, activeWork' = activeWork, readyToJudge' = readyToJudge,
       opRetryPending' = opRetryPending, stopNudges' = stopNudges, exitedSeats' = exitedSeats,
       merged' = merged, attempts' = attempts,
-      commit(dispatch_coordinator_bridge(Bridge::recordJudgeApproval({ s: s, t: t, c: c, result: res }))),
+      commit(dispatch_coordinator_bridge(Bridge::recordJudgeApproval({ s: s, t: t, role: role, c: c, result: res }))),
     }
   }
 
-  action seatExitJudge(s: Bridge::SeatId, t: Bridge::TicketId, c: Bridge::ContractId): bool = all {
-    (s, t, c).in(activeJudge),
-    s.in(bridge.handedOffSeats),
-    activeJudge' = activeJudge.exclude(Set((s, t, c))),
+  // 评审席位取走停机钩子的放行后退出。
+  action seatExitJudge(s: Bridge::SeatId, t: Bridge::TicketId, role: Bridge::JudgeRole, c: Bridge::ContractId): bool = all {
+    (s, t, role, c).in(activeJudge),
+    s.in(exitReleased),
+    activeJudge' = activeJudge.exclude(Set((s, t, role, c))),
     exitedSeats' = exitedSeats.union(Set(s)),
     readyToWork' = readyToWork, activeWork' = activeWork, readyToJudge' = readyToJudge,
     readyToMerge' = readyToMerge, opRetryPending' = opRetryPending,
     stopNudges' = stopNudges, merged' = merged, attempts' = attempts,
-    commit(NoCall),
+    settle(NoCall, exitReleased.exclude(Set(s))),
   }
 
   // ---------- 瞬时外部写入失败、规范上报与合并门禁 ----------
@@ -236,8 +264,7 @@ module seatArbitration {
     t.in(bridge.contractOf.keys()),
     not(isMerged(t)),
     val ok =
-      t.in(bridge.approvedContract.keys()) and
-      bridge.approvedContract.get(t) == bridge.contractOf.get(t) and
+      rolesFor(bridge.riskOf.get(t)).subseteq(bridge.approvals.get(t).keys()) and
       not(t.in(bridge.openEscalations)) and
       not(t.in(bridge.unimplemented))
     val res = if (ok) Bridge::GateReply_Accepted else Bridge::GateReply_Rejected
@@ -252,18 +279,19 @@ module seatArbitration {
   }
 
   // ---------- 兜底代理仲裁 ----------
-  // REQ-121, REQ-123：运维裁决保留评审印记并直接恢复合并；规范裁决更新契约、清除旧印记并重新安排工作席位。
+  // REQ-121, REQ-123：运维裁决保留评审印记并直接恢复合并，已合并工单上后到的上报只以运维裁决结清且不返工；
+  // 规范裁决更新契约、清除旧印记并重新安排工作席位。
   action fallbackResolve(t: Bridge::TicketId, kind: Bridge::ResolutionKind): bool = all {
     t.in(bridge.openEscalations),
     not(t.in(bridge.unimplemented)),
-    not(isMerged(t)),
+    kind == Bridge::ResolutionKind_Operational or not(isMerged(t)),
     val cur = bridge.contractOf.get(t)
     val nextC = if (kind == Bridge::ResolutionKind_Operational) cur else if (cur == "c1") "c2" else "c1"
     val op = kind == Bridge::ResolutionKind_Operational
     all {
       opRetryPending' = opRetryPending.exclude(Set(t)),
       readyToMerge' = if (op and t.in(opRetryPending)) readyToMerge.union(Set(t)) else readyToMerge,
-      readyToWork' = if (op and t.in(opRetryPending)) readyToWork else readyToWork.union(Set(t)),
+      readyToWork' = if ((op and t.in(opRetryPending)) or isMerged(t)) readyToWork else readyToWork.union(Set(t)),
       activeWork' = activeWork, readyToJudge' = readyToJudge, activeJudge' = activeJudge,
       stopNudges' = stopNudges, exitedSeats' = exitedSeats, merged' = merged, attempts' = attempts,
       commit(dispatch_coordinator_bridge(Bridge::resolveTicket({ t: t, kind: kind, nextContract: nextC }))),
@@ -282,7 +310,7 @@ module seatArbitration {
       opRetryPending' = if (ok) opRetryPending.exclude(Set(t)) else opRetryPending,
       readyToMerge' = if (ok) readyToMerge.exclude(Set(t)) else readyToMerge,
       readyToWork' = if (ok) readyToWork.exclude(Set(t)) else readyToWork,
-      readyToJudge' = if (ok) readyToJudge.exclude(Set(t)) else readyToJudge,
+      readyToJudge' = if (ok) readyToJudge.filter(p => p._1 != t) else readyToJudge,
       activeWork' = activeWork, activeJudge' = activeJudge,
       stopNudges' = stopNudges, exitedSeats' = exitedSeats, merged' = merged, attempts' = attempts,
       commit(dispatch_coordinator_bridge(Bridge::declareUnimplemented({
@@ -290,23 +318,37 @@ module seatArbitration {
     }
   }
 
+  // Workflow Controller
+  pure val participant_controller = Set("conveneTicket", "launchWork", "launchJudge", "escalateDuringMergeOrJudge", "attemptMerge")
+  // 工作席位
+  pure val participant_workSeat = Set("workHandoff", "workSubmitEscalation", "seatExitWork")
+  // 评审席位
+  pure val participant_judgeSeat = Set("judgeApprove", "seatExitJudge")
+  // 停机拦截钩子
+  pure val participant_stopHook = Set("stopHookBlockWork", "stopHookRelease")
+  // Fallback Arbiter
+  pure val participant_fallback = Set("fallbackResolve", "fallbackDeclareUnimplemented")
+
   action step = {
     nondet t = TICKETS.oneOf()
     nondet s = SEATS.oneOf()
+    nondet risk = RISKS.oneOf()
+    nondet tr = readyToJudge.union(Set(("", Bridge::JudgeRole_Verifier))).oneOf()
     nondet w = activeWork.union(Set(("", ""))).oneOf()
-    nondet j = activeJudge.union(Set(("", "", ""))).oneOf()
+    nondet j = activeJudge.union(Set(("", "", Bridge::JudgeRole_Verifier, ""))).oneOf()
     nondet cause = Set(Bridge::Cause_InfraFault, Bridge::Cause_ContractOrExternal).oneOf()
     nondet kind = Set(Bridge::ResolutionKind_Operational, Bridge::ResolutionKind_Normative).oneOf()
     any {
-      conveneTicket(t),
+      conveneTicket(t, risk),
       launchWork(s, t),
       workHandoff(w._1, w._2),
       workSubmitEscalation(w._1, w._2, cause),
       stopHookBlockWork(w._1, w._2),
+      stopHookRelease(s),
       seatExitWork(w._1, w._2),
-      launchJudge(s, t),
-      judgeApprove(j._1, j._2, j._3),
-      seatExitJudge(j._1, j._2, j._3),
+      launchJudge(s, tr._1, tr._2),
+      judgeApprove(j._1, j._2, j._3, j._4),
+      seatExitJudge(j._1, j._2, j._3, j._4),
       escalateDuringMergeOrJudge(t),
       attemptMerge(t),
       fallbackResolve(t, kind),
@@ -317,10 +359,10 @@ module seatArbitration {
   // ---------- 性质：写在可观察的线上 ----------
   // REQ-120：任何已退出的席位都先获得了 Seat Bridge 接纳的交接或上报。
   val noUnverifiedSeatExit = exitedSeats.forall(s => s.in(bridge.handedOffSeats))
-  // REQ-121, REQ-123：所有已放行合并的工单都持有当前规范契约上的评审印记，且未终判不可实现。
+  // REQ-121, REQ-123, REQ-126：所有已放行合并的工单都集齐了风险层级要求的全部评审角色在当前规范契约上的印记，且未终判不可实现。
   val mergedMatchesCurrentApproval = merged.forall(p =>
-    p._1.in(bridge.approvedContract.keys()) and
-    bridge.approvedContract.get(p._1) == p._2 and
+    rolesFor(bridge.riskOf.get(p._1)).forall(r =>
+      r.in(bridge.approvals.get(p._1).keys()) and bridge.approvals.get(p._1).get(r) == p._2) and
     bridge.contractOf.get(p._1) == p._2 and
     not(p._1.in(bridge.unimplemented)))
   // REQ-122：任何终判不可实现的工单都至少穷尽了 2 次独立验证尝试，且既未合并也不留悬空上报。
@@ -332,16 +374,18 @@ module seatArbitration {
   // REQ-120：未交接的席位被停机钩子拦截后，最终完成交接并安全退出。
   val witnessBlockedStopThenExit = exitedSeats.exists(s => s.in(stopNudges))
   pure val maxSteps_witnessBlockedStopThenExit = 30
-  // REQ-121：合并阶段遭遇运维上报后，经运维裁决解除上报且仍保留原规范契约上的评审印记并重新回到合并线。
-  val witnessOperationalRetryPreservesApproval =
-    readyToMerge.exists(t => t.in(bridge.approvedContract.keys()) and not(t.in(bridge.openEscalations))) and
-    match lastCall {
-      | dispatch_coordinator_bridge(op) => match op {
-          | resolveTicket(a) => a.kind == Bridge::ResolutionKind_Operational
-          | _ => false
-        }
-      | _ => false
-    }
+  // REQ-121：合并阶段遭遇运维上报后，经运维裁决解除上报，保留原规范契约上的评审印记并留在合并线，不返工。
+  val witnessOperationalRetryPreservesApproval = match lastCall {
+    | dispatch_coordinator_bridge(op) => match op {
+        | resolveTicket(a) =>
+            a.kind == Bridge::ResolutionKind_Operational and
+            a.t.in(readyToMerge) and
+            not(a.t.in(readyToWork)) and
+            bridge.approvals.get(a.t).keys().size() > 0
+        | _ => false
+      }
+    | _ => false
+  }
   pure val maxSteps_witnessOperationalRetryPreservesApproval = 40
   // REQ-121, REQ-123：评审途中发生规范契约变更，旧契约上的在途评审被桥拒绝。
   val witnessStaleJudgeRejected = match lastCall {
@@ -354,7 +398,32 @@ module seatArbitration {
   pure val maxSteps_witnessStaleJudgeRejected = 45
   // REQ-121：规范契约更新后，工单在新契约 c2 下重新通过评审并放行合并。
   val witnessMergedOnRevisedContract = merged.exists(p => p._2 == "c2")
-  pure val maxSteps_witnessMergedOnRevisedContract = 50
+  pure val maxSteps_witnessMergedOnRevisedContract = 60
+  // REQ-126：高风险工单只凭一个评审角色的印记请求合并，被合并门禁拒绝。
+  val witnessHighRiskPartialApprovalRejected = match lastCall {
+    | dispatch_coordinator_bridge(op) => match op {
+        | authorizeMerge(a) =>
+            a.result == Bridge::GateReply_Rejected and
+            bridge.riskOf.get(a.t) == Bridge::Risk_HighRisk and
+            bridge.approvals.get(a.t).keys().size() == 1 and
+            not(a.t.in(bridge.openEscalations))
+        | _ => false
+      }
+    | _ => false
+  }
+  pure val maxSteps_witnessHighRiskPartialApprovalRejected = 40
+  // REQ-126：高风险工单在白盒评审与黑盒验收两个正交印记都落在当前规范契约上之后放行合并。
+  val witnessHighRiskMergedAfterBothApprovals = merged.exists(p => bridge.riskOf.get(p._1) == Bridge::Risk_HighRisk)
+  pure val maxSteps_witnessHighRiskMergedAfterBothApprovals = 40
+  // REQ-123：已合并工单上后到的上报仍由兜底以运维裁决结清，不被悄悄丢下。
+  val witnessPostMergeEscalationSettled = match lastCall {
+    | dispatch_coordinator_bridge(op) => match op {
+        | resolveTicket(a) => isMerged(a.t)
+        | _ => false
+      }
+    | _ => false
+  }
+  pure val maxSteps_witnessPostMergeEscalationSettled = 80
   // REQ-122：兜底代理仅在穷尽至少 2 次独立验证尝试后成功终判工单不可实现。
   val witnessUnimplementedAfterExhaustion = bridge.unimplemented.size() > 0
   pure val maxSteps_witnessUnimplementedAfterExhaustion = 50

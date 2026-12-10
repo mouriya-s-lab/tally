@@ -137,6 +137,14 @@ module writeRecovery {
       e: e, o: if (shown(e)) Store::Outcome_Confirmed else Store::Outcome_Uncertain }))),
   }
 
+  // 效果执行器（Coordinator）
+  pure val participant_effectExecutor = Set("requestWrite", "markExecuting", "performWrite", "confirmWrite", "giveUpWaiting", "reconcile")
+  val run_effectExecutor = epoch
+  // GitHub
+  pure val participant_github = Set("githubHandle")
+  // 崩溃环境
+  pure val participant_crashEnv = Set("crash")
+
   action step = {
     nondet e = EFFECTS.oneOf()
     nondet req = inflight.union(Set(("", -1))).oneOf()

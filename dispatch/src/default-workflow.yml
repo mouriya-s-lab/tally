@@ -1,24 +1,5 @@
-# Dispatch workflow: the state machines every ticket and the parent closure move through.
-# An agenda freezes the workflow it was convened with; edits apply to the next convene.
-#
-# State kinds:
-#   work      one seat (role, agent, brief) that submits a branch; later seats of the role fork its session
-#   judge     judges on a subject (pullRequest: the exact PR head; mergeCommit: the merge commit)
-#   action    one GitHub write: publishPr, merge, closeIssue, rerunChecks (parent: closeParent);
-#             merge, closeIssue and closeParent take `requires`: judge states whose approval they need
-#   decision  moves to the first branch whose condition holds; an unconditional last branch is its fallback,
-#             and without one it waits
-#   final     delivered: the issue is closed and its merge or noCode ruling still holds
-#             (parent: the parent issue is closed and the children are the ones judged)
-# Any state may take an entry condition `when` with a fallback `otherwise`.
-# An outcome leads to a state, `escalate` (Main's ruling), or a list of branches `[{when, to}, ..., {to}]`.
-# Conditions: {checks: passing|failing|pending|unknown}, {mergeable: 'yes'|'no'|behind|draft|unknown},
-#   {visits: {state, atLeast}}, {all: [...]}, {any: [...]}, {not: {...}}; the parent machine has no PR checks.
-# `observe` on a pullRequest judge, a merge action or a decision routes checksFailed, conflict, behind and
-#   drift while the ticket holds an open PR; an event it leaves out escalates.
 ticket:
   initial: Coding
-  # Where a ticket convened with an adopted PR starts: an open PR, or one already merged.
   adopted: {pullRequest: AwaitingChecks, mergeCommit: Verifying}
   states:
     Coding:
@@ -34,6 +15,8 @@ ticket:
     AwaitingChecks:
       kind: decision
       branches:
+        - when: {all: [{checks: passing}, {mergeable: 'yes'}, {tier: fast}]}
+          to: ContractVerifying
         - when: {all: [{checks: passing}, {mergeable: 'yes'}]}
           to: Reviewing
       observe: {checksFailed: Coding, conflict: Coding, behind: Coding, drift: AwaitingChecks}
@@ -43,30 +26,53 @@ ticket:
       judges:
         - role: review
           agent: dispatch-reviewer
-          brief: Independently verify the complete current contract against this checkout, not just prior findings.
+          stance: whiteBox
+          brief: Review the pull request head against the complete current issue contract and Main's rulings. Report every defect as a finding that names the file, the line, and the contract clause or convention it breaks.
         - role: accept
           agent: dispatch-reviewer
-          brief: Independently verify the complete current contract against this checkout, not just prior findings.
+          stance: blackBox
+          brief: Accept the pull request head against the complete current issue contract and Main's rulings. Report every unmet acceptance criterion with the command you ran and the output that shows the failure.
       observe: {checksFailed: Coding, conflict: Coding, behind: Coding, drift: AwaitingChecks}
       on: {passed: Merging, rejected: Coding, escalated: escalate}
+    ContractVerifying:
+      kind: judge
+      subject: pullRequest
+      judges:
+        - role: verify
+          agent: dispatch-reviewer
+          stance: contractVerifier
+          brief: Verify the pull request head delivers exactly the narrow issue contract and Main's rulings. Report every unmet criterion or out-of-scope change with the command or file that shows it.
+      observe: {checksFailed: Coding, conflict: Coding, behind: Coding, drift: AwaitingChecks}
+      on: {passed: FastMerging, rejected: Coding, escalated: escalate}
     Merging:
       kind: action
       action: merge
       requires: [Reviewing]
       observe: {checksFailed: Coding, conflict: Coding, behind: Coding, drift: escalate}
       on: {done: Verifying}
+    FastMerging:
+      kind: action
+      action: merge
+      requires: [ContractVerifying]
+      observe: {checksFailed: Coding, conflict: Coding, behind: Coding, drift: escalate}
+      on: {done: [{when: {tier: fast}, to: FastClosing}, {to: Verifying}]}
     Verifying:
       kind: judge
       subject: mergeCommit
       judges:
         - role: postMerge
           agent: dispatch-reviewer
-          brief: Independently verify the complete current contract against this checkout, not just prior findings.
+          stance: postMerge
+          brief: Verify the merge commit still delivers the complete current issue contract and Main's rulings on the target branch. Report every failed criterion or regression with the command you ran and its output.
       on: {passed: Closing, rejected: escalate, escalated: escalate}
     Closing:
       kind: action
       action: closeIssue
       requires: [Verifying]
+      on: {done: Done}
+    FastClosing:
+      kind: action
+      action: closeIssue
       on: {done: Done}
     Done:
       kind: final

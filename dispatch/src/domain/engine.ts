@@ -1,6 +1,7 @@
 import { formatMarker } from "../meerkat/markers.ts";
 import { settlement } from "../meerkat/settlement.ts";
 import { bodyHash, canonical, contains, digest, exactClosingBody, nextId, sameRef, sameRepo, sameTarget, targetHead } from "./identity.ts";
+import { contractRiskTier } from "./meta.ts";
 import {
 	type Action,
 	type Agenda,
@@ -41,12 +42,14 @@ import {
 	type Condition,
 	ESCALATE,
 	ESCALATED,
+	type Judge,
 	type Observe,
 	openVerdicts,
 	type ParentState,
 	pendingRoles,
 	REPLACED,
 	routeTarget,
+	type SeatOptions,
 	stagePassed,
 	type TicketState,
 	UNIMPLEMENTED,
@@ -115,6 +118,8 @@ function ticketHolds(ticket: ReadonlyTicket, facts: Facts): Holds {
 				return sourcePr(ticket, facts)?.mergeable === condition.is;
 			case "visits":
 				return (ticket.visits[condition.state] ?? 0) >= condition.atLeast;
+			case "tier":
+				return contractRiskTier(ticket.contract.body) === condition.is;
 			case "all":
 				return condition.of.every(holds);
 			case "any":
@@ -130,6 +135,7 @@ function parentHolds(closure: DeepReadonly<ClosureGate>): Holds {
 		switch (condition.kind) {
 			case "checks":
 			case "mergeable":
+			case "tier":
 				return false;
 			case "visits":
 				return (closure.visits[condition.state] ?? 0) >= condition.atLeast;
@@ -778,14 +784,16 @@ export function awaitsLaunch(state: ReadonlyAgenda, ticket: ReadonlyTicket): boo
 	return !ticket.started && definition !== null && definition.kind !== "final" && dependenciesDone(state, ticket);
 }
 export type SeatSpec =
-	| { kind: "work"; state: string; role: Role; agent: string; brief: string }
-	| { kind: "judge"; state: string; subject: "pullRequest" | "mergeCommit" | "parent"; role: Role; agent: string; brief: string };
+	| ({ kind: "work"; state: string; role: Role; agent: string; brief: string } & SeatOptions)
+	| ({ kind: "judge"; state: string; subject: "pullRequest" | "mergeCommit" | "parent" } & Judge);
 export function currentSeat(state: ReadonlyAgenda, ticketId: string, role: Role): SeatSpec | null {
 	const ticket = state.tickets.find((ticket) => ticket.id === ticketId);
 	if (ticket) {
 		const definition = ticketDefinition(state.workflow, ticket);
-		if (definition?.kind === "work" && definition.role === role)
-			return { kind: "work", state: ticket.state, role, agent: definition.agent, brief: definition.brief };
+		if (definition?.kind === "work" && definition.role === role) {
+			const { kind, guard, on, ...seat } = definition;
+			return { ...seat, kind, state: ticket.state };
+		}
 		const judge = definition?.kind === "judge" ? definition.judges.find((item) => item.role === role) : undefined;
 		return definition?.kind === "judge" && judge ? { kind: "judge", state: ticket.state, subject: definition.subject, ...judge } : null;
 	}

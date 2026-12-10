@@ -1544,7 +1544,7 @@ test("an unconditional decision loop reaches the hop limit and escalates instead
 	const workflow = configured((workflow) => {
 		const awaiting = workflow.ticket.states.AwaitingChecks!;
 		if (awaiting.kind !== "decision") throw new Error("Expected decision");
-		awaiting.branches = [{ when: { kind: "checks", is: "passing" }, to: "Loop" }];
+		awaiting.branches = [{ when: { kind: "checks", is: "passing" }, to: "Loop" }, ...awaiting.branches];
 		awaiting.otherwise = "Reviewing";
 		workflow.ticket.states.Loop = {
 			kind: "decision",

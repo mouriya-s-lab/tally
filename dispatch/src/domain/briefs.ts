@@ -1,5 +1,17 @@
 import type { SeatSpec } from "./engine.ts";
 import type { MeerkatAsk, ReadonlyAgenda } from "./model.ts";
+import type { JudgeStance } from "./workflow.ts";
+
+const STANCES: { readonly [Stance in JudgeStance]: string } = {
+	whiteBox:
+		"Your stance is white-box code review. Read the change read-only: inspect `git diff` from the target base to this head and the surrounding code, and judge correctness, architecture, domain boundaries, type modelling, tests that prove the contract, and repository conventions. Explanations written by the work seat are not evidence; judge the code itself.",
+	blackBox:
+		"Your stance is black-box acceptance. Do not read `git diff`, the commit log, or the pull request description, and do not reason from how the change was implemented. Treat this checkout as the delivered product: build it, run it through its real entry points, and exercise every acceptance criterion of the contract as its user would.",
+	postMerge:
+		"Your stance is post-merge verification. This checkout is the merge commit as integrated on the target branch. Run the contract's acceptance checks against the integrated code and look for regressions the merge introduced beside the change itself.",
+	contractVerifier:
+		"Your stance is contract verification for a narrow low-risk ticket, and you are its only judge before merge. Map every acceptance criterion to one decisive check on this checkout, run it, and fail the verdict when a criterion is unproven or the change reaches beyond the contract's scope.",
+};
 
 function protocol(seat: SeatSpec): string {
 	if (seat.kind === "work")
@@ -24,6 +36,7 @@ export function seatBrief(state: ReadonlyAgenda, ticketId: string, seat: SeatSpe
 		`You are the ${seat.role} seat for dispatch ticket ${ticketId}. You own only this ticket, in its ${seat.state} state.`,
 		"Use `read dispatch://seat` to inspect your bound seat context and latest ticket snapshot. Do not query other tickets or write GitHub PRs/issues/merges directly; the state machine owns those effects.",
 		seat.brief,
+		...(seat.kind === "judge" && seat.stance ? [STANCES[seat.stance]] : []),
 		protocol(seat),
 		...(seat.kind === "work" && ask ? [askProtocol(ask)] : []),
 		"A successful `dispatch_submit`, `dispatch_verdict`, or `dispatch_escalate` is your handoff. Return immediately afterward; do not wait for another assignment.",

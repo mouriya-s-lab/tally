@@ -97,6 +97,9 @@
 		"test": "bun test",
 		"sim": "bun tests/sim/run.ts"
 	},
+	"dependencies": {
+		"@botiverse/oar": "latest"
+	},
 	"devDependencies": {
 		"@biomejs/biome": "latest",
 		"@oh-my-pi/omptype": "latest",

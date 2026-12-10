@@ -346,7 +346,7 @@
     {
       "source": "dispatch.coordinator.controller",
       "target": "dispatch.coordinator.bridge",
-      "title": "校验流转门槛、评审结论与未决上报"
+      "title": "记录门禁结论并校验流转门槛、评审结论与未决上报"
     },
     {
       "source": "dispatch.coordinator.controller",
@@ -371,7 +371,7 @@
     {
       "source": "dispatch.coordinator.controller",
       "target": "dispatch.coordinator.sourceReader",
-      "title": "读取来源事实与子议题图"
+      "title": "读取来源事实、确定性门禁结论与子议题图"
     },
     {
       "source": "dispatch.coordinator.effects",
@@ -476,7 +476,7 @@
     {
       "source": "dispatch.coordinator.sourceReader",
       "target": "github",
-      "title": "读取 issue、PR、检查与看板"
+      "title": "读取 issue、PR、检查、门禁结论与看板"
     },
     {
       "source": "dispatch.coordinator.sourceReader",

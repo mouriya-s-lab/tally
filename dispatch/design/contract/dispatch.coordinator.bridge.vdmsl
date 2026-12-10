@@ -1,15 +1,16 @@
--- Seat Bridge 这个盒子：席位交接与上报结算、按风险层级集齐的评审印记、规范印记有效性、未决上报集合以及兜底专属的不可实现门禁。
--- 只写每个端口在数据上的前后条件；不停机拦截、席位退出、评审与规范裁决交错以及兜底仲裁的先后由 design/behavior 持有。
--- 精度停在“交接与可受理上报才放行退出、合并前集齐风险层级要求的各评审角色在当前规范契约上的印记、运维裁决保留印记而规范裁决令旧印记失效、底层工程故障一律拒作不可实现依据”：
--- 工作席位交接与上报的过期代次拒绝、合并后验收、席位所在的模型、harness 与 Profile 预设、具体提示词、工具清单、git 差异与 GitHub 字段都不在这个盒子里展开。
+-- Seat Bridge 这个盒子：席位交接与上报结算、当前提交在零 token 确定性门禁上的结论、按风险层级集齐的评审印记、规范印记有效性、未决上报集合以及兜底专属的不可实现门禁。
+-- 只写每个端口在数据上的前后条件；不停机拦截、席位退出、确定性门禁先于评审、评审与规范裁决交错以及兜底仲裁的先后由 design/behavior 持有。
+-- 精度停在“交接与可受理上报才放行退出、新提交令旧的确定性门禁结论失效、合并前当前提交须确定性门禁全绿并集齐风险层级要求的各评审角色在当前规范契约上的印记、运维裁决保留印记而规范裁决令旧印记失效、底层工程故障一律拒作不可实现依据”：
+-- 工作席位交接与上报的过期代次拒绝、合并后验收、确定性门禁的具体检查项、返工次数上限、席位所在的模型、harness 与 Profile 预设、具体提示词、工具清单、git 差异与 GitHub 字段都不在这个盒子里展开。
 module dispatch_coordinator_bridge
 exports
   types
     SeatId; TicketId; ContractId;
-    struct Cause; struct ResolutionKind; struct GateReply; struct Risk; struct JudgeRole
+    struct Cause; struct ResolutionKind; struct GateReply; struct Risk; struct JudgeRole; struct GateVerdict
   operations
     registerTicket : TicketId * ContractId * Risk ==> ();
     acceptWorkHandoff : SeatId * TicketId ==> ();
+    recordGateVerdict : TicketId * GateVerdict ==> ();
     recordJudgeApproval : SeatId * TicketId * JudgeRole * ContractId ==> GateReply;
     submitEscalation : SeatId * TicketId * Cause ==> GateReply;
     raiseEffectEscalation : TicketId ==> ();
@@ -31,6 +32,8 @@ types
   Risk = <LowRisk> | <HighRisk>;
   -- 合并前的评审角色：低风险快速路径的契约核验，高风险的白盒代码评审与黑盒验收。
   JudgeRole = <Verifier> | <Review> | <Accept>;
+  -- 一次提交在零 token 确定性门禁（契约与证据门禁及 CI 测试检查）上的结论：全绿，或未全绿。
+  GateVerdict = <AllGreen> | <NotGreen>;
 
 functions
   -- REQ-37, REQ-126
@@ -42,7 +45,7 @@ functions
       <HighRisk> -> {<Review>, <Accept>}
     end;
 
--- 工单当前规范契约、风险层级、各评审角色的通过印记所锚定的规范契约、已完成有效交接的席位、待兜底仲裁的未决上报以及已终判不可实现的工单。
+-- 工单当前规范契约、风险层级、各评审角色的通过印记所锚定的规范契约、已完成有效交接的席位、待兜底仲裁的未决上报、已终判不可实现的工单以及当前提交已通过确定性门禁的工单。
 state BridgeFacts of
   contractOf      : map TicketId to ContractId
   riskOf          : map TicketId to Risk
@@ -50,17 +53,19 @@ state BridgeFacts of
   handedOffSeats  : set of SeatId
   openEscalations : set of TicketId
   unimplemented   : set of TicketId
-inv mk_BridgeFacts(co, rk, ap, -, oe, un) ==
+  gateGreen       : set of TicketId
+inv mk_BridgeFacts(co, rk, ap, -, oe, un, gg) ==
   dom rk = dom co and
   dom ap = dom co and
   oe subset dom co and
   un subset dom co and
   un inter oe = {} and
+  gg subset dom co and
   (forall t in set dom ap &
      dom ap(t) subset requiredRoles(rk(t)) and
      (forall r in set dom ap(t) & ap(t)(r) = co(t))) and
   (forall t in set un & ap(t) = {|->})
-init s == s = mk_BridgeFacts({|->}, {|->}, {|->}, {}, {}, {})
+init s == s = mk_BridgeFacts({|->}, {|->}, {|->}, {}, {}, {}, {})
 end
 
 operations
@@ -73,13 +78,23 @@ operations
        riskOf = riskOf~ munion {t |-> risk} and
        approvals = approvals~ munion {t |-> {|->}};
 
-  -- REQ-120
-  -- 受理工作席位的有效交接，记入已完成交接的席位集合以放行其退出。
+  -- REQ-120, REQ-130
+  -- 受理工作席位的有效交接，记入已完成交接的席位集合以放行其退出；这次交接带来新提交，旧提交的确定性门禁结论随之失效。
   acceptWorkHandoff(s : SeatId, t : TicketId)
   ext rd contractOf, unimplemented
-      wr handedOffSeats
+      wr handedOffSeats, gateGreen
   pre t in set dom contractOf and t not in set unimplemented and s not in set handedOffSeats
-  post handedOffSeats = handedOffSeats~ union {s};
+  post handedOffSeats = handedOffSeats~ union {s} and
+       gateGreen = gateGreen~ \ {t};
+
+  -- REQ-130
+  -- 记下工单当前提交在零 token 确定性门禁上的结论：全绿记入已通过门禁的工单，未全绿则移出。
+  recordGateVerdict(t : TicketId, verdict : GateVerdict)
+  ext rd contractOf, unimplemented
+      wr gateGreen
+  pre t in set dom contractOf and t not in set unimplemented
+  post (verdict = <AllGreen> and gateGreen = gateGreen~ union {t}) or
+       (verdict = <NotGreen> and gateGreen = gateGreen~ \ {t});
 
   -- REQ-120, REQ-121, REQ-123, REQ-126
   -- 评审席位以工单风险层级要求的某个角色提交锚定在规范契约 c 上的通过结论：仅当 c 与工单当前规范契约一致时接纳并记入该角色的印记，过期契约一律拒绝。
@@ -128,14 +143,14 @@ operations
         (kind = <Normative> and contractOf = contractOf~ ++ {t |-> nextContract} and
          approvals = approvals~ ++ {t |-> {|->}}));
 
-  -- REQ-121, REQ-126
-  -- 合并门禁仅在工单集齐其风险层级要求的全部评审角色在当前规范契约上的印记、且既无未决上报也未终判不可实现时放行。
+  -- REQ-121, REQ-126, REQ-130
+  -- 合并门禁仅在工单当前提交确定性门禁全绿、集齐其风险层级要求的全部评审角色在当前规范契约上的印记、且既无未决上报也未终判不可实现时放行。
   authorizeMerge(t : TicketId) reply : GateReply
-  ext rd contractOf, riskOf, approvals, openEscalations, unimplemented
+  ext rd contractOf, riskOf, approvals, openEscalations, unimplemented, gateGreen
   pre t in set dom contractOf
-  post (t in set dom contractOf and requiredRoles(riskOf(t)) subset dom approvals(t) and
+  post (t in set dom contractOf and t in set gateGreen and requiredRoles(riskOf(t)) subset dom approvals(t) and
         t not in set openEscalations and t not in set unimplemented and reply = <Accepted>) or
-       ((t not in set dom contractOf or not (requiredRoles(riskOf(t)) subset dom approvals(t)) or
+       ((t not in set dom contractOf or t not in set gateGreen or not (requiredRoles(riskOf(t)) subset dom approvals(t)) or
          t in set openEscalations or t in set unimplemented) and reply = <Rejected>);
 
   -- REQ-122, REQ-123

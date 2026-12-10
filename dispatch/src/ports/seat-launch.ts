@@ -9,6 +9,7 @@ export function launchRoute(input: SeatLaunch, defaults: SeatRouting): Result<Se
 		options: input.options,
 		contract: "contract" in input.ticket ? input.ticket.contract.body : null,
 		defaults,
+		defaultProfile: input.defaultProfile,
 	});
 }
 

@@ -4,6 +4,7 @@ import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { tr } from "../../omomp-shared/i18n.ts";
 import { harnessFields } from "../domain/harness.ts";
+import { parseWorkflowPreset, WORKFLOW_PRESETS } from "../domain/profile.ts";
 import { loadMeerkatConfig, type MeerkatConfig } from "../meerkat/config.ts";
 import { createGitHubPort } from "../ports/github.ts";
 import { createGuardiansPort } from "../ports/guardians.ts";
@@ -36,8 +37,17 @@ if (import.meta.main) {
 	if (!identity.ok)
 		fail(
 			tr(
-				`usage: omp-dispatch-coordinator --dispatch <owner>/<repo>#<number> [--cwd <dir>]`,
-				`用法：omp-dispatch-coordinator --dispatch <owner>/<repo>#<number> [--cwd <目录>]`,
+				`usage: omp-dispatch-coordinator --dispatch <owner>/<repo>#<number> [--cwd <dir>] [--preset ${WORKFLOW_PRESETS.join("|")}]`,
+				`用法：omp-dispatch-coordinator --dispatch <owner>/<repo>#<number> [--cwd <目录>] [--preset ${WORKFLOW_PRESETS.join("|")}]`,
+			),
+		);
+	const presetOption = option(args, "--preset");
+	const preset = presetOption === null ? null : parseWorkflowPreset(presetOption);
+	if (presetOption !== null && !preset)
+		fail(
+			tr(
+				`--preset must be one of ${WORKFLOW_PRESETS.join(", ")}, not ${JSON.stringify(presetOption)}`,
+				`--preset 只能是 ${WORKFLOW_PRESETS.join("、")}，不能是 ${JSON.stringify(presetOption)}`,
 			),
 		);
 	const cwd = resolve(option(args, "--cwd") ?? process.cwd());
@@ -77,7 +87,7 @@ if (import.meta.main) {
 		}),
 		files: createAgendaFiles(dataDir),
 		process: createProcessPort(),
-		workflow: () => configuredWorkflow(cwd, dataDir),
+		workflow: () => configuredWorkflow(cwd, dataDir, preset),
 		tern: createTernOmpHost(),
 		workspaces: bareCacheWorkspaces(dataDir),
 		profiles: packageAgentProfiles(),

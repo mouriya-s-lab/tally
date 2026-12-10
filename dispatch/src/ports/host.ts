@@ -1,10 +1,13 @@
 import { randomUUID } from "node:crypto";
-import { mkdir } from "node:fs/promises";
-import { join } from "node:path";
+import { mkdir, stat } from "node:fs/promises";
+import { join, resolve } from "node:path";
 import { z } from "@oh-my-pi/omptype/zod";
 import { type CreateAgentSessionOptions, createAgentSession } from "@oh-my-pi/pi-coding-agent";
 import { resolveAgentModelSelection } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
-import type { ToolDefinition } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
+import { MAX_THINKING_SUFFIX_OPTIONS, parseThinkingSuffix } from "@oh-my-pi/pi-coding-agent/config/model-selector";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import type { PreparedExtension, ToolDefinition } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
+import { filterSkillsByAllowlist, type Skill } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
 import { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
 import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
 import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
@@ -16,12 +19,13 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { discoverAgents, getAgent } from "@oh-my-pi/pi-coding-agent/task/discovery";
 import { cacheRetentionSettings, followMCPTools, type MCPToolFollower } from "@oh-my-pi/pi-coding-agent/task/executor";
 import { cfgTaskAgentModelOverrides, cfgTaskDisabledAgents, cfgTaskMaxRecursionDepth } from "@oh-my-pi/pi-coding-agent/task/settings";
-import { parseConfiguredThinkingLevel } from "@oh-my-pi/pi-coding-agent/thinking/levels";
 import { USER_TODO_EDIT_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/tools/todo";
+import { expandTilde, getProfileRootDir } from "@oh-my-pi/pi-utils";
 import { omompTool } from "../../omomp-shared/tool-entry.ts";
 import { type CachePolicy, DEFAULT_CACHE_POLICIES, DEFAULT_HARNESS } from "../domain/harness.ts";
 import type { Caller, ParseError, PortInput, Result, SeatBinding } from "../domain/model.ts";
 import { parseSeatEscalateParameters, parseSeatSubmitParameters, parseSeatVerdictParameters } from "../domain/parse.ts";
+import type { SeatProfile } from "../domain/profile.ts";
 import { buildPublicGrammar } from "../domain/public-grammar.ts";
 import { planSeatStep, type SeatAttempts, type SeatFailure } from "../domain/recovery.ts";
 import type { SeatRoute } from "../domain/routing.ts";
@@ -47,6 +51,71 @@ const refusalSchema = z.object({
 	stopType: z.string().optional(),
 });
 export const CACHE_POLICY_ENTRY = "dispatch-cache-policy";
+export type SeatSessionInputs = {
+	readonly agentTools: string[] | undefined;
+	readonly handoffTools: readonly string[];
+	readonly skills: readonly Skill[];
+	readonly extensions: readonly PreparedExtension[];
+	readonly extensionPaths: readonly string[];
+};
+export type SeatSessionProfile = {
+	readonly toolNames: string[] | undefined;
+	readonly options: Pick<CreateAgentSessionOptions, "skills" | "preloadedPreparedExtensions" | "preloadedExtensionPaths">;
+};
+export type SeatSettingsSource =
+	| { readonly kind: "coordinator" }
+	| { readonly kind: "named"; readonly agentDir: string; readonly configFiles: string[] };
+
+export function profileSession(profile: SeatProfile, seat: SeatSessionInputs): Result<SeatSessionProfile, string> {
+	const narrowed = profile.kind === "default" ? null : profile;
+	const toolNames = narrowed?.tools ? [...new Set([...narrowed.tools, ...seat.handoffTools])] : seat.agentTools;
+	const skills = narrowed?.skills ? { skills: [...filterSkillsByAllowlist(seat.skills, narrowed.skills)] } : {};
+	if (profile.kind !== "minimal" || !profile.extensions)
+		return {
+			ok: true,
+			value: {
+				toolNames,
+				options: {
+					...skills,
+					...(seat.extensions.length ? { preloadedPreparedExtensions: seat.extensions } : {}),
+					...(seat.extensionPaths.length ? { preloadedExtensionPaths: [...seat.extensionPaths] } : {}),
+				},
+			},
+		};
+	const wanted = profile.extensions.map((path) => resolve(expandTilde(path)));
+	const sources = (item: PreparedExtension) => [resolve(item.path), resolve(item.resolvedPath)];
+	const missing = wanted.filter((path) => !seat.extensions.some((item) => sources(item).includes(path)));
+	if (missing.length)
+		return {
+			ok: false,
+			error: `omp-inproc seats keep only extensions the coordinator already loaded; ${missing.join(", ")} is not loaded, so run this seat on omp-tern`,
+		};
+	return {
+		ok: true,
+		value: {
+			toolNames,
+			options: {
+				...skills,
+				preloadedPreparedExtensions: seat.extensions.filter((item) => sources(item).some((path) => wanted.includes(path))),
+			},
+		},
+	};
+}
+
+export async function seatSettingsSource(
+	profile: SeatProfile,
+	profileRoot: (name: string) => string = getProfileRootDir,
+): Promise<SeatSettingsSource> {
+	if (profile.kind !== "named") return { kind: "coordinator" };
+	const root = profileRoot(profile.name);
+	const present = await stat(root).then(
+		(entry) => entry.isDirectory(),
+		() => false,
+	);
+	if (!present)
+		throw new Error(`The named seat profile ${profile.name} does not exist at ${root}; create it with omp --profile=${profile.name}`);
+	return { kind: "named", agentDir: join(root, "agent"), configFiles: (profile.config ?? []).map((entry) => resolve(expandTilde(entry))) };
+}
 function refused(text: string, error: Extract<ToolResponse, { ok: false }>["error"]) {
 	const details: ToolResponse = { ok: false, error };
 	return { content: [{ type: "text" as const, text }], details, isError: true };
@@ -255,7 +324,18 @@ export function createHostPort(options: HostOptions): HostPort & SeatMonitor {
 				const parent = main();
 				const jobs = seatJobs(parent);
 				if (parent.getPlanModeState()?.enabled) throw new Error("Dispatch seats require an executing Main");
+				const profile = route?.profile.profile ?? input.defaultProfile.profile;
+				const settingsSource = await seatSettingsSource(profile);
 				const agent = await seatAgent(parent, input.cwd, input.agent);
+				const seatToolNames = input.seat === "work" ? ["dispatch_submit", "dispatch_escalate"] : ["dispatch_verdict", "dispatch_escalate"];
+				const narrowed = profileSession(profile, {
+					agentTools: agent.tools && [...new Set([...agent.tools, "task", "wait", ...seatToolNames])],
+					handoffTools: seatToolNames,
+					skills: parent.skills,
+					extensions: parent.preparedExtensions ?? [],
+					extensionPaths: parent.extensionPaths ?? [],
+				});
+				if (!narrowed.ok) throw new Error(narrowed.error);
 				const sessionDir = join(sessionsDir, input.agendaId);
 				await mkdir(sessionDir, { recursive: true, mode: 0o700 });
 				let workspace: string;
@@ -361,8 +441,10 @@ export function createHostPort(options: HostOptions): HostPort & SeatMonitor {
 					},
 					...toolCard("dispatch_verdict"),
 				};
-				const seatToolNames = input.seat === "work" ? ["dispatch_submit", "dispatch_escalate"] : ["dispatch_verdict", "dispatch_escalate"];
-				const cloned = await parent.settings.cloneForCwd(workspace);
+				const cloned =
+					settingsSource.kind === "named"
+						? await Settings.loadReadOnly({ cwd: workspace, agentDir: settingsSource.agentDir, configFiles: settingsSource.configFiles })
+						: await parent.settings.cloneForCwd(workspace);
 				const settings = cloned.overlay({
 					"tools.approvalMode": "yolo",
 					"compaction.midTurnEnabled": true,
@@ -371,7 +453,6 @@ export function createHostPort(options: HostOptions): HostPort & SeatMonitor {
 					...(input.seat === "work" ? { "task.maxRecursionDepth": workSeatRecursionDepth(cfgTaskMaxRecursionDepth.get(cloned)) } : {}),
 				});
 				const spawns = agent.spawns === undefined || agent.spawns === "*" ? "*" : agent.spawns.join(",");
-				const agentTools = agent.tools && [...new Set([...agent.tools, "task", "wait", ...seatToolNames])];
 				const override = cfgTaskAgentModelOverrides.get(settings)[input.agent];
 				const modelPattern = parent.model ? `${parent.model.provider}/${parent.model.id}` : undefined;
 				const modelSelection = resolveAgentModelSelection({
@@ -381,7 +462,7 @@ export function createHostPort(options: HostOptions): HostPort & SeatMonitor {
 					...(agent.model !== undefined ? { agentModel: agent.model } : {}),
 					...(modelPattern !== undefined ? { activeModelPattern: modelPattern, fallbackModelPattern: modelPattern } : {}),
 				});
-				const thinkingLevel = route?.effort ? parseConfiguredThinkingLevel(route.effort) : undefined;
+				const thinkingLevel = route?.effort ? parseThinkingSuffix(route.effort, MAX_THINKING_SUFFIX_OPTIONS) : undefined;
 				const cacheKey = manager.getHeader()?.providerPromptCacheKey ?? manager.getHeader()?.id;
 				const mcpManager = MCPManager.instance();
 				mcpFollower = mcpManager ? followMCPTools(mcpManager, { scope: manager.getSessionId() }, new Set(seatToolNames)) : undefined;
@@ -402,12 +483,11 @@ export function createHostPort(options: HostOptions): HostPort & SeatMonitor {
 								toolNames: savedContract.data.tools,
 								mountedToolNames: savedContract.data.mountedTools,
 							}
-						: { appendSystemPrompt: agent.systemPrompt, ...(agentTools ? { toolNames: agentTools } : {}) }),
+						: { appendSystemPrompt: agent.systemPrompt, ...(narrowed.value.toolNames ? { toolNames: narrowed.value.toolNames } : {}) }),
+					...narrowed.value.options,
 					enableMCP: true,
 					...(mcpManager ? { mcpManager, ...(mcpTools.length ? { mcpTools } : {}) } : {}),
 					...(mcpFollower ? { mcpToolScope: mcpFollower.scope } : {}),
-					...(parent.preparedExtensions?.length ? { preloadedPreparedExtensions: parent.preparedExtensions } : {}),
-					...(parent.extensionPaths?.length ? { preloadedExtensionPaths: [...parent.extensionPaths] } : {}),
 					extensionRoots: () => parent.effectiveExtensionRoots,
 					hasUI: false,
 					bindProcessState: false,

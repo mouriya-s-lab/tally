@@ -6,6 +6,7 @@ import { createRuntimeRegistry, type Runtime } from "@botiverse/oar";
 import { DEFAULT_CACHE_POLICIES } from "../src/domain/harness.ts";
 import { bodyHash } from "../src/domain/identity.ts";
 import type { Caller, PortInput, SeatBinding, Ticket } from "../src/domain/model.ts";
+import type { ResolvedSeatProfile } from "../src/domain/profile.ts";
 import { DEFAULT_RECOVERY_POLICY, planSeatStep, type SeatAttempts } from "../src/domain/recovery.ts";
 import { routeSeat } from "../src/domain/routing.ts";
 import type { SeatStop } from "../src/domain/seat-stop.ts";
@@ -20,6 +21,7 @@ import { callMcp, fakeRuntime, mcpCall, mcpUrl } from "./oar-fixture.ts";
 const SHA = "e".repeat(40);
 const repo = { owner: "acme", name: "dispatch" };
 const nudge: SeatStop = { kind: "nudge", text: "Hand off with dispatch_submit or dispatch_escalate." };
+const defaultProfile: ResolvedSeatProfile = { profile: { kind: "minimal" }, source: "workflow" };
 let server: DispatchMcpServer;
 
 beforeAll(async () => {
@@ -73,6 +75,7 @@ function launch(body: string, seat: "work" | "judge", options: SeatOptions = {})
 		ticket: subject,
 		workspace: { kind: "base", target: subject.target },
 		options,
+		defaultProfile,
 		overlay: null,
 	};
 }
@@ -85,6 +88,7 @@ describe("seat routing", () => {
 			options,
 			contract,
 			defaults: { seat: { kind: "omp-tern" } },
+			defaultProfile,
 		});
 
 	test("dispatch:meta outranks the workflow, which outranks the coordinator default, separately for work and judge seats", () => {
@@ -108,6 +112,7 @@ describe("seat routing", () => {
 				tier: "critical",
 				source: "meta",
 				cachePolicy: DEFAULT_CACHE_POLICIES.work,
+				profile: defaultProfile,
 			},
 		});
 		expect(routed("judge", body, workflow)).toEqual({
@@ -121,6 +126,7 @@ describe("seat routing", () => {
 				tier: "critical",
 				source: "meta",
 				cachePolicy: { ...DEFAULT_CACHE_POLICIES.judge, cacheTtl: "1h" },
+				profile: defaultProfile,
 			},
 		});
 		const plain = routed("judge", "Deliver it.", workflow);

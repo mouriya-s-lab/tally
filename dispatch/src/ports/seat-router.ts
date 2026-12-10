@@ -286,6 +286,7 @@ export function createSeatRouter(options: SeatRouterOptions): SeatRouter {
 			],
 			extensions: [options.extension],
 			mcpServerUrl: registration.url,
+			profile: { profile: route.profile.profile, seat: input.seat },
 		});
 		if (!started.ok) {
 			(await mcp()).unregister(registration.id);

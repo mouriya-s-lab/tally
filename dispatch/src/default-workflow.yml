@@ -1,3 +1,5 @@
+workflowPreset: role-split
+seatProfile: minimal
 ticket:
   initial: Coding
   adopted: {pullRequest: AwaitingChecks, mergeCommit: Verifying}

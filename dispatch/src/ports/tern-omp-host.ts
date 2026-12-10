@@ -1,7 +1,13 @@
 import { basename, resolve } from "node:path";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { getEnabledPlugins, resolvePluginExtensionPaths } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/loader";
+import { resolveBuiltinToolPlan } from "@oh-my-pi/pi-coding-agent/tools/registry";
+import { expandTilde } from "@oh-my-pi/pi-utils";
 import type { Millis, Result } from "../domain/model.ts";
+import { MINIMAL_ROLE_TOOLS, type ProfileSeat, type SeatProfile } from "../domain/profile.ts";
 import type { AskSource } from "../domain/triage.ts";
 import { type AskBroker, type AskHandler, type BrokerCloseReport, startAskBroker } from "./ask-broker.ts";
+import { JUDGE_SEAT_TOOLS, WORK_SEAT_TOOLS } from "./mcp-server.ts";
 import {
 	type BrokerAsks,
 	EMPTY_OBSERVATION,
@@ -22,9 +28,13 @@ export const DEFAULT_SETTLE_MS = 400;
 export const TOKEN_ENV = "OMP_AFK_SOLVER_TOKEN";
 export const TOKEN_FILE_ENV = "OMP_AFK_SOLVER_TOKEN_FILE";
 export const MCP_URL_ENV = "OMP_DISPATCH_MCP_URL";
+export const ASK_SOLVER_PLUGIN = "omp-ask-ng";
 
 export type CommandOutput = { readonly exitCode: number; readonly stdout: string; readonly stderr: string };
 export type CommandRunner = (argv: readonly string[]) => Promise<CommandOutput>;
+export type SeatProfileLaunch = { readonly profile: SeatProfile; readonly seat: ProfileSeat };
+export type ExtensionResolver = (cwd: string) => Promise<Result<readonly string[], string>>;
+export type ToolGate = (cwd: string, tools: readonly string[]) => Promise<Result<readonly string[], string>>;
 export type SeatLaunch = {
 	readonly name: string;
 	readonly cwd: string;
@@ -36,6 +46,7 @@ export type SeatLaunch = {
 	readonly extensions?: readonly string[];
 	readonly mcpServerUrl?: string;
 	readonly restore?: string;
+	readonly profile?: SeatProfileLaunch;
 };
 export type TernOmpSeat = {
 	readonly block: string;
@@ -83,6 +94,7 @@ export type TernOmpError =
 	| { readonly kind: "badTernOutput"; readonly argv: readonly string[]; readonly reason: string }
 	| { readonly kind: "brokerFailed"; readonly message: string }
 	| { readonly kind: "promptMissing"; readonly path: string }
+	| { readonly kind: "profileUnavailable"; readonly reason: string }
 	| { readonly kind: "unknownSeat"; readonly block: string }
 	| { readonly kind: "unknownWorktree"; readonly worktree: string }
 	| { readonly kind: "paneGone"; readonly block: string }
@@ -99,6 +111,8 @@ export type TernOmpHostOptions = {
 	readonly tern?: string;
 	readonly omp?: string;
 	readonly settleMs?: number;
+	readonly askSolverExtensions?: ExtensionResolver;
+	readonly allowedTools?: ToolGate;
 };
 export type TernOmpHost = {
 	start(launch: SeatLaunch): Promise<Result<TernOmpSeat, TernOmpError>>;
@@ -126,6 +140,69 @@ export async function spawnCommand(argv: readonly string[]): Promise<CommandOutp
 		return { exitCode, stdout, stderr };
 	} catch (error) {
 		return { exitCode: 127, stdout: "", stderr: error instanceof Error ? error.message : String(error) };
+	}
+}
+
+export async function enabledAskSolverExtensions(cwd: string): Promise<Result<readonly string[], string>> {
+	const plugin = (await getEnabledPlugins(cwd)).find((item) => item.name === ASK_SOLVER_PLUGIN);
+	if (!plugin)
+		return {
+			ok: false,
+			error: `the ${ASK_SOLVER_PLUGIN} plugin that provides --afk-solver is not enabled, so a minimal or named seat profile cannot load it explicitly`,
+		};
+	const paths = resolvePluginExtensionPaths(plugin);
+	return paths.length ? { ok: true, value: paths } : { ok: false, error: `the ${ASK_SOLVER_PLUGIN} plugin declares no extension` };
+}
+
+export async function settingsAllowedTools(settings: Settings, cwd: string, tools: readonly string[]): Promise<readonly string[]> {
+	const plan = await resolveBuiltinToolPlan({ cwd, hasUI: true, settings, getSessionFile: () => null, getSessionSpawns: () => null }, [
+		...tools,
+	]);
+	return tools.filter((name) => plan.isAllowed(name));
+}
+
+export async function seatAllowedTools(cwd: string, tools: readonly string[]): Promise<Result<readonly string[], string>> {
+	try {
+		return { ok: true, value: await settingsAllowedTools(await Settings.loadReadOnly({ cwd }), cwd, tools) };
+	} catch (error) {
+		return {
+			ok: false,
+			error: `the omp settings for ${cwd} cannot be read to pick the minimal role tools: ${error instanceof Error ? error.message : String(error)}`,
+		};
+	}
+}
+
+const HANDOFF_TOOLS: { readonly [Seat in ProfileSeat]: readonly string[] } = { work: WORK_SEAT_TOOLS, judge: JUDGE_SEAT_TOOLS };
+function toolsFlag(tools: readonly string[], seat: ProfileSeat): string {
+	return `--tools=${[...new Set([...tools, ...HANDOFF_TOOLS[seat]])].join(",")}`;
+}
+function skillsFlag(skills: readonly string[]): string {
+	return skills.length ? `--skills=${skills.join(",")}` : "--no-skills";
+}
+function extensionFlags(paths: readonly string[]): string[] {
+	return paths.flatMap((path) => ["--extension", path]);
+}
+
+export function profileArgs(launch: SeatProfileLaunch, askSolver: readonly string[], roleTools: readonly string[]): string[] {
+	const { profile, seat } = launch;
+	switch (profile.kind) {
+		case "default":
+			return [];
+		case "minimal":
+			return [
+				"--no-extensions",
+				...extensionFlags([...askSolver, ...(profile.extensions ?? []).map((path) => resolve(expandTilde(path)))]),
+				skillsFlag(profile.skills ?? []),
+				toolsFlag(profile.tools ?? roleTools, seat),
+			];
+		case "named":
+			return [
+				`--profile=${profile.name}`,
+				...(profile.config ?? []).map((entry) => `--config=${resolve(expandTilde(entry))}`),
+				...extensionFlags(askSolver),
+				...(profile.tools ? [toolsFlag(profile.tools, seat)] : []),
+				...(profile.skills ? [skillsFlag(profile.skills)] : []),
+			];
 	}
 }
 
@@ -164,6 +241,8 @@ export function createTernOmpHost(options: TernOmpHostOptions = {}): TernOmpHost
 	const tern = options.tern ?? "tern";
 	const omp = options.omp ?? "omp";
 	const settleMs = options.settleMs ?? DEFAULT_SETTLE_MS;
+	const askSolverExtensions = options.askSolverExtensions ?? enabledAskSolverExtensions;
+	const allowedTools = options.allowedTools ?? seatAllowedTools;
 	const seats = new Map<string, SeatEntry>();
 
 	const settle = async (): Promise<void> => {
@@ -219,6 +298,15 @@ export function createTernOmpHost(options: TernOmpHostOptions = {}): TernOmpHost
 		baselineUsers: number,
 	): Promise<Result<TernOmpSeat, TernOmpError>> => {
 		const cwd = resolve(launch.cwd);
+		const profile = launch.profile;
+		const askSolver: Result<readonly string[], string> =
+			profile === undefined || profile.profile.kind === "default" ? { ok: true, value: [] } : await askSolverExtensions(cwd);
+		if (!askSolver.ok) return { ok: false, error: { kind: "profileUnavailable", reason: askSolver.error } };
+		const roleTools: Result<readonly string[], string> =
+			profile?.profile.kind === "minimal" && profile.profile.tools === undefined
+				? await allowedTools(cwd, MINIMAL_ROLE_TOOLS[profile.seat])
+				: { ok: true, value: [] };
+		if (!roleTools.ok) return { ok: false, error: { kind: "profileUnavailable", reason: roleTools.error } };
 		const argv = [
 			tern,
 			"new",
@@ -236,6 +324,7 @@ export function createTernOmpHost(options: TernOmpHostOptions = {}): TernOmpHost
 			...(launch.mcpServerUrl === undefined ? [] : [`${MCP_URL_ENV}=${launch.mcpServerUrl}`]),
 			omp,
 			"--no-title",
+			...(profile === undefined ? [] : profileArgs(profile, askSolver.value, roleTools.value)),
 			"--afk-solver",
 			broker.url,
 			...(launch.extensions ?? []).flatMap((path) => ["--extension", resolve(path)]),

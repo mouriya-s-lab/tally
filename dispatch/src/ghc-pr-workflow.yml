@@ -1,0 +1,81 @@
+workflowPreset: ghc-pr
+seatProfile: minimal
+ticket:
+  initial: Coding
+  adopted: {pullRequest: GhcChecks, mergeCommit: Verifying}
+  states:
+    Coding:
+      kind: work
+      role: owner
+      agent: dispatch-owner
+      profile: minimal
+      brief: Implement the issue contract and current Main rulings. Dispatch publishes your branch as the pull request and then gates it deterministically with `ghc lint`, `ghc ev check`, `ghc merge-ready` and the required CI checks before any reviewer reads it. Write the PR body so `ghc lint` passes, collect the contract's evidence with `ghc ev run`, and once the ticket has a pull request publish it with `ghc ev publish`. Every `ghc` or `checks` note in your handoff is a structured defect of your pull request; fix each one in this ticket.
+      on: {submitted: Publishing, escalated: escalate}
+    Publishing:
+      kind: action
+      action: publishPr
+      on: {done: GhcChecks}
+    GhcChecks:
+      kind: decision
+      when: {not: {visits: {state: Coding, atLeast: 5}}}
+      otherwise: escalate
+      branches:
+        - when: {all: [{ghc: passing}, {checks: passing}, {mergeable: 'yes'}]}
+          to: Reviewing
+      observe: {ghcFailed: Coding, checksFailed: Coding, conflict: Coding, behind: Coding, drift: GhcChecks}
+    Reviewing:
+      kind: judge
+      subject: pullRequest
+      profile: minimal
+      judges:
+        - role: review
+          agent: dispatch-reviewer
+          stance: whiteBox
+          brief: Review the pull request head against the complete current issue contract and Main's rulings. The deterministic ghc and CI gates already passed on this head, so judge what they cannot prove. Report every defect as a finding that names the file, the line, and the contract clause or convention it breaks.
+        - role: accept
+          agent: dispatch-reviewer
+          stance: blackBox
+          brief: Accept the pull request head against the complete current issue contract and Main's rulings. Report every unmet acceptance criterion with the command you ran and the output that shows the failure.
+      observe: {checksFailed: Coding, conflict: Coding, behind: Coding, drift: GhcChecks}
+      on: {passed: Merging, rejected: Coding, escalated: escalate}
+    Merging:
+      kind: action
+      action: merge
+      requires: [Reviewing]
+      observe: {checksFailed: Coding, conflict: Coding, behind: Coding, drift: escalate}
+      on: {done: Verifying}
+    Verifying:
+      kind: judge
+      subject: mergeCommit
+      profile: minimal
+      judges:
+        - role: postMerge
+          agent: dispatch-reviewer
+          stance: postMerge
+          brief: Verify the merge commit still delivers the complete current issue contract and Main's rulings on the target branch. Report every failed criterion or regression with the command you ran and its output.
+      on: {passed: Closing, rejected: escalate, escalated: escalate}
+    Closing:
+      kind: action
+      action: closeIssue
+      requires: [Verifying]
+      on: {done: Done}
+    Done:
+      kind: final
+parent:
+  initial: Reviewing
+  states:
+    Reviewing:
+      kind: judge
+      profile: minimal
+      judges:
+        - role: closure
+          agent: dispatch-reviewer
+          brief: Verify the target branch delivers the complete parent issue across every child ticket.
+      on: {passed: Closing, rejected: escalate, escalated: escalate}
+    Closing:
+      kind: action
+      action: closeParent
+      requires: [Reviewing]
+      on: {done: Done}
+    Done:
+      kind: final

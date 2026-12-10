@@ -79,6 +79,14 @@ export type {
 	SeatModelOptions,
 } from "./harness.ts";
 export type { DispatchMeta, ForkMode, MetaError, RiskTier, SeatClass, SeatMeta, StanceViolation } from "./meta.ts";
+export type {
+	ProfileSeat,
+	ResolvedSeatProfile,
+	SeatProfile,
+	SeatProfileKind,
+	SeatProfileSource,
+	WorkflowPreset,
+} from "./profile.ts";
 export type { RecoveryActionKind, RecoveryDecision, RecoveryPolicy, SeatFailure, SeatFailureKind } from "./recovery.ts";
 export type {
 	AskConstraint,
@@ -229,6 +237,21 @@ export const createdIssueObservationSchema = object({
 	createdAt: millisSchema,
 });
 export type CreatedIssueObservation = z.infer<typeof createdIssueObservationSchema>;
+export const ghcCheckSchema = z.enum(["lint", "evidence", "mergeReady"]);
+export type GhcCheck = z.infer<typeof ghcCheckSchema>;
+export const ghcDiagnosticSchema = object({ check: ghcCheckSchema, where: text, message: text });
+export type GhcDiagnostic = z.infer<typeof ghcDiagnosticSchema>;
+export const ghcGateSchema = object({
+	pr: prRefSchema,
+	head: shaSchema,
+	result: z.union([
+		object({ kind: z.literal("passing") }),
+		object({ kind: z.literal("failing"), diagnostics: z.array(ghcDiagnosticSchema).min(1) }),
+		object({ kind: z.literal("unknown"), reason: text }),
+	]),
+});
+export type GhcGateFacts = z.infer<typeof ghcGateSchema>;
+export type GhcProbe = { readonly pr: PrRef; readonly issue: IssueRef; readonly head: Sha };
 export const factsSchema = object({
 	viewer: text,
 	issues: z.array(issueSnapshotSchema),
@@ -240,6 +263,7 @@ export const factsSchema = object({
 	commits: z.array(commitObservationSchema),
 	checkAttempts: z.array(checkAttemptSchema),
 	createdIssues: z.array(createdIssueObservationSchema),
+	ghc: z.array(ghcGateSchema).optional(),
 });
 export type Facts = z.infer<typeof factsSchema>;
 export const maintenanceIntentSchema = z.union([
@@ -353,7 +377,7 @@ export const ticketSchema = object({
 		object({
 			at: millisSchema,
 			author: noteAuthorSchema,
-			kind: z.enum(["finding", "checks", "conflict", "escalation", "sourceChange", "ruling"]),
+			kind: z.enum(["finding", "checks", "ghc", "conflict", "escalation", "sourceChange", "ruling"]),
 			text,
 		}),
 	),

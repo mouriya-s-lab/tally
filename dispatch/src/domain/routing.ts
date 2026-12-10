@@ -1,6 +1,7 @@
 import { type CachePolicy, type CachePolicyError, type HarnessSpec, resolveSeatHarness, seatCachePolicy } from "./harness.ts";
 import { DEFAULT_RISK_TIER, type MetaError, parseDispatchMeta, type RiskTier, type SeatMeta } from "./meta.ts";
 import type { Result } from "./model.ts";
+import { type ResolvedSeatProfile, resolveSeatProfile } from "./profile.ts";
 import type { SeatOptions } from "./workflow.ts";
 
 export type RoutedSeat = "work" | "judge";
@@ -12,6 +13,7 @@ export type SeatRouteInput = {
 	readonly options: SeatOptions;
 	readonly contract: string | null;
 	readonly defaults: SeatRouting;
+	readonly defaultProfile: ResolvedSeatProfile;
 };
 export type SeatRoute = {
 	readonly seat: RoutedSeat;
@@ -22,6 +24,7 @@ export type SeatRoute = {
 	readonly tier: RiskTier;
 	readonly source: SeatRouteSource;
 	readonly cachePolicy: CachePolicy;
+	readonly profile: ResolvedSeatProfile;
 };
 export type RouteError =
 	| { readonly kind: "invalidMeta"; readonly errors: readonly MetaError[] }
@@ -61,6 +64,7 @@ export function routeSeat(input: SeatRouteInput): Result<SeatRoute, RouteError> 
 			tier,
 			source,
 			cachePolicy: policy.value,
+			profile: resolveSeatProfile(meta?.profile, input.options.profile, input.defaultProfile),
 		},
 	};
 }

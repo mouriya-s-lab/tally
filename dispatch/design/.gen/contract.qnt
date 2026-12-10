@@ -18,12 +18,14 @@ module dispatch_coordinator_bridge {
   type Cause = | Cause_ContractOrExternal | Cause_InfraFault
   type ResolutionKind = | ResolutionKind_Normative | ResolutionKind_Operational
   type GateReply = | GateReply_Accepted | GateReply_Rejected
-  type BridgeFacts = { contractOf: TicketId -> ContractId, approvedContract: TicketId -> ContractId, handedOffSeats: Set[SeatId], openEscalations: Set[TicketId], unimplemented: Set[TicketId] }
-  pure val initial: BridgeFacts = { contractOf: Map(), approvedContract: Map(), handedOffSeats: Set(), openEscalations: Set(), unimplemented: Set() }
+  type Risk = | Risk_HighRisk | Risk_LowRisk
+  type JudgeRole = | JudgeRole_Accept | JudgeRole_Review | JudgeRole_Verifier
+  type BridgeFacts = { contractOf: TicketId -> ContractId, riskOf: TicketId -> Risk, approvals: TicketId -> JudgeRole -> ContractId, handedOffSeats: Set[SeatId], openEscalations: Set[TicketId], unimplemented: Set[TicketId] }
+  pure val initial: BridgeFacts = { contractOf: Map(), riskOf: Map(), approvals: Map(), handedOffSeats: Set(), openEscalations: Set(), unimplemented: Set() }
   type Call =
-    | registerTicket({ t: TicketId, c: ContractId })
+    | registerTicket({ t: TicketId, c: ContractId, risk: Risk })
     | acceptWorkHandoff({ s: SeatId, t: TicketId })
-    | recordJudgeApproval({ s: SeatId, t: TicketId, c: ContractId, result: GateReply })
+    | recordJudgeApproval({ s: SeatId, t: TicketId, role: JudgeRole, c: ContractId, result: GateReply })
     | submitEscalation({ s: SeatId, t: TicketId, cause: Cause, result: GateReply })
     | raiseEffectEscalation({ t: TicketId })
     | resolveTicket({ t: TicketId, kind: ResolutionKind, nextContract: ContractId })

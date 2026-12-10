@@ -22,15 +22,15 @@ model {
 
     launcher = container 'Launcher' {
       technology '本机 HTTP 服务'
-      description '受理手动启动链接、带标签门控的 GitHub App 事件与配置校验，并经终端前端打开交付面板'
+      description '受理手动启动链接、GitHub App 事件与配置校验，并经终端前端打开交付面板'
     }
 
     coordinator = container 'Coordinator' {
       technology 'Tern TSP 交付进程'
-      description '以程序化状态机编排一棵 issue 树的交付，管理停靠的席位窗格并在异常时唤醒兜底代理'
+      description '以程序化状态机编排一棵 issue 树的交付，运行并监督席位，为中枢与席位提供工具与提问接口，并在异常时唤醒兜底代理'
 
       surface = component 'Dispatch Surface' {
-        description '在 Tern 中渲染交付概览界面、管理停靠席位窗格并转交操作员对兜底代理的指示'
+        description '在 Tern 中渲染交付概览界面，按操作员操作展开席位窗格并转交其对兜底代理的指示'
         metadata {
           group '控制面'
         }
@@ -43,7 +43,7 @@ model {
       }
       bridge = component 'Seat Bridge' {
         #contract
-        description '向席位暴露按角色裁剪的流转工具桥，执行不停机退出拦截、立场隔离与规范印记门禁'
+        description '校验席位提交的交接、评审与上报，执行不停机退出拦截、立场隔离与按风险层级集齐评审通过的合并门禁'
         metadata {
           group '控制面'
         }
@@ -55,15 +55,28 @@ model {
         }
       }
       ompHost = component 'OMP Seat Host' {
-        description '以原生顶层 omp 进程在隔离工作区中运行席位，并按流转场景调度七种分叉模式'
+        description '在隔离工作区中以原生顶层 omp 进程运行席位，按流转场景选择分叉模式，并观测席位活性、按故障类别恢复席位'
         metadata {
           group '席位宿主'
         }
       }
       oarHost = component 'OAR Seat Host' {
-        description '经 Open Agent Runtime 适配外部代理运行时的延后席位宿主'
+        technology '@botiverse/oar'
+        description '仅以用户提示驱动外部 harness 会话，承载运行在其上的中枢与席位'
         metadata {
           group '席位宿主'
+        }
+      }
+      mcpServer = component 'Dispatch MCP Server' {
+        description '为运行在外部 harness 上的中枢与各角色席位开设工具端点，并把工具调用转交内部组件'
+        metadata {
+          group '代理接口'
+        }
+      }
+      askBroker = component 'Ask Broker' {
+        description '受理原生席位的提问，即时答复一般问题，把规范、越界与仲裁问题转为工单提问或交给中枢'
+        metadata {
+          group '代理接口'
         }
       }
       sourceReader = component 'Source Reader' {
@@ -117,13 +130,13 @@ model {
     description '提供配置并回答交付中提出的问题的外部协作系统'
   }
 
-  oar = system 'OAR Runtimes' {
+  oar = system 'OAR Harnesses' {
     #external
-    description '经 Open Agent Runtime (botiverse/oar) 适配的外部 agent 运行时（延后实现）'
+    description '经 @botiverse/oar 驱动的外部 agent harness（如 agy acp、Claude Code、Codex），可承载中枢与席位会话'
   }
 
   // 顶层
-  operator -> github '编写 issue 树与隐藏参数'
+  operator -> github '编写 issue 树及其交付参数'
   operator -> tern '查看交付面板并展开席位窗格'
   operator -> dispatch '发起交付并引导兜底裁决'
   github -> dispatch '投递 issue 事件'
@@ -133,7 +146,8 @@ model {
   dispatch -> github '读写 issue、PR 与代码'
   dispatch -> modelProvider '请求模型回复'
   dispatch -> meerkat '读取配置并提出问题'
-  dispatch -> oar '委派外部运行时席位'
+  dispatch -> oar '委派中枢与席位会话'
+  oar -> dispatch '调用 Dispatch 工具'
 
   // dispatch 容器层
   operator -> dispatch.launcher '点击启动链接'
@@ -146,36 +160,46 @@ model {
   dispatch.coordinator -> github '读写 issue、PR 与代码'
   dispatch.coordinator -> modelProvider '请求模型回复'
   dispatch.coordinator -> meerkat '读取配置并提出问题'
-  dispatch.coordinator -> oar '委派外部运行时席位'
+  dispatch.coordinator -> oar '委派中枢与席位会话'
+  oar -> dispatch.coordinator '调用按角色裁剪的 Dispatch 工具'
   dispatch.coordinator -> dispatch.agendaStore '持久化交付进度与外部写入'
   dispatch.coordinator -> dispatch.repoCache '更新克隆并检出工作区'
   dispatch.coordinator -> dispatch.sessionStore '新建并分叉席位会话'
 
   // coordinator 组件层
   operator -> dispatch.coordinator.surface '查看进度并输入兜底指示'
-  tern -> dispatch.coordinator.surface '承载交付面板与交互事件'
-  dispatch.coordinator.surface -> tern '渲染面板并控制停靠席位窗格'
+  tern -> dispatch.coordinator.surface '运行交付面板并投递交互事件'
+  dispatch.coordinator.surface -> tern '渲染面板并展开或聚焦席位窗格'
   dispatch.coordinator.surface -> dispatch.coordinator.controller '读取议程与席位实时状态'
   dispatch.coordinator.surface -> dispatch.coordinator.fallback '转交操作员对兜底代理的指示'
   dispatch.coordinator.controller -> dispatch.coordinator.sourceReader '读取来源事实与子议题图'
   dispatch.coordinator.controller -> dispatch.coordinator.effects '请求外部写入'
-  dispatch.coordinator.controller -> dispatch.coordinator.bridge '校验流转门槛、印记与未决上报'
+  dispatch.coordinator.controller -> dispatch.coordinator.bridge '校验流转门槛、评审结论与未决上报'
   dispatch.coordinator.controller -> dispatch.coordinator.fallback '为建图缺陷、碰撞或未决上报唤醒兜底代理'
   dispatch.coordinator.controller -> dispatch.coordinator.ompHost '启停原生 omp 席位'
   dispatch.coordinator.controller -> dispatch.coordinator.oarHost '启停外部运行时席位'
   dispatch.coordinator.controller -> dispatch.agendaStore '持久化议程与工作流进度'
   dispatch.coordinator.ompHost -> dispatch.coordinator.bridge '通过受限工具桥提交交接、评审或上报'
-  dispatch.coordinator.oarHost -> dispatch.coordinator.bridge '通过受限工具桥提交交接、评审或上报'
   dispatch.coordinator.fallback -> dispatch.coordinator.bridge '提交运维或规范裁决及不可实现终判'
   dispatch.coordinator.bridge -> dispatch.coordinator.controller '交付已校验的流转与裁决'
   dispatch.coordinator.fallback -> modelProvider '请求兜底推理回复'
+  dispatch.coordinator.fallback -> dispatch.coordinator.oarHost '在外部 harness 上运行中枢会话'
+  dispatch.coordinator.fallback -> dispatch.coordinator.controller '查询交付状态并下达推进指令'
+  dispatch.coordinator.fallback -> dispatch.coordinator.askBroker '答复席位提问'
+  dispatch.coordinator.ompHost -> dispatch.coordinator.askBroker '转交席位提问并接收答复'
+  dispatch.coordinator.askBroker -> dispatch.coordinator.fallback '请求中枢答复或裁决提问'
+  dispatch.coordinator.askBroker -> dispatch.coordinator.controller '把规范与越界提问转为工单提问'
+  dispatch.coordinator.oarHost -> dispatch.coordinator.mcpServer '为每次绑定开设工具端点'
+  oar -> dispatch.coordinator.mcpServer '调用按角色裁剪的 Dispatch 工具'
+  dispatch.coordinator.mcpServer -> dispatch.coordinator.bridge '转交席位的交接、评审与上报'
+  dispatch.coordinator.mcpServer -> dispatch.coordinator.fallback '转交中枢的工具调用'
   dispatch.coordinator.ompHost -> dispatch.repoCache '更新克隆并检出工作区'
-  dispatch.coordinator.ompHost -> dispatch.sessionStore '新建并分叉席位会话'
+  dispatch.coordinator.ompHost -> dispatch.sessionStore '新建、分叉并重读席位会话'
   dispatch.coordinator.ompHost -> modelProvider '请求席位模型回复'
   dispatch.coordinator.ompHost -> github '拉取并推送代码分支'
-  dispatch.coordinator.ompHost -> tern '在停靠区创建或关闭席位窗格'
+  dispatch.coordinator.ompHost -> tern '在停靠区创建、关闭并检视席位窗格'
   dispatch.coordinator.oarHost -> dispatch.repoCache '检出外部席位工作区'
-  dispatch.coordinator.oarHost -> oar '创建并驱动外部运行时会话'
+  dispatch.coordinator.oarHost -> oar '经用户提示创建并驱动外部 harness 会话'
   dispatch.coordinator.sourceReader -> github '读取 issue、PR、检查与看板'
   dispatch.coordinator.sourceReader -> meerkat '读取配置'
   dispatch.coordinator.effects -> dispatch.agendaStore '记录外部写入及其结局'

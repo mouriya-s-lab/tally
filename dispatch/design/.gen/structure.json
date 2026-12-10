@@ -36,10 +36,12 @@
       "kind": "container",
       "parent": "dispatch",
       "children": [
+        "dispatch.coordinator.askBroker",
         "dispatch.coordinator.bridge",
         "dispatch.coordinator.controller",
         "dispatch.coordinator.effects",
         "dispatch.coordinator.fallback",
+        "dispatch.coordinator.mcpServer",
         "dispatch.coordinator.oarHost",
         "dispatch.coordinator.ompHost",
         "dispatch.coordinator.sourceReader",
@@ -47,6 +49,16 @@
       ],
       "tags": [],
       "group": null,
+      "business": false,
+      "contract": null
+    },
+    {
+      "fqn": "dispatch.coordinator.askBroker",
+      "kind": "component",
+      "parent": "dispatch.coordinator",
+      "children": [],
+      "tags": [],
+      "group": "代理接口",
       "business": false,
       "contract": null
     },
@@ -91,6 +103,16 @@
       "children": [],
       "tags": [],
       "group": "控制面",
+      "business": false,
+      "contract": null
+    },
+    {
+      "fqn": "dispatch.coordinator.mcpServer",
+      "kind": "component",
+      "parent": "dispatch.coordinator",
+      "children": [],
+      "tags": [],
+      "group": "代理接口",
       "business": false,
       "contract": null
     },
@@ -254,7 +276,7 @@
     {
       "source": "dispatch",
       "target": "oar",
-      "title": "委派外部运行时席位"
+      "title": "委派中枢与席位会话"
     },
     {
       "source": "dispatch",
@@ -294,12 +316,22 @@
     {
       "source": "dispatch.coordinator",
       "target": "oar",
-      "title": "委派外部运行时席位"
+      "title": "委派中枢与席位会话"
     },
     {
       "source": "dispatch.coordinator",
       "target": "tern",
       "title": "渲染交付界面并管理停靠席位窗格"
+    },
+    {
+      "source": "dispatch.coordinator.askBroker",
+      "target": "dispatch.coordinator.controller",
+      "title": "把规范与越界提问转为工单提问"
+    },
+    {
+      "source": "dispatch.coordinator.askBroker",
+      "target": "dispatch.coordinator.fallback",
+      "title": "请求中枢答复或裁决提问"
     },
     {
       "source": "dispatch.coordinator.bridge",
@@ -314,7 +346,7 @@
     {
       "source": "dispatch.coordinator.controller",
       "target": "dispatch.coordinator.bridge",
-      "title": "校验流转门槛、印记与未决上报"
+      "title": "校验流转门槛、评审结论与未决上报"
     },
     {
       "source": "dispatch.coordinator.controller",
@@ -358,8 +390,23 @@
     },
     {
       "source": "dispatch.coordinator.fallback",
+      "target": "dispatch.coordinator.askBroker",
+      "title": "答复席位提问"
+    },
+    {
+      "source": "dispatch.coordinator.fallback",
       "target": "dispatch.coordinator.bridge",
       "title": "提交运维或规范裁决及不可实现终判"
+    },
+    {
+      "source": "dispatch.coordinator.fallback",
+      "target": "dispatch.coordinator.controller",
+      "title": "查询交付状态并下达推进指令"
+    },
+    {
+      "source": "dispatch.coordinator.fallback",
+      "target": "dispatch.coordinator.oarHost",
+      "title": "在外部 harness 上运行中枢会话"
     },
     {
       "source": "dispatch.coordinator.fallback",
@@ -367,9 +414,19 @@
       "title": "请求兜底推理回复"
     },
     {
-      "source": "dispatch.coordinator.oarHost",
+      "source": "dispatch.coordinator.mcpServer",
       "target": "dispatch.coordinator.bridge",
-      "title": "通过受限工具桥提交交接、评审或上报"
+      "title": "转交席位的交接、评审与上报"
+    },
+    {
+      "source": "dispatch.coordinator.mcpServer",
+      "target": "dispatch.coordinator.fallback",
+      "title": "转交中枢的工具调用"
+    },
+    {
+      "source": "dispatch.coordinator.oarHost",
+      "target": "dispatch.coordinator.mcpServer",
+      "title": "为每次绑定开设工具端点"
     },
     {
       "source": "dispatch.coordinator.oarHost",
@@ -379,7 +436,12 @@
     {
       "source": "dispatch.coordinator.oarHost",
       "target": "oar",
-      "title": "创建并驱动外部运行时会话"
+      "title": "经用户提示创建并驱动外部 harness 会话"
+    },
+    {
+      "source": "dispatch.coordinator.ompHost",
+      "target": "dispatch.coordinator.askBroker",
+      "title": "转交席位提问并接收答复"
     },
     {
       "source": "dispatch.coordinator.ompHost",
@@ -394,7 +456,7 @@
     {
       "source": "dispatch.coordinator.ompHost",
       "target": "dispatch.sessionStore",
-      "title": "新建并分叉席位会话"
+      "title": "新建、分叉并重读席位会话"
     },
     {
       "source": "dispatch.coordinator.ompHost",
@@ -409,7 +471,7 @@
     {
       "source": "dispatch.coordinator.ompHost",
       "target": "tern",
-      "title": "在停靠区创建或关闭席位窗格"
+      "title": "在停靠区创建、关闭并检视席位窗格"
     },
     {
       "source": "dispatch.coordinator.sourceReader",
@@ -434,7 +496,7 @@
     {
       "source": "dispatch.coordinator.surface",
       "target": "tern",
-      "title": "渲染面板并控制停靠席位窗格"
+      "title": "渲染面板并展开或聚焦席位窗格"
     },
     {
       "source": "dispatch.launcher",
@@ -462,6 +524,21 @@
       "title": "请求校验配置改动"
     },
     {
+      "source": "oar",
+      "target": "dispatch",
+      "title": "调用 Dispatch 工具"
+    },
+    {
+      "source": "oar",
+      "target": "dispatch.coordinator",
+      "title": "调用按角色裁剪的 Dispatch 工具"
+    },
+    {
+      "source": "oar",
+      "target": "dispatch.coordinator.mcpServer",
+      "title": "调用按角色裁剪的 Dispatch 工具"
+    },
+    {
       "source": "operator",
       "target": "dispatch",
       "title": "发起交付并引导兜底裁决"
@@ -484,7 +561,7 @@
     {
       "source": "operator",
       "target": "github",
-      "title": "编写 issue 树与隐藏参数"
+      "title": "编写 issue 树及其交付参数"
     },
     {
       "source": "operator",
@@ -504,7 +581,7 @@
     {
       "source": "tern",
       "target": "dispatch.coordinator.surface",
-      "title": "承载交付面板与交互事件"
+      "title": "运行交付面板并投递交互事件"
     }
   ],
   "views": [
@@ -514,10 +591,12 @@
       "nodes": [
         "dispatch.agendaStore",
         "dispatch.coordinator",
+        "dispatch.coordinator.askBroker",
         "dispatch.coordinator.bridge",
         "dispatch.coordinator.controller",
         "dispatch.coordinator.effects",
         "dispatch.coordinator.fallback",
+        "dispatch.coordinator.mcpServer",
         "dispatch.coordinator.oarHost",
         "dispatch.coordinator.ompHost",
         "dispatch.coordinator.sourceReader",

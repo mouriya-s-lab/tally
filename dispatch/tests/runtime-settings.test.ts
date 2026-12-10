@@ -3,10 +3,11 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { lookup } from "@oh-my-pi/pi-coding-agent/config/registry";
 import dispatch from "../index.ts";
+import { stubExtensionApi } from "../omomp-shared/host-stub.ts";
 import { parseRuntimeSettings, readRuntimeSettings } from "../src/ports/runtime-settings.ts";
 
 const VARIABLES = ["OMP_DISPATCH_DIR", "OMP_DISPATCH_RECOMPUTE_SECONDS", "OMP_DISPATCH_MEERKAT_CONFIG"] as const;
-const stubApi = { registerFlag() {}, registerTool() {}, registerCommand() {}, registerMessageRenderer() {}, on() {} } as never;
+const stubApi = stubExtensionApi({ registerFlag() {}, registerTool() {}, registerCommand() {}, registerMessageRenderer() {}, on() {} });
 
 describe("dispatch runtime settings", () => {
 	test("the extension registers no root settings", () => {

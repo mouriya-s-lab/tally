@@ -1,30 +1,37 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { validateToolArguments } from "@oh-my-pi/pi-ai/utils/validation";
-import { isUiNode, type JSXNode, setNativeRenderingForTest, type UiNode } from "@oh-my-pi/pi-tui";
+import type { AgentToolResult, ExtensionRender, ToolDefinition, ToolRenderResultOptions } from "@oh-my-pi/pi-coding-agent";
+import { createNoOpUIContext } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/noop-ui-context";
+import { isUiNode, setNativeRenderingForTest, type UiNode } from "@oh-my-pi/pi-tui";
 import dispatch from "../index.ts";
-import { type ToolCard, type ToolResponse, toolCard } from "../src/view/tool-cards.ts";
+import { stubExtensionApi, stubExtensionContext } from "../omomp-shared/host-stub.ts";
+import { type ToolResponse, toolCard } from "../src/view/tool-cards.ts";
 
-type Registered = ToolCard & {
-	name: string;
-	parameters: unknown;
-	execute(id: string, params: unknown, signal: undefined, update: undefined, ctx: never): Promise<{ details?: unknown; isError?: boolean }>;
+type RenderCall = NonNullable<ToolDefinition["renderCall"]>;
+type RenderResult = NonNullable<ToolDefinition["renderResult"]>;
+type Registered = Pick<ToolDefinition, "name" | "parameters" | "execute"> & {
+	renderCall?(...args: Parameters<RenderCall>): ReturnType<RenderCall>;
+	renderResult?(...args: Parameters<RenderResult>): ReturnType<RenderResult>;
 };
 
 const tools = new Map<string, Registered>();
+const theme = createNoOpUIContext(() => false).theme;
 const collapsed = { expanded: false, isPartial: false };
 const expanded = { expanded: true, isPartial: false };
 const language = process.env.OMOMP_LANG;
 
 beforeAll(() => {
-	dispatch({
-		registerFlag() {},
-		registerCommand() {},
-		registerMessageRenderer() {},
-		on() {},
-		registerTool(definition: Registered) {
-			tools.set(definition.name, definition);
-		},
-	} as never);
+	dispatch(
+		stubExtensionApi({
+			registerFlag() {},
+			registerCommand() {},
+			registerMessageRenderer() {},
+			on() {},
+			registerTool(definition) {
+				tools.set(definition.name, definition);
+			},
+		}),
+	);
 });
 
 beforeEach(() => {
@@ -43,7 +50,19 @@ function tool(name: string): Registered {
 	return found;
 }
 
-function single(rendered: JSXNode): UiNode {
+function drawCall(name: string, args: unknown, options: ToolRenderResultOptions): ExtensionRender | undefined {
+	const render = tool(name).renderCall;
+	if (!render) throw new Error(`${name} registered no call renderer`);
+	return render(args, options, theme);
+}
+
+function drawResult(name: string, result: AgentToolResult, options: ToolRenderResultOptions): ExtensionRender | undefined {
+	const render = tool(name).renderResult;
+	if (!render) throw new Error(`${name} registered no result renderer`);
+	return render(result, options, theme);
+}
+
+function single(rendered: ExtensionRender | undefined): UiNode {
 	if (!isUiNode(rendered)) throw new Error("expected one node");
 	return rendered;
 }
@@ -87,7 +106,7 @@ describe("dispatch tool cards", () => {
 	test("in the terminal the call hook draws the head row: tr label first, then the most informative argument", () => {
 		setNativeRenderingForTest(false);
 		process.env.OMOMP_LANG = "zh";
-		const head = shape(single(tool("dispatch_step").renderCall({ ticketId: "post-merge-note", launch: true, role: "owner" }, collapsed)));
+		const head = shape(single(drawCall("dispatch_step", { ticketId: "post-merge-note", launch: true, role: "owner" }, collapsed)));
 		expect(head).toEqual({
 			kind: "row",
 			props: { gap: "sm" },
@@ -101,7 +120,7 @@ describe("dispatch tool cards", () => {
 			],
 		});
 		process.env.OMOMP_LANG = "en";
-		const ticket = shape(single(tool("dispatch_ticket").renderCall({ resume: { agenda: "a6fd2e55" } }, collapsed)));
+		const ticket = shape(single(drawCall("dispatch_ticket", { resume: { agenda: "a6fd2e55" } }, collapsed)));
 		expect(ticket.children).toEqual([
 			{ kind: "text", props: { spans: [{ t: "Dispatch Ticket", s: "toolTitle strong" }], wrap: "none" }, children: [] },
 			{ kind: "text", props: { text: "resume · a6fd2e55", tone: "muted", wrap: "none", truncate: "end" }, children: [] },
@@ -110,14 +129,20 @@ describe("dispatch tool cards", () => {
 
 	test("in Tern the call hook draws nothing, so the native tool head stays", () => {
 		setNativeRenderingForTest(true);
-		expect(tool("dispatch_ticket").renderCall({ finish: { summary: "done" } }, collapsed)).toBeUndefined();
+		expect(drawCall("dispatch_ticket", { finish: { summary: "done" } }, collapsed)).toBeUndefined();
 		expect(toolCard("dispatch_verdict").renderCall({ ok: true, note: "ok" }, collapsed)).toBeUndefined();
 	});
 
 	test("a refused dispatch_step result shows the error kind and reason from its details, not the JSON content", async () => {
-		const result = await tool("dispatch_step").execute("call-1", { ticketId: "post-merge-note" }, undefined, undefined, {} as never);
+		const result = await tool("dispatch_step").execute(
+			"call-1",
+			{ ticketId: "post-merge-note" },
+			undefined,
+			undefined,
+			stubExtensionContext({}),
+		);
 		expect(result.isError).toBe(true);
-		const card = single(tool("dispatch_step").renderResult(result, collapsed));
+		const card = single(drawResult("dispatch_step", result, collapsed));
 		expect(shape(card)).toEqual({
 			kind: "col",
 			props: { gap: "xs" },
@@ -134,8 +159,14 @@ describe("dispatch tool cards", () => {
 				},
 			],
 		});
-		const inactive = await tool("dispatch_ticket").execute("call-2", { finish: { summary: "done" } }, undefined, undefined, {} as never);
-		const items = shape(single(tool("dispatch_ticket").renderResult(inactive, collapsed))).children[0];
+		const inactive = await tool("dispatch_ticket").execute(
+			"call-2",
+			{ finish: { summary: "done" } },
+			undefined,
+			undefined,
+			stubExtensionContext({}),
+		);
+		const items = shape(single(drawResult("dispatch_ticket", inactive, collapsed))).children[0];
 		expect(items).toEqual({
 			kind: "kv",
 			props: {
@@ -149,7 +180,7 @@ describe("dispatch tool cards", () => {
 	});
 
 	test("an agenda folds to key-values and expands to the ticket table and the open questions", () => {
-		const folded = shape(single(tool("dispatch_ticket").renderResult({ details: agenda }, collapsed)));
+		const folded = shape(single(drawResult("dispatch_ticket", { content: [], details: agenda }, collapsed)));
 		expect(folded.children.map((child) => child.kind)).toEqual(["kv"]);
 		expect(folded.children[0]?.props).toEqual({
 			items: [
@@ -161,7 +192,7 @@ describe("dispatch tool cards", () => {
 				{ k: "Launchable", v: [{ t: "renderers", s: "code" }] },
 			],
 		});
-		const open = single(tool("dispatch_ticket").renderResult({ details: agenda }, expanded));
+		const open = single(drawResult("dispatch_ticket", { content: [], details: agenda }, expanded));
 		const [summary, table, asking] = children(open);
 		expect(summary?.kind).toBe("kv");
 		expect(table?.kind).toBe("table");
@@ -191,8 +222,10 @@ describe("dispatch tool cards", () => {
 	test("a launch lists the started seats and a ticket shows its fields", () => {
 		const launched = shape(
 			single(
-				tool("dispatch_step").renderResult(
+				drawResult(
+					"dispatch_step",
 					{
+						content: [],
 						details: {
 							ok: true,
 							value: { launched: [{ agentId: "Rt98e8", sessionId: "s", sessionFile: "/f", jobId: "bg_1" }] },
@@ -291,8 +324,8 @@ describe("dispatch tool cards", () => {
 		function rejection(): { content: { type: "text"; text: string }[]; details: unknown; isError: true } {
 			try {
 				validateToolArguments(
-					{ name: "dispatch_step", description: "", parameters: tool("dispatch_step").parameters } as never,
-					{ type: "toolCall", id: "call-1", name: "dispatch_step", arguments: { launch: "True" } } as never,
+					{ name: "dispatch_step", description: "", parameters: tool("dispatch_step").parameters },
+					{ type: "toolCall", id: "call-1", name: "dispatch_step", arguments: { launch: "True" } },
 				);
 			} catch (error) {
 				return { content: [{ type: "text", text: (error as Error).message }], details: {}, isError: true };
@@ -305,7 +338,7 @@ describe("dispatch tool cards", () => {
 			const reason = result.content[0]?.text ?? "";
 			const head = reason.split("\n\n")[0] ?? "";
 			expect(head).toStartWith('Validation failed for tool "dispatch_step":');
-			const card = shape(single(tool("dispatch_step").renderResult(result, collapsed)));
+			const card = shape(single(drawResult("dispatch_step", result, collapsed)));
 			expect(card.children).toEqual([
 				{
 					kind: "kv",
@@ -323,7 +356,7 @@ describe("dispatch tool cards", () => {
 		test("expanded, it shows the whole sanitized host text", () => {
 			const result = rejection();
 			result.content[0] = { type: "text", text: `${result.content[0]?.text}\n\tbell\u0007` };
-			const items = kvItems(shape(single(tool("dispatch_step").renderResult(result, expanded))));
+			const items = kvItems(shape(single(drawResult("dispatch_step", result, expanded))));
 			expect(items[1]?.k).toBe("Reason");
 			expect(items[1]?.v).toContain("Received arguments:");
 			expect(items[1]?.v).toContain("   bell");
@@ -333,7 +366,7 @@ describe("dispatch tool cards", () => {
 
 		test("labels follow the omomp language", () => {
 			process.env.OMOMP_LANG = "zh";
-			const items = kvItems(shape(single(tool("dispatch_step").renderResult(rejection(), collapsed))));
+			const items = kvItems(shape(single(drawResult("dispatch_step", rejection(), collapsed))));
 			expect(items.map((item) => item.k)).toEqual(["错误", "原因"]);
 			expect(items[0]?.v).toEqual([{ t: "已拒绝", s: "error" }]);
 		});

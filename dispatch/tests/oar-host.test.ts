@@ -1,124 +1,25 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { createHash } from "node:crypto";
-import { existsSync, mkdtempSync, readFileSync } from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
 	createRuntimeRegistry,
-	defineRuntime,
 	type Event,
 	type FailedTurn,
-	type Runtime,
-	type RuntimeEventBody,
 	RuntimeFailureError,
 	type SessionOptions,
-	type TurnOutcome,
 	UnsupportedOptionError,
 	utcInstantFromDate,
 } from "@botiverse/oar";
-import { createSessionKernel, sealSession } from "@botiverse/oar/kernel";
 import type { PortInput } from "../src/domain/model.ts";
 import type { SeatStop } from "../src/domain/seat-stop.ts";
 import { type DispatchMcpServer, type HubTools, type McpRegistration, serveDispatchMcp } from "../src/ports/mcp-server.ts";
 import { type OarSeatOptions, openOarHub, openOarSeat, seatFailureOf } from "../src/ports/oar-host.ts";
-
-type Turn = {
-	readonly input: string;
-	readonly options: SessionOptions;
-	readonly signal: AbortSignal;
-	readonly emit: (events: readonly RuntimeEventBody[]) => void;
-};
-type Fake = { readonly runtime: Runtime; readonly opened: SessionOptions[]; readonly inputs: string[] };
+import { agyConfigDigest, callMcp, type Fake, fakeRuntime } from "./oar-fixture.ts";
 
 const SHA = "b".repeat(40);
 const cwd = mkdtempSync(join(tmpdir(), "oar-host-"));
 let server: DispatchMcpServer;
-
-function fakeRuntime(script: (turn: Turn) => Promise<TurnOutcome>, refuse?: (options: SessionOptions) => void): Fake {
-	const opened: SessionOptions[] = [];
-	const inputs: string[] = [];
-	const runtime = defineRuntime(
-		{
-			id: "fake",
-			installation: async () => ({ kind: "available", via: "bundled" }),
-			session: async (_installation, options, context) => {
-				refuse?.(options);
-				opened.push(options);
-				const kernel = createSessionKernel(options.resume);
-				kernel.opened(context ?? { requested: "auto", placement: "in_process" });
-				let active: AbortController | null = null;
-				const finish = (controller: AbortController, outcome: TurnOutcome): void => {
-					if (active !== controller) return;
-					active = null;
-					kernel.frame({ type: "fake/end", native: {}, events: [{ kind: "turn_ended", outcome }] });
-				};
-				return sealSession({
-					id: kernel.sessionId,
-					capabilities: { queue: { durable: false }, attribution: "none", images: false },
-					prompt: (input, inputOptions) =>
-						kernel.control({ kind: "prompt", input, ...inputOptions }, () => {
-							if (active !== null) return { kind: "rejected", code: "busy", reason: "a turn is running" };
-							const controller = new AbortController();
-							active = controller;
-							inputs.push(input);
-							const emit = (events: readonly RuntimeEventBody[]): void => {
-								if (active === controller) kernel.frame({ type: "fake/frame", native: {}, events });
-							};
-							setImmediate(() => {
-								script({ input, options, signal: controller.signal, emit })
-									.catch((error: unknown): TurnOutcome => ({ kind: "failed", failure: "unknown", reason: String(error) }))
-									.then((outcome) => finish(controller, outcome));
-							});
-							return { kind: "accepted" };
-						}),
-					queue: (input) => kernel.control({ kind: "queue", input }, () => ({ kind: "rejected", code: "unsupported", reason: "no queue" })),
-					abort: () =>
-						kernel.control({ kind: "abort" }, () => {
-							const controller = active;
-							if (controller === null) return { kind: "rejected", code: "no_active_turn", reason: "idle" };
-							controller.abort();
-							finish(controller, { kind: "aborted" });
-							return { kind: "accepted" };
-						}),
-					rawEvents: (observer, cursor) => kernel.rawEvents(observer, cursor),
-					records: () => kernel.records(),
-					graph: () => kernel.graph(),
-					dispose: () =>
-						kernel.dispose(() => {
-							const controller = active;
-							if (controller !== null) {
-								controller.abort();
-								finish(controller, { kind: "aborted" });
-							}
-							kernel.processExited(0);
-						}),
-				});
-			},
-		},
-		{ execution: "in_process" },
-	);
-	return { runtime, opened, inputs };
-}
-
-async function callMcp(turn: Turn, name: string, args: Readonly<Record<string, unknown>>): Promise<string> {
-	const entry = turn.options.mcpServers?.[0];
-	if (entry === undefined || !("url" in entry)) throw new Error("no http MCP server attached");
-	const callId = `call-${name}`;
-	turn.emit([{ kind: "tool_call_started", callId, tool: `mcp_${entry.name}_${name}`, server: entry.name, toolName: name }]);
-	const response = await fetch(entry.url, {
-		method: "POST",
-		headers: { "content-type": "application/json", accept: "application/json, text/event-stream" },
-		body: JSON.stringify({
-			jsonrpc: "2.0",
-			id: 1,
-			method: "tools/call",
-			params: { name, arguments: { ...args, toolSummary: `calling ${name}` } },
-		}),
-	});
-	const body = (await response.json()) as { result: { isError: boolean; content: { text: string }[] } };
-	turn.emit([{ kind: "tool_call_ended", callId, result: body.result.isError ? "failed" : "ok" }]);
-	return body.result.content.map((part) => part.text).join("");
-}
 
 function hubTools(statusCalls: string[]): HubTools {
 	return {
@@ -447,27 +348,10 @@ describe("seat runner", () => {
 	});
 });
 
-const AGY_CONFIG = [
-	"settings.json",
-	"trustedFolders.json",
-	"projects.json",
-	"antigravity-cli/settings.json",
-	"antigravity-cli/keybindings.json",
-	"config/config.json",
-	"config/mcp_config.json",
-	"config/hooks.json",
-].map((file) => join(homedir(), ".gemini", file));
-
-function configDigest(): Readonly<Record<string, string | null>> {
-	return Object.fromEntries(
-		AGY_CONFIG.map((file) => [file, existsSync(file) ? createHash("sha256").update(readFileSync(file)).digest("hex") : null]),
-	);
-}
-
 test.skipIf(process.env.OMP_DISPATCH_AGY_E2E !== "1")(
 	"real agy acp through OAR calls dispatch_status on the hub binding without touching AGY configuration",
 	async () => {
-		const before = configDigest();
+		const before = agyConfigDigest();
 		const log: Readonly<Record<string, unknown>>[] = [];
 		const live = await serveDispatchMcp({ log: (entry) => log.push(entry) });
 		const statusCalls: string[] = [];
@@ -498,7 +382,7 @@ test.skipIf(process.env.OMP_DISPATCH_AGY_E2E !== "1")(
 			await live.close();
 		}
 		expect(hub.telemetry().exit).not.toBeNull();
-		expect(configDigest()).toEqual(before);
+		expect(agyConfigDigest()).toEqual(before);
 	},
 	300_000,
 );

@@ -252,6 +252,19 @@ function parseManifest(path: string, contents: string): Result<SuspendedOverlayM
 			});
 }
 
+export function describeCollisionError(error: CollisionPortError): string {
+	switch (error.kind) {
+		case "git":
+			return `git ${error.args.join(" ")} in ${error.cwd} exited ${error.exitCode}: ${error.stderr}`;
+		case "io":
+			return `${error.operation}: ${error.message}`;
+		case "manifest-invalid":
+			return `${error.path} is not a suspended overlay manifest: ${error.reason}`;
+		case "patch-rejected":
+			return `${error.patch} does not apply to ${error.target}: ${error.detail}`;
+	}
+}
+
 export async function collectWorktreeTouchSet(worktreePath: string, baseRef?: string): Outcome<readonly string[]> {
 	if (baseRef === undefined) return touchedSince(worktreePath, null);
 	const base = await forkPoint(worktreePath, baseRef);

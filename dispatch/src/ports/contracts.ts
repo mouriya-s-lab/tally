@@ -1,5 +1,6 @@
 import type { ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import type { ResolveContext } from "@oh-my-pi/pi-coding-agent/internal-urls";
+import type { CachePolicy, HarnessSpec } from "../domain/harness.ts";
 import type {
 	Agenda,
 	AgendaId,
@@ -25,6 +26,8 @@ import type {
 	Ticket,
 	Tier,
 } from "../domain/model.ts";
+import type { SeatRouteSource } from "../domain/routing.ts";
+import type { SeatOptions } from "../domain/workflow.ts";
 
 export type PrWrite = { headRepo: Repo; branch: string; head: Sha; target: Target; title: string; body: string };
 export type IssueWrite = { repo: Repo; title: string; body: string };
@@ -78,8 +81,35 @@ export type SeatLaunch = {
 	resume: string | null;
 	ticket: DeepReadonly<Ticket | ClosureGate>;
 	workspace: SeatWorkspace;
+	options: SeatOptions;
+	overlay: string | null;
 };
 export type SeatHandle = { agentId: string; sessionId: string; sessionFile: string; jobId: string };
+export type SeatEnd =
+	| { readonly kind: "handedOff"; readonly cleanupError: string | null }
+	| { readonly kind: "abandoned"; readonly reason: string | null }
+	| { readonly kind: "providerRefusal"; readonly reason: string };
+export type SeatTelemetry = {
+	readonly ticketId: string;
+	readonly role: Role;
+	readonly revision: number;
+	readonly seat: "work" | "judge";
+	readonly harness: HarnessSpec;
+	readonly runtime: string;
+	readonly source: SeatRouteSource;
+	readonly cachePolicy: CachePolicy;
+	readonly startedAt: Millis;
+	readonly lastEventAt: Millis | null;
+	readonly pendingJobs: number;
+	readonly ask: string | null;
+	readonly contextTokens: number | null;
+	readonly worktree: string | null;
+	readonly base: string | null;
+	readonly state: string;
+};
+export interface SeatMonitor {
+	seats(): readonly SeatTelemetry[];
+}
 export type BoundSeatInfo = { caller: Extract<Caller, { kind: "seat" }>; brief: string };
 export type ResolvedUrlCaller = { kind: "main"; caller: Extract<Caller, { kind: "main" }> } | { kind: "seat"; seat: BoundSeatInfo };
 export interface HostPort {

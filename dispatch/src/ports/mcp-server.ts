@@ -260,6 +260,17 @@ function specsOf(binding: McpBinding): readonly ToolSpec[] {
 	}
 }
 
+export type McpToolInfo = { readonly name: DispatchMcpToolName; readonly description: string; readonly schema: ZodLikeSchema<unknown> };
+
+export function mcpToolCatalog(kind: McpBindingKind): readonly McpToolInfo[] {
+	const unbound = async (): Promise<ToolReply> => ({ ok: false, error: "This catalog entry is not bound to a Dispatch binding" });
+	const binding: McpBinding =
+		kind === "hub"
+			? { kind, tools: { status: unbound, tickets: unbound, read: unbound, execute: unbound, answerAsk: unbound } }
+			: { kind, seat: { ticketId: "catalog", role: "catalog", revision: 1 }, tools: { seat: unbound, execute: unbound } };
+	return specsOf(binding).map(({ name, description, schema }) => ({ name, description, schema }));
+}
+
 function readMessage(value: unknown): Result<RpcMessage, RpcError> {
 	const request = requestSchema.safeParse(value);
 	if (request.success)
@@ -336,7 +347,7 @@ export async function serveDispatchMcp(options: DispatchMcpOptions = {}): Promis
 			requested,
 			tool: spec.name,
 			stripped,
-			outcome: reply.ok ? "ok" : "refused",
+			...(reply.ok ? { outcome: "ok" } : { outcome: "refused", detail: reply.error }),
 		});
 		return { kind: "result", value: { content: [{ type: "text", text: reply.ok ? reply.value : reply.error }], isError: !reply.ok } };
 	};

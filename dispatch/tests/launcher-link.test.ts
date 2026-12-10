@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import type { Runner, RunResult } from "../src/launcher/exec.ts";
 import { launchFrontend } from "../src/launcher/frontends.ts";
 import { isUserNavigation, launcherLinks, parseLinkPath, resolveTarget } from "../src/launcher/link.ts";
-import { connectedWindow, launchTern, liveCoordinatorBlock } from "../src/launcher/tern.ts";
+import { COORDINATOR_ENTRY, connectedWindow, launchTern, liveCoordinatorBlock } from "../src/launcher/tern.ts";
 
 type Call = { command: string; args: readonly string[]; cwd: string | undefined };
 
@@ -33,7 +33,8 @@ const inspection = (clients: readonly string[]): string =>
 	JSON.stringify({ clients: clients.map((kind, index) => ({ conn: index + 1, kind })) });
 const reference = "Acme/dispatch#7";
 const liveBlock = { id: 42, live: true, args: ["--dispatch", reference] };
-const target = { reference, cwd: "/tmp" };
+const target = { reference, cwd: "/tmp", program: "omp" as const };
+const ompProgram = async () => ({ ok: true as const, value: "omp" as const });
 const windowed = {
 	"tern inspect --json": ok(inspection(["cli", "window"])),
 };
@@ -156,6 +157,34 @@ describe("Tern frontend: coordinator discovery and launch decision", () => {
 		]);
 	});
 
+	test("a configured hub harness starts the standalone coordinator, which a later launch recognises", async () => {
+		const daemonTab = `new tab --cwd /tmp -- ${process.execPath} ${COORDINATOR_ENTRY} --dispatch Acme/dispatch#7`;
+		const { calls, runner } = fakeRunner({
+			...windowed,
+			"tern ls --json": ok(listing([])),
+			[`tern ${daemonTab}`]: ok(""),
+		});
+		expect(await launchTern({ ...target, program: "daemon" }, runner)).toEqual({ kind: "launched" });
+		expect(calls.map((call) => call.args.join(" ")).at(-1)).toBe(daemonTab);
+		expect(
+			liveCoordinatorBlock(
+				listing([{ id: 5, live: true, args: [process.execPath, COORDINATOR_ENTRY, "--dispatch", reference] }]),
+				reference,
+			),
+		).toBe("5");
+	});
+
+	test("invalid coordinator settings fail the launch before Tern is touched", async () => {
+		const { calls, runner } = fakeRunner({});
+		const outcome = await launchFrontend({ kind: "tern" }, target, runner, async () => ({
+			ok: false,
+			error: "omp-dispatch.hubRuntime, hubModel and hubEffort need omp-dispatch.hubHarness",
+		}));
+		expect(outcome.kind).toBe("frontendFailed");
+		if (outcome.kind === "frontendFailed") expect(outcome.output).toContain("need omp-dispatch.hubHarness");
+		expect(calls).toEqual([]);
+	});
+
 	test("opens a window before launching when the daemon has none", async () => {
 		const { calls, runner } = fakeRunner({
 			"tern inspect --json": ok(inspection(["cli"])),
@@ -228,8 +257,8 @@ describe("Tern frontend: coordinator discovery and launch decision", () => {
 			"tern ls --json": ok(listing([])),
 			"tern new tab --cwd /tmp -- omp --dispatch Acme/dispatch#7": ok(""),
 		});
-		const first = launchFrontend({ kind: "tern" }, target, broken);
-		const second = launchFrontend({ kind: "tern" }, target, runner);
+		const first = launchFrontend({ kind: "tern" }, target, broken, ompProgram);
+		const second = launchFrontend({ kind: "tern" }, target, runner, ompProgram);
 		await expect(first).rejects.toThrow("tern vanished");
 		expect(await second).toEqual({ kind: "launched" });
 		expect(calls.map((call) => call.args.join(" "))).toEqual([

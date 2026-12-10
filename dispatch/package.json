@@ -20,7 +20,8 @@
 		"changelog": "CHANGELOG.md"
 	},
 	"bin": {
-		"omp-dispatch-launcher": "./src/launcher/cli.ts"
+		"omp-dispatch-launcher": "./src/launcher/cli.ts",
+		"omp-dispatch-coordinator": "./src/runtime/coordinator-cli.ts"
 	},
 	"omp": {
 		"extensions": [
@@ -87,6 +88,36 @@
 				"type": "number",
 				"default": 47593,
 				"description": "Port the Meerkat configuration check listener binds; must differ from the link port 47591 and webhookPort; read when the launcher starts"
+			},
+			"hubHarness": {
+				"type": "string",
+				"default": "",
+				"description": "Hub of the standalone omp-dispatch-coordinator: omp runs a top-level omp hub in Tern, oar runs it on the OAR runtime in hubRuntime; empty keeps the in-process omp --dispatch coordinator; read when a coordinator starts"
+			},
+			"hubRuntime": {
+				"type": "string",
+				"default": "",
+				"description": "OAR runtime of the hub when hubHarness is oar, for example antigravity"
+			},
+			"hubModel": {
+				"type": "string",
+				"default": "",
+				"description": "Model of the hub; empty uses the hub harness default"
+			},
+			"hubEffort": {
+				"type": "string",
+				"default": "",
+				"description": "Reasoning effort of the hub; empty uses the hub harness default"
+			},
+			"defaultSeatHarness": {
+				"type": "string",
+				"default": "",
+				"description": "Seat harness when neither dispatch:meta nor the workflow names one: omp-inproc, omp-tern or oar:<runtime>; empty means omp-inproc under omp --dispatch and omp-tern under the standalone coordinator"
+			},
+			"repoWorkspaces": {
+				"type": "string",
+				"default": "",
+				"description": "Comma-separated owner/repo=/absolute/path (or ~/path) local workspaces; the label trigger starts a coordinator in the mapped workspace without a launcher link in the issue body"
 			}
 		}
 	},

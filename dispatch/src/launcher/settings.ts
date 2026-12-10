@@ -1,6 +1,7 @@
 import { homedir } from "node:os";
 import { getPluginSettings } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/loader";
 import type { Result } from "../domain/model.ts";
+import { parseRepoWorkspaces } from "../ports/runtime-settings.ts";
 import { LAUNCHER_PORT } from "./link.ts";
 import type { TriggerSettings } from "./trigger.ts";
 
@@ -28,7 +29,7 @@ function portValue(value: unknown): number | null {
 	return number !== null && Number.isInteger(number) && number >= 1 && number <= 65535 ? number : null;
 }
 
-export function parseLauncherSettings(raw: Readonly<Record<string, unknown>>): Result<LauncherSettings, string> {
+export function parseLauncherSettings(raw: Readonly<Record<string, unknown>>, home: string): Result<LauncherSettings, string> {
 	const mode = raw.githubTrigger ?? "link";
 	if (mode !== "link" && mode !== "label") return invalid(raw, "githubTrigger", '"link" or "label"');
 	const labels = raw.githubTriggerLabels ?? "";
@@ -45,10 +46,19 @@ export function parseLauncherSettings(raw: Readonly<Record<string, unknown>>): R
 	if (typeof host !== "string" || host.trim().length === 0) return invalid(raw, "webhookHost", "a nonempty host");
 	const port = portValue(raw.webhookPort ?? DEFAULT_WEBHOOK_PORT);
 	if (port === null || port === LAUNCHER_PORT) return invalid(raw, "webhookPort", `a TCP port other than ${LAUNCHER_PORT}`);
-	return { ok: true, value: { trigger: { mode, labels: list(labels), associations }, webhook: { host: host.trim(), port } } };
+	const mapping = raw.repoWorkspaces ?? "";
+	if (typeof mapping !== "string") return invalid(raw, "repoWorkspaces", "a comma-separated list of owner/repo=/absolute/path");
+	const workspaces = parseRepoWorkspaces(mapping, home);
+	if (!workspaces.ok) return { ok: false, error: `omp-dispatch.${workspaces.error}` };
+	return {
+		ok: true,
+		value: {
+			trigger: { mode, labels: list(labels), associations, workspaces: workspaces.value },
+			webhook: { host: host.trim(), port },
+		},
+	};
 }
 
-/** It must differ from the link port and from the webhook port. */
 export function parseConfigCheckSettings(raw: Readonly<Record<string, unknown>>): Result<ConfigCheckAddress, string> {
 	const host = raw.configCheckHost ?? "127.0.0.1";
 	if (typeof host !== "string" || host.trim().length === 0) return invalid(raw, "configCheckHost", "a nonempty host");
@@ -60,7 +70,7 @@ export function parseConfigCheckSettings(raw: Readonly<Record<string, unknown>>)
 }
 
 export async function readLauncherSettings(): Promise<Result<LauncherSettings, string>> {
-	return parseLauncherSettings(await getPluginSettings("omp-dispatch", homedir()));
+	return parseLauncherSettings(await getPluginSettings("omp-dispatch", homedir()), homedir());
 }
 
 export async function readConfigCheckSettings(): Promise<Result<ConfigCheckAddress, string>> {

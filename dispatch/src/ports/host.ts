@@ -1,8 +1,7 @@
 import { randomUUID } from "node:crypto";
-import { access, mkdir, readdir, rm } from "node:fs/promises";
-import { dirname, join, resolve } from "node:path";
+import { mkdir } from "node:fs/promises";
+import { join } from "node:path";
 import { z } from "@oh-my-pi/omptype/zod";
-// Compiled omp 19.1.0 exposes createAgentSession via the root shim, not a virtual @oh-my-pi/pi-coding-agent/sdk entry.
 import { type CreateAgentSessionOptions, createAgentSession } from "@oh-my-pi/pi-coding-agent";
 import { resolveAgentModelSelection } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import type { ToolDefinition } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
@@ -11,22 +10,30 @@ import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-in
 import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { isLocalAgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session-handle";
+import { PROVIDER_REFUSAL_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/provider-refusal";
+import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { discoverAgents, getAgent } from "@oh-my-pi/pi-coding-agent/task/discovery";
-import { followMCPTools, type MCPToolFollower } from "@oh-my-pi/pi-coding-agent/task/executor";
-import { cfgTaskAgentModelOverrides, cfgTaskDisabledAgents } from "@oh-my-pi/pi-coding-agent/task/settings";
+import { cacheRetentionSettings, followMCPTools, type MCPToolFollower } from "@oh-my-pi/pi-coding-agent/task/executor";
+import { cfgTaskAgentModelOverrides, cfgTaskDisabledAgents, cfgTaskMaxRecursionDepth } from "@oh-my-pi/pi-coding-agent/task/settings";
+import { parseConfiguredThinkingLevel } from "@oh-my-pi/pi-coding-agent/thinking/levels";
 import { USER_TODO_EDIT_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/tools/todo";
 import { omompTool } from "../../omomp-shared/tool-entry.ts";
+import { type CachePolicy, DEFAULT_CACHE_POLICIES, DEFAULT_HARNESS } from "../domain/harness.ts";
 import type { Caller, ParseError, PortInput, Result, SeatBinding } from "../domain/model.ts";
 import { parseSeatEscalateParameters, parseSeatSubmitParameters, parseSeatVerdictParameters } from "../domain/parse.ts";
 import { buildPublicGrammar } from "../domain/public-grammar.ts";
+import { planSeatStep, type SeatAttempts, type SeatFailure } from "../domain/recovery.ts";
+import type { SeatRoute } from "../domain/routing.ts";
 import type { SeatStop } from "../domain/seat-stop.ts";
 import { ASKING } from "../domain/workflow.ts";
 import type { ControllerOutput, RuntimeError } from "../runtime/controller.ts";
 import { type ToolResponse, toolCard, toolLabel } from "../view/tool-cards.ts";
-import { checkout, git, lockBare, type Worktree } from "./bare-cache.ts";
-import type { HostPort, SeatLaunch } from "./contracts.ts";
+import type { HostPort, SeatEnd, SeatLaunch, SeatMonitor, SeatTelemetry } from "./contracts.ts";
+import { modelFailure, pause } from "./failures.ts";
 import { registerSeatJob, seatJobs } from "./host-jobs.ts";
+import { launchRoute, seatBase } from "./seat-launch.ts";
+import { bareCacheWorkspaces, type PreparedWorkspace } from "./worktrees.ts";
 
 const contractSchema = z
 	.object({ systemPrompt: z.array(z.string()), tools: z.array(z.string()), mountedTools: z.array(z.string()) })
@@ -34,34 +41,65 @@ const contractSchema = z
 const handoffSchema = z
 	.object({ ticketId: z.string(), notes: z.number().int().nonnegative(), rulings: z.number().int().nonnegative() })
 	.strict();
+const refusalSchema = z.object({
+	errorMessage: z.string().optional(),
+	explanation: z.string().optional(),
+	stopType: z.string().optional(),
+});
+export const CACHE_POLICY_ENTRY = "dispatch-cache-policy";
 function refused(text: string, error: Extract<ToolResponse, { ok: false }>["error"]) {
 	const details: ToolResponse = { ok: false, error };
 	return { content: [{ type: "text" as const, text }], details, isError: true };
 }
-type LiveSeat = { input: SeatLaunch; session: AgentSession | null; done: Promise<void> };
+type LiveSeat = {
+	input: SeatLaunch;
+	session: AgentSession | null;
+	done: Promise<void>;
+	cache: CachePolicy;
+	route: SeatRoute | null;
+	startedAt: number;
+	lastEventAt: number | null;
+	worktree: string | null;
+};
 export type HostOptions = {
 	dataDir: string;
 	ticketRevision: (ticketId: string) => number | null;
 	execute: (caller: Caller, input: PortInput) => Promise<Result<ControllerOutput, RuntimeError>>;
 	stopping: (seat: SeatBinding, handedOff: boolean, reminders: number) => SeatStop;
-	onExit: (seat: SeatBinding, handedOff: boolean, error: string | null) => void;
+	onExit: (seat: SeatBinding, end: SeatEnd) => void;
 	onSeatError: (ticketId: string, message: string) => void;
 };
 
-export function createHostPort(options: HostOptions): HostPort {
+export function workSeatRecursionDepth(configured: number): number {
+	return configured <= 0 ? configured : configured + 1;
+}
+
+export function inprocSeatFailure(entries: readonly SessionEntry[], messages: AgentSession["messages"]): SeatFailure | null {
+	const refusal = entries.find((entry) => entry.type === "custom" && entry.customType === PROVIDER_REFUSAL_CUSTOM_TYPE);
+	if (refusal?.type === "custom") {
+		const data = refusalSchema.safeParse(refusal.data);
+		const detail = data.success ? (data.data.errorMessage ?? data.data.explanation ?? data.data.stopType) : undefined;
+		return { kind: "provider_refusal", message: detail ?? "the provider refused the turn" };
+	}
+	const last = messages.filter((message) => message.role === "assistant").at(-1);
+	return last?.role === "assistant" && last.stopReason === "error" ? modelFailure(last) : null;
+}
+
+export function createHostPort(options: HostOptions): HostPort & SeatMonitor {
 	const registry = AgentRegistry.global();
 	const seats = new Map<string, LiveSeat>();
-	// A seat that ends without a handoff is escalated asynchronously; until then its revision must not be seated again.
 	const seatedRevisions = new Set<string>();
-	const reposDir = join(options.dataDir, "repos"),
-		worktreesDir = join(options.dataDir, "worktrees"),
-		sessionsDir = join(options.dataDir, "sessions");
+	const sessionsDir = join(options.dataDir, "sessions"),
+		workspaces = bareCacheWorkspaces(options.dataDir);
 	let disposed = false;
-	function main(): AgentSession {
+	function liveMain(): AgentSession | null {
 		const root = registry.get(MAIN_AGENT_ID);
 		const session = root?.session;
-		if (!session || !isLocalAgentSession(session) || root.kind !== "main" || root.status === "aborted")
-			throw new Error("The native Main session is unavailable");
+		return session && isLocalAgentSession(session) && root.kind === "main" && root.status !== "aborted" ? session : null;
+	}
+	function main(): AgentSession {
+		const session = liveMain();
+		if (!session) throw new Error("The native Main session is unavailable");
 		return session;
 	}
 	async function seatAgent(parent: AgentSession, cwd: string, name: string) {
@@ -108,11 +146,11 @@ export function createHostPort(options: HostOptions): HostPort {
 			const sessionId = context?.sessionId ?? context?.session?.getSessionId?.();
 			const sessionFile = context?.sessionFile ?? context?.session?.getSessionFile?.() ?? undefined;
 			if (!sessionId && !sessionFile) return { ok: false, error: { kind: "precondition", message: "Caller session identity is missing" } };
-			try {
-				const root = main();
+			const root = liveMain();
+			if (root) {
 				const mainId = root.sessionManager.getSessionId();
 				const mainFile = root.sessionManager.getSessionFile() ?? null;
-				if ((sessionId && sessionId === mainId) || (sessionFile && mainFile && sessionFile === mainFile)) {
+				if ((sessionId && sessionId === mainId) || (sessionFile && mainFile && sessionFile === mainFile))
 					return {
 						ok: true,
 						value: {
@@ -120,9 +158,6 @@ export function createHostPort(options: HostOptions): HostPort {
 							caller: { kind: "main", agentId: MAIN_AGENT_ID, sessionId: mainId, sessionFile: mainFile },
 						},
 					};
-				}
-			} catch {
-				// Fall through to check live seat sessions.
 			}
 			for (const [agentId, live] of seats) {
 				const liveSession = live.session;
@@ -168,16 +203,52 @@ export function createHostPort(options: HostOptions): HostPort {
 		seated(ticketId, role, revision) {
 			return seatedRevisions.has(JSON.stringify([ticketId, role, revision]));
 		},
+		seats() {
+			const parent = liveMain();
+			return [...seats.entries()].map(([id, seat]): SeatTelemetry => {
+				const usage = seat.session?.getContextUsage();
+				return {
+					ticketId: seat.input.ticketId,
+					role: seat.input.role,
+					revision: seat.input.revision,
+					seat: seat.input.seat,
+					harness: DEFAULT_HARNESS,
+					runtime: "omp-inproc",
+					source: seat.route?.source ?? "default",
+					cachePolicy: seat.cache,
+					startedAt: seat.startedAt,
+					lastEventAt: seat.lastEventAt,
+					pendingJobs: parent?.asyncJobManager?.getRunningJobs({ ownerId: id }).length ?? 0,
+					ask: null,
+					contextTokens: usage?.tokens ?? null,
+					worktree: seat.worktree,
+					base: seatBase(seat.input),
+					state: seat.input.ticket.state,
+				};
+			});
+		},
 		async launch(input) {
 			if (disposed) return { ok: false, error: { kind: "precondition", message: "Seat host has shut down" } };
 			if ([...seats.values()].some((seat) => seat.input.ticketId === input.ticketId && seat.input.role === input.role))
 				return { ok: false, error: { kind: "precondition", message: "Ticket role already has a live session" } };
 			const id = `Rt${randomUUID().replaceAll("-", "")}`;
-			const seat: LiveSeat = { input, session: null, done: Promise.resolve() };
+			const routed = launchRoute(input, { seat: DEFAULT_HARNESS }),
+				route = routed.ok ? routed.value : null;
+			const cache = route?.cachePolicy ?? DEFAULT_CACHE_POLICIES[input.seat];
+			const seat: LiveSeat = {
+				input,
+				session: null,
+				done: Promise.resolve(),
+				cache,
+				route,
+				startedAt: Date.now(),
+				lastEventAt: null,
+				worktree: null,
+			};
 			seats.set(id, seat);
 			seatedRevisions.add(JSON.stringify([input.ticketId, input.role, input.revision]));
 			let manager: SessionManager | undefined,
-				tree: Worktree | null = null,
+				prepared: PreparedWorkspace | null = null,
 				mcpFollower: MCPToolFollower | undefined;
 			const fork = input.workspace.kind === "fork" ? input.workspace.sessionFile : null;
 			try {
@@ -200,11 +271,14 @@ export function createHostPort(options: HostOptions): HostPort {
 						repairInterruptedTail: true,
 					});
 				} else {
-					tree = await checkout(reposDir, join(worktreesDir, input.agendaId, id), input.cwd, input.workspace);
-					workspace = tree.path;
+					const ready = await workspaces.prepare(input, id);
+					if (!ready.ok) throw new Error(ready.error);
+					prepared = ready.value;
+					workspace = prepared.path;
 					manager = SessionManager.create(workspace, sessionDir);
 					await manager.ensureOnDisk();
 				}
+				seat.worktree = workspace;
 				const sessionFile = manager.getSessionFile();
 				if (!sessionFile) throw new Error("Native seat session must be persistent");
 				let inheritedContract: unknown, previousHandoff: unknown;
@@ -288,9 +362,13 @@ export function createHostPort(options: HostOptions): HostPort {
 					...toolCard("dispatch_verdict"),
 				};
 				const seatToolNames = input.seat === "work" ? ["dispatch_submit", "dispatch_escalate"] : ["dispatch_verdict", "dispatch_escalate"];
-				const settings = (await parent.settings.cloneForCwd(workspace)).overlay({
+				const cloned = await parent.settings.cloneForCwd(workspace);
+				const settings = cloned.overlay({
 					"tools.approvalMode": "yolo",
 					"compaction.midTurnEnabled": true,
+					"compaction.thresholdTokens": cache.contextBudgetTokens,
+					...cacheRetentionSettings(cache.cacheTtl === "5m" ? "short" : "long"),
+					...(input.seat === "work" ? { "task.maxRecursionDepth": workSeatRecursionDepth(cfgTaskMaxRecursionDepth.get(cloned)) } : {}),
 				});
 				const spawns = agent.spawns === undefined || agent.spawns === "*" ? "*" : agent.spawns.join(",");
 				const agentTools = agent.tools && [...new Set([...agent.tools, "task", "wait", ...seatToolNames])];
@@ -298,10 +376,12 @@ export function createHostPort(options: HostOptions): HostPort {
 				const modelPattern = parent.model ? `${parent.model.provider}/${parent.model.id}` : undefined;
 				const modelSelection = resolveAgentModelSelection({
 					settings,
+					...(route?.model ? { requestModel: route.model } : {}),
 					...(override !== undefined ? { settingsOverride: override } : {}),
 					...(agent.model !== undefined ? { agentModel: agent.model } : {}),
 					...(modelPattern !== undefined ? { activeModelPattern: modelPattern, fallbackModelPattern: modelPattern } : {}),
 				});
+				const thinkingLevel = route?.effort ? parseConfiguredThinkingLevel(route.effort) : undefined;
 				const cacheKey = manager.getHeader()?.providerPromptCacheKey ?? manager.getHeader()?.id;
 				const mcpManager = MCPManager.instance();
 				mcpFollower = mcpManager ? followMCPTools(mcpManager, { scope: manager.getSessionId() }, new Set(seatToolNames)) : undefined;
@@ -314,6 +394,7 @@ export function createHostPort(options: HostOptions): HostPort {
 					credentialSourceSessionId: parent.sessionManager.getSessionId(),
 					settings,
 					...(!fork && modelSelection.patterns ? { modelPattern: modelSelection.patterns } : {}),
+					...(thinkingLevel ? { thinkingLevel } : {}),
 					...(fork && cacheKey ? { providerPromptCacheKey: cacheKey, providerPromptCacheKeySource: "fork" as const } : {}),
 					...(savedContract.success
 						? {
@@ -325,7 +406,6 @@ export function createHostPort(options: HostOptions): HostPort {
 					enableMCP: true,
 					...(mcpManager ? { mcpManager, ...(mcpTools.length ? { mcpTools } : {}) } : {}),
 					...(mcpFollower ? { mcpToolScope: mcpFollower.scope } : {}),
-					// An empty list would bind no extensions and prune Main's extension-provided model sources.
 					...(parent.preparedExtensions?.length ? { preloadedPreparedExtensions: parent.preparedExtensions } : {}),
 					...(parent.extensionPaths?.length ? { preloadedExtensionPaths: [...parent.extensionPaths] } : {}),
 					extensionRoots: () => parent.effectiveExtensionRoots,
@@ -366,7 +446,6 @@ export function createHostPort(options: HostOptions): HostPort {
 				const tools = created.session.getEnabledToolNames();
 				for (const name of seatToolNames) if (!tools.includes(name)) throw new Error(`Seat session did not enable its ${name} tool`);
 				if (fork) {
-					// Like a native fork, the rework seat must not inherit its predecessor's finished todo list.
 					created.session.setTodoPhases([]);
 					manager.appendCustomEntry(USER_TODO_EDIT_CUSTOM_TYPE, { phases: [] });
 				} else {
@@ -384,15 +463,16 @@ export function createHostPort(options: HostOptions): HostPort {
 						spawns,
 					});
 				}
+				manager.appendCustomEntry(CACHE_POLICY_ENTRY, { role: input.seat, ...cache });
 				const opening =
 					fork && handoff?.success
 						? `Continue ticket ${input.ticketId} at revision ${input.revision}. Only the incremental handoff follows. Use read dispatch://seat if the current contract or PR is needed.\n${JSON.stringify({ notes: input.ticket.notes.slice(handoff.data.notes), rulings: input.ticket.rulings.slice(handoff.data.rulings) })}`
 						: input.prompt;
 				const prompt = input.resume === null ? opening : `${input.resume}\n\n${opening}`;
 				const session = created.session,
-					disposable = input.seat === "work" ? null : tree;
-				// Accepted handoffs have already saved their checkpoint and must finish normally, even if their transition bumped revision.
+					disposable = input.seat === "work" ? null : prepared;
 				const unsubscribe = session.subscribe((event) => {
+					seat.lastEventAt = Date.now();
 					if (event.type !== "tool_execution_end") return;
 					if (asked) {
 						session.agent.abort("Dispatch handed this question to the intent guardians");
@@ -412,33 +492,45 @@ export function createHostPort(options: HostOptions): HostPort {
 							void session.abort();
 						};
 						signal.addEventListener("abort", abort, { once: true });
-						let error: string | null = null;
+						let end: SeatEnd | null = null,
+							failed: string | null = null;
 						const binding: SeatBinding = { ticketId: input.ticketId, role: input.role, revision: input.revision };
+						let attempts: SeatAttempts = {},
+							entryMark = 0,
+							messageMark = 0;
+						const turn = async (text: string) => {
+							entryMark = nativeManager.getEntries().length;
+							messageMark = session.messages.length;
+							await session.prompt(text);
+							await session.waitForRunEnd();
+						};
 						try {
 							if (signal.aborted) throw new Error("Seat was cancelled before dispatch");
-							await session.prompt(prompt);
-							await session.waitForRunEnd();
-							for (let reminders = 0; ; reminders++) {
+							await turn(prompt);
+							for (;;) {
 								if (signal.aborted) throw new Error("Seat was cancelled while descendant work settled");
-								if (!handedOff) {
-									const last = session.messages.filter((message) => message.role === "assistant").at(-1);
-									if (last?.role === "assistant" && last.stopReason === "error") {
-										error = `the model request failed: ${last.errorMessage || "unknown error"}`;
-										break;
-									}
-								}
-								const stop = options.stopping(binding, handedOff, reminders);
-								if (stop.kind === "release") break;
-								if (stop.kind === "abandon") {
-									error = stop.reason;
+								const failure = handedOff
+									? null
+									: inprocSeatFailure(nativeManager.getEntries().slice(entryMark), session.messages.slice(messageMark));
+								const plan = planSeatStep(options.stopping(binding, handedOff, attempts.no_handoff ?? 0), failure, attempts, Date.now());
+								attempts = plan.attempts;
+								const step = plan.step;
+								if (step.kind === "release") break;
+								if (step.kind === "isolate") {
+									end = { kind: "providerRefusal", reason: step.reason };
 									break;
 								}
-								await session.prompt(stop.text);
-								await session.waitForRunEnd();
+								if (step.kind === "escalate") {
+									end = { kind: "abandoned", reason: step.reason };
+									break;
+								}
+								if (step.decision.kind === "backoff_retry") await pause(step.decision.delaySeconds * 1_000, signal);
+								if (signal.aborted) throw new Error("Seat was cancelled during recovery backoff");
+								await turn(step.prompt);
 							}
 							return handedOff ? `Ticket ${input.ticketId} handed off.` : `Ticket ${input.ticketId} exited without handoff.`;
 						} catch (cause) {
-							error = cause instanceof Error ? cause.message : String(cause);
+							failed = cause instanceof Error ? cause.message : String(cause);
 							throw cause;
 						} finally {
 							signal.removeEventListener("abort", abort);
@@ -446,18 +538,18 @@ export function createHostPort(options: HostOptions): HostPort {
 							try {
 								await session.dispose();
 							} catch (cause) {
-								error ??= cause instanceof Error ? cause.message : String(cause);
+								failed ??= cause instanceof Error ? cause.message : String(cause);
 							}
 							seats.delete(id);
-							try {
-								if (disposable)
-									await lockBare(disposable.bare, () => git(["-C", disposable.bare, "worktree", "remove", "--force", disposable.path]));
-							} catch (cause) {
-								error ??= cause instanceof Error ? cause.message : String(cause);
-							} finally {
-								options.onExit({ ticketId: input.ticketId, role: input.role, revision: input.revision }, handedOff, error);
-								completion.resolve();
+							if (disposable) {
+								const released = await workspaces.release(disposable);
+								if (!released.ok) failed ??= released.error;
 							}
+							options.onExit(
+								binding,
+								handedOff ? { kind: "handedOff", cleanupError: failed } : (end ?? { kind: "abandoned", reason: failed }),
+							);
+							completion.resolve();
 						}
 					},
 					{ ownerId: MAIN_AGENT_ID, agentId: id },
@@ -471,38 +563,16 @@ export function createHostPort(options: HostOptions): HostPort {
 					if (manager) await manager.close();
 				}
 				let detail = error instanceof Error ? error.message : String(error);
-				if (tree) {
-					const created = tree;
-					try {
-						await lockBare(created.bare, () => git(["-C", created.bare, "worktree", "remove", "--force", created.path]));
-					} catch (cause) {
-						detail += `; worktree cleanup failed: ${cause instanceof Error ? cause.message : String(cause)}`;
-					}
+				if (prepared) {
+					const released = await workspaces.release(prepared);
+					if (!released.ok) detail += `; worktree cleanup failed: ${released.error}`;
 				}
 				return { ok: false, error: { kind: "unavailable", message: detail } };
 			}
 		},
 		async finish(agendaId) {
-			try {
-				const root = join(worktreesDir, agendaId);
-				if (dirname(resolve(root)) !== resolve(worktreesDir)) throw new Error("Invalid agenda worktree directory");
-				if (
-					!(await access(root).then(
-						() => true,
-						() => false,
-					))
-				)
-					return { ok: true, value: null };
-				await rm(root, { recursive: true, force: true });
-				for (const name of await readdir(reposDir))
-					if (name.endsWith(".git")) {
-						const bare = join(reposDir, name);
-						await lockBare(bare, () => git(["-C", bare, "worktree", "prune"]));
-					}
-				return { ok: true, value: null };
-			} catch (error) {
-				return { ok: false, error: { kind: "unavailable", message: error instanceof Error ? error.message : String(error) } };
-			}
+			const cleaned = await workspaces.finish(agendaId);
+			return cleaned.ok ? cleaned : { ok: false, error: { kind: "unavailable", message: cleaned.error } };
 		},
 		async dispose() {
 			disposed = true;

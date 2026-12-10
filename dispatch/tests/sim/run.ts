@@ -218,7 +218,6 @@ function start(run: Run): void {
 	run.starts++;
 	const stdout = openSync(join(run.dir, `omp-${run.starts}.stdout.jsonl`), "a"),
 		stderr = openSync(join(run.dir, `omp-${run.starts}.stderr.log`), "a");
-	// The injected provider failure must surface at once: omp's automatic retry would otherwise wait out its budget.
 	const config = join(run.dir, "omp-config.yml");
 	writeFileSync(
 		config,
@@ -882,12 +881,16 @@ export const cases: Case[] = [
 					session.role === "owner" ? ["dispatch_submit", "dispatch_escalate"] : ["dispatch_verdict", "dispatch_escalate"];
 				for (const name of expectedTools)
 					if (!tools.includes(name)) failures.push(`${session.ticket} ${session.role} seat lacks ${name}: ${JSON.stringify(tools)}`);
-				const seatsSpawn = run.maxRecursionDepth < 0 || run.maxRecursionDepth > 1;
+				const seatsSpawn = session.role === "owner" ? run.maxRecursionDepth !== 0 : run.maxRecursionDepth < 0 || run.maxRecursionDepth > 1;
 				if (tools.includes("task") !== seatsSpawn)
 					failures.push(
 						`${session.ticket} ${session.role} seat ${seatsSpawn ? "lacks" : "has"} task at task.maxRecursionDepth ${run.maxRecursionDepth}: ${JSON.stringify(tools)}`,
 					);
 				if (init?.spawns !== "*") failures.push(`${session.ticket} ${session.role} seat spawns ${JSON.stringify(init?.spawns)}, not "*"`);
+				const cache = session.lines.find((line) => line.type === "custom" && line.customType === "dispatch-cache-policy");
+				const ttl = session.role === "owner" ? "1h" : "5m";
+				if (!JSON.stringify(cache?.data ?? null).includes(`"cacheTtl":"${ttl}"`))
+					failures.push(`${session.ticket} ${session.role} seat recorded cache policy ${JSON.stringify(cache?.data ?? null)}, not ${ttl}`);
 			}
 			if (ticketOf(state, "E")?.terminal?.kind !== "noCode") failures.push("E did not finish as noCode");
 			const d = ticketOf(state, "D");
@@ -1033,10 +1036,7 @@ export const cases: Case[] = [
 					{ "q.txt": "1\n" },
 					{
 						judgeFailure: { role: "review", message: "sim rate limit" },
-						rulings: [
-							{ kind: "operational", to: "Coding", ruling: "Try again." },
-							{ kind: "operational", to: "Coding", ruling: "Try the review again." },
-						],
+						rulings: [{ kind: "operational", to: "Coding", ruling: "Try again." }],
 					},
 				),
 			],
@@ -1047,16 +1047,22 @@ export const cases: Case[] = [
 			const notes = ticketOf(state, "Q")?.notes ?? [];
 			if (!notes.some((note) => note.text.endsWith("the session ended without submit, verdict, or escalate after 3 continue reminders")))
 				failures.push(`the abandoned Owner's escalation note is wrong: ${JSON.stringify(notes)}`);
-			if (!notes.some((note) => note.kind === "escalation" && note.text.endsWith("the model request failed: sim rate limit")))
-				failures.push(`the failed review seat's escalation lost the provider error: ${JSON.stringify(notes)}`);
+			if (notes.some((note) => note.kind === "escalation" && note.text.includes("sim rate limit")))
+				failures.push(`the rate-limited review seat escalated instead of backing off: ${JSON.stringify(notes)}`);
+			const reviews = seatSessions(run, state!.id).filter((session) => session.ticket === "Q" && session.role === "review");
+			const resumed = (session: SeatSession) =>
+				seatMessages(session).some(
+					(message) =>
+						message.role === "user" && JSON.stringify(message.content).includes("Dispatch resumed this seat in the same session after"),
+				);
+			if (reviews.length !== 1 || !resumed(reviews[0]!) || seatResults(reviews[0]!, "dispatch_verdict").length !== 1)
+				failures.push(`the rate-limited review seat did not resume its own session to one verdict (${reviews.length} review sessions)`);
 			if (!modelLog(run).some((entry) => entry.kind === "main" && entry.note.includes("escalated:Q:")))
 				failures.push("Main was not woken for the abandoned seat");
 			const seats = owners(seatSessions(run, state!.id), "Q");
-			const [abandoned, round1, rework] = seats;
-			if (seats.length !== 3 || abandoned?.parent || round1?.parent || rework?.parent !== round1?.id)
-				failures.push(
-					`expected fresh Owner sessions then a fork of round 1, found ${seats.map((seat) => `${seat.id}<-${seat.parent}`).join(", ")}`,
-				);
+			const [abandoned, round1] = seats;
+			if (seats.length !== 2 || abandoned?.parent || round1?.parent)
+				failures.push(`expected two fresh Owner sessions, found ${seats.map((seat) => `${seat.id}<-${seat.parent}`).join(", ")}`);
 			if (abandoned && reminders(abandoned) !== 3)
 				failures.push(`the quitting Owner got ${reminders(abandoned)} continue reminders before Dispatch escalated, not 3`);
 			if (seatSessions(run, state!.id).some((session) => session.ticket === "Q" && session.role === "review" && reminders(session) > 0))

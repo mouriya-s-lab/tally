@@ -27,7 +27,8 @@ function delivery(action: string, issue: Issue, extra: Readonly<Record<string, u
 	};
 }
 
-const linkMode: TriggerSettings = { mode: "link", labels: [], associations: ["OWNER", "MEMBER", "COLLABORATOR"] };
+const linkMode: TriggerSettings = { mode: "link", labels: [], associations: ["OWNER", "MEMBER", "COLLABORATOR"], workspaces: [] };
+const ompProgram = async () => ({ ok: true as const, value: "omp" as const });
 const labelMode = (labels: readonly string[]): TriggerSettings => ({ ...linkMode, mode: "label", labels });
 
 describe("trigger decision", () => {
@@ -149,6 +150,7 @@ describe("webhook listener", () => {
 			host: "127.0.0.1",
 			port: 0,
 			runner,
+			program: ompProgram,
 			log: (entry) => {
 				entries.push(entry);
 			},
@@ -216,6 +218,7 @@ describe("webhook listener", () => {
 			host: "127.0.0.1",
 			port: 0,
 			runner,
+			program: ompProgram,
 			log: (entry) => {
 				entries.push(entry);
 				if (entries.filter((item) => item.outcome === "launched" || item.outcome === "existing").length === 2) settled.resolve();
@@ -271,25 +274,33 @@ describe("webhook listener", () => {
 
 describe("launcher settings", () => {
 	test("unset settings take the declared defaults", () => {
-		expect(parseLauncherSettings({})).toEqual({
+		expect(parseLauncherSettings({}, "/home/tester")).toEqual({
 			ok: true,
 			value: {
-				trigger: { mode: "link", labels: [], associations: ["OWNER", "MEMBER", "COLLABORATOR"] },
+				trigger: { mode: "link", labels: [], associations: ["OWNER", "MEMBER", "COLLABORATOR"], workspaces: [] },
 				webhook: { host: "127.0.0.1", port: 47592 },
 			},
 		});
 	});
 
 	test("lists are comma-separated and trimmed", () => {
-		const parsed = parseLauncherSettings({
-			githubTrigger: "label",
-			githubTriggerLabels: " dispatch , ready ,",
-			githubTriggerAssociations: "OWNER, CONTRIBUTOR",
-		});
+		const parsed = parseLauncherSettings(
+			{
+				githubTrigger: "label",
+				githubTriggerLabels: " dispatch , ready ,",
+				githubTriggerAssociations: "OWNER, CONTRIBUTOR",
+				repoWorkspaces: " Acme/dispatch=~/code/dispatch , acme/site=/srv/site/ ,",
+			},
+			"/home/tester",
+		);
 		expect(parsed.ok && parsed.value.trigger).toEqual({
 			mode: "label",
 			labels: ["dispatch", "ready"],
 			associations: ["OWNER", "CONTRIBUTOR"],
+			workspaces: [
+				{ repo: { owner: "Acme", name: "dispatch" }, path: "/home/tester/code/dispatch" },
+				{ repo: { owner: "acme", name: "site" }, path: "/srv/site" },
+			],
 		});
 	});
 
@@ -303,7 +314,11 @@ describe("launcher settings", () => {
 			{ webhookPort: "47592x" },
 			{ webhookPort: "4.5" },
 			{ webhookHost: "" },
+			{ repoWorkspaces: "Acme/dispatch=relative/path" },
+			{ repoWorkspaces: "Acme/dispatch" },
+			{ repoWorkspaces: "Acme/dispatch=/a, acme/DISPATCH=/b" },
+			{ repoWorkspaces: 7 },
 		])
-			expect(parseLauncherSettings(raw).ok).toBe(false);
+			expect(parseLauncherSettings(raw, "/home/tester").ok).toBe(false);
 	});
 });

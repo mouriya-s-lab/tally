@@ -368,8 +368,19 @@ export const ticketSchema = object({
 		agenda: text.nullable().default(null),
 	}).nullable(),
 	resumeMessage: z.string().nullable().default(null),
+	suspension: object({
+		from: text,
+		role: roleSchema,
+		leader: idSchema,
+		conflictPaths: z.array(text),
+		overlay: text,
+		at: millisSchema,
+	})
+		.nullable()
+		.default(null),
 });
 export type Ticket = z.infer<typeof ticketSchema>;
+export type Suspension = NonNullable<Ticket["suspension"]>;
 export const effectResultSchema = z.union([
 	object({ kind: z.literal("published"), pr: prRefSchema }),
 	object({ kind: z.literal("merged"), pr: prRefSchema, mergeSha: shaSchema, at: millisSchema }),

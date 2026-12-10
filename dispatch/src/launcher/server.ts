@@ -3,11 +3,16 @@ import { createServer } from "node:http";
 import { language, tr } from "../../omomp-shared/i18n.ts";
 import { diagnosticText } from "./diagnostics.ts";
 import { type Runner, run } from "./exec.ts";
-import { type LaunchOutcome, launchFrontend } from "./frontends.ts";
+import { type LaunchOutcome, launchFrontend, type ProgramResolver } from "./frontends.ts";
 import { isUserNavigation, LAUNCHER_PORT, resolveTarget } from "./link.ts";
 
 export type LauncherOutcome = LaunchOutcome | { kind: "rejected"; reason: string };
-export type LauncherOptions = { port?: number; runner?: Runner; log?: (entry: Readonly<Record<string, unknown>>) => void };
+export type LauncherOptions = {
+	port?: number;
+	runner?: Runner;
+	program?: ProgramResolver;
+	log?: (entry: Readonly<Record<string, unknown>>) => void;
+};
 export type Launcher = { port: number; close: () => Promise<void> };
 
 function escapeHtml(value: string): string {
@@ -91,7 +96,7 @@ export async function serveLauncher(options: LauncherOptions = {}): Promise<Laun
 			if (!target.ok) outcome = target.error;
 			else {
 				reference = target.value.reference;
-				outcome = await launchFrontend(target.value.frontend, target.value, runner);
+				outcome = await launchFrontend(target.value.frontend, target.value, runner, options.program);
 			}
 		}
 		const page = renderPage(outcome, request.url ?? "/");

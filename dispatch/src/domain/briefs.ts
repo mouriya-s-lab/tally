@@ -1,5 +1,6 @@
 import type { SeatSpec } from "./engine.ts";
-import type { MeerkatAsk, ReadonlyAgenda } from "./model.ts";
+import type { DeepReadonly, MeerkatAsk, ReadonlyAgenda, Ticket } from "./model.ts";
+import type { AskTier } from "./triage.ts";
 import type { JudgeStance } from "./workflow.ts";
 
 const STANCES: { readonly [Stance in JudgeStance]: string } = {
@@ -28,6 +29,26 @@ function protocol(seat: SeatSpec): string {
 function askProtocol(ask: MeerkatAsk): string {
 	return `A question goes to the intent guardians, not to Main: call \`dispatch_escalate\` with \`kind: "question"\`, \`reason\` holding the decision item exactly as they should read it, and \`tier\` \`simple\` or \`complex\` (${ask.defaultTier} when omitted). ${ask.tierHelp} Asking ends this session at once: Dispatch stops it right after \`dispatch_escalate\` succeeds, so ask only when you cannot continue without the answer, and make the question complete on its own.`;
 }
+
+export function liveAskAnswer(tier: Exclude<AskTier, "tier3_escalate">, ticket: DeepReadonly<Ticket> | null): string {
+	if (tier === "tier2_local_defect")
+		return 'Dispatch answers live: this is a defect inside your own checkout, not a blocker. Failing tests, build, type or lint errors, crashes and flaky checks are yours to reproduce and repair within this ticket. Fix it and continue; if the defect lives outside this repository, propose a repair ticket with `dispatch_escalate` `kind: "split"` instead of waiting.';
+	const rulings = ticket?.rulings.map((ruling) => `- ${ruling.summary}`) ?? [];
+	return [
+		"Dispatch answers live from the contract: the complete current contract and the rulings already recorded are the whole authority for this ticket, so decide by their text and continue.",
+		...(ticket
+			? [`Contract revision ${ticket.contract.revision}:\n${ticket.contract.body}`]
+			: ["Read the parent contract with `read dispatch://seat`."]),
+		...(rulings.length ? [`Rulings:\n${rulings.join("\n")}`] : []),
+		'If the contract truly leaves the decision open, stop asking here and call `dispatch_escalate` with `kind: "question"` and the decision item as `reason`.',
+	].join("\n\n");
+}
+
+export const GUARDIAN_REDIRECT =
+	'Dispatch cannot answer this live: it changes the contract, its scope or an arbitration between tickets, which only the intent guardians decide. Call `dispatch_escalate` with `kind: "question"` and the decision item as `reason`; the ticket waits in Asking and your session resumes with their answer.';
+
+export const MAIN_REDIRECT =
+	'Dispatch cannot answer this live: the coordinator decides it. Call `dispatch_escalate` with `kind: "question"` and the decision item as `reason`; the ticket escalates to Main and a later seat continues with the ruling.';
 
 export function seatBrief(state: ReadonlyAgenda, ticketId: string, seat: SeatSpec, ask: MeerkatAsk | null): string {
 	const ticket = state.tickets.find((ticket) => ticket.id === ticketId) ?? (state.closure?.id === ticketId ? state.closure : null);

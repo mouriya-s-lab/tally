@@ -20,7 +20,16 @@ import {
 	seatVerdictParametersSchema,
 	type Target,
 } from "./model.ts";
-import { ASKING, ESCALATED, encodeWorkflow, parseWorkflow, REPLACED, UNIMPLEMENTED, verdictsMatch } from "./workflow.ts";
+import {
+	ASKING,
+	ESCALATED,
+	encodeWorkflow,
+	parseWorkflow,
+	REPLACED,
+	SUSPENDED_ON_GRAPH,
+	UNIMPLEMENTED,
+	verdictsMatch,
+} from "./workflow.ts";
 
 type TicketParams = z.infer<typeof dispatchTicketParametersSchema>;
 type StepParams = z.infer<typeof dispatchStepParametersSchema>;
@@ -439,9 +448,14 @@ export function parseAgenda(value: unknown): Result<Agenda, ParseError> {
 			ticket.state !== ASKING &&
 			ticket.state !== REPLACED &&
 			ticket.state !== UNIMPLEMENTED &&
+			ticket.state !== SUSPENDED_ON_GRAPH &&
 			!(ticket.state in ticketStates)
 		)
 			return fail(`is in ${ticket.state}, which the agenda workflow does not define`);
+		if (ticket.state === SUSPENDED_ON_GRAPH && ticket.suspension === null)
+			return fail(`is ${SUSPENDED_ON_GRAPH} without its suspension record`);
+		if (ticket.suspension && ticketStates[ticket.suspension.from]?.kind !== "work")
+			return fail(`was suspended from ${ticket.suspension.from}, which is not a work state of the agenda workflow`);
 		if ((ticket.state === ASKING) !== (ticket.ask !== null))
 			return fail(ticket.ask ? `records a question outside ${ASKING}` : `is ${ASKING} without its question`);
 		if ((ticket.state === REPLACED) !== (ticket.terminal?.kind === "replaced"))

@@ -46,6 +46,7 @@ function agenda(): Agenda {
 				terminal: null,
 				ask: null,
 				resumeMessage: null,
+				suspension: null,
 			},
 		],
 	};
@@ -109,7 +110,6 @@ fs.open=async (...args:Parameters<typeof original>)=>{
   return handle;
 };
 syncBuiltinESMExports();
-// Dynamic import is intentional: instrument the builtin module before loading the port.
 const {createAgendaFiles}=await import(${JSON.stringify(source)});
 const result=await createAgendaFiles(${JSON.stringify(root)}).save(null,${JSON.stringify(agenda())});
 console.log(JSON.stringify({result,directories}));`,

@@ -31,6 +31,7 @@ const attentionSchema = z.object({
 			z.object({ kind: z.literal("launch"), ticket: z.string() }),
 			z.object({ kind: z.literal("escalated"), ticket: z.string(), revision: z.number() }),
 			z.object({ kind: z.literal("failed"), ticket: z.string(), effect: z.string(), action: actionKind }),
+			z.object({ kind: z.literal("suspended"), ticket: z.string(), revision: z.number(), leader: z.string() }),
 			z.object({ kind: z.literal("finish") }),
 		]),
 	),
@@ -88,6 +89,21 @@ function attentionRow(item: AttentionItem, index: number): JSXNode {
 						{ t: ` · ${clean(item.effect)}`, s: "muted" },
 					],
 					tone: "error",
+				},
+				key,
+			);
+		case "suspended":
+			return node(
+				"item",
+				{
+					label: tr("Suspended on the graph", "因冲突挂起"),
+					detail: [
+						{ t: clean(item.ticket), s: "code" },
+						{ t: ` · ${tr("behind", "让位于")} `, s: "muted" },
+						{ t: clean(item.leader), s: "code" },
+						{ t: ` · ${tr("revision", "修订")} ${item.revision}`, s: "muted" },
+					],
+					tone: "warning",
 				},
 				key,
 			);

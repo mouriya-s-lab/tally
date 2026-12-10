@@ -358,7 +358,7 @@ function gateStep(messages: Message[], role: string, ticketId: string, brief: st
 	const spec = scenario.tickets.find((item) => item.id === ticketId);
 	const expect = scenario.parentRoles.includes(role) ? scenario.closure : (spec!.judgeExpect?.[role] ?? spec!.gate);
 	const hold = spec?.hold?.roles.some((item) => item === role) ? spec.hold.marker : null;
-	const step = messages.filter((message) => message.role === "assistant").length;
+	const step = messages.filter((message) => message.role === "assistant" && message.stopReason !== "error").length;
 	if (spec?.judgeFailure?.role === role && step === 0) {
 		const failedBefore = readFileSync(scenario.log, "utf8")
 			.split("\n")

@@ -1,3 +1,4 @@
+import { fileURLToPath } from "node:url";
 import { z } from "@oh-my-pi/omptype/zod";
 import { tr } from "../../omomp-shared/i18n.ts";
 import { diagnosticText } from "./diagnostics.ts";
@@ -26,6 +27,17 @@ const listingSchema = z.object({
 });
 
 const inspectionSchema = z.object({ clients: z.array(z.object({ kind: z.string().optional() })) });
+
+export const COORDINATOR_ENTRY = fileURLToPath(new URL("../runtime/coordinator-cli.ts", import.meta.url));
+
+export function coordinatorArgv(target: CoordinatorTarget): string[] {
+	switch (target.program) {
+		case "omp":
+			return ["omp", "--dispatch", target.reference];
+		case "daemon":
+			return [process.execPath, COORDINATOR_ENTRY, "--dispatch", target.reference];
+	}
+}
 
 function describe(result: { code: number; stdout: string; stderr: string }): string {
 	return result.stderr.trim() || result.stdout.trim() || diagnosticText({ kind: "exitCode", code: result.code });
@@ -92,6 +104,6 @@ export async function launchTern(target: CoordinatorTarget, exec: Runner = run):
 				}
 			: { kind: "frontendFailed", output: `tern focus ${holder}: ${describe(focused)}` };
 	}
-	const tab = await exec("tern", ["new", "tab", "--cwd", target.cwd, "--", "omp", "--dispatch", target.reference], {});
+	const tab = await exec("tern", ["new", "tab", "--cwd", target.cwd, "--", ...coordinatorArgv(target)], {});
 	return tab.code === 0 ? { kind: "launched" } : { kind: "frontendFailed", output: `tern new tab: ${describe(tab)}` };
 }

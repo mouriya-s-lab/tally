@@ -770,7 +770,7 @@ class Replay {
 						return false;
 					}
 					seat.live = false;
-					this.controller.seatExited(binding(seat), false, null);
+					this.controller.seatExited(binding(seat), { kind: "abandoned", reason: null });
 				}
 				await this.settle();
 				this.lastCall = {
@@ -899,7 +899,10 @@ class Replay {
 	private exit(model: string, seat: Seat, error: string | null): void {
 		seat.live = false;
 		this.exited.add(model);
-		this.controller.seatExited(binding(seat), this.handedOff.has(model), error);
+		this.controller.seatExited(
+			binding(seat),
+			this.handedOff.has(model) ? { kind: "handedOff", cleanupError: null } : { kind: "abandoned", reason: error },
+		);
 	}
 	private liveSeats(): string {
 		return `[${this.host.seats

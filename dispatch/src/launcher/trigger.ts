@@ -1,9 +1,16 @@
+import { stat } from "node:fs/promises";
 import { z } from "@oh-my-pi/omptype/zod";
 import { refKey, sameRef } from "../domain/identity.ts";
 import type { IssueRef } from "../domain/model.ts";
+import { type RepoWorkspace, workspaceFor } from "../ports/runtime-settings.ts";
 import { type LaunchTarget, launcherLinks, resolveTarget } from "./link.ts";
 
-export type TriggerSettings = { mode: "link" | "label"; labels: readonly string[]; associations: readonly string[] };
+export type TriggerSettings = {
+	mode: "link" | "label";
+	labels: readonly string[];
+	associations: readonly string[];
+	workspaces: readonly RepoWorkspace[];
+};
 export type TriggerDecision = { kind: "launch"; target: LaunchTarget } | { kind: "ignored"; reason: string };
 
 const issuesEvent = z.object({
@@ -48,10 +55,23 @@ async function linkedTarget(body: string, issue: IssueRef): Promise<Holds> {
 	return { kind: "missing", reason: reasons.length ? reasons.join("; ") : `no launcher link for ${refKey(issue)}` };
 }
 
+async function workspaceTarget(issue: IssueRef, workspaces: readonly RepoWorkspace[]): Promise<Holds> {
+	const repo = `${issue.repo.owner}/${issue.repo.name}`;
+	const cwd = workspaceFor(workspaces, issue.repo);
+	if (cwd === null) return { kind: "missing", reason: `no repoWorkspaces entry for ${repo}` };
+	const directory = await stat(cwd).catch(() => null);
+	if (!directory?.isDirectory()) return { kind: "missing", reason: `repoWorkspaces maps ${repo} to ${cwd}, which is not a directory` };
+	return { kind: "holds", target: { issue, reference: refKey(issue), cwd, frontend: { kind: "tern" } } };
+}
+
 async function holds(snapshot: Snapshot, issue: IssueRef, settings: TriggerSettings): Promise<Holds> {
-	if (settings.mode === "label" && !labelMatches(snapshot, settings))
+	if (settings.mode === "link") return linkedTarget(snapshot.body, issue);
+	if (!labelMatches(snapshot, settings))
 		return { kind: "missing", reason: settings.labels.length ? `no label among ${settings.labels.join(", ")}` : "no label" };
-	return linkedTarget(snapshot.body, issue);
+	const linked = await linkedTarget(snapshot.body, issue);
+	if (linked.kind === "holds") return linked;
+	const mapped = await workspaceTarget(issue, settings.workspaces);
+	return mapped.kind === "holds" ? mapped : { kind: "missing", reason: `${linked.reason}; ${mapped.reason}` };
 }
 
 export async function decideIssuesEvent(payload: unknown, settings: TriggerSettings): Promise<TriggerDecision> {

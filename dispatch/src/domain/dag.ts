@@ -8,7 +8,7 @@ import {
 	parseDispatchMeta,
 	type RiskTier,
 } from "./meta.ts";
-import type { IssueRef, Repo, Result } from "./model.ts";
+import type { ConveneInput, Entry, IssueRef, Repo, Result } from "./model.ts";
 
 export type IssueState = "open" | "closed";
 export type AgendaIssue = { readonly ref: IssueRef; readonly body: string; readonly state: IssueState };
@@ -237,6 +237,27 @@ export function conveneOutcome(compiled: Result<CompiledAgendaGraph, readonly Gr
 	return compiled.ok
 		? { kind: "ConveneReady", graph: compiled.value, launch: compiled.value.ready }
 		: { kind: "ConveneEscalated", diagnostics: compiled.error, launch: [] };
+}
+
+export type MissingTarget = { readonly kind: "missingTarget"; readonly issue: IssueRef };
+
+export function agendaConvene(
+	parent: IssueRef | null,
+	graph: CompiledAgendaGraph,
+	defaultBase: (repo: Repo) => string | null,
+): Result<ConveneInput, MissingTarget> {
+	const nodes = graph.order.map((ref) => graph.nodes.get(issueKey(ref))!);
+	const short = (ref: IssueRef) => `${ref.repo.name}-${ref.number}`;
+	const qualified = new Set(nodes.map((node) => short(node.issue).toLowerCase())).size !== nodes.length;
+	const id = (ref: IssueRef) => (qualified ? `${ref.repo.owner}-${short(ref)}` : short(ref));
+	const tickets: Entry[] = [];
+	for (const node of nodes) {
+		const base = node.meta?.target ? null : defaultBase(node.issue.repo);
+		const target = node.meta?.target ?? (base === null ? null : { repo: node.issue.repo, base });
+		if (!target) return { ok: false, error: { kind: "missingTarget", issue: node.issue } };
+		tickets.push({ id: id(node.issue), issue: node.issue, target, dependsOn: node.dependsOn.map(id), adoptPr: null });
+	}
+	return { ok: true, value: { op: "convene", parent, tickets } };
 }
 
 export function describeGraphDiagnostic(diagnostic: GraphDiagnostic): string {

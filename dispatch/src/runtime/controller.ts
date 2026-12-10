@@ -14,8 +14,10 @@ import {
 	failEffect,
 	REPLAYABLE,
 	reconciled,
+	type SuspendRequest,
 	satisfiedResult,
 	statusOnDone,
+	suspendTicket,
 	ticketDefinition,
 	workerStarted,
 } from "../domain/engine.ts";
@@ -37,16 +39,18 @@ import {
 	type Result,
 	type Role,
 	type SeatBinding,
+	type Suspension,
 	type Workflow,
 } from "../domain/model.ts";
 import { type SeatStop, seatStop } from "../domain/seat-stop.ts";
-import { parentSeatRoles, ticketSeatRoles, workflowAgents } from "../domain/workflow.ts";
+import { parentSeatRoles, type SeatOptions, ticketSeatRoles, workflowAgents } from "../domain/workflow.ts";
 import type {
 	AgendaFiles,
 	GitHubPort,
 	GuardiansPort,
 	HostPort,
 	ProcessPort,
+	SeatEnd,
 	SeatHandle,
 	SeatLaunch,
 	SeatWorkspace,
@@ -347,9 +351,9 @@ export class DispatchController {
 	seatStopping(seat: SeatBinding, handedOff: boolean, reminders: number): SeatStop {
 		return this.closed ? { kind: "release" } : seatStop(this.state, seat, handedOff, reminders);
 	}
-	seatExited(seat: SeatBinding, handedOff: boolean, error: string | null): void {
+	seatExited(seat: SeatBinding, end: SeatEnd): void {
 		if (this.closed) return;
-		if (!handedOff)
+		if (end.kind !== "handedOff")
 			void this.serial(async () => {
 				const flushed = await this.flush();
 				if (!flushed.ok) {
@@ -358,22 +362,31 @@ export class DispatchController {
 				}
 				if (this.closed || this.state?.lifecycle !== "active") return;
 				const next = draftAgenda(this.state);
-				if (
-					!abandonSeat(
-						next,
-						seat.ticketId,
-						seat.role,
-						seat.revision,
-						error ?? "the session ended without submit, verdict, or escalate",
-						Date.now(),
-					)
-				)
-					return;
+				const reason =
+					end.kind === "providerRefusal"
+						? `providerRefusal: ${end.reason}; Dispatch isolated the session without a stop reminder`
+						: (end.reason ?? "the session ended without submit, verdict, or escalate");
+				if (!abandonSeat(next, seat.ticketId, seat.role, seat.revision, reason, Date.now())) return;
 				next.version++;
 				const saved = await this.save(next, this.state.version);
 				if (!saved.ok) this.options.onError(saved.error);
 			}).catch((error) => this.unexpected(error));
 		this.kick();
+	}
+	async suspend(request: SuspendRequest): Promise<Result<Suspension, RuntimeError>> {
+		return this.serial(async () => {
+			const flushed = await this.flush();
+			if (!flushed.ok) return flushed;
+			if (this.closed || this.state?.lifecycle !== "active") return domain("notFound", "No active agenda is attached");
+			const next = draftAgenda(this.state);
+			const suspended = suspendTicket(next, request, Date.now());
+			if (!suspended.ok) return { ok: false, error: { kind: "domain", error: suspended.error } };
+			next.version++;
+			const saved = await this.save(next, this.state.version);
+			if (!saved.ok) return saved;
+			this.kick();
+			return { ok: true, value: suspended.value };
+		});
 	}
 	private seatLaunch(ticketId: string, role: Role): SeatLaunch | null {
 		const state = this.state;
@@ -401,6 +414,12 @@ export class DispatchController {
 		const ask = this.options.meerkat?.context.ask ?? null;
 		const resume =
 			seat.kind === "work" && ticket && ticket.resumeMessage !== null && ask ? `${ask.resumePrompt}\n\n${ticket.resumeMessage}` : null;
+		const options: SeatOptions = {
+			...(seat.harness ? { harness: seat.harness } : {}),
+			...(seat.model === undefined ? {} : { model: seat.model }),
+			...(seat.effort === undefined ? {} : { effort: seat.effort }),
+			...(seat.cacheTtl === undefined ? {} : { cacheTtl: seat.cacheTtl }),
+		};
 		return {
 			agendaId: state.id,
 			ticketId,
@@ -413,6 +432,8 @@ export class DispatchController {
 			resume,
 			ticket: ticket ?? closure!,
 			workspace,
+			options,
+			overlay: seat.kind === "work" && workspace.kind === "base" ? (ticket?.suspension?.overlay ?? null) : null,
 		};
 	}
 	private async relay(facts: Facts): Promise<Result<SeatHandle[], RuntimeError>> {

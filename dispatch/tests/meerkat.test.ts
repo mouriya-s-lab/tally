@@ -375,7 +375,7 @@ test("a Meerkat record write never escalates its ticket or supersedes the live O
 
 		land = false;
 		live.delete("one/owner");
-		dispatch.seatExited({ ticketId: "one", role: "owner", revision }, false, "model stopped");
+		dispatch.seatExited({ ticketId: "one", role: "owner", revision }, { kind: "abandoned", reason: "model stopped" });
 		await drain();
 		const escalated = dispatch.snapshot()!.tickets[0]!;
 		expect(escalated.state).toBe("Escalated");

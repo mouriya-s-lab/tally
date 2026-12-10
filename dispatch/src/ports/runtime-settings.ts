@@ -1,9 +1,95 @@
-import { join, resolve } from "node:path";
+import { homedir } from "node:os";
+import { isAbsolute, join, resolve } from "node:path";
 import { getPluginSettings } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/loader";
 import { getAgentDir } from "@oh-my-pi/pi-utils";
-import type { Result } from "../domain/model.ts";
+import { describeHarnessError, type HarnessSpec, type HubHarnessSpec, parseHarnessChoice, parseHubHarness } from "../domain/harness.ts";
+import type { Repo, Result } from "../domain/model.ts";
 
 export type RuntimeSettings = { dataDir: string; intervalSeconds: number; meerkat: string | null };
+export type HubSettings = { readonly harness: HubHarnessSpec; readonly model: string | null; readonly effort: string | null };
+export type RepoWorkspace = { readonly repo: Repo; readonly path: string };
+export type CoordinatorSettings = {
+	readonly hub: HubSettings | null;
+	readonly seat: HarnessSpec | null;
+	readonly workspaces: readonly RepoWorkspace[];
+};
+
+const REPO_KEY = /^([A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)\/([A-Za-z0-9._-]+)$/;
+
+function optionalText(raw: Readonly<Record<string, unknown>>, key: string): Result<string | null, string> {
+	const value = raw[key] ?? "";
+	if (typeof value !== "string") return { ok: false, error: `omp-dispatch.${key} must be a string, not ${JSON.stringify(value)}` };
+	return { ok: true, value: value.trim() || null };
+}
+
+export function parseSeatHarness(value: string): Result<HarnessSpec, string> {
+	const [kind, runtime, ...rest] = value.split(":");
+	if (rest.length) return { ok: false, error: `${JSON.stringify(value)} is not omp-inproc, omp-tern or oar:<runtime>` };
+	const parsed = parseHarnessChoice(kind, runtime);
+	if (!parsed.ok) return { ok: false, error: `${JSON.stringify(value)}: ${describeHarnessError(parsed.error)}` };
+	return parsed.value ? { ok: true, value: parsed.value } : { ok: false, error: "a seat harness is required" };
+}
+
+export function parseRepoWorkspaces(value: string, home: string): Result<RepoWorkspace[], string> {
+	const workspaces: RepoWorkspace[] = [];
+	for (const entry of value.split(",").map((item) => item.trim())) {
+		if (!entry) continue;
+		const split = entry.indexOf("=");
+		const key = split < 0 ? entry : entry.slice(0, split).trim();
+		const target = split < 0 ? "" : entry.slice(split + 1).trim();
+		const match = REPO_KEY.exec(key);
+		if (!match || !target) return { ok: false, error: `repoWorkspaces entry ${JSON.stringify(entry)} is not owner/repo=/absolute/path` };
+		const path = target === "~" ? home : target.startsWith("~/") ? join(home, target.slice(2)) : target;
+		if (!isAbsolute(path)) return { ok: false, error: `repoWorkspaces path ${JSON.stringify(target)} must be absolute or start with ~/` };
+		const repo = { owner: match[1]!, name: match[2]! };
+		if (workspaces.some((item) => sameRepo(item.repo, repo))) return { ok: false, error: `repoWorkspaces names ${key} twice` };
+		workspaces.push({ repo, path: resolve(path) });
+	}
+	return { ok: true, value: workspaces };
+}
+
+function sameRepo(a: Repo, b: Repo): boolean {
+	return a.owner.toLowerCase() === b.owner.toLowerCase() && a.name.toLowerCase() === b.name.toLowerCase();
+}
+
+export function workspaceFor(workspaces: readonly RepoWorkspace[], repo: Repo): string | null {
+	return workspaces.find((item) => sameRepo(item.repo, repo))?.path ?? null;
+}
+
+export function parseCoordinatorSettings(raw: Readonly<Record<string, unknown>>, home: string): Result<CoordinatorSettings, string> {
+	const fields = ["hubHarness", "hubRuntime", "hubModel", "hubEffort", "defaultSeatHarness", "repoWorkspaces"] as const;
+	const values: Partial<Record<(typeof fields)[number], string | null>> = {};
+	for (const field of fields) {
+		const read = optionalText(raw, field);
+		if (!read.ok) return read;
+		values[field] = read.value;
+	}
+	const { hubHarness, hubRuntime, hubModel, hubEffort, defaultSeatHarness, repoWorkspaces } = values;
+	let hub: HubSettings | null = null;
+	if (hubHarness) {
+		const parsed = parseHubHarness(hubHarness, hubRuntime ?? undefined);
+		if (!parsed.ok) return { ok: false, error: `omp-dispatch.hubHarness/hubRuntime: ${describeHarnessError(parsed.error)}` };
+		const harness: HubHarnessSpec =
+			parsed.value.kind === "oar"
+				? { ...parsed.value, ...(hubModel ? { model: hubModel } : {}), ...(hubEffort ? { effort: hubEffort } : {}) }
+				: parsed.value;
+		hub = { harness, model: hubModel ?? null, effort: hubEffort ?? null };
+	} else if (hubRuntime || hubModel || hubEffort)
+		return { ok: false, error: "omp-dispatch.hubRuntime, hubModel and hubEffort need omp-dispatch.hubHarness" };
+	let seat: HarnessSpec | null = null;
+	if (defaultSeatHarness) {
+		const parsed = parseSeatHarness(defaultSeatHarness);
+		if (!parsed.ok) return { ok: false, error: `omp-dispatch.defaultSeatHarness: ${parsed.error}` };
+		seat = parsed.value;
+	}
+	const workspaces = parseRepoWorkspaces(repoWorkspaces ?? "", home);
+	if (!workspaces.ok) return { ok: false, error: `omp-dispatch.${workspaces.error}` };
+	return { ok: true, value: { hub, seat, workspaces: workspaces.value } };
+}
+
+export async function readCoordinatorSettings(cwd: string): Promise<Result<CoordinatorSettings, string>> {
+	return parseCoordinatorSettings(await getPluginSettings("omp-dispatch", cwd), homedir());
+}
 
 const DEFAULT_INTERVAL_SECONDS = 120;
 const MAX_INTERVAL_SECONDS = 2_147_483;

@@ -30,6 +30,7 @@ import {
 	type Result,
 	type Role,
 	type RulingKind,
+	type Suspension,
 	type Ticket,
 	type Tier,
 	type WorkerStarted,
@@ -50,6 +51,7 @@ import {
 	REPLACED,
 	routeTarget,
 	type SeatOptions,
+	SUSPENDED_ON_GRAPH,
 	stagePassed,
 	type TicketState,
 	UNIMPLEMENTED,
@@ -90,7 +92,11 @@ export function enqueue(state: Agenda, ticketId: string, action: Action, origin:
 }
 
 export function ticketDefinition(workflow: DeepReadonly<Workflow>, ticket: ReadonlyTicket): DeepReadonly<TicketState> | null {
-	return ticket.state === ESCALATED || ticket.state === ASKING || ticket.state === REPLACED || ticket.state === UNIMPLEMENTED
+	return ticket.state === ESCALATED ||
+		ticket.state === ASKING ||
+		ticket.state === REPLACED ||
+		ticket.state === UNIMPLEMENTED ||
+		ticket.state === SUSPENDED_ON_GRAPH
 		? null
 		: (workflow.ticket.states[ticket.state] ?? null);
 }
@@ -827,6 +833,7 @@ function ticketFrom(state: Agenda, entry: Entry, facts: Facts, at: number): Resu
 		terminal: null,
 		ask: null,
 		resumeMessage: null,
+		suspension: null,
 	};
 	if (entry.adoptPr) {
 		const pr = facts.prs.find((pr) => sameRef(pr.ref, entry.adoptPr!));
@@ -1194,6 +1201,38 @@ export function abandonSeat(state: Agenda, ticketId: string, role: Role, revisio
 	return true;
 }
 
+export type SuspendRequest = Omit<Suspension, "from" | "at"> & { readonly ticketId: string; readonly revision: number };
+export function suspendTicket(state: Agenda, request: SuspendRequest, at: number): Result<Suspension, DomainError> {
+	const ticket = state.tickets.find((ticket) => ticket.id === request.ticketId);
+	if (!ticket) return reject("notFound", "Unknown ticket");
+	if (ticket.revision !== request.revision) return reject("staleRevision", "The suspended seat revision has been superseded");
+	const definition = ticketDefinition(state.workflow, ticket);
+	if (definition?.kind !== "work" || definition.role !== request.role || !availableRoles(state, ticket).includes(request.role))
+		return reject("invalidTransition", `Only the running ${request.role} work seat of ${ticket.id} can be suspended on the graph`);
+	if (!state.tickets.some((item) => item.id === request.leader && item.id !== ticket.id))
+		return reject("invalidTopology", `The collision leader ${request.leader} is not another ticket of this agenda`);
+	const suspension: Suspension = {
+		from: ticket.state,
+		role: request.role,
+		leader: request.leader,
+		conflictPaths: [...request.conflictPaths],
+		overlay: request.overlay,
+		at,
+	};
+	ticket.revision++;
+	ticket.state = SUSPENDED_ON_GRAPH;
+	ticket.ask = null;
+	ticket.suspension = suspension;
+	note(
+		ticket,
+		SYSTEM,
+		"conflict",
+		`Suspended on the graph behind ${request.leader}: both worktrees change ${suspension.conflictPaths.join(", ")}. The overlay and context manifest are saved in ${suspension.overlay}; the hub decides how the work resumes from ${suspension.from}.`,
+		at,
+	);
+	return { ok: true, value: suspension };
+}
+
 function askTicket(state: Agenda, ticket: Ticket, ask: { question: string; tier: Tier; session: string; file: string }): void {
 	const from = ticket.state;
 	ticket.revision++;
@@ -1324,7 +1363,6 @@ export function statusOnDone(previous: ReadonlyAgenda, next: Agenda, meerkat: Me
 	}
 }
 
-/** Main's resolve may queue only effects outside the delivery flow; the workflow's action states own the rest. */
 const RESOLVE_ACTIONS: readonly Action["kind"][] = ["replaceBody", "createIssue", "attachChild", "rerunChecks"];
 function settleEffects(
 	next: Agenda,
@@ -1596,6 +1634,7 @@ export function applyOperation(
 		};
 		ticket.sessions[caller.role] = caller.sessionFile;
 		ticket.attempts++;
+		ticket.suspension = null;
 		enterTicket(next, ticket, routeTarget(definition.on.submitted, ticketHolds(ticket, facts)), facts, at);
 	} else if (operation.op === "escalate") {
 		if (!seat || caller.kind !== "seat") return reject("unauthorized", "Only the active ticket seat may escalate");
@@ -1608,6 +1647,7 @@ export function applyOperation(
 			note(ticket, { kind: "seat", role: caller.role }, "escalation", `${raised}: ${operation.reason}`, at);
 			if (definition.kind === "work") {
 				ticket.sessions[caller.role] = caller.sessionFile;
+				ticket.suspension = null;
 				if (ask && operation.kind === "question")
 					askTicket(next, ticket, {
 						question: operation.reason,

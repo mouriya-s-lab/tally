@@ -4,7 +4,7 @@ import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import type { Result } from "../domain/model.ts";
 import { type Runner, run } from "./exec.ts";
-import { launchFrontend } from "./frontends.ts";
+import { launchFrontend, type ProgramResolver } from "./frontends.ts";
 import { type AppRegistration, WEBHOOK_PATH } from "./github-app.ts";
 import { decideIssuesEvent, type TriggerSettings } from "./trigger.ts";
 
@@ -12,6 +12,7 @@ export type WebhookOptions = {
 	host: string;
 	port: number;
 	runner?: Runner;
+	program?: ProgramResolver;
 	log: (entry: Readonly<Record<string, unknown>>) => void;
 	registration: () => Promise<Result<AppRegistration, string>>;
 	settings: () => Promise<Result<TriggerSettings, string>>;
@@ -104,7 +105,7 @@ export async function serveWebhook(options: WebhookOptions): Promise<WebhookList
 		}
 		const { target } = decision;
 		answer(202, "launching", target.reference, { frontend: target.frontend.kind });
-		const outcome = await launchFrontend(target.frontend, target, runner);
+		const outcome = await launchFrontend(target.frontend, target, runner, options.program);
 		options.log({
 			at: new Date().toISOString(),
 			source: "webhook",

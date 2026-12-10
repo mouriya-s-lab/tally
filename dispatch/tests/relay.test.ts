@@ -224,7 +224,10 @@ function harness(root: string, workflow: Workflow = defaultWorkflow) {
 			const seat = live.get(`${ticketId}/${role}`);
 			if (!seat) throw new Error(`No live ${role} seat for ${ticketId}`);
 			live.delete(`${ticketId}/${role}`);
-			dispatch.seatExited({ ticketId, role, revision: seat.revision }, handedOff, error);
+			dispatch.seatExited(
+				{ ticketId, role, revision: seat.revision },
+				handedOff ? { kind: "handedOff", cleanupError: null } : { kind: "abandoned", reason: error },
+			);
 			observe();
 		},
 		revision(id: string): number {

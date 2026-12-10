@@ -1,5 +1,5 @@
 import type { Millis } from "./model.ts";
-import { STOP_REMINDERS } from "./seat-stop.ts";
+import { type SeatStop, STOP_REMINDERS } from "./seat-stop.ts";
 
 export const SEAT_FAILURE_KINDS = [
 	"transient_error",
@@ -145,5 +145,52 @@ export function decideSeatRecovery(
 						reason: `the seat ended its turn without a handoff; steer it to continue (reminder ${attempt + 1} of ${policy.maxSteers})`,
 					}
 				: escalate(`the seat ended without a handoff after ${policy.maxSteers} steering reminders`);
+	}
+}
+
+export type SeatAttempts = Readonly<Partial<Record<SeatFailureKind, number>>>;
+export type SeatRecovery = Extract<RecoveryDecision, { kind: "backoff_retry" | "steer" | "interrupt_subprocess" | "restore_session" }>;
+export type SeatStep =
+	| { readonly kind: "release" }
+	| { readonly kind: "recover"; readonly decision: SeatRecovery; readonly prompt: string }
+	| { readonly kind: "isolate"; readonly reason: string }
+	| { readonly kind: "escalate"; readonly failure: SeatFailureKind; readonly reason: string };
+export type SeatPlan = { readonly step: SeatStep; readonly attempts: SeatAttempts };
+
+function resumePrompt(decision: SeatRecovery): string {
+	return `Dispatch resumed this seat in the same session after ${decision.failure.replaceAll("_", " ")}: ${decision.reason}. Continue the ticket from where you stopped and hand off as your brief describes.`;
+}
+
+export function planSeatStep(
+	stop: SeatStop,
+	failure: SeatFailure | null,
+	attempts: SeatAttempts,
+	now: Millis,
+	policy: RecoveryPolicy = DEFAULT_RECOVERY_POLICY,
+): SeatPlan {
+	if (stop.kind === "release") return { step: { kind: "release" }, attempts };
+	const observed: SeatFailure = failure ?? { kind: "no_handoff" };
+	const attempt = attempts[observed.kind] ?? 0;
+	const next: SeatAttempts = { ...attempts, [observed.kind]: attempt + 1 };
+	if (observed.kind === "no_handoff" && stop.kind === "abandon")
+		return { step: { kind: "escalate", failure: "no_handoff", reason: stop.reason }, attempts: next };
+	const decision = decideSeatRecovery(observed, attempt, now, policy);
+	switch (decision.kind) {
+		case "sanitize_fresh_restart":
+			return { step: { kind: "isolate", reason: decision.reason }, attempts: next };
+		case "escalate_hub":
+			return {
+				step:
+					decision.failure === "provider_refusal"
+						? { kind: "isolate", reason: decision.reason }
+						: { kind: "escalate", failure: decision.failure, reason: decision.reason },
+				attempts: next,
+			};
+		case "steer":
+			return { step: { kind: "recover", decision, prompt: stop.kind === "nudge" ? stop.text : resumePrompt(decision) }, attempts: next };
+		case "backoff_retry":
+		case "interrupt_subprocess":
+		case "restore_session":
+			return { step: { kind: "recover", decision, prompt: resumePrompt(decision) }, attempts: next };
 	}
 }

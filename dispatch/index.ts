@@ -1,4 +1,5 @@
 import { hostname } from "node:os";
+import { fileURLToPath } from "node:url";
 import { z } from "@oh-my-pi/omptype/zod";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { InternalUrlRouter } from "@oh-my-pi/pi-coding-agent/internal-urls";
@@ -9,19 +10,25 @@ import { applyActiveTools } from "./omomp-shared/active-tools.ts";
 import { tr } from "./omomp-shared/i18n.ts";
 import { registerInternalScheme } from "./omomp-shared/internal-url.ts";
 import { omompTool } from "./omomp-shared/tool-entry.ts";
-import type { ParseError, PortInput, Result } from "./src/domain/model.ts";
+import { DEFAULT_HARNESS } from "./src/domain/harness.ts";
+import type { Caller, DeepReadonly, ParseError, PortInput, Result, SeatBinding, Ticket } from "./src/domain/model.ts";
 import { parseDispatchStepParameters, parseDispatchTicketParameters } from "./src/domain/parse.ts";
 import { buildPublicGrammar } from "./src/domain/public-grammar.ts";
 import { launcherCommand } from "./src/launcher/commands.ts";
 import { loadMeerkatConfig, type MeerkatConfig } from "./src/meerkat/config.ts";
-import type { HostPort } from "./src/ports/contracts.ts";
+import type { HostPort, SeatEnd } from "./src/ports/contracts.ts";
 import { createGitHubPort } from "./src/ports/github.ts";
 import { createGuardiansPort } from "./src/ports/guardians.ts";
 import { createHostPort } from "./src/ports/host.ts";
+import { type DispatchMcpServer, serveDispatchMcp } from "./src/ports/mcp-server.ts";
 import { createProcessPort } from "./src/ports/process.ts";
-import { readRuntimeSettings } from "./src/ports/runtime-settings.ts";
+import { readCoordinatorSettings, readRuntimeSettings } from "./src/ports/runtime-settings.ts";
+import { createSeatRouter, packageAgentProfiles } from "./src/ports/seat-router.ts";
 import { createAgendaFiles } from "./src/ports/state.ts";
+import { createTernOmpHost, MCP_URL_ENV } from "./src/ports/tern-omp-host.ts";
 import { configuredWorkflow } from "./src/ports/workflow-settings.ts";
+import { bareCacheWorkspaces } from "./src/ports/worktrees.ts";
+import { AskDesk } from "./src/runtime/asks.ts";
 import { Attention, type AttentionDetails, attentionKey } from "./src/runtime/attention.ts";
 import { DispatchController, type RuntimeError } from "./src/runtime/controller.ts";
 import {
@@ -35,6 +42,7 @@ import {
 import { createDispatchProtocolHandler, type DispatchUrlRuntime } from "./src/runtime/dispatch-url.ts";
 import { runtimeErrorText } from "./src/runtime/error-text.ts";
 import { RuntimeExit } from "./src/runtime/exit.ts";
+import { registerMcpBridge } from "./src/runtime/mcp-bridge.ts";
 import { ATTENTION_MESSAGE, renderAttentionMessage, renderStartMessage, START_MESSAGE } from "./src/view/messages.ts";
 import { type ToolResponse, toolCard, toolLabel } from "./src/view/tool-cards.ts";
 
@@ -47,6 +55,7 @@ class ProcessRuntime {
 	private controller: DispatchController | null = null;
 	private host: HostPort | null = null;
 	private meerkatProjectRef: { owner: string; number: number } | null = null;
+	private mcp: Promise<DispatchMcpServer> | null = null;
 	private readonly attention = new Attention();
 	private readonly exit = new RuntimeExit();
 	private started = false;
@@ -84,7 +93,7 @@ class ProcessRuntime {
 				customType: ATTENTION_MESSAGE,
 				display: true,
 				details: { items: fresh },
-				content: `Dispatch needs Main: ${fresh.map(attentionKey).join(", ")}. launch:<ticket> may be launched with dispatch_step; escalated:<ticket>:<revision> awaits read dispatch://<ticket> and dispatch_step resolve, or unimplemented once its attempts are exhausted; failed:<ticket>:<effect> is a failed Meerkat effect (a record write, or the request asking the intent guardians to settle a worker question) that blocks finish until dispatch_step resolve settles it with retry, adopt or cancel, and a failed guardians request is sent again by resolve to Asking with retry on it; finish means every ticket is Done or Unimplemented and the closure is Done unless a ticket is Unimplemented (call dispatch_ticket finish). Use read dispatch://status for the source-confirmed agenda; this notification is not a ticket snapshot.`,
+				content: `Dispatch needs Main: ${fresh.map(attentionKey).join(", ")}. launch:<ticket> may be launched with dispatch_step; escalated:<ticket>:<revision> awaits read dispatch://<ticket> and dispatch_step resolve, or unimplemented once its attempts are exhausted; failed:<ticket>:<effect> is a failed Meerkat effect (a record write, or the request asking the intent guardians to settle a worker question) that blocks finish until dispatch_step resolve settles it with retry, adopt or cancel, and a failed guardians request is sent again by resolve to Asking with retry on it; suspended:<ticket>:<revision> is a follower whose worktree collided with a running leader, parked in SuspendedOnGraph with its overlay saved, and resumes when dispatch_step resolve sends it back to its work state; finish means every ticket is Done or Unimplemented and the closure is Done unless a ticket is Unimplemented (call dispatch_ticket finish). Use read dispatch://status for the source-confirmed agenda; this notification is not a ticket snapshot.`,
 			},
 			{ triggerTurn: true, deliverAs: "nextTurn" },
 		);
@@ -135,26 +144,56 @@ class ProcessRuntime {
 			meerkat = loaded.value;
 		}
 		this.meerkatProjectRef = meerkat ? { owner: meerkat.repos.agenda.project.owner, number: meerkat.repos.agenda.project.number } : null;
-		this.host = createHostPort({
-			dataDir: directory,
-			ticketRevision: (ticketId) => this.controller?.ticketRevision(ticketId) ?? null,
-			execute: async (caller, input) => {
+		const coordinator = await readCoordinatorSettings(ctx.cwd);
+		if (!coordinator.ok) {
+			const message = `${tr("Dispatch settings are invalid; the coordinator does not start", "调度设置无效，协调者不启动")}:\n${coordinator.error}`;
+			ctx.ui.notify(message, "error");
+			throw new Error(message);
+		}
+		const seatCallbacks = {
+			ticketRevision: (ticketId: string) => this.controller?.ticketRevision(ticketId) ?? null,
+			execute: async (caller: Caller, input: PortInput) => {
 				if (!this.controller)
-					return { ok: false, error: { kind: "domain", error: { kind: "ownershipBlocked", message: "Coordinator has not started" } } };
+					return {
+						ok: false as const,
+						error: { kind: "domain" as const, error: { kind: "ownershipBlocked" as const, message: "Coordinator has not started" } },
+					};
 				return this.controller.execute(caller, input);
 			},
-			stopping: (seat, handedOff, reminders) => this.controller?.seatStopping(seat, handedOff, reminders) ?? { kind: "release" },
-			onExit: (seat, handedOff, error) => {
-				if (handedOff && error)
+			stopping: (seat: SeatBinding, handedOff: boolean, reminders: number) =>
+				this.controller?.seatStopping(seat, handedOff, reminders) ?? { kind: "release" as const },
+			onExit: (seat: SeatBinding, end: SeatEnd) => {
+				if (end.kind === "handedOff" && end.cleanupError)
 					this.report({
 						kind: "host",
-						error: { kind: "unavailable", message: `Ticket ${seat.ticketId} ${seat.role} seat cleanup: ${error}` },
+						error: { kind: "unavailable", message: `Ticket ${seat.ticketId} ${seat.role} seat cleanup: ${end.cleanupError}` },
 					});
-				this.controller?.seatExited(seat, handedOff, error);
+				this.controller?.seatExited(seat, end);
 				this.changed();
 			},
-			onSeatError: (ticketId, message) =>
+			onSeatError: (ticketId: string, message: string) =>
 				this.report({ kind: "host", error: { kind: "unavailable", message: `Ticket ${ticketId} seat: ${message}` } }),
+		};
+		const desk = new AskDesk({
+			ticket: (ticketId): DeepReadonly<Ticket> | null => this.controller?.snapshot()?.tickets.find((item) => item.id === ticketId) ?? null,
+			hub: { kind: "escalate" },
+		});
+		this.host = createSeatRouter({
+			...seatCallbacks,
+			dataDir: directory,
+			routing: { seat: coordinator.value.seat ?? DEFAULT_HARNESS },
+			inproc: createHostPort({ dataDir: directory, ...seatCallbacks }),
+			tern: createTernOmpHost(),
+			mcp: () => {
+				this.mcp ??= serveDispatchMcp({ name: "dispatch" });
+				return this.mcp;
+			},
+			asks: (handle, current) => desk.handle(handle, current),
+			askPending: (ticketId) => desk.pendingFor(ticketId),
+			guardians: meerkat !== null,
+			extension: fileURLToPath(import.meta.url),
+			workspaces: bareCacheWorkspaces(directory),
+			profiles: packageAgentProfiles(),
 		});
 		this.controller = new DispatchController({
 			issue: identity.issue,
@@ -222,12 +261,19 @@ class ProcessRuntime {
 		return result;
 	}
 	async shutdown(ctx: ExtensionContext): Promise<void> {
-		if (this.binding?.ctx.sessionManager === ctx.sessionManager) await this.controller?.shutdown();
+		if (this.binding?.ctx.sessionManager !== ctx.sessionManager) return;
+		await this.controller?.shutdown();
+		if (this.mcp) await (await this.mcp).close();
 	}
 }
 const slots = globalThis as typeof globalThis & { [SLOT]?: ProcessRuntime };
 
 export default function dispatch(pi: ExtensionAPI): void {
+	const bridge = process.env[MCP_URL_ENV]?.trim();
+	if (bridge) {
+		registerMcpBridge(pi, bridge);
+		return;
+	}
 	if (!slots[SLOT]) slots[SLOT] = new ProcessRuntime();
 	const runtime = slots[SLOT];
 	const grammar = buildPublicGrammar(z);

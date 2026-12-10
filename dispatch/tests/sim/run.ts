@@ -26,6 +26,7 @@ const MEERKAT_CONFIG = join(ROOT, "tests/sim/meerkat-config");
 const REPO = { owner: "sim", name: "arena" };
 const KEY = `${REPO.owner}/${REPO.name}`;
 const DEADLINE_MS = 420_000;
+const OMP = join(ROOT, "node_modules", ".bin", "omp");
 
 function workflowOf(source: unknown): Workflow {
 	const parsed = parseWorkflow(source);
@@ -81,6 +82,7 @@ export type Run = {
 	mcp: boolean;
 	maxRecursionDepth: number;
 	packagedAgents: boolean;
+	deadlineMs: number;
 };
 export type Case = {
 	name: string;
@@ -101,13 +103,17 @@ export type Case = {
 	check: (run: Run) => Promise<string[]>;
 };
 
-function setup(spec: Case): Run {
+function agentDirOf(dir: string): string {
+	return join(dir, "home", ".omp", "agent");
+}
+
+function setup(spec: Case, deadlineMs: number): Run {
 	const dir = mkdtempSync(`/tmp/dispatch-sim-${spec.name.replaceAll("/", "-")}-`);
 	const github = join(dir, "github"),
 		work = join(dir, "work"),
 		markers = join(dir, "markers"),
 		data = join(dir, "data");
-	for (const path of [github, join(work, ".omp", "agents"), markers, data, join(dir, "main-sessions")])
+	for (const path of [github, join(work, ".omp", "agents"), markers, data, join(dir, "main-sessions"), agentDirOf(dir)])
 		mkdirSync(path, { recursive: true });
 	const bin = seedGitHub(github, {
 		viewer: "sim",
@@ -204,6 +210,7 @@ function setup(spec: Case): Run {
 		mcp: spec.mcp ?? false,
 		maxRecursionDepth: spec.maxRecursionDepth ?? 1,
 		packagedAgents: spec.packagedAgents ?? false,
+		deadlineMs,
 	};
 }
 
@@ -231,7 +238,7 @@ function start(run: Run): void {
 	} = process.env;
 	run.proc = Bun.spawn(
 		[
-			"omp",
+			OMP,
 			"--mode",
 			"rpc",
 			"--no-ui",
@@ -254,7 +261,14 @@ function start(run: Run): void {
 			stdin: "pipe",
 			stdout,
 			stderr,
-			env: { ...inherited, PATH: `${run.bin}:${process.env.PATH}`, SIM_SCENARIO: run.scenarioFile },
+			env: {
+				...inherited,
+				HOME: join(run.dir, "home"),
+				PI_CODING_AGENT_DIR: agentDirOf(run.dir),
+				OMP_DAEMON_DIR: join(agentDirOf(run.dir), "daemon"),
+				PATH: `${run.bin}:${process.env.PATH}`,
+				SIM_SCENARIO: run.scenarioFile,
+			},
 		},
 	);
 	closeSync(stdout);
@@ -292,7 +306,7 @@ async function agenda(run: Run): Promise<Agenda | null> {
 const ticketOf = (state: Agenda | null, id: string) => state?.tickets.find((ticket) => ticket.id === id);
 
 async function waitUntil(run: Run, label: string, ready: (state: Agenda | null) => boolean | Promise<boolean>): Promise<void> {
-	const deadline = Date.now() + DEADLINE_MS;
+	const deadline = Date.now() + run.deadlineMs;
 	for (;;) {
 		const state = await agenda(run);
 		if (await ready(state)) return;
@@ -778,7 +792,7 @@ async function retriedChecks(run: Run, attempts: number): Promise<string[]> {
 	return failures;
 }
 
-const cases: Case[] = [
+export const cases: Case[] = [
 	{
 		name: "tree",
 		files: TREE_FILES,
@@ -1710,18 +1724,11 @@ for (const entry of REGISTER)
 	if (entry.kind === "scenario")
 		for (const name of entry.cases)
 			if (!known.has(name)) throw new Error(`The witness register maps ${concernName(entry.concern)} to the missing sim case ${name}`);
-const requested = process.argv.slice(2);
-const selected = requested.flatMap((name) => {
-	const concerned = REGISTER.filter((entry) => concernName(entry.concern) === name);
-	for (const entry of concerned) console.log(`${name} ${describeEntry(entry)}`);
-	const mapped = concerned.flatMap((entry) => (entry.kind === "scenario" ? entry.cases : []));
-	return concerned.length ? mapped : [name];
-});
-let failed = false;
-for (const spec of cases.filter(
-	(item) => !requested.length || selected.some((name) => item.name === name || item.name.startsWith(`${name}/`)),
-)) {
-	const run = setup(spec);
+
+export type CaseOutcome = { readonly failures: readonly string[]; readonly dir: string; readonly seconds: number };
+
+export async function runCase(spec: Case, deadlineMs = DEADLINE_MS): Promise<CaseOutcome> {
+	const run = setup(spec, deadlineMs);
 	const began = Date.now();
 	let failures: string[];
 	try {
@@ -1733,8 +1740,25 @@ for (const spec of cases.filter(
 		await kill(run);
 		failures = [error instanceof Error ? error.message : String(error)];
 	}
-	failed ||= failures.length > 0;
-	console.log(`${failures.length ? "FAIL" : "PASS"} ${spec.name} (${((Date.now() - began) / 1000).toFixed(1)}s) ${run.dir}`);
-	for (const failure of failures) console.log(`  - ${failure}`);
+	return { failures, dir: run.dir, seconds: (Date.now() - began) / 1000 };
 }
-process.exit(failed ? 1 : 0);
+
+if (import.meta.main) {
+	const requested = process.argv.slice(2);
+	const selected = requested.flatMap((name) => {
+		const concerned = REGISTER.filter((entry) => concernName(entry.concern) === name);
+		for (const entry of concerned) console.log(`${name} ${describeEntry(entry)}`);
+		const mapped = concerned.flatMap((entry) => (entry.kind === "scenario" ? entry.cases : []));
+		return concerned.length ? mapped : [name];
+	});
+	let failed = false;
+	for (const spec of cases.filter(
+		(item) => !requested.length || selected.some((name) => item.name === name || item.name.startsWith(`${name}/`)),
+	)) {
+		const outcome = await runCase(spec);
+		failed ||= outcome.failures.length > 0;
+		console.log(`${outcome.failures.length ? "FAIL" : "PASS"} ${spec.name} (${outcome.seconds.toFixed(1)}s) ${outcome.dir}`);
+		for (const failure of outcome.failures) console.log(`  - ${failure}`);
+	}
+	process.exit(failed ? 1 : 0);
+}

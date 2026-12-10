@@ -21,17 +21,25 @@ let callCounter = 0;
 type Message = Context["messages"][number];
 type Step = { call: { name: string; args: Record<string, unknown> } } | { text: string } | { fail: string };
 type Played = { name: string; result: string };
+const replyTicketSchema = z.object({
+	state: z.string(),
+	revision: z.number(),
+	notes: z.array(z.object({ kind: z.string() }).passthrough()).optional(),
+});
 const replySchema = z
 	.object({
 		ok: z.boolean().optional(),
 		value: z
+			.object({ launchable: z.array(z.string()).optional(), ticket: replyTicketSchema.optional() })
+			.passthrough()
+			.optional(),
+		ticket: replyTicketSchema.optional(),
+		agenda: z
 			.object({
-				launchable: z.array(z.string()).optional(),
-				ticket: z.object({ state: z.string(), revision: z.number(), rulings: z.array(z.unknown()) }).optional(),
+				effects: z.array(z.object({ id: z.string(), ticketId: z.string(), state: z.object({ kind: z.string() }) }).passthrough()),
 			})
 			.passthrough()
 			.optional(),
-		ticket: z.object({ state: z.string(), revision: z.number(), rulings: z.array(z.unknown()) }).optional(),
 		error: z
 			.object({ kind: z.string(), error: z.object({ kind: z.string() }).passthrough().optional() })
 			.passthrough()
@@ -47,6 +55,7 @@ const text = (message: Message): string =>
 		? message.content
 		: message.content.map((block) => (block.type === "text" ? block.text : "")).join("");
 const quote = (value: string) => `'${value.replaceAll("'", `'\\''`)}'`;
+const REMINDER = /^Dispatch kept this \S+ seat running/;
 
 function played(messages: Message[], from: number, tool: string | null): Played[] {
 	const out: Played[] = [];
@@ -129,22 +138,38 @@ function* attentionPlan(trigger: string): MainPlan {
 		else if (kind === "escalated") {
 			const read = yield { call: { name: "read", args: { path: `dispatch://${id}:raw` } } };
 			const ticket = read.ticket ?? read.value?.ticket;
-			const ruling = scenario.tickets.find((item) => item.id === id)?.rulings?.[ticket?.rulings.length ?? 0];
-			if (ticket?.state === "Escalated" && ruling)
+			const ruled = ticket?.notes?.filter((note) => note.kind === "ruling").length ?? 0;
+			const ruling = scenario.tickets.find((item) => item.id === id)?.rulings?.[ruled];
+			if (ticket?.state !== "Escalated" || !ruling) continue;
+			if (ruling.kind === "unimplemented") {
 				yield {
 					call: {
 						name: "dispatch_step",
-						args: {
-							ticketId: id,
-							resolve: {
-								revision: ticket.revision,
-								ruling: ruling.ruling,
-								to: ruling.to,
-								...(ruling.noCode ? { noCode: ruling.noCode } : {}),
-							},
-						},
+						args: { ticketId: id, unimplemented: { revision: ticket.revision, cause: ruling.cause, reason: ruling.reason } },
 					},
 				};
+				continue;
+			}
+			const status = ruling.retryEffects ? yield { call: { name: "read", args: { path: "dispatch://status:raw" } } } : null;
+			const effects = (status?.agenda?.effects ?? [])
+				.filter((effect) => effect.ticketId === id && (effect.state.kind === "failed" || effect.state.kind === "uncertain"))
+				.map((effect) => ({ effectId: effect.id, disposition: "retry" }));
+			yield {
+				call: {
+					name: "dispatch_step",
+					args: {
+						ticketId: id,
+						resolve: {
+							revision: ticket.revision,
+							kind: ruling.kind,
+							ruling: ruling.ruling,
+							to: ruling.to,
+							...(ruling.noCode ? { noCode: ruling.noCode } : {}),
+							...(effects.length ? { effects } : {}),
+						},
+					},
+				},
+			};
 		} else if (kind === "failed" && scenario.retryFailed) {
 			yield { shell: `while [ ! -f ${quote(scenario.retryFailed)} ]; do sleep 0.2; done` };
 			let finished = yield finish;
@@ -163,6 +188,7 @@ function* attentionPlan(trigger: string): MainPlan {
 							ticketId: id,
 							resolve: {
 								revision: ticket.revision,
+								kind: "operational",
 								ruling: `Retry the failed Meerkat record ${effect}.`,
 								to: ticket.state,
 								effects: [{ effectId: effect, disposition: "retry" }],
@@ -252,6 +278,8 @@ function ownerStep(messages: Message[], spec: TicketSpec, brief: string): { step
 	const step = messages.slice(latest + 1).filter((message) => message.role === "assistant").length;
 	const note = `round ${round} step ${step} revision ${revision}`;
 	if (owner.kind === "quit") return { step: { text: "I cannot finish this ticket." }, note };
+	if (owner.kind === "commit" && owner.stopFirst && !REMINDER.test(prompt))
+		return { step: { text: "Stopping before the work is committed." }, note: `${note} stalled` };
 	if (owner.kind === "escalate")
 		return {
 			step:
@@ -263,7 +291,7 @@ function ownerStep(messages: Message[], spec: TicketSpec, brief: string): { step
 									revision,
 									kind: owner.escalation,
 									reason: owner.reason,
-									...(owner.tier ? { tier: owner.tier } : {}),
+									...(owner.escalation === "blocked" ? { cause: owner.cause } : owner.tier ? { tier: owner.tier } : {}),
 								},
 							},
 						}

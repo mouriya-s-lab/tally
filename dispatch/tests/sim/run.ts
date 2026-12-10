@@ -94,6 +94,7 @@ export type Case = {
 	issues: { title: string; children?: number[] }[];
 	requiredChecks: string[];
 	ci: { default: SimState["ciDefault"]; failMarker: string | null };
+	mergeFailures?: number;
 	scenario: (markers: string) => Omit<Scenario, "log" | "repo" | "name" | "parentRoles" | "workRoles">;
 	rootIssue: number;
 	drive?: (run: Run) => Promise<void>;
@@ -112,6 +113,7 @@ function setup(spec: Case): Run {
 		viewer: "sim",
 		ciDefault: spec.ci.default,
 		ciFailMarker: spec.ci.failMarker,
+		mergeFailures: spec.mergeFailures ?? 0,
 		repos: [{ ...REPO, defaultBranch: "main", requiredChecks: spec.requiredChecks, files: spec.files }],
 		issues: spec.issues.map((issue) => ({
 			repo: KEY,
@@ -321,6 +323,7 @@ type NormalizedDispatchAction = {
 	ticketId?: string;
 	role?: string;
 	revision?: number;
+	kind?: string;
 	agenda?: string;
 	effects?: unknown;
 };
@@ -346,12 +349,22 @@ function normalizeDispatchCall(name: string | undefined, args: Record<string, un
 			};
 		}
 		if (typeof args.resolve === "object" && args.resolve !== null) {
-			const resolve = args.resolve as { revision?: unknown; effects?: unknown };
+			const resolve = args.resolve as { revision?: unknown; kind?: unknown; effects?: unknown };
 			return {
 				op: "resolve",
 				...(ticketId !== undefined ? { ticketId } : {}),
 				...(typeof resolve.revision === "number" ? { revision: resolve.revision } : {}),
+				...(typeof resolve.kind === "string" ? { kind: resolve.kind } : {}),
 				...(resolve.effects !== undefined ? { effects: resolve.effects } : {}),
+			};
+		}
+		if (typeof args.unimplemented === "object" && args.unimplemented !== null) {
+			const declared = args.unimplemented as { revision?: unknown; cause?: unknown };
+			return {
+				op: "unimplemented",
+				...(ticketId !== undefined ? { ticketId } : {}),
+				...(typeof declared.revision === "number" ? { revision: declared.revision } : {}),
+				...(typeof declared.cause === "string" ? { kind: declared.cause } : {}),
 			};
 		}
 	}
@@ -419,10 +432,7 @@ const messageLineSchema = z
 function acceptedVerdicts(sessions: SeatSession[]): { ticket: string; role: string; note: string }[] {
 	const out: { ticket: string; role: string; note: string }[] = [];
 	for (const session of sessions) {
-		const messages = session.lines.flatMap((line) => {
-			const parsed = messageLineSchema.safeParse(line);
-			return parsed.success ? [parsed.data.message] : [];
-		});
+		const messages = seatMessages(session);
 		for (const message of messages) {
 			if (message.role !== "assistant" || !Array.isArray(message.content)) continue;
 			for (const block of message.content) {
@@ -437,6 +447,33 @@ function acceptedVerdicts(sessions: SeatSession[]): { ticket: string; role: stri
 	}
 	return out;
 }
+
+function seatMessages(session: SeatSession) {
+	return session.lines.flatMap((line) => {
+		const parsed = messageLineSchema.safeParse(line);
+		return parsed.success ? [parsed.data.message] : [];
+	});
+}
+
+function seatResults(session: SeatSession, tool: string): string[] {
+	const messages = seatMessages(session);
+	return messages.flatMap((message) =>
+		message.role !== "assistant" || !Array.isArray(message.content)
+			? []
+			: message.content.flatMap((block) => {
+					const call = callSchema.safeParse(block);
+					if (!call.success || call.data.name !== tool) return [];
+					const result = messages.find((item) => item.role === "toolResult" && item.toolCallId === call.data.id);
+					return [JSON.stringify(result?.content ?? null)];
+				}),
+	);
+}
+
+const REMINDER = "Dispatch kept this ";
+const reminders = (session: SeatSession) =>
+	seatMessages(session).filter((message) => message.role === "user" && JSON.stringify(message.content).includes(REMINDER)).length;
+const rulingNotes = (state: Agenda | null, id: string) => ticketOf(state, id)?.notes.filter((note) => note.kind === "ruling") ?? [];
+const wokenFor = (run: Run, key: string) => modelLog(run).some((entry) => entry.kind === "main" && entry.note.includes(key));
 
 const resultTextSchema = z.array(z.object({ type: z.literal("text"), text: z.string() }));
 const dispatchReplySchema = z
@@ -527,7 +564,7 @@ async function commonChecks(run: Run, expectOnMain: Expect, expected?: Record<st
 			}
 		for (const input of entries.map(dispatchInput)) {
 			if (input?.op === "launch" && input.ticketId) launched.add(input.ticketId);
-			if (input?.op === "resolve" && input.ticketId) resolved.add(`${input.ticketId}:${input.revision}`);
+			if ((input?.op === "resolve" || input?.op === "unimplemented") && input.ticketId) resolved.add(`${input.ticketId}:${input.revision}`);
 		}
 	}
 	const sim = simState(run);
@@ -734,8 +771,7 @@ async function retriedChecks(run: Run, attempts: number): Promise<string[]> {
 		failures.push(
 			`Main did not settle ${held.id} with an accepted retry: ${JSON.stringify(calls.filter((call) => call.input.op === "resolve"))}`,
 		);
-	if (ticketOf(state, "M")?.rulings.length !== 1)
-		failures.push(`M took ${ticketOf(state, "M")?.rulings.length} rulings, not the one retry`);
+	if (rulingNotes(state, "M").length !== 1) failures.push(`M took ${rulingNotes(state, "M").length} rulings, not the one retry`);
 	const body = heldBody(state);
 	const copies = simState(run).issues.flatMap((issue) => issue.comments.filter((comment) => comment.body === body)).length;
 	if (copies !== 1) failures.push(`the simulated GitHub holds ${copies} comments with the held body, not one`);
@@ -771,16 +807,23 @@ const cases: Case[] = [
 				ticket(
 					"D",
 					7,
-					[{ kind: "escalate", escalation: "blocked", reason: "Clauses demand d.txt=1 and d.txt=2." }, commit({ "d.txt": "1\n" })],
+					[
+						{ kind: "escalate", escalation: "blocked", cause: "contract", reason: "Clauses demand d.txt=1 and d.txt=2." },
+						commit({ "d.txt": "1\n" }),
+					],
 					{ "d.txt": "1\n" },
-					{ rulings: [{ to: "Coding", ruling: "Clause 1 governs: d.txt must be 1." }] },
+					{ rulings: [{ kind: "normative", to: "Coding", ruling: "Clause 1 governs: d.txt must be 1." }] },
 				),
 				ticket(
 					"E",
 					8,
 					[{ kind: "escalate", escalation: "noCode", reason: "e.txt is already 1." }],
 					{},
-					{ rulings: [{ to: "Closing", ruling: "e.txt already satisfies the contract.", noCode: "e.txt is already 1 on main." }] },
+					{
+						rulings: [
+							{ kind: "normative", to: "Closing", ruling: "e.txt already satisfies the contract.", noCode: "e.txt is already 1 on main." },
+						],
+					},
 				),
 			],
 		}),
@@ -826,6 +869,11 @@ const cases: Case[] = [
 				if (init?.spawns !== "*") failures.push(`${session.ticket} ${session.role} seat spawns ${JSON.stringify(init?.spawns)}, not "*"`);
 			}
 			if (ticketOf(state, "E")?.terminal?.kind !== "noCode") failures.push("E did not finish as noCode");
+			const d = ticketOf(state, "D");
+			if (d?.terminal?.kind !== "merged" || d.contract.revision !== 2 || d.rulings.length !== 1)
+				failures.push(
+					`D did not merge on the contract its normative ruling revised: ${JSON.stringify({ terminal: d?.terminal, contract: d?.contract.revision, rulings: d?.rulings })}`,
+				);
 			if (state?.closure?.state !== "Done") failures.push("closure is not Done");
 			return failures;
 		},
@@ -965,8 +1013,8 @@ const cases: Case[] = [
 					{
 						judgeFailure: { role: "review", message: "sim rate limit" },
 						rulings: [
-							{ to: "Coding", ruling: "Try again." },
-							{ to: "Coding", ruling: "Try the review again." },
+							{ kind: "operational", to: "Coding", ruling: "Try again." },
+							{ kind: "operational", to: "Coding", ruling: "Try the review again." },
 						],
 					},
 				),
@@ -976,7 +1024,7 @@ const cases: Case[] = [
 			const failures = await commonChecks(run, { "q.txt": "1\n" });
 			const state = await agenda(run);
 			const notes = ticketOf(state, "Q")?.notes ?? [];
-			if (!notes.some((note) => note.text.endsWith("the session ended without submit, verdict, or escalate")))
+			if (!notes.some((note) => note.text.endsWith("the session ended without submit, verdict, or escalate after 3 continue reminders")))
 				failures.push(`the abandoned Owner's escalation note is wrong: ${JSON.stringify(notes)}`);
 			if (!notes.some((note) => note.kind === "escalation" && note.text.endsWith("the model request failed: sim rate limit")))
 				failures.push(`the failed review seat's escalation lost the provider error: ${JSON.stringify(notes)}`);
@@ -988,6 +1036,195 @@ const cases: Case[] = [
 				failures.push(
 					`expected fresh Owner sessions then a fork of round 1, found ${seats.map((seat) => `${seat.id}<-${seat.parent}`).join(", ")}`,
 				);
+			if (abandoned && reminders(abandoned) !== 3)
+				failures.push(`the quitting Owner got ${reminders(abandoned)} continue reminders before Dispatch escalated, not 3`);
+			if (seatSessions(run, state!.id).some((session) => session.ticket === "Q" && session.role === "review" && reminders(session) > 0))
+				failures.push("a Q review seat got continue reminders although its model request failed or it handed off");
+			return failures;
+		},
+	},
+	{
+		name: "stall",
+		files: { "s.txt": "0\n" },
+		issues: [{ title: "S" }],
+		requiredChecks: [],
+		ci: { default: "SUCCESS", failMarker: null },
+		rootIssue: 1,
+		scenario: () => ({
+			parent: null,
+			closure: {},
+			tickets: [ticket("S", 1, [{ kind: "commit", stopFirst: true, write: { "s.txt": "1\n" } }], { "s.txt": "1\n" })],
+		}),
+		async check(run) {
+			const failures = await commonChecks(run, { "s.txt": "1\n" });
+			const state = await agenda(run);
+			const sessions = owners(seatSessions(run, state!.id), "S");
+			if (sessions.length !== 1 || reminders(sessions[0]!) !== 1)
+				failures.push(
+					`the stalled Owner should finish in its one session after one continue reminder: ${sessions.map(reminders).join(", ")} reminders over ${sessions.length} sessions`,
+				);
+			if (ticketOf(state, "S")?.notes.some((note) => note.kind === "escalation"))
+				failures.push(`the stalled Owner escalated S: ${JSON.stringify(ticketOf(state, "S")?.notes)}`);
+			if (wokenFor(run, "escalated:S:")) failures.push("Main was woken for the stalled Owner");
+			return failures;
+		},
+	},
+	{
+		name: "infra",
+		files: { "i.txt": "0\n" },
+		issues: [{ title: "I" }],
+		requiredChecks: [],
+		ci: { default: "SUCCESS", failMarker: null },
+		rootIssue: 1,
+		scenario: () => ({
+			parent: null,
+			closure: {},
+			tickets: [
+				ticket(
+					"I",
+					1,
+					[
+						{
+							kind: "commit",
+							before: [
+								{
+									kind: "call",
+									name: "dispatch_escalate",
+									args: { kind: "blocked", cause: "infrastructure", reason: "The CI runner image fails to boot." },
+								},
+							],
+							write: { "i.txt": "1\n" },
+						},
+					],
+					{ "i.txt": "1\n" },
+				),
+			],
+		}),
+		async check(run) {
+			const failures = await commonChecks(run, { "i.txt": "1\n" });
+			const state = await agenda(run);
+			const sessions = owners(seatSessions(run, state!.id), "I");
+			const refused = sessions.flatMap((session) => seatResults(session, "dispatch_escalate"));
+			if (refused.length !== 1 || !refused[0]!.includes("infrastructureFault"))
+				failures.push(`the infrastructure escalation was not refused at the seat: ${JSON.stringify(refused)}`);
+			if (sessions.length !== 1) failures.push(`I took ${sessions.length} Owner sessions, not one`);
+			if (ticketOf(state, "I")?.notes.some((note) => note.kind === "escalation"))
+				failures.push(`the infrastructure fault escalated I: ${JSON.stringify(ticketOf(state, "I")?.notes)}`);
+			if (wokenFor(run, "escalated:I:")) failures.push("Main was woken for an infrastructure fault");
+			return failures;
+		},
+	},
+	{
+		name: "merge-retry",
+		files: { "r.txt": "0\n" },
+		issues: [{ title: "R" }],
+		requiredChecks: [],
+		ci: { default: "SUCCESS", failMarker: null },
+		mergeFailures: 1,
+		rootIssue: 1,
+		scenario: () => ({
+			parent: null,
+			closure: {},
+			tickets: [
+				ticket(
+					"R",
+					1,
+					[commit({ "r.txt": "1\n" })],
+					{ "r.txt": "1\n" },
+					{
+						rulings: [
+							{
+								kind: "operational",
+								to: "Merging",
+								ruling: "The merge request failed transiently; merge the approved head again.",
+								retryEffects: true,
+							},
+						],
+					},
+				),
+			],
+		}),
+		async check(run) {
+			const failures = await commonChecks(run, { "r.txt": "1\n" });
+			const state = await agenda(run);
+			const r = ticketOf(state, "R");
+			const sessions = seatSessions(run, state!.id);
+			for (const role of ["review", "accept"]) {
+				const seated = sessions.filter((session) => session.ticket === "R" && session.role === role).length;
+				if (seated !== 1) failures.push(`R seated ${role} ${seated} times; the operational retry should keep its approval`);
+			}
+			if (!wokenFor(run, "escalated:R:")) failures.push("Main was not woken for the failed merge");
+			const ruled = rulingNotes(state, "R");
+			if (ruled.length !== 1 || !ruled[0]!.text.startsWith("operational: ") || r?.rulings.length || r?.contract.revision !== 1)
+				failures.push(
+					`R was not retried by one operational ruling on its first contract: ${JSON.stringify({ notes: ruled, rulings: r?.rulings, contract: r?.contract.revision })}`,
+				);
+			const merges = readFileSync(join(run.github, "requests.jsonl"), "utf8")
+				.split("\n")
+				.filter((line) => line.includes('"merge"'))
+				.map((line) => z.object({ status: z.number() }).passthrough().parse(JSON.parse(line)).status);
+			if (JSON.stringify(merges) !== "[1,0]") failures.push(`gh pr merge exited ${JSON.stringify(merges)}, not a failure then a merge`);
+			return failures;
+		},
+	},
+	{
+		name: "unimplemented",
+		files: { "u.txt": "0\n" },
+		issues: [{ title: "U" }],
+		requiredChecks: [],
+		ci: { default: "SUCCESS", failMarker: null },
+		rootIssue: 1,
+		scenario: () => ({
+			parent: null,
+			closure: {},
+			tickets: [
+				ticket(
+					"U",
+					1,
+					[
+						commit({ "u.txt": "2\n" }),
+						commit({ "u.txt": "3\n" }),
+						{
+							kind: "escalate",
+							escalation: "blocked",
+							cause: "external",
+							reason: "The contract needs u.txt=1, which the retired vendor endpoint must issue; both reviewed attempts failed.",
+						},
+					],
+					{ "u.txt": "1\n" },
+					{
+						rulings: [
+							{
+								kind: "unimplemented",
+								cause: "external",
+								reason: "The vendor endpoint the contract depends on was retired; two reviewed attempts could not deliver it.",
+							},
+						],
+					},
+				),
+			],
+		}),
+		async check(run) {
+			const failures: string[] = [];
+			const state = await agenda(run);
+			if (!completed(state)) failures.push(`agenda is ${state?.lifecycle ?? "missing"}, not completed`);
+			const u = ticketOf(state, "U");
+			if (u?.state !== "Unimplemented" || u.terminal?.kind !== "unimplemented" || u.terminal.cause !== "external" || u.attempts !== 2)
+				failures.push(
+					`U was not declared unimplemented after two attempts: ${JSON.stringify({ state: u?.state, terminal: u?.terminal, attempts: u?.attempts })}`,
+				);
+			const declared = mainCalls(run).filter((call) => call.input.op === "unimplemented");
+			if (declared.length !== 1 || declared[0]!.reply?.ok !== true || declared[0]!.input.kind !== "external")
+				failures.push(`Main's unimplemented declaration was not accepted once: ${JSON.stringify(declared)}`);
+			const sessions = owners(seatSessions(run, state!.id), "U");
+			if (sessions.length !== 3 || sessions.slice(1).some((session, index) => session.parent !== sessions[index]!.id))
+				failures.push(
+					`U should take a fresh Owner then two forks: ${sessions.map((session) => `${session.id}<-${session.parent}`).join(", ")}`,
+				);
+			const sim = simState(run);
+			if (sim.issues.find((issue) => issue.number === 1)?.state !== "OPEN") failures.push("the unimplemented issue was closed");
+			if (sim.prs.some((pr) => pr.state === "MERGED")) failures.push("an unimplemented ticket merged a PR");
+			if (!wokenFor(run, "finish")) failures.push("Main was not woken to finish after the declaration");
 			return failures;
 		},
 	},
@@ -1122,8 +1359,8 @@ const cases: Case[] = [
 		},
 		async check(run) {
 			const failures = await restartMeerkatChecks(run, 1);
-			const m = ticketOf(await agenda(run), "M");
-			if (m?.rulings.length) failures.push(`M took rulings: ${JSON.stringify(m.rulings)}`);
+			const ruled = rulingNotes(await agenda(run), "M");
+			if (ruled.length) failures.push(`M took rulings: ${JSON.stringify(ruled)}`);
 			const failed = mainNotifications(run)
 				.flat()
 				.filter((key) => key.startsWith("failed:"));
@@ -1238,7 +1475,7 @@ const cases: Case[] = [
 					4,
 					[commit({ "f3.txt": "bad\n" }), commit({ "f3.txt": "1\n" })],
 					{ "f3.txt": "1\n" },
-					{ rulings: [{ to: "Build", ruling: "The security finding stands: f3.txt must be 1." }] },
+					{ rulings: [{ kind: "normative", to: "Build", ruling: "The security finding stands: f3.txt must be 1." }] },
 				),
 			],
 		}),

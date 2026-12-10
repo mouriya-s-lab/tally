@@ -58,6 +58,7 @@ const stateSchema = z.object({
 	ciDefault: ciStateSchema,
 	ciFailMarker: z.string().nullable(),
 	mergeableUnknown: z.array(z.string()),
+	mergeFailures: z.number(),
 	nextComment: z.number(),
 	project: z.object({ owner: z.string(), number: z.number(), items: z.array(projectItemSchema) }),
 	commentHold: z
@@ -118,6 +119,7 @@ export function seedGitHub(
 		issues: { repo: string; title: string; body: string; children?: number[] }[];
 		ciDefault: CiState;
 		ciFailMarker: string | null;
+		mergeFailures: number;
 		commentHold: SimState["commentHold"];
 	},
 ): string {
@@ -149,6 +151,7 @@ export function seedGitHub(
 		ciDefault: seed.ciDefault,
 		ciFailMarker: seed.ciFailMarker,
 		mergeableUnknown: [],
+		mergeFailures: seed.mergeFailures,
 		nextComment: 4_000_000_001,
 		project: { owner: seed.viewer, number: 1, items: [] },
 		commentHold: seed.commentHold,
@@ -652,6 +655,10 @@ async function main(): Promise<number> {
 			head = argv[argv.indexOf("--match-head-commit") + 1]!;
 		const problem = withState(dir, (state) => {
 			syncPullRefs(dir, state);
+			if (state.mergeFailures > 0) {
+				state.mergeFailures--;
+				return "GraphQL: Base branch was modified. Review and try the merge again. (mergePullRequest)";
+			}
 			return merge(dir, state, repo, Number(argv[2]), head);
 		});
 		log({ status: problem ? 1 : 0, problem });

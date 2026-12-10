@@ -352,7 +352,7 @@ export function buildPublicGrammar(z: PublicZ) {
 		})
 			.optional()
 			.describe(
-				"Declare an Escalated delivery ticket unimplemented, a terminal settlement. Refused for infrastructure faults and before the ticket has two accepted work handoffs.",
+				"Declare an Escalated delivery ticket unimplemented, a terminal settlement. Refused for infrastructure faults and while the ticket's attempts (accepted dispatch_submit handoffs; escalations do not count) are below two.",
 			),
 	});
 

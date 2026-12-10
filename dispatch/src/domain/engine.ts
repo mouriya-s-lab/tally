@@ -1554,7 +1554,7 @@ export function applyOperation(
 		if (ticket.attempts < ATTEMPT_BUDGET.unimplemented)
 			return reject(
 				"attemptsRemaining",
-				`Ticket ${ticket.id} has ${ticket.attempts} accepted work handoff(s); an unimplemented declaration needs ${ATTEMPT_BUDGET.unimplemented} distinct verified attempts, so resolve it into another attempt first`,
+				`Ticket ${ticket.id} has ${ticket.attempts} attempt(s); an unimplemented declaration needs ${ATTEMPT_BUDGET.unimplemented}, and only an accepted dispatch_submit counts as an attempt (escalations do not), so resolve it into another attempt first`,
 			);
 		const settled = settleEffects(next, { ticketId: ticket.id, ruling: operation.reason, effects: operation.effects }, facts, at);
 		if (!settled.ok) return settled;

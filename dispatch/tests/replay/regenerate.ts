@@ -2,7 +2,8 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
-import { compileWriteRecovery, type TraceManifest, WITNESS_NAMES, type WitnessName } from "./write-recovery.ts";
+import { WITNESS_NAMES as ARBITRATION_WITNESSES, compileSeatArbitration } from "./seat-arbitration.ts";
+import { compileWriteRecovery, WITNESS_NAMES as RECOVERY_WITNESSES } from "./write-recovery.ts";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = join(here, "..", "..");

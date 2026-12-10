@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-10
+
 ### Breaking Changes
 
 - `dispatch_step` `resolve` requires `kind`: `normative` adopts the current issue body as a new contract revision, records the ruling and drops every approval, while `operational` keeps the contract, the rulings and every approval, records only a note, and is refused while the issue body differs from the ticket contract

@@ -91,7 +91,7 @@
 		}
 	},
 	"scripts": {
-		"typecheck": "tsc --noEmit",
+		"typecheck": "tsc --noEmit && tsc --noEmit -p tests",
 		"lint": "biome check .",
 		"check": "bun run lint && bun run typecheck",
 		"test": "bun test",

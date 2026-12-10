@@ -366,7 +366,7 @@
     {
       "source": "dispatch.coordinator.controller",
       "target": "dispatch.coordinator.ompHost",
-      "title": "启停原生 omp 席位"
+      "title": "按席位 Profile 启停原生 omp 席位"
     },
     {
       "source": "dispatch.coordinator.controller",

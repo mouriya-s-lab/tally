@@ -18,7 +18,7 @@ model {
   }
 
   dispatch = system 'omp-dispatch' {
-    description '通过确定性工作流状态机、隔离席位与按需兜底仲裁将 GitHub issue 图交付为已合并的 PR 与已关闭的 issue'
+    description '以外部工作流状态机与按需兜底仲裁驱动按显式 Profile 预设运行的席位，将 GitHub issue 图交付为已合并的 PR 与已关闭的 issue'
 
     launcher = container 'Launcher' {
       technology '本机 HTTP 服务'
@@ -27,7 +27,7 @@ model {
 
     coordinator = container 'Coordinator' {
       technology 'Tern TSP 交付进程'
-      description '以程序化状态机编排一棵 issue 树的交付，运行并监督席位，为中枢与席位提供工具与提问接口，并在异常时唤醒兜底代理'
+      description '按所选工作流预设以程序化状态机编排一棵 issue 树的交付，按席位 Profile 运行并监督席位，为中枢与席位提供工具与提问接口，并在异常时唤醒兜底代理'
 
       surface = component 'Dispatch Surface' {
         description '在 Tern 中渲染交付概览界面，按操作员操作展开席位窗格并转交其对兜底代理的指示'
@@ -36,7 +36,7 @@ model {
         }
       }
       controller = component 'Workflow Controller' {
-        description '编译议程依赖图、自动推进工作流状态迁移并监测并行席位的工作区碰撞'
+        description '加载工作流预设、编译议程依赖图并为每个席位解析 Profile 预设，自动推进工作流状态迁移并监测并行席位的工作区碰撞'
         metadata {
           group '控制面'
         }
@@ -55,7 +55,7 @@ model {
         }
       }
       ompHost = component 'OMP Seat Host' {
-        description '在隔离工作区中以原生顶层 omp 进程运行席位，按流转场景选择分叉模式，并观测席位活性、按故障类别恢复席位'
+        description '在隔离工作区中按席位 Profile 预设以原生顶层 omp 进程运行席位，按流转场景选择分叉模式，并无侵入观测席位活性、按故障类别恢复席位'
         metadata {
           group '席位宿主'
         }
@@ -176,7 +176,7 @@ model {
   dispatch.coordinator.controller -> dispatch.coordinator.effects '请求外部写入'
   dispatch.coordinator.controller -> dispatch.coordinator.bridge '校验流转门槛、评审结论与未决上报'
   dispatch.coordinator.controller -> dispatch.coordinator.fallback '为建图缺陷、碰撞或未决上报唤醒兜底代理'
-  dispatch.coordinator.controller -> dispatch.coordinator.ompHost '启停原生 omp 席位'
+  dispatch.coordinator.controller -> dispatch.coordinator.ompHost '按席位 Profile 启停原生 omp 席位'
   dispatch.coordinator.controller -> dispatch.coordinator.oarHost '启停外部运行时席位'
   dispatch.coordinator.controller -> dispatch.agendaStore '持久化议程与工作流进度'
   dispatch.coordinator.ompHost -> dispatch.coordinator.bridge '通过受限工具桥提交交接、评审或上报'

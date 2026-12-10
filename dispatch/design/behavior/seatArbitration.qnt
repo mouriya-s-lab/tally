@@ -4,7 +4,7 @@
 // 或者兜底代理在底层工程故障或尚未穷尽替代方案时终判工单不可实现（REQ-122）。
 // 盒子：工作流控制器、工作席位、评审席位与停机拦截钩子（下面的各步）、兜底仲裁（fallbackResolve / fallbackDeclareUnimplemented）
 // 以及契约盒子 dispatch_coordinator_bridge；瞬时外部写入失败与并发规范变更分别由控制器的 escalateDuringMergeOrJudge 与兜底的规范裁决代表。
-// 工单交付是一串顺接的步骤（conveneTicket → launchWork → workHandoff → launchJudge → judgeApprove → attemptMerge），
+// 角色拆分工作流里，工单交付是一串顺接的步骤（conveneTicket → launchWork → workHandoff → launchJudge → judgeApprove → attemptMerge），
 // workHandoff 按工单风险层级为每个要求的评审角色各放一份待评审凭据；每一步从输入线取值、调用 Seat Bridge 端口、
 // 把凭据放到下一步的输入线上；席位仅在记入 handedOffSeats 后才能经停机钩子退出。
 module seatArbitration {

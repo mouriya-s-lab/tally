@@ -11,6 +11,7 @@ const preStepSchema = z.union([
 const ownerRoundSchema = z.union([
 	z.object({
 		kind: z.literal("commit"),
+		stopFirst: z.boolean().optional(),
 		before: z.array(preStepSchema).optional(),
 		write: z.record(z.string(), z.string()),
 		remove: z.array(z.string()).optional(),
@@ -23,15 +24,30 @@ const ownerRoundSchema = z.union([
 	}),
 	z.object({
 		kind: z.literal("escalate"),
-		escalation: z.enum(["question", "blocked", "split", "noCode"]),
+		escalation: z.enum(["question", "split", "noCode"]),
 		reason: z.string(),
 		tier: z.enum(["simple", "complex"]).optional(),
+	}),
+	z.object({
+		kind: z.literal("escalate"),
+		escalation: z.literal("blocked"),
+		cause: z.enum(["infrastructure", "contract", "external"]),
+		reason: z.string(),
 	}),
 	z.object({ kind: z.literal("quit") }),
 ]);
 export type OwnerRound = z.infer<typeof ownerRoundSchema>;
 
-const rulingSchema = z.object({ to: z.string(), ruling: z.string(), noCode: z.string().optional() });
+const rulingSchema = z.union([
+	z.object({
+		kind: z.enum(["operational", "normative"]),
+		to: z.string(),
+		ruling: z.string(),
+		noCode: z.string().optional(),
+		retryEffects: z.boolean().optional(),
+	}),
+	z.object({ kind: z.literal("unimplemented"), cause: z.enum(["contract", "external"]), reason: z.string() }),
+]);
 export type Ruling = z.infer<typeof rulingSchema>;
 
 const ticketSpecSchema = z.object({

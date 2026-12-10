@@ -7,7 +7,6 @@ export type SeatArbitrationWitness =
 	| "witnessMergedOnRevisedContract"
 	| "witnessUnimplementedAfterExhaustion"
 	| "witnessInfraRejected";
-export type Requirement = "REQ-91" | "REQ-120" | "REQ-121" | "REQ-122" | "REQ-123";
 export type Concern =
 	| { readonly model: "writeRecovery"; readonly witness: WitnessName }
 	| { readonly model: "seatArbitration"; readonly witness: SeatArbitrationWitness }
@@ -22,20 +21,20 @@ export type RegisterEntry =
 			readonly real: string;
 			readonly evidence: readonly string[];
 	  }
-	| { readonly kind: "unreplayed"; readonly concern: Concern; readonly reason: string }
-	| {
-			readonly kind: "unimplemented";
-			readonly concern: Concern;
-			readonly requirement: Requirement;
-			readonly missing: string;
-			readonly real: string;
-	  };
+	| { readonly kind: "unreplayed"; readonly concern: Concern; readonly reason: string };
 
 const crashAfterApply: Concern = { model: "writeRecovery", witness: "witnessCrashAfterApply" };
 const reconciledAfterCrash: Concern = { model: "writeRecovery", witness: "witnessReconciledAfterCrash" };
 const lateApply: Concern = { model: "writeRecovery", witness: "witnessLateApplyAfterUncertain" };
 const takeover: Concern = { model: null, risk: "killedCoordinatorTakeover" };
+const blockedStop: Concern = { model: "seatArbitration", witness: "witnessBlockedStopThenExit" };
+const infraRejected: Concern = { model: "seatArbitration", witness: "witnessInfraRejected" };
+const operationalRetry: Concern = { model: "seatArbitration", witness: "witnessOperationalRetryPreservesApproval" };
+const unimplementedAfterExhaustion: Concern = { model: "seatArbitration", witness: "witnessUnimplementedAfterExhaustion" };
+const mergedOnRevised: Concern = { model: "seatArbitration", witness: "witnessMergedOnRevisedContract" };
 const STATE_MACHINE = "tests/ticket-state-machine.test.ts";
+const UNIMPLEMENTED_UNIT =
+	"an unimplemented declaration needs an admissible cause and two attempts, lets finish complete, and a later ruling reopens it";
 
 export const REGISTER: readonly RegisterEntry[] = [
 	{ kind: "scenario", concern: crashAfterApply, cases: ["restart-meerkat/arrived"] },
@@ -83,34 +82,25 @@ export const REGISTER: readonly RegisterEntry[] = [
 		reason:
 			"neither model has a coordinator crash for seats: seatArbitration never kills the coordinator, and writeRecovery's crash and reconcile cover interrupted writes only",
 	},
+	{ kind: "scenario", concern: blockedStop, cases: ["stall", "abandon"] },
 	{
-		kind: "unimplemented",
-		concern: { model: "seatArbitration", witness: "witnessBlockedStopThenExit" },
-		requirement: "REQ-120",
-		missing: "a native stop hook that sends a continue nudge instead of letting a seat exit without an accepted handoff",
-		real: "a seat that exits without handing off goes through DispatchController.seatExited to abandonSeat and escalates its ticket",
+		kind: "unit",
+		concern: blockedStop,
+		file: STATE_MACHINE,
+		tests: ["a stopping seat is nudged until its reminders run out and released once handed off, superseded, or no longer offered"],
 	},
+	{ kind: "scenario", concern: infraRejected, cases: ["infra"] },
+	{ kind: "unit", concern: infraRejected, file: STATE_MACHINE, tests: [UNIMPLEMENTED_UNIT] },
+	{ kind: "scenario", concern: operationalRetry, cases: ["merge-retry"] },
 	{
-		kind: "unimplemented",
-		concern: { model: "seatArbitration", witness: "witnessInfraRejected" },
-		requirement: "REQ-122",
-		missing: "classifying an escalation as an infrastructure fault the bridge rejects with a nudge, apart from contract or external causes",
-		real: "escalate accepts blocked, split, noCode and question; none is rejected by cause",
+		kind: "unit",
+		concern: operationalRetry,
+		file: STATE_MACHINE,
+		tests: ["an operational ruling is refused once the issue body changed; a normative ruling adopts it as a new contract"],
 	},
-	{
-		kind: "unimplemented",
-		concern: { model: "seatArbitration", witness: "witnessOperationalRetryPreservesApproval" },
-		requirement: "REQ-123",
-		missing: "an operational ruling that resumes the merge and keeps the review approval",
-		real: "resolveTicket clears every gate on any ruling, so the ticket is reviewed again",
-	},
-	{
-		kind: "unimplemented",
-		concern: { model: "seatArbitration", witness: "witnessUnimplementedAfterExhaustion" },
-		requirement: "REQ-121",
-		missing: "counting independent work attempts and declaring a ticket unimplemented once they run out",
-		real: "no attempt budget exists; Main resolves or escalates every round by hand",
-	},
+	{ kind: "scenario", concern: unimplementedAfterExhaustion, cases: ["unimplemented"] },
+	{ kind: "unit", concern: unimplementedAfterExhaustion, file: STATE_MACHINE, tests: [UNIMPLEMENTED_UNIT] },
+	{ kind: "scenario", concern: mergedOnRevised, cases: ["tree"] },
 	{
 		kind: "unit",
 		concern: { model: "seatArbitration", witness: "witnessStaleJudgeRejected" },
@@ -124,7 +114,7 @@ export const REGISTER: readonly RegisterEntry[] = [
 	},
 	{
 		kind: "unit",
-		concern: { model: "seatArbitration", witness: "witnessMergedOnRevisedContract" },
+		concern: mergedOnRevised,
 		file: STATE_MACHINE,
 		tests: [
 			"Main cannot resolve directly to merge without a passed Reviewing gate",
@@ -149,7 +139,5 @@ export function describeEntry(entry: RegisterEntry): string {
 			return `drift: the model holds ${entry.model}; the implementation ${entry.real} (${entry.evidence.join(", ")})`;
 		case "unreplayed":
 			return `not replayed: ${entry.reason}`;
-		case "unimplemented":
-			return `${entry.requirement} unimplemented: ${entry.missing}; today ${entry.real}`;
 	}
 }

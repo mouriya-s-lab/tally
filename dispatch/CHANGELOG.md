@@ -10,9 +10,9 @@
 
 ### Added
 
-- A seat whose turn ends without a handoff is prompted to continue up to three times before its ticket escalates; seats on a superseded revision or a state that no longer offers their role are let go without a prompt
+- A seat whose turn ends without a handoff is prompted to continue up to three times before its ticket escalates; a seat whose model request failed escalates at once, and seats on a superseded revision or a state that no longer offers their role are let go without a prompt
 - Every accepted `dispatch_submit` counts as an attempt on its ticket, and `dispatch_step` `unimplemented` declares an Escalated delivery ticket with at least two attempts unimplemented for a `contract` or `external` cause; the ticket ends in the reserved state `Unimplemented`, does not count as delivered, and lets `finish` complete without the parent closure
-- `tests/seat-arbitration-replay.test.ts` replays every `seatArbitration.qnt` witness and seeded random traces against the real controller, with tamper counterexamples for each arbitration rule
+- `tests/seat-arbitration-replay.test.ts` replays every `seatArbitration.qnt` witness and seeded random traces against the real controller, with tamper counterexamples for each arbitration rule; the state-flow simulation adds `stall`, `infra`, `merge-retry` and `unimplemented` cases, and its witness register maps every `seatArbitration` witness to a simulation case and unit tests
 
 ### Changed
 

@@ -559,6 +559,7 @@ class Replay {
 		}
 		const resolved = await live.controller.execute(live.main, {
 			op: "resolve",
+			kind: "normative",
 			ticketId: ticket.id,
 			revision: ticket.revision,
 			ruling: `Create the follow-up issue for ${effect}.`,

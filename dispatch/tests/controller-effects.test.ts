@@ -314,6 +314,7 @@ test("Main can adopt a source-confirmed external merge below the target head in 
 		).toBe(true);
 		const adopted = await controller.execute(main, {
 			op: "resolve",
+			kind: "normative",
 			ticketId: "one",
 			revision: controller.snapshot()!.tickets[0]!.revision,
 			ruling: "The author merged this change externally; verify the contained merge.",

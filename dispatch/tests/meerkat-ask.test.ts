@@ -424,6 +424,7 @@ test("Main retries a failed guardians request by resolving to Asking; the reques
 		const revision = h.controller.snapshot()!.tickets[0]!.revision;
 		const early = await h.controller.execute(MAIN, {
 			op: "resolve",
+			kind: "normative",
 			ticketId: "one",
 			revision,
 			ruling: "Wait on the guardians.",
@@ -442,6 +443,7 @@ test("Main retries a failed guardians request by resolving to Asking; the reques
 		expect(asking.state).toBe("Asking");
 		const resolved = await h.controller.execute(MAIN, {
 			op: "resolve",
+			kind: "normative",
 			ticketId: "one",
 			revision: asking.revision,
 			ruling: "The guardians are reachable again; ask them again.",

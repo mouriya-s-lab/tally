@@ -552,6 +552,7 @@ test("independent tickets are runnable while a dependent waits for source-confir
 			agenda,
 			{
 				op: "resolve",
+				kind: "normative",
 				ticketId: TICKET,
 				revision: ticketOf(agenda).revision,
 				ruling: "Verified the existing behavior.",
@@ -636,7 +637,15 @@ test("parent membership remains valid after a topology ruling and closure reject
 	expect(
 		applyOperation(
 			agenda,
-			{ op: "resolve", ticketId: TICKET, revision: 1, to: "Coding", ruling: "Remove still attached child.", remove: ["other"] },
+			{
+				op: "resolve",
+				kind: "normative",
+				ticketId: TICKET,
+				revision: 1,
+				to: "Coding",
+				ruling: "Remove still attached child.",
+				remove: ["other"],
+			},
 			main,
 			facts,
 			AT,
@@ -648,6 +657,7 @@ test("parent membership remains valid after a topology ruling and closure reject
 			agenda,
 			{
 				op: "resolve",
+				kind: "normative",
 				ticketId: TICKET,
 				revision: 1,
 				to: "Coding",
@@ -673,6 +683,7 @@ test("parent membership remains valid after a topology ruling and closure reject
 			agenda,
 			{
 				op: "resolve",
+				kind: "normative",
 				ticketId: closure.id,
 				revision: closure.revision,
 				to: "Reviewing",
@@ -722,7 +733,15 @@ test("Main revoking noCode cancels its queued close before coding resumes", () =
 	agenda = unwrap(
 		applyOperation(
 			agenda,
-			{ op: "resolve", ticketId: TICKET, revision: 1, to: "Closing", noCode: "Already satisfied.", ruling: "First inspection." },
+			{
+				op: "resolve",
+				kind: "normative",
+				ticketId: TICKET,
+				revision: 1,
+				to: "Closing",
+				noCode: "Already satisfied.",
+				ruling: "First inspection.",
+			},
 			main,
 			facts,
 			AT,
@@ -737,6 +756,7 @@ test("Main revoking noCode cancels its queued close before coding resumes", () =
 			agenda,
 			{
 				op: "resolve",
+				kind: "normative",
 				ticketId: TICKET,
 				revision: ticketOf(agenda).revision,
 				to: "Coding",
@@ -1278,6 +1298,7 @@ test("configured action X reruns each distinct failing actions run, while closeI
 					agenda,
 					{
 						op: "resolve",
+						kind: "normative",
 						ticketId: TICKET,
 						revision: ticketOf(agenda).revision,
 						to: "X",
@@ -1332,7 +1353,14 @@ test("Main cannot resolve directly to merge without a passed Reviewing gate", ()
 		before = structuredClone(agenda);
 	const result = applyOperation(
 		agenda,
-		{ op: "resolve", ticketId: TICKET, revision: ticketOf(agenda).revision, to: "Merging", ruling: "Attempt to bypass review." },
+		{
+			op: "resolve",
+			kind: "normative",
+			ticketId: TICKET,
+			revision: ticketOf(agenda).revision,
+			to: "Merging",
+			ruling: "Attempt to bypass review.",
+		},
 		main,
 		facts,
 		AT,
@@ -1394,6 +1422,7 @@ test("merge waits without an effect until its dependency is delivered", () => {
 			agenda,
 			{
 				op: "resolve",
+				kind: "normative",
 				ticketId: "dependency",
 				revision: 1,
 				to: "Closing",
@@ -1434,6 +1463,7 @@ test("leaving an action entry cancels its ready effects and a late confirmation 
 			agenda,
 			{
 				op: "resolve",
+				kind: "normative",
 				ticketId: TICKET,
 				revision: ticketOf(agenda).revision,
 				to: "Coding",
@@ -1467,7 +1497,15 @@ test("reopening a Done issue escalates the final-state invariant", () => {
 	agenda = unwrap(
 		applyOperation(
 			agenda,
-			{ op: "resolve", ticketId: TICKET, revision: 1, to: "Closing", ruling: "Already delivered.", noCode: "No code needed." },
+			{
+				op: "resolve",
+				kind: "normative",
+				ticketId: TICKET,
+				revision: 1,
+				to: "Closing",
+				ruling: "Already delivered.",
+				noCode: "No code needed.",
+			},
 			main,
 			facts,
 			AT,
@@ -1571,6 +1609,7 @@ describe("review regressions", () => {
 				agenda,
 				{
 					op: "resolve",
+					kind: "normative",
 					ticketId: id,
 					revision: agenda.closure!.revision,
 					ruling: "Permission fixed; close again.",
@@ -1598,7 +1637,15 @@ describe("review regressions", () => {
 		const agenda = conveneTicket(workflow);
 		const result = applyOperation(
 			agenda,
-			{ op: "resolve", ticketId: TICKET, revision: 1, ruling: "Already satisfied.", to: "Done", noCode: "Nothing to change." },
+			{
+				op: "resolve",
+				kind: "normative",
+				ticketId: TICKET,
+				revision: 1,
+				ruling: "Already satisfied.",
+				to: "Done",
+				noCode: "Nothing to change.",
+			},
 			attachedMain(agenda),
 			openSource(),
 			AT,
@@ -1619,6 +1666,7 @@ describe("review regressions", () => {
 				agenda,
 				{
 					op: "resolve",
+					kind: "normative",
 					ticketId: TICKET,
 					revision: ticketOf(agenda).revision,
 					ruling: "Deliver on release instead.",

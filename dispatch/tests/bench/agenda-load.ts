@@ -261,6 +261,7 @@ try {
 				must(
 					await dispatch.execute(main, {
 						op: "resolve",
+						kind: "normative",
 						ticketId,
 						revision,
 						ruling: `Ruling ${index}: keep coding on the current contract.`,

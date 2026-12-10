@@ -209,6 +209,7 @@ test("entering Done from another state queues Status done; settling its write by
 			state,
 			{
 				op: "resolve",
+				kind: "normative",
 				ticketId: "one",
 				revision: state.tickets[0]!.revision,
 				ruling: `Rule ${to}.`,
@@ -382,6 +383,7 @@ test("a Meerkat record write never escalates its ticket or supersedes the live O
 			(
 				await dispatch.execute(main, {
 					op: "resolve",
+					kind: "normative",
 					ticketId: "one",
 					revision: escalated.revision,
 					ruling: "Retry the implementation.",
@@ -436,6 +438,7 @@ test("retry queues a Meerkat record again when the source lacks it, adopts one t
 			state,
 			{
 				op: "resolve",
+				kind: "normative",
 				ticketId: "one",
 				revision: state.tickets[0]!.revision,
 				ruling: "Retry the writes.",
@@ -580,6 +583,7 @@ async function lostFirstWrites(name: string) {
 	const resolve = (ruling: string) =>
 		dispatch.execute(main, {
 			op: "resolve",
+			kind: "normative",
 			ticketId: "one",
 			revision: dispatch.snapshot()!.tickets[0]!.revision,
 			ruling,

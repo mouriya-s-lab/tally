@@ -1,3 +1,4 @@
+import type { ControllerOptions } from "../../src/runtime/controller.ts";
 import type { WitnessName } from "../replay/write-recovery.ts";
 
 export type SeatArbitrationWitness =
@@ -124,6 +125,100 @@ export const REGISTER: readonly RegisterEntry[] = [
 		],
 	},
 ];
+
+export type ReplayModel = NonNullable<Concern["model"]>;
+export type SubstitutedPort = keyof Pick<ControllerOptions, "github" | "host" | "process">;
+export type Channel =
+	| { readonly kind: "scenario"; readonly cases: readonly string[] }
+	| { readonly kind: "unit"; readonly file: string; readonly tests: readonly string[] }
+	| { readonly kind: "gate"; readonly command: string };
+export type Substitution = {
+	readonly standIn: string;
+	readonly unseen: string;
+	readonly channels: readonly Channel[];
+	readonly unwatched: string;
+};
+
+const GITHUB_UNWATCHED =
+	"GitHub and the gh CLI themselves: tests/sim/github-sim.ts and tests/github-fixture.ts answer src/ports/github.ts from a model of gh, and no test talks to GitHub, so a change in what GitHub or gh answers first shows in a real coordinator run";
+const HOST_UNWATCHED =
+	"host behaviour on paths only the full bun run sim drives (forks, MCP tools added during a call, coordinator restarts) between runs of it";
+const PROCESS_UNWATCHED = "the process table of an operating system no check runs on";
+const HOST_GATE: Channel = { kind: "gate", command: "bun ../shared/deps.ts gate ." };
+const MCP_PROBE: Channel = {
+	kind: "unit",
+	file: "tests/host-contract.test.ts",
+	tests: ["the MCP manager singleton hands seat launch a follower that mints proxies and disposes"],
+};
+const JOB_PROBE: Channel = {
+	kind: "unit",
+	file: "tests/host-jobs.test.ts",
+	tests: ["a seat runs as an owned task job on the host manager and its completion is not pushed to Main"],
+};
+const PROCESS_PORT: Channel = {
+	kind: "unit",
+	file: "tests/process-port.test.ts",
+	tests: [
+		"the OS names this process by pid and a start time that a second read repeats",
+		"a process that has exited is absent from the OS process table",
+	],
+};
+
+export const SUBSTITUTIONS: Readonly<Record<ReplayModel, Readonly<Record<SubstitutedPort, Substitution>>>> = {
+	writeRecovery: {
+		github: {
+			standIn:
+				"GitHubLink over GitHubRecord in tests/replay/write-recovery.ts, an in-memory issue list in which each createIssue request takes effect or not and is answered or not as the trace step says",
+			unseen:
+				"what GitHub and gh answer src/ports/github.ts for issue writes and reads: exit codes, output shapes, timeouts, error mapping, and whether a read right after a write shows it",
+			channels: [{ kind: "scenario", cases: ["restart-meerkat/arrived", "restart-meerkat/lost", "restart-meerkat/dropped"] }],
+			unwatched: GITHUB_UNWATCHED,
+		},
+		host: {
+			standIn: "HOST in tests/replay/write-recovery.ts, which refuses bind and launch because the model seats nobody",
+			unseen: "the omp seat launch, session events, stop hook, MCP follower and async job manager that src/ports/host.ts drives",
+			channels: [{ kind: "scenario", cases: ["merge-retry", "stall"] }, MCP_PROBE, JOB_PROBE, HOST_GATE],
+			unwatched: HOST_UNWATCHED,
+		},
+		process: {
+			standIn: "ProcessTable in tests/process-fixture.ts, one fake pid and start time per coordinator epoch",
+			unseen:
+				"how the operating system reports a pid and its start time to src/ports/process.ts when a coordinator dies and another takes over",
+			channels: [PROCESS_PORT, { kind: "scenario", cases: ["restart"] }],
+			unwatched: PROCESS_UNWATCHED,
+		},
+	},
+	seatArbitration: {
+		github: {
+			standIn:
+				"GitHubRecord in tests/replay/seat-arbitration.ts, whose pull requests, heads, required checks and merges answer as the trace step says",
+			unseen: "what GitHub and gh answer src/ports/github.ts for pull request heads, required checks and merges",
+			channels: [
+				{ kind: "scenario", cases: ["merge-retry", "head", "ci"] },
+				{
+					kind: "unit",
+					file: "tests/github-pagination.test.ts",
+					tests: ["reads every status check page and every branch rules page of a pull request"],
+				},
+			],
+			unwatched: GITHUB_UNWATCHED,
+		},
+		host: {
+			standIn:
+				"SeatTable in tests/replay/seat-arbitration.ts, which only records launches, while the replay calls the controller's seatStopping itself in place of the omp stop hook",
+			unseen:
+				"the omp seat launch through createAgentSession and the session end and stop events that src/ports/host.ts turns into seatStopping calls",
+			channels: [{ kind: "scenario", cases: ["stall", "abandon", "infra"] }, MCP_PROBE, JOB_PROBE, HOST_GATE],
+			unwatched: HOST_UNWATCHED,
+		},
+		process: {
+			standIn: "ProcessTable in tests/process-fixture.ts with one coordinator process that never dies",
+			unseen: "how the operating system reports the coordinator's pid and start time to src/ports/process.ts",
+			channels: [PROCESS_PORT],
+			unwatched: PROCESS_UNWATCHED,
+		},
+	},
+};
 
 export function concernName(concern: Concern): string {
 	return concern.model === null ? concern.risk : `${concern.model}.${concern.witness}`;

@@ -19,7 +19,7 @@ import { createAgendaFiles } from "../../src/ports/state.ts";
 import { askCases } from "./ask.ts";
 import { git, remotePath, type SimState, seedGitHub, withState } from "./github-sim.ts";
 import type { Expect, Scenario, TicketSpec } from "./scenario.ts";
-import { concernName, describeEntry, REGISTER } from "./witnesses.ts";
+import { concernName, describeEntry, REGISTER, SUBSTITUTIONS } from "./witnesses.ts";
 
 const ROOT = resolve(import.meta.dir, "../..");
 const MEERKAT_CONFIG = join(ROOT, "tests/sim/meerkat-config");
@@ -1724,6 +1724,13 @@ for (const entry of REGISTER)
 	if (entry.kind === "scenario")
 		for (const name of entry.cases)
 			if (!known.has(name)) throw new Error(`The witness register maps ${concernName(entry.concern)} to the missing sim case ${name}`);
+for (const [model, ports] of Object.entries(SUBSTITUTIONS))
+	for (const [port, substitution] of Object.entries(ports))
+		for (const channel of substitution.channels)
+			if (channel.kind === "scenario")
+				for (const name of channel.cases)
+					if (!known.has(name))
+						throw new Error(`The substitution register watches the ${model} ${port} port with the missing sim case ${name}`);
 
 export type CaseOutcome = { readonly failures: readonly string[]; readonly dir: string; readonly seconds: number };
 

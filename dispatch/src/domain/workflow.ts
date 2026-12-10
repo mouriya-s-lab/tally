@@ -1,3 +1,5 @@
+import { CACHE_TTLS, type CacheTtl, describeHarnessError, type HarnessSpec, harnessFields, parseHarnessChoice } from "./harness.ts";
+import { RISK_TIERS, type RiskTier } from "./meta.ts";
 import type { ChecksSnapshot, DeepReadonly, ParseError, PrSnapshot, Result, Role, Verdict } from "./model.ts";
 
 export const ESCALATE = "escalate";
@@ -8,18 +10,24 @@ export const ASKING = "Asking";
 /** No workflow state may take its name. */
 export const REPLACED = "Replaced";
 export const UNIMPLEMENTED = "Unimplemented";
+export const SUSPENDED_ON_GRAPH = "SuspendedOnGraph";
 
 export type Condition =
 	| { kind: "checks"; is: ChecksSnapshot["kind"] }
 	| { kind: "mergeable"; is: PrSnapshot["mergeable"] }
 	| { kind: "visits"; state: string; atLeast: number }
+	| { kind: "tier"; is: RiskTier }
 	| { kind: "all"; of: Condition[] }
 	| { kind: "any"; of: Condition[] }
 	| { kind: "not"; of: Condition };
 export type Branch = { when: Condition; to: string };
 export type Route = { branches: Branch[]; otherwise: string };
 export type Guard = { when: Condition; otherwise: string };
-export type Judge = { role: Role; agent: string; brief: string };
+export const JUDGE_STANCES = ["whiteBox", "blackBox", "postMerge", "contractVerifier"] as const;
+export type JudgeStance = (typeof JUDGE_STANCES)[number];
+export type JudgeSubject = "pullRequest" | "mergeCommit" | "parent";
+export type SeatOptions = { harness?: HarnessSpec; model?: string; effort?: string; cacheTtl?: CacheTtl };
+export type Judge = { role: Role; agent: string; brief: string; stance?: JudgeStance } & SeatOptions;
 export type Observe = { checksFailed: string; conflict: string; behind: string; drift: string };
 export type TicketAction =
 	| { kind: "publishPr" }
@@ -27,7 +35,14 @@ export type TicketAction =
 	| { kind: "closeIssue"; requires: string[] }
 	| { kind: "rerunChecks" };
 export type TicketState =
-	| { kind: "work"; role: Role; agent: string; brief: string; guard: Guard | null; on: { submitted: Route; escalated: Route } }
+	| ({
+			kind: "work";
+			role: Role;
+			agent: string;
+			brief: string;
+			guard: Guard | null;
+			on: { submitted: Route; escalated: Route };
+	  } & SeatOptions)
 	| {
 			kind: "judge";
 			subject: "pullRequest";
@@ -68,6 +83,13 @@ type Raw = Record<string, unknown>;
 const NAME = /^[A-Za-z][A-Za-z0-9_-]*$/;
 const CHECKS = ["passing", "failing", "pending", "unknown"] as const satisfies readonly ChecksSnapshot["kind"][];
 const MERGEABLE = ["yes", "no", "behind", "draft", "unknown"] as const satisfies readonly PrSnapshot["mergeable"][];
+const SEAT = ["harness", "runtime", "model", "effort", "cacheTtl"] as const;
+const STANCE_SUBJECTS: { readonly [Stance in JudgeStance]: readonly JudgeSubject[] } = {
+	whiteBox: ["pullRequest"],
+	blackBox: ["pullRequest", "mergeCommit", "parent"],
+	postMerge: ["mergeCommit"],
+	contractVerifier: ["pullRequest"],
+};
 
 function record(value: unknown, path: string, keys: readonly string[]): Raw {
 	if (typeof value !== "object" || value === null || Array.isArray(value)) throw new Invalid(path, "must be a mapping");
@@ -94,9 +116,9 @@ function oneOf<const T extends readonly string[]>(value: unknown, path: string, 
 	return value;
 }
 function condition(value: unknown, path: string): Condition {
-	const raw = record(value, path, ["checks", "mergeable", "visits", "all", "any", "not"]);
+	const raw = record(value, path, ["checks", "mergeable", "visits", "tier", "all", "any", "not"]);
 	const keys = Object.keys(raw);
-	if (keys.length !== 1) throw new Invalid(path, "a condition has exactly one of checks, mergeable, visits, all, any, not");
+	if (keys.length !== 1) throw new Invalid(path, "a condition has exactly one of checks, mergeable, visits, tier, all, any, not");
 	const key = keys[0]!;
 	switch (key) {
 		case "checks":
@@ -110,6 +132,8 @@ function condition(value: unknown, path: string): Condition {
 				throw new Invalid(`${path}.visits.atLeast`, "must be a positive whole number");
 			return { kind: "visits", state: name(visits.state, `${path}.visits.state`), atLeast };
 		}
+		case "tier":
+			return { kind: "tier", is: oneOf(raw.tier, `${path}.tier`, RISK_TIERS) };
 		case "all":
 		case "any": {
 			const of = list(raw[key], `${path}.${key}`).map((item, index) => condition(item, `${path}.${key}[${index}]`));
@@ -159,13 +183,26 @@ function guard(raw: Raw, path: string): Guard | null {
 	if (raw.when === undefined || raw.otherwise === undefined) throw new Invalid(path, "when and otherwise must be given together");
 	return { when: condition(raw.when, `${path}.when`), otherwise: name(raw.otherwise, `${path}.otherwise`) };
 }
+function seatOptions(raw: Raw, path: string): SeatOptions {
+	const harness = parseHarnessChoice(raw.harness, raw.runtime);
+	if (!harness.ok)
+		throw new Invalid(`${path}.${harness.error.kind === "unknownHarness" ? "harness" : "runtime"}`, describeHarnessError(harness.error));
+	return {
+		...(harness.value ? { harness: harness.value } : {}),
+		...(raw.model === undefined ? {} : { model: text(raw.model, `${path}.model`) }),
+		...(raw.effort === undefined ? {} : { effort: text(raw.effort, `${path}.effort`) }),
+		...(raw.cacheTtl === undefined ? {} : { cacheTtl: oneOf(raw.cacheTtl, `${path}.cacheTtl`, CACHE_TTLS) }),
+	};
+}
 function judges(value: unknown, path: string): Judge[] {
 	return list(value, path).map((item, index) => {
-		const raw = record(item, `${path}[${index}]`, ["role", "agent", "brief"]);
+		const raw = record(item, `${path}[${index}]`, ["role", "agent", "brief", "stance", ...SEAT]);
 		return {
 			role: name(raw.role, `${path}[${index}].role`),
 			agent: text(raw.agent, `${path}[${index}].agent`),
 			brief: text(raw.brief, `${path}[${index}].brief`),
+			...(raw.stance === undefined ? {} : { stance: oneOf(raw.stance, `${path}[${index}].stance`, JUDGE_STANCES) }),
+			...seatOptions(raw, `${path}[${index}]`),
 		};
 	});
 }
@@ -196,6 +233,7 @@ function ticketState(value: unknown, path: string): TicketState {
 			"role",
 			"agent",
 			"brief",
+			...SEAT,
 			"subject",
 			"judges",
 			"action",
@@ -209,12 +247,13 @@ function ticketState(value: unknown, path: string): TicketState {
 	);
 	switch (kind) {
 		case "work": {
-			const raw = record(value, path, ["kind", ...GUARD, "role", "agent", "brief", "on"]);
+			const raw = record(value, path, ["kind", ...GUARD, "role", "agent", "brief", ...SEAT, "on"]);
 			return {
 				kind,
 				role: name(raw.role, `${path}.role`),
 				agent: text(raw.agent, `${path}.agent`),
 				brief: text(raw.brief, `${path}.brief`),
+				...seatOptions(raw, path),
 				guard: guard(raw, path),
 				on: outcomes(raw.on, `${path}.on`, ["submitted", "escalated"]),
 			};
@@ -320,6 +359,8 @@ function states<S>(value: unknown, path: string, parse: (value: unknown, path: s
 		if (key === ASKING) throw new Invalid(`${path}.${key}`, `${key} is reserved for a worker question the intent guardians settle`);
 		if (key === REPLACED) throw new Invalid(`${path}.${key}`, `${key} is reserved for a ticket whose issue was replaced while it asked`);
 		if (key === UNIMPLEMENTED) throw new Invalid(`${path}.${key}`, `${key} is reserved for a ticket Main declared unimplemented`);
+		if (key === SUSPENDED_ON_GRAPH)
+			throw new Invalid(`${path}.${key}`, `${key} is reserved for a ticket suspended behind a runtime touch-set collision`);
 		result[key] = parse(item, `${path}.${key}`);
 	}
 	if (!Object.keys(result).length) throw new Invalid(path, "must define at least one state");
@@ -345,6 +386,7 @@ function flatten(condition: Condition): Condition[] {
 		case "checks":
 		case "mergeable":
 		case "visits":
+		case "tier":
 			return [condition];
 	}
 }
@@ -374,6 +416,8 @@ function validateMachine(machine: Record<string, AnyState>, entries: string[], p
 				throw new Invalid(`${path}.states.${key}`, `visits names unknown state ${item.state}`);
 			if (parent && (item.kind === "checks" || item.kind === "mergeable"))
 				throw new Invalid(`${path}.states.${key}`, "the parent machine has no pull request; use visits, all, any or not");
+			if (parent && item.kind === "tier")
+				throw new Invalid(`${path}.states.${key}`, "the parent machine has no ticket tier; use visits, all, any or not");
 		}
 		const seen = new Set<string>([key]);
 		for (let next = state.guard?.otherwise; next && next !== ESCALATE; next = machine[next]?.guard?.otherwise) {
@@ -406,6 +450,7 @@ function validate(workflow: Workflow): void {
 	);
 	validateMachine(parent, [workflow.parent.initial], "parent", true);
 	const agents = new Map<Role, string>(),
+		harnesses = new Map<Role, HarnessSpec | undefined>(),
 		judgeRoles = new Set<Role>();
 	for (const [key, state] of Object.entries(ticket))
 		if (state.kind === "work") {
@@ -415,17 +460,35 @@ function validate(workflow: Workflow): void {
 					`ticket.states.${key}.agent`,
 					`work role ${state.role} continues one session, so every state of it must use agent ${agent}`,
 				);
+			const harness = harnesses.get(state.role);
+			if (
+				harnesses.has(state.role) &&
+				(harness?.kind !== state.harness?.kind ||
+					(harness?.kind === "oar" && state.harness?.kind === "oar" && harness.runtime !== state.harness.runtime))
+			)
+				throw new Invalid(
+					`ticket.states.${key}.harness`,
+					`work role ${state.role} continues one session, so every state of it must use the same harness and runtime`,
+				);
 			agents.set(state.role, state.agent);
+			harnesses.set(state.role, state.harness);
 		}
-	for (const [machine, map] of [
+	const machines: [string, Record<string, AnyState>][] = [
 		["ticket", ticket],
 		["parent", parent],
-	] as const)
+	];
+	for (const [machine, map] of machines)
 		for (const [key, state] of Object.entries(map)) {
 			if (state.kind !== "judge") continue;
+			const subject: JudgeSubject = "subject" in state ? state.subject : "parent";
 			for (const judge of state.judges) {
 				if (agents.has(judge.role) || judgeRoles.has(judge.role))
 					throw new Invalid(`${machine}.states.${key}.judges`, `role ${judge.role} is configured more than once`);
+				if (judge.stance && !STANCE_SUBJECTS[judge.stance].includes(subject))
+					throw new Invalid(
+						`${machine}.states.${key}.judges`,
+						`role ${judge.role} takes stance ${judge.stance}, which judges only ${STANCE_SUBJECTS[judge.stance].join(" or ")} subjects`,
+					);
 				judgeRoles.add(judge.role);
 			}
 		}
@@ -529,6 +592,8 @@ export function encodeWorkflow(workflow: Workflow): unknown {
 				return { mergeable: item.is };
 			case "visits":
 				return { visits: { state: item.state, atLeast: item.atLeast } };
+			case "tier":
+				return { tier: item.is };
 			case "all":
 			case "any":
 				return { [item.kind]: item.of.map(condition) };
@@ -542,6 +607,20 @@ export function encodeWorkflow(workflow: Workflow): unknown {
 			: item.otherwise;
 	const on = (item: Record<string, Route>) => Object.fromEntries(Object.entries(item).map(([key, value]) => [key, route(value)]));
 	const guard = (item: Guard | null) => (item ? { when: condition(item.when), otherwise: item.otherwise } : {});
+	const seat = (item: SeatOptions) => ({
+		...(item.harness ? harnessFields(item.harness) : {}),
+		...(item.model === undefined ? {} : { model: item.model }),
+		...(item.effort === undefined ? {} : { effort: item.effort }),
+		...(item.cacheTtl === undefined ? {} : { cacheTtl: item.cacheTtl }),
+	});
+	const judges = (items: Judge[]) =>
+		items.map((item) => ({
+			role: item.role,
+			agent: item.agent,
+			brief: item.brief,
+			...(item.stance === undefined ? {} : { stance: item.stance }),
+			...seat(item),
+		}));
 	const branches = (state: { branches: Branch[]; otherwise: string | null }) => [
 		...state.branches.map((branch) => ({ when: condition(branch.when), to: branch.to })),
 		...(state.otherwise ? [{ to: state.otherwise }] : []),
@@ -549,13 +628,21 @@ export function encodeWorkflow(workflow: Workflow): unknown {
 	const ticket = (state: TicketState): unknown => {
 		switch (state.kind) {
 			case "work":
-				return { kind: state.kind, ...guard(state.guard), role: state.role, agent: state.agent, brief: state.brief, on: on(state.on) };
+				return {
+					kind: state.kind,
+					...guard(state.guard),
+					role: state.role,
+					agent: state.agent,
+					brief: state.brief,
+					...seat(state),
+					on: on(state.on),
+				};
 			case "judge":
 				return {
 					kind: state.kind,
 					...guard(state.guard),
 					subject: state.subject,
-					judges: state.judges,
+					judges: judges(state.judges),
 					...(state.subject === "pullRequest" ? { observe: state.observe } : {}),
 					on: on(state.on),
 				};
@@ -579,7 +666,7 @@ export function encodeWorkflow(workflow: Workflow): unknown {
 	const parent = (state: ParentState): unknown => {
 		switch (state.kind) {
 			case "judge":
-				return { kind: state.kind, ...guard(state.guard), judges: state.judges, on: on(state.on) };
+				return { kind: state.kind, ...guard(state.guard), judges: judges(state.judges), on: on(state.on) };
 			case "action":
 				return { kind: state.kind, ...guard(state.guard), action: state.action.kind, requires: state.action.requires, on: on(state.on) };
 			case "decision":

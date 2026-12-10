@@ -358,9 +358,11 @@ test("convene checks every configured agent and refuses the agenda when one cann
 		],
 	};
 	const verifying = custom.ticket.states.Verifying!,
+		contract = custom.ticket.states.ContractVerifying!,
 		parent = custom.parent.states.Reviewing!;
-	if (verifying.kind !== "judge" || parent.kind !== "judge") throw new Error("Expected judge states");
+	if (verifying.kind !== "judge" || contract.kind !== "judge" || parent.kind !== "judge") throw new Error("Expected judge states");
 	verifying.judges = [{ role: "deploy", agent: "deployer", brief: "Verify." }];
+	contract.judges = [{ role: "narrow", agent: "verifier", brief: "Verify the narrow contract." }];
 	parent.judges = [{ role: "release", agent: "parent-agent", brief: "Release." }];
 	const checked: string[][] = [];
 	const refusing: HostPort = {
@@ -413,7 +415,7 @@ test("convene checks every configured agent and refuses the agenda when one cann
 			tickets: [{ id: "one", issue, target: { repo: repository, base: "main" }, dependsOn: [], adoptPr: null }],
 		});
 		expect(convened).toMatchObject({ ok: false, error: { kind: "host", error: { kind: "precondition" } } });
-		expect(new Set(checked.flat())).toEqual(new Set(["builder", "checker", "missing-agent", "deployer", "parent-agent"]));
+		expect(new Set(checked.flat())).toEqual(new Set(["builder", "checker", "missing-agent", "verifier", "deployer", "parent-agent"]));
 		expect(controller.snapshot()).toBeNull();
 		expect(await files.list()).toEqual({ ok: true, value: [] });
 	} finally {

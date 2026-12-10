@@ -54,6 +54,45 @@ export type RulingKind = z.infer<typeof rulingKindSchema>;
 
 import type { Workflow } from "./workflow.ts";
 
+export type { Collision, CollisionReport, SuspendedOverlayManifest, TouchSet } from "./collision.ts";
+export type {
+	AgendaIssue,
+	AgendaNode,
+	AgendaSource,
+	CompiledAgendaGraph,
+	ConveneOutcome,
+	DependencySource,
+	GraphDiagnostic,
+	IssueState,
+	OutsideIssue,
+} from "./dag.ts";
+export type {
+	CachePolicy,
+	CachePolicyError,
+	CachePolicyRole,
+	CacheTtl,
+	HarnessError,
+	HarnessKind,
+	HarnessSpec,
+	HubHarnessKind,
+	HubHarnessSpec,
+	SeatModelOptions,
+} from "./harness.ts";
+export type { DispatchMeta, ForkMode, MetaError, RiskTier, SeatClass, SeatMeta, StanceViolation } from "./meta.ts";
+export type { RecoveryActionKind, RecoveryDecision, RecoveryPolicy, SeatFailure, SeatFailureKind } from "./recovery.ts";
+export type {
+	AskConstraint,
+	AskInput,
+	AskResolution,
+	AskSeatKind,
+	AskSource,
+	AskTier,
+	AskTriage,
+	BrokerAskError,
+	BrokerAskRecord,
+	BrokerAskState,
+} from "./triage.ts";
+export type { JudgeStance, JudgeSubject, SeatOptions } from "./workflow.ts";
 export type { Workflow };
 export type Action = z.infer<typeof actionSchema>;
 export const lifecycleEventSchema = object({ id: text, at: millisSchema });

@@ -584,11 +584,18 @@ async function commonChecks(run: Run, expectOnMain: Expect, expected?: Record<st
 	const sim = simState(run);
 	const verdicts = acceptedVerdicts(seatSessions(run, state?.id ?? ""));
 	const subjects = judgeSubjects(run.workflow);
-	const ticketJudges = [...subjects].filter(([, subject]) => subject !== "parent").map(([role]) => role);
-	for (const ticket of run.scenario.tickets.filter((item) => Object.keys(item.gate).length > 0))
-		for (const role of expected?.[ticket.id] ?? ticketJudges)
+	const enteredJudges = (id: string) =>
+		Object.keys(ticketOf(state, id)?.visits ?? {}).flatMap((name) => {
+			const definition = run.workflow.ticket.states[name];
+			return definition?.kind === "judge" ? definition.judges.map((judge) => judge.role) : [];
+		});
+	for (const ticket of run.scenario.tickets.filter((item) => Object.keys(item.gate).length > 0)) {
+		const roles = expected?.[ticket.id] ?? enteredJudges(ticket.id);
+		if (!roles.length) failures.push(`${ticket.id} entered no judge state`);
+		for (const role of roles)
 			if (!verdicts.some((verdict) => verdict.ticket === ticket.id && verdict.role === role))
 				failures.push(`${ticket.id} has no accepted ${role} verdict in its transcripts`);
+	}
 	if (run.scenario.parent !== null)
 		for (const role of parentSeatRoles(run.workflow))
 			if (!verdicts.some((verdict) => verdict.role === role)) failures.push(`no accepted ${role} closure verdict in the transcripts`);

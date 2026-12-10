@@ -84,7 +84,7 @@ class ProcessRuntime {
 				customType: ATTENTION_MESSAGE,
 				display: true,
 				details: { items: fresh },
-				content: `Dispatch needs Main: ${fresh.map(attentionKey).join(", ")}. launch:<ticket> may be launched with dispatch_step; escalated:<ticket>:<revision> awaits read dispatch://<ticket> and dispatch_step resolve; failed:<ticket>:<effect> is a failed Meerkat effect (a record write, or the request asking the intent guardians to settle a worker question) that blocks finish until dispatch_step resolve settles it with retry, adopt or cancel, and a failed guardians request is sent again by resolve to Asking with retry on it; finish means every ticket and the closure are Done (call dispatch_ticket finish). Use read dispatch://status for the source-confirmed agenda; this notification is not a ticket snapshot.`,
+				content: `Dispatch needs Main: ${fresh.map(attentionKey).join(", ")}. launch:<ticket> may be launched with dispatch_step; escalated:<ticket>:<revision> awaits read dispatch://<ticket> and dispatch_step resolve, or unimplemented once its attempts are exhausted; failed:<ticket>:<effect> is a failed Meerkat effect (a record write, or the request asking the intent guardians to settle a worker question) that blocks finish until dispatch_step resolve settles it with retry, adopt or cancel, and a failed guardians request is sent again by resolve to Asking with retry on it; finish means every ticket is Done or Unimplemented and the closure is Done unless a ticket is Unimplemented (call dispatch_ticket finish). Use read dispatch://status for the source-confirmed agenda; this notification is not a ticket snapshot.`,
 			},
 			{ triggerTurn: true, deliverAs: "nextTurn" },
 		);

@@ -13,5 +13,5 @@
 		"types": ["bun"]
 	},
 	"include": ["index.ts", "omomp-shared/**/*.ts", "src/**/*.ts"],
-	"exclude": ["omomp-shared/host-stub.ts"]
+	"exclude": ["omomp-shared/host-stub.ts", "omomp-shared/omp-trace.ts"]
 }

@@ -118,8 +118,13 @@ export function parseQuery(source: string): { operation: "query" | "mutation"; s
 		take("}");
 		return result;
 	}
-	const operation = take().text;
-	if (operation !== "query" && operation !== "mutation") throw new QueryError(`Unsupported operation ${operation}`);
+	let operation: "query" | "mutation" = "query";
+	if (peek()?.text !== "{") {
+		const op = take().text;
+		if (op !== "query" && op !== "mutation") throw new QueryError(`Unsupported operation ${op}`);
+		operation = op;
+		if (peek()?.kind === "name") take();
+	}
 	const root = selections();
 	if (position !== tokens.length) throw new QueryError("Trailing tokens after the query");
 	return { operation, selections: root };
@@ -157,4 +162,47 @@ function shape(value: Value, selected: Selection[] | null, path: string): unknow
 export function evaluate(source: string, roots: { query: Node; mutation: Node }): Record<string, unknown> {
 	const parsed = parseQuery(source);
 	return project(roots[parsed.operation], parsed.selections, parsed.operation);
+}
+
+export type PageResult = {
+	nodes: Value[];
+	pageInfo: { hasNextPage: boolean; endCursor: string | null };
+};
+
+export function encodeCursor(index: number): string {
+	return `cursor:${index}`;
+}
+
+export function decodeCursor(cursor: unknown): number {
+	if (typeof cursor !== "string") throw new QueryError(`Invalid pagination cursor ${JSON.stringify(cursor)}`);
+	const match = /^cursor:(\d+)$/.exec(cursor);
+	if (!match) throw new QueryError(`Invalid pagination cursor ${JSON.stringify(cursor)}`);
+	return Number(match[1]);
+}
+
+export function paginate(items: readonly Value[], args: Args = {}): PageResult {
+	const after = args.after;
+	const start = after === undefined || after === null ? 0 : decodeCursor(after) + 1;
+	const first = args.first;
+	if (first !== undefined && first !== null) {
+		if (typeof first !== "number" || !Number.isInteger(first) || first < 0)
+			throw new QueryError(`Invalid pagination first ${JSON.stringify(first)}`);
+		const end = Math.min(items.length, start + first);
+		const nodes = items.slice(start, end);
+		return {
+			nodes,
+			pageInfo: {
+				hasNextPage: end < items.length,
+				endCursor: nodes.length > 0 ? encodeCursor(start + nodes.length - 1) : null,
+			},
+		};
+	}
+	const nodes = items.slice(start);
+	return {
+		nodes,
+		pageInfo: {
+			hasNextPage: false,
+			endCursor: nodes.length > 0 ? encodeCursor(start + nodes.length - 1) : null,
+		},
+	};
 }

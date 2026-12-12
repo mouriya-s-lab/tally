@@ -132,7 +132,8 @@
 		"lint": "biome check .",
 		"check": "bun run lint && bun run typecheck",
 		"test": "bun test",
-		"sim": "bun tests/sim/run.ts"
+		"sim": "bun tests/sim/run.ts",
+		"e2e": "bun tests/e2e/real-omp-618.ts"
 	},
 	"dependencies": {
 		"@botiverse/oar": "latest"

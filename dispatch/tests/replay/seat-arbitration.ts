@@ -1,8 +1,9 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { z } from "@oh-my-pi/omptype/zod";
+import { z } from "@oh-my-pi/omptype/zod";
 import { bodyHash } from "../../src/domain/identity.ts";
+import { contractRiskTier } from "../../src/domain/meta.ts";
 import type {
 	Caller,
 	ChecksSnapshot,
@@ -14,42 +15,35 @@ import type {
 	PrSnapshot,
 	ReadonlyAgenda,
 	Result,
+	Role,
 	SeatBinding,
+	Workflow,
 } from "../../src/domain/model.ts";
 import { parseWorkflow } from "../../src/domain/workflow.ts";
-import type { GitHubPort, HostPort, SeatHandle, SeatLaunch } from "../../src/ports/contracts.ts";
+import type { AgendaFiles, GitHubPort, HostPort, SeatHandle, SeatLaunch } from "../../src/ports/contracts.ts";
 import { createAgendaFiles } from "../../src/ports/state.ts";
 import { DispatchController, type RuntimeError } from "../../src/runtime/controller.ts";
 import { ProcessTable } from "../process-fixture.ts";
-import {
-	actionTaken,
-	field,
-	ItfShapeError,
-	itfBool,
-	itfInt,
-	itfMap,
-	itfSet,
-	itfStates,
-	itfString,
-	itfTag,
-	itfTuple,
-	manifestSchemaOf,
-	pick,
-} from "./itf.ts";
+import { actionTaken, field, ItfShapeError, itfBool, itfInt, itfMap, itfSet, itfStates, itfString, itfTag, itfTuple, pick } from "./itf.ts";
 
 export const TICKETS = ["t1", "t2"] as const;
 export type TicketName = (typeof TICKETS)[number];
+export type Risk = "low" | "high";
+export type JudgeRole = "verifier" | "review" | "accept";
+export type GateVerdict = "allGreen" | "notGreen";
 export type Cause = "infrastructure" | "external";
 export type RulingKind = "operational" | "normative";
 export type Reply = "accepted" | "rejected";
 export type Call =
 	| { readonly kind: "none" }
-	| { readonly kind: "registerTicket"; readonly ticket: TicketName; readonly contract: string }
+	| { readonly kind: "registerTicket"; readonly ticket: TicketName; readonly contract: string; readonly risk: Risk }
 	| { readonly kind: "acceptWorkHandoff"; readonly seat: string; readonly ticket: TicketName }
+	| { readonly kind: "recordGateVerdict"; readonly ticket: TicketName; readonly verdict: GateVerdict }
 	| {
 			readonly kind: "recordJudgeApproval";
 			readonly seat: string;
 			readonly ticket: TicketName;
+			readonly role: JudgeRole;
 			readonly contract: string;
 			readonly result: Reply;
 	  }
@@ -66,43 +60,87 @@ export type Call =
 	  };
 export type Lines = {
 	readonly contractOf: readonly string[];
-	readonly approvedContract: readonly string[];
+	readonly riskOf: readonly string[];
+	readonly approvals: readonly string[];
 	readonly handedOffSeats: readonly string[];
 	readonly openEscalations: readonly string[];
 	readonly unimplemented: readonly string[];
+	readonly gateGreen: readonly string[];
 	readonly readyToWork: readonly string[];
 	readonly activeWork: readonly string[];
+	readonly toGate: readonly string[];
 	readonly readyToJudge: readonly string[];
 	readonly activeJudge: readonly string[];
 	readonly readyToMerge: readonly string[];
 	readonly opRetryPending: readonly string[];
 	readonly stopNudges: readonly string[];
+	readonly exitReleased: readonly string[];
 	readonly exitedSeats: readonly string[];
 	readonly merged: readonly string[];
 	readonly attempts: Readonly<Record<TicketName, number>>;
 	readonly lastCall: Call;
 };
 export type Step =
-	| { readonly kind: "conveneTicket" | "attemptMerge"; readonly ticket: TicketName }
+	| { readonly kind: "conveneTicket"; readonly ticket: TicketName; readonly risk: Risk }
+	| { readonly kind: "attemptMerge"; readonly ticket: TicketName }
 	| {
-			readonly kind: "launchWork" | "launchJudge" | "workHandoff" | "stopHookBlockWork" | "seatExitWork";
+			readonly kind: "launchWork" | "workHandoff" | "stopHookBlockWork" | "seatExitWork";
 			readonly seat: string;
 			readonly ticket: TicketName;
 	  }
+	| { readonly kind: "stopHookRelease"; readonly seat: string }
 	| { readonly kind: "workSubmitEscalation"; readonly seat: string; readonly ticket: TicketName; readonly cause: Cause }
-	| { readonly kind: "judgeApprove" | "seatExitJudge"; readonly seat: string; readonly ticket: TicketName; readonly contract: string }
+	| { readonly kind: "deterministicGate"; readonly ticket: TicketName; readonly verdict: GateVerdict }
+	| { readonly kind: "launchJudge"; readonly seat: string; readonly ticket: TicketName; readonly role: JudgeRole }
+	| {
+			readonly kind: "judgeApprove" | "seatExitJudge";
+			readonly seat: string;
+			readonly ticket: TicketName;
+			readonly role: JudgeRole;
+			readonly contract: string;
+	  }
 	| { readonly kind: "escalateDuringMergeOrJudge"; readonly ticket: TicketName; readonly phase: "merge" | "judge" }
-	| { readonly kind: "fallbackResolve"; readonly ticket: TicketName; readonly ruling: RulingKind; readonly retry: boolean }
+	| {
+			readonly kind: "fallbackResolve";
+			readonly ticket: TicketName;
+			readonly ruling: RulingKind;
+			readonly retry: boolean;
+			readonly postMerge: boolean;
+	  }
 	| { readonly kind: "fallbackDeclareUnimplemented"; readonly ticket: TicketName; readonly cause: Cause };
 export type CompiledStep = { readonly step: Step; readonly expected: Lines };
 export type ArbitrationTrace = { readonly name: string; readonly initial: Lines; readonly steps: readonly CompiledStep[] };
 
+const RISKS: Readonly<Record<string, Risk>> = { Risk_LowRisk: "low", Risk_HighRisk: "high" };
+const ROLES: Readonly<Record<string, JudgeRole>> = {
+	JudgeRole_Verifier: "verifier",
+	JudgeRole_Review: "review",
+	JudgeRole_Accept: "accept",
+};
+const VERDICTS: Readonly<Record<string, GateVerdict>> = {
+	GateVerdict_AllGreen: "allGreen",
+	GateVerdict_NotGreen: "notGreen",
+};
 const CAUSES: Readonly<Record<string, Cause>> = { Cause_InfraFault: "infrastructure", Cause_ContractOrExternal: "external" };
 const RULINGS: Readonly<Record<string, RulingKind>> = {
 	ResolutionKind_Operational: "operational",
 	ResolutionKind_Normative: "normative",
 };
 const REPLIES: Readonly<Record<string, Reply>> = { GateReply_Accepted: "accepted", GateReply_Rejected: "rejected" };
+const ROLES_FOR_RISK: Readonly<Record<Risk, readonly JudgeRole[]>> = {
+	low: ["verifier"],
+	high: ["review", "accept"],
+};
+const WORKFLOW_ROLE: Readonly<Record<JudgeRole, Role>> = {
+	verifier: "verify",
+	review: "review",
+	accept: "accept",
+};
+const MODEL_ROLE: Readonly<Record<string, JudgeRole>> = {
+	verify: "verifier",
+	review: "review",
+	accept: "accept",
+};
 
 function tagged<T>(table: Readonly<Record<string, T>>, value: unknown, what: string): T {
 	const tag = itfTag(value);
@@ -128,14 +166,17 @@ function call(value: unknown): Call {
 	const kind = itfTag(operation);
 	switch (kind) {
 		case "registerTicket":
-			return { kind, ticket, contract: itfString(field(args, "c")) };
+			return { kind, ticket, contract: itfString(field(args, "c")), risk: tagged(RISKS, field(args, "risk"), "risk") };
 		case "acceptWorkHandoff":
 			return { kind, seat: itfString(field(args, "s")), ticket };
+		case "recordGateVerdict":
+			return { kind, ticket, verdict: tagged(VERDICTS, field(args, "verdict"), "verdict") };
 		case "recordJudgeApproval":
 			return {
 				kind,
 				seat: itfString(field(args, "s")),
 				ticket,
+				role: tagged(ROLES, field(args, "role"), "role"),
 				contract: itfString(field(args, "c")),
 				result: tagged(REPLIES, field(args, "result"), "reply"),
 			};
@@ -170,11 +211,13 @@ export function callText(call: Call): string {
 		case "none":
 			return "none";
 		case "registerTicket":
-			return `registerTicket(${call.ticket},${call.contract})`;
+			return `registerTicket(${call.ticket},${call.contract},${call.risk})`;
 		case "acceptWorkHandoff":
 			return `acceptWorkHandoff(${call.seat},${call.ticket})`;
+		case "recordGateVerdict":
+			return `recordGateVerdict(${call.ticket},${call.verdict})`;
 		case "recordJudgeApproval":
-			return `recordJudgeApproval(${call.seat},${call.ticket},${call.contract})=${call.result}`;
+			return `recordJudgeApproval(${call.seat},${call.ticket},${call.role},${call.contract})=${call.result}`;
 		case "submitEscalation":
 			return `submitEscalation(${call.seat},${call.ticket},${call.cause})=${call.result}`;
 		case "raiseEffectEscalation":
@@ -191,31 +234,60 @@ export function callText(call: Call): string {
 function lines(state: unknown): Lines {
 	const bridge = field(state, "bridge");
 	const members = (value: unknown) => itfSet(value).map(itfString).sort();
-	const entries = (value: unknown) =>
+	const contracts = (value: unknown) =>
 		itfMap(value)
 			.map(([key, contract]) => `${ticketName(key)}=${itfString(contract)}`)
 			.sort();
-	const tuples = (value: unknown, size: number) =>
+	const risks = (value: unknown) =>
+		itfMap(value)
+			.map(([key, risk]) => `${ticketName(key)}=${tagged(RISKS, risk, "risk")}`)
+			.sort();
+	const approvals = (value: unknown) =>
+		itfMap(value)
+			.flatMap(([key, inner]) => {
+				const ticket = ticketName(key);
+				return itfMap(inner).map(([role, contract]) => `${ticket}:${tagged(ROLES, role, "role")}=${itfString(contract)}`);
+			})
+			.sort();
+	const pairs = (value: unknown) =>
 		itfSet(value)
-			.map((item) => itfTuple(item, size).map(itfString).join(":"))
+			.map((item) => itfTuple(item, 2).map(itfString).join(":"))
+			.sort();
+	const readyJudges = (value: unknown) =>
+		itfSet(value)
+			.map((item) => {
+				const [ticket, role] = itfTuple(item, 2);
+				return `${ticketName(ticket)}:${tagged(ROLES, role, "role")}`;
+			})
+			.sort();
+	const activeJudges = (value: unknown) =>
+		itfSet(value)
+			.map((item) => {
+				const [seat, ticket, role, contract] = itfTuple(item, 4);
+				return `${itfString(seat)}:${ticketName(ticket)}:${tagged(ROLES, role, "role")}:${itfString(contract)}`;
+			})
 			.sort();
 	const attempts: Record<TicketName, number> = { t1: 0, t2: 0 };
 	for (const [key, count] of itfMap(field(state, "attempts"))) attempts[ticketName(key)] = itfInt(count);
 	return {
-		contractOf: entries(field(bridge, "contractOf")),
-		approvedContract: entries(field(bridge, "approvedContract")),
+		contractOf: contracts(field(bridge, "contractOf")),
+		riskOf: risks(field(bridge, "riskOf")),
+		approvals: approvals(field(bridge, "approvals")),
 		handedOffSeats: members(field(bridge, "handedOffSeats")),
 		openEscalations: members(field(bridge, "openEscalations")),
 		unimplemented: members(field(bridge, "unimplemented")),
+		gateGreen: members(field(bridge, "gateGreen")),
 		readyToWork: members(field(state, "readyToWork")),
-		activeWork: tuples(field(state, "activeWork"), 2),
-		readyToJudge: members(field(state, "readyToJudge")),
-		activeJudge: tuples(field(state, "activeJudge"), 3),
+		activeWork: pairs(field(state, "activeWork")),
+		toGate: members(field(state, "toGate")),
+		readyToJudge: readyJudges(field(state, "readyToJudge")),
+		activeJudge: activeJudges(field(state, "activeJudge")),
 		readyToMerge: members(field(state, "readyToMerge")),
 		opRetryPending: members(field(state, "opRetryPending")),
 		stopNudges: members(field(state, "stopNudges")),
+		exitReleased: members(field(state, "exitReleased")),
 		exitedSeats: members(field(state, "exitedSeats")),
-		merged: tuples(field(state, "merged"), 2),
+		merged: pairs(field(state, "merged")),
 		attempts,
 		lastCall: call(field(state, "lastCall")),
 	};
@@ -228,22 +300,35 @@ function stepOf(state: unknown, before: Lines): Step {
 		return { seat: itfString(seat), ticket: ticketName(ticket) };
 	};
 	const judge = () => {
-		const [seat, ticket, contract] = itfTuple(pick(state, "j"), 3);
-		return { seat: itfString(seat), ticket: ticketName(ticket), contract: itfString(contract) };
+		const [seat, ticket, role, contract] = itfTuple(pick(state, "j"), 4);
+		return {
+			seat: itfString(seat),
+			ticket: ticketName(ticket),
+			role: tagged(ROLES, role, "role"),
+			contract: itfString(contract),
+		};
 	};
 	switch (action) {
 		case "conveneTicket":
+			return { kind: action, ticket: ticketName(pick(state, "t")), risk: tagged(RISKS, pick(state, "risk"), "risk") };
 		case "attemptMerge":
 			return { kind: action, ticket: ticketName(pick(state, "t")) };
 		case "launchWork":
-		case "launchJudge":
 			return { kind: action, seat: itfString(pick(state, "s")), ticket: ticketName(pick(state, "t")) };
 		case "workHandoff":
 		case "stopHookBlockWork":
 		case "seatExitWork":
 			return { kind: action, ...work() };
+		case "stopHookRelease":
+			return { kind: action, seat: itfString(pick(state, "s")) };
 		case "workSubmitEscalation":
 			return { kind: action, ...work(), cause: tagged(CAUSES, pick(state, "cause"), "cause") };
+		case "deterministicGate":
+			return { kind: action, ticket: ticketName(pick(state, "t")), verdict: tagged(VERDICTS, pick(state, "verdict"), "verdict") };
+		case "launchJudge": {
+			const [ticket, role] = itfTuple(pick(state, "tr"), 2);
+			return { kind: action, seat: itfString(pick(state, "s")), ticket: ticketName(ticket), role: tagged(ROLES, role, "role") };
+		}
 		case "judgeApprove":
 		case "seatExitJudge":
 			return { kind: action, ...judge() };
@@ -258,6 +343,7 @@ function stepOf(state: unknown, before: Lines): Step {
 				ticket,
 				ruling: tagged(RULINGS, pick(state, "kind"), "ruling"),
 				retry: before.opRetryPending.includes(ticket),
+				postMerge: before.merged.some((entry) => entry.startsWith(`${ticket}:`)),
 			};
 		}
 		case "fallbackDeclareUnimplemented":
@@ -279,37 +365,110 @@ export function compileSeatArbitration(name: string, document: unknown): Arbitra
 	return { name, initial, steps };
 }
 
+function riskOfTicket(seen: Lines, ticket: string): Risk | null {
+	if (seen.riskOf.includes(`${ticket}=low`)) return "low";
+	if (seen.riskOf.includes(`${ticket}=high`)) return "high";
+	return null;
+}
+
+function approvedRoles(seen: Lines, ticket: string): JudgeRole[] {
+	const prefix = `${ticket}:`;
+	return seen.approvals.flatMap((entry) => {
+		if (!entry.startsWith(prefix)) return [];
+		const role = entry.slice(prefix.length).split("=")[0];
+		return role === "verifier" || role === "review" || role === "accept" ? [role] : [];
+	});
+}
+
+function requiredRolesApproved(seen: Lines, ticket: string): boolean {
+	const risk = riskOfTicket(seen, ticket);
+	if (!risk) return false;
+	const roles = approvedRoles(seen, ticket);
+	return ROLES_FOR_RISK[risk].every((role) => roles.includes(role));
+}
+
 export const WITNESS_NAMES = [
 	"witnessBlockedStopThenExit",
 	"witnessOperationalRetryPreservesApproval",
 	"witnessStaleJudgeRejected",
 	"witnessMergedOnRevisedContract",
+	"witnessHighRiskPartialApprovalRejected",
+	"witnessHighRiskMergedAfterBothApprovals",
+	"witnessPostMergeEscalationSettled",
 	"witnessUnimplementedAfterExhaustion",
 	"witnessInfraRejected",
+	"witnessGateRedReworkWithoutReview",
+	"witnessStaleGreenGateBlocksMerge",
 ] as const;
 export type WitnessName = (typeof WITNESS_NAMES)[number];
 export const WITNESSES: Readonly<Record<WitnessName, (seen: Lines) => boolean>> = {
 	witnessBlockedStopThenExit: (seen) => seen.exitedSeats.some((seat) => seen.stopNudges.includes(seat)),
 	witnessOperationalRetryPreservesApproval: (seen) =>
-		seen.readyToMerge.some(
-			(ticket) => seen.approvedContract.some((entry) => entry.startsWith(`${ticket}=`)) && !seen.openEscalations.includes(ticket),
-		) &&
 		seen.lastCall.kind === "resolveTicket" &&
-		seen.lastCall.ruling === "operational",
+		seen.lastCall.ruling === "operational" &&
+		seen.readyToMerge.includes(seen.lastCall.ticket) &&
+		!seen.readyToWork.includes(seen.lastCall.ticket) &&
+		approvedRoles(seen, seen.lastCall.ticket).length > 0,
 	witnessStaleJudgeRejected: (seen) => seen.lastCall.kind === "recordJudgeApproval" && seen.lastCall.result === "rejected",
 	witnessMergedOnRevisedContract: (seen) => seen.merged.some((entry) => entry.endsWith(":c2")),
+	witnessHighRiskPartialApprovalRejected: (seen) =>
+		seen.lastCall.kind === "authorizeMerge" &&
+		seen.lastCall.result === "rejected" &&
+		riskOfTicket(seen, seen.lastCall.ticket) === "high" &&
+		approvedRoles(seen, seen.lastCall.ticket).length === 1 &&
+		!seen.openEscalations.includes(seen.lastCall.ticket),
+	witnessHighRiskMergedAfterBothApprovals: (seen) => seen.merged.some((entry) => riskOfTicket(seen, entry.split(":")[0] ?? "") === "high"),
+	witnessPostMergeEscalationSettled: (seen) => {
+		const last = seen.lastCall;
+		return last.kind === "resolveTicket" && seen.merged.some((entry) => entry.startsWith(`${last.ticket}:`));
+	},
 	witnessUnimplementedAfterExhaustion: (seen) => seen.unimplemented.length > 0,
 	witnessInfraRejected: (seen) =>
 		(seen.lastCall.kind === "submitEscalation" || seen.lastCall.kind === "declareUnimplemented") &&
 		seen.lastCall.cause === "infrastructure" &&
 		seen.lastCall.result === "rejected",
+	witnessGateRedReworkWithoutReview: (seen) => {
+		const last = seen.lastCall;
+		return (
+			last.kind === "recordGateVerdict" &&
+			last.verdict === "notGreen" &&
+			seen.readyToWork.includes(last.ticket) &&
+			!seen.readyToJudge.some((entry) => entry.startsWith(`${last.ticket}:`)) &&
+			!seen.activeJudge.some((entry) => entry.split(":")[1] === last.ticket)
+		);
+	},
+	witnessStaleGreenGateBlocksMerge: (seen) =>
+		seen.lastCall.kind === "authorizeMerge" &&
+		seen.lastCall.result === "rejected" &&
+		!seen.gateGreen.includes(seen.lastCall.ticket) &&
+		requiredRolesApproved(seen, seen.lastCall.ticket) &&
+		!seen.openEscalations.includes(seen.lastCall.ticket) &&
+		!seen.unimplemented.includes(seen.lastCall.ticket),
 };
 
-export const manifestSchema = manifestSchemaOf(WITNESS_NAMES);
+const sampledTrace = { file: z.string(), seed: z.string(), maxSteps: z.number().int(), states: z.number().int() };
+export const manifestSchema = z.object({
+	quint: z.string(),
+	module: z.string(),
+	main: z.string(),
+	step: z.string(),
+	sources: z.record(z.string(), z.string().regex(/^[0-9a-f]{64}$/)),
+	traces: z.array(
+		z.union([
+			z.object({ ...sampledTrace, kind: z.literal("witness"), witness: z.enum(WITNESS_NAMES) }),
+			z.object({ ...sampledTrace, kind: z.literal("random") }),
+		]),
+	),
+});
 export type TraceManifest = z.infer<typeof manifestSchema>;
 
 export type ProjectionField = keyof Lines;
-export type SafetyProperty = "noUnverifiedSeatExit" | "mergedMatchesCurrentApproval" | "unimplementedRequiresExhaustion";
+export type SafetyProperty =
+	| "noUnverifiedSeatExit"
+	| "mergedMatchesCurrentApproval"
+	| "unimplementedRequiresExhaustion"
+	| "reviewOnlyAfterGreenGate"
+	| "mergeOnlyOnCurrentGreenGate";
 export type ReplayFinding =
 	| {
 			readonly kind: "projection";
@@ -328,6 +487,10 @@ export type ReplayReport = {
 	readonly findings: readonly ReplayFinding[];
 	readonly observed: Lines | null;
 };
+export type ReplayOptions = {
+	readonly workflow?: Workflow;
+	readonly stopOnFinding?: boolean;
+};
 
 const REPOSITORY = { owner: "test", name: "arbitration" };
 const TARGET = { repo: REPOSITORY, base: "main" };
@@ -338,12 +501,19 @@ const ISSUES: Readonly<Record<TicketName, IssueRef>> = {
 	t1: { repo: REPOSITORY, number: 1 },
 	t2: { repo: REPOSITORY, number: 2 },
 };
+const GATE_CHECK = { name: "ci/gate", source: { kind: "any" } } as const;
 const PASSING: ChecksSnapshot = { kind: "passing", required: [] };
+const PENDING: ChecksSnapshot = { kind: "pending", required: [{ identity: GATE_CHECK, head: BASE }] };
+const FAILING: ChecksSnapshot = {
+	kind: "failing",
+	required: [{ kind: "status", identity: GATE_CHECK, context: "ci/gate", sha: BASE }],
+};
 const UNREPORTED: ChecksSnapshot = { kind: "unknown", reason: "GitHub did not report the required checks" };
-const parsedWorkflow = parseWorkflow({
+
+export const WORKFLOW_DEFINITION = {
 	ticket: {
 		initial: "Coding",
-		adopted: { pullRequest: "Reviewing", mergeCommit: "Done" },
+		adopted: { pullRequest: "AwaitingChecks", mergeCommit: "Done" },
 		states: {
 			Coding: {
 				kind: "work",
@@ -352,14 +522,46 @@ const parsedWorkflow = parseWorkflow({
 				brief: "Deliver the ticket.",
 				on: { submitted: "Publishing", escalated: "escalate" },
 			},
-			Publishing: { kind: "action", action: "publishPr", on: { done: "Reviewing" } },
+			Publishing: { kind: "action", action: "publishPr", on: { done: "AwaitingChecks" } },
+			AwaitingChecks: {
+				kind: "decision",
+				branches: [
+					{ when: { all: [{ checks: "passing" }, { tier: "fast" }] }, to: "ContractVerifying" },
+					{ when: { checks: "passing" }, to: "Reviewing" },
+				],
+				observe: { checksFailed: "Coding", conflict: "Coding", behind: "Coding", drift: "AwaitingChecks" },
+			},
+			ContractVerifying: {
+				kind: "judge",
+				subject: "pullRequest",
+				judges: [{ role: "verify", agent: "replay-reviewer", stance: "contractVerifier", brief: "Verify the pull request." }],
+				observe: { checksFailed: "Coding", conflict: "Coding", behind: "Coding", drift: "AwaitingChecks" },
+				on: { passed: "FastMerging", rejected: "Coding", escalated: "escalate" },
+			},
 			Reviewing: {
 				kind: "judge",
 				subject: "pullRequest",
-				judges: [{ role: "review", agent: "replay-reviewer", brief: "Review the pull request." }],
+				judges: [
+					{ role: "review", agent: "replay-reviewer", stance: "whiteBox", brief: "Review the pull request." },
+					{ role: "accept", agent: "replay-reviewer", stance: "blackBox", brief: "Accept the pull request." },
+				],
+				observe: { checksFailed: "Coding", conflict: "Coding", behind: "Coding", drift: "AwaitingChecks" },
 				on: { passed: "Merging", rejected: "Coding", escalated: "escalate" },
 			},
-			Merging: { kind: "action", action: "merge", requires: ["Reviewing"], on: { done: "Done" } },
+			FastMerging: {
+				kind: "action",
+				action: "merge",
+				requires: ["ContractVerifying"],
+				observe: { checksFailed: "Coding", conflict: "Coding", behind: "Coding", drift: "escalate" },
+				on: { done: "Done" },
+			},
+			Merging: {
+				kind: "action",
+				action: "merge",
+				requires: ["Reviewing"],
+				observe: { checksFailed: "Coding", conflict: "Coding", behind: "Coding", drift: "escalate" },
+				on: { done: "Done" },
+			},
 			Done: { kind: "final" },
 		},
 	},
@@ -375,7 +577,9 @@ const parsedWorkflow = parseWorkflow({
 			Done: { kind: "final" },
 		},
 	},
-});
+} as const;
+
+const parsedWorkflow = parseWorkflow(WORKFLOW_DEFINITION);
 if (!parsedWorkflow.ok) throw new Error(parsedWorkflow.error.reason);
 const WORKFLOW = parsedWorkflow.value;
 
@@ -393,6 +597,21 @@ function branchOf(ticket: TicketName): string {
 
 function sha(prefix: string, serial: number): string {
 	return `${prefix}${serial.toString(16)}`.padStart(40, "0");
+}
+
+function issueBodyFor(ticket: TicketName, risk: Risk): string {
+	const tier = risk === "low" ? "fast" : "standard";
+	return `Deliver ${ticket}.\n<!-- dispatch:meta {"tier":"${tier}"} -->\n`;
+}
+
+function riskFromBody(body: string): Risk {
+	return contractRiskTier(body) === "fast" ? "low" : "high";
+}
+
+function traceRisks(trace: ArbitrationTrace): Record<TicketName, Risk> {
+	const risks: Record<TicketName, Risk> = { t1: "low", t2: "low" };
+	for (const { step } of trace.steps) if (step.kind === "conveneTicket") risks[step.ticket] = step.risk;
+	return risks;
 }
 
 type PullRequest = {
@@ -413,10 +632,17 @@ class GitHubRecord {
 	private readonly history: string[] = [BASE];
 	private pushes = 0;
 	failMerge = false;
+	constructor(private readonly risks: Readonly<Record<TicketName, Risk>>) {}
 	push(ticket: TicketName): string {
 		const head = sha("a", ++this.pushes);
 		this.branches.set(ticket, head);
 		return head;
+	}
+	reopen(ticket: TicketName): void {
+		this.closed.delete(ticket);
+	}
+	close(ticket: TicketName): void {
+		this.closed.set(ticket, { id: `close-${ticket}`, at: Date.now() });
 	}
 	pull(ticket: TicketName): PullRequest | undefined {
 		return this.pulls.find((pull) => pull.ticket === ticket);
@@ -442,17 +668,20 @@ class GitHubRecord {
 		const head = this.history.at(-1) ?? BASE;
 		return {
 			viewer: VIEWER,
-			issues: TICKETS.map((ticket) => ({
-				ref: ISSUES[ticket],
-				body: `Deliver ${ticket}.`,
-				bodyHash: bodyHash(`Deliver ${ticket}.`),
-				updatedAt: 1,
-				state: this.closed.has(ticket) ? "closed" : "open",
-				lastClose: this.closed.get(ticket) ?? null,
-				lastReopen: null,
-				children: [],
-				meerkat: null,
-			})),
+			issues: TICKETS.map((ticket) => {
+				const body = issueBodyFor(ticket, this.risks[ticket]);
+				return {
+					ref: ISSUES[ticket],
+					body,
+					bodyHash: bodyHash(body),
+					updatedAt: 1,
+					state: this.closed.has(ticket) ? "closed" : "open",
+					lastClose: this.closed.get(ticket) ?? null,
+					lastReopen: null,
+					children: [],
+					meerkat: null,
+				};
+			}),
 			prs: this.pulls.map((pull) => this.snapshot(pull)),
 			links: this.pulls.map((pull) => ({ issue: ISSUES[pull.ticket], pr: pull.ref })),
 			repos: [
@@ -515,7 +744,7 @@ class GitHubRecord {
 					body: input.body,
 					state: { kind: "open" },
 					mergeable: "unknown",
-					checks: PASSING,
+					checks: PENDING,
 				});
 				return success(ref);
 			},
@@ -525,6 +754,8 @@ class GitHubRecord {
 				pull.head = input.head;
 				pull.title = input.title;
 				pull.body = input.body;
+				pull.checks = PENDING;
+				pull.mergeable = "unknown";
 				return success(null);
 			},
 			mergePr: async (ref, head) => {
@@ -556,19 +787,68 @@ type Seat = {
 	readonly handle: SeatHandle;
 	readonly input: SeatLaunch;
 	readonly contract: string;
+	readonly judgeRole: JudgeRole | null;
 	model: string | null;
 	live: boolean;
+	readonly synthetic: boolean;
 };
 
 class SeatTable {
 	readonly seats: Seat[] = [];
 	private readonly revisions = new Set<string>();
 	launches = 0;
-	pending(ticket: TicketName, kind: SeatLaunch["seat"]): Seat | undefined {
-		return this.seats.find((seat) => seat.live && seat.model === null && seat.input.ticketId === ticket && seat.input.seat === kind);
+	pending(ticket: TicketName, kind: SeatLaunch["seat"], role?: Role): Seat | undefined {
+		return this.seats.find(
+			(seat) =>
+				seat.live &&
+				seat.model === null &&
+				seat.input.ticketId === ticket &&
+				seat.input.seat === kind &&
+				(role === undefined || seat.input.role === role),
+		);
 	}
 	bound(model: string): Seat | undefined {
 		return this.seats.find((seat) => seat.live && seat.model === model);
+	}
+	liveJudges(ticket: TicketName, contract: string): Seat[] {
+		return this.seats.filter(
+			(seat) =>
+				seat.live && seat.model !== null && seat.input.ticketId === ticket && seat.input.seat === "judge" && seat.contract === contract,
+		);
+	}
+	retireSupersededUnbound(agenda: ReadonlyAgenda | null): void {
+		if (!agenda) return;
+		const revisions = new Map(agenda.tickets.map((ticket) => [ticket.id, ticket.revision]));
+		for (const seat of this.seats)
+			if (seat.live && seat.model === null && revisions.get(seat.input.ticketId) !== seat.input.revision) seat.live = false;
+	}
+	addConcurrentWork(ticket: ReadonlyAgenda["tickets"][number], model: string, contract: string): Seat {
+		const serial = ++this.launches;
+		const handle: SeatHandle = {
+			agentId: `R${serial}`,
+			sessionId: `seat-${serial}`,
+			sessionFile: `/replay/seat-${serial}.jsonl`,
+			jobId: `job-${serial}`,
+		};
+		const input: SeatLaunch = {
+			agendaId: "replay",
+			ticketId: ticket.id,
+			revision: ticket.revision,
+			role: "owner",
+			seat: "work",
+			agent: "replay-owner",
+			cwd: "/replay",
+			prompt: "",
+			resume: null,
+			ticket,
+			workspace: { kind: "base", target: TARGET },
+			options: {},
+			defaultProfile: { profile: { kind: "minimal" }, source: "preset" },
+			overlay: null,
+		};
+		const seat: Seat = { handle, input, contract, judgeRole: null, model, live: true, synthetic: true };
+		this.seats.push(seat);
+		return seat;
 	}
 	port(): HostPort {
 		return {
@@ -588,7 +868,8 @@ class SeatTable {
 					jobId: `job-${serial}`,
 				};
 				const contract = "contract" in input.ticket ? `c${input.ticket.contract.revision}` : "parent";
-				this.seats.push({ handle, input, contract, model: null, live: true });
+				const judgeRole = input.seat === "judge" ? (MODEL_ROLE[input.role] ?? null) : null;
+				this.seats.push({ handle, input, contract, judgeRole, model: null, live: true, synthetic: false });
 				return success(handle);
 			},
 			finish: async () => success(null),
@@ -609,27 +890,38 @@ function binding(seat: Seat): SeatBinding {
 }
 
 class Replay {
-	private readonly github = new GitHubRecord();
+	private readonly github: GitHubRecord;
+	private readonly files: AgendaFiles;
 	private readonly host = new SeatTable();
 	private readonly findings: ReplayFinding[] = [];
 	private readonly handedOff = new Set<string>();
 	private readonly nudged = new Set<string>();
+	private readonly released = new Set<string>();
 	private readonly exited = new Set<string>();
 	private readonly reminders = new Map<string, number>();
+	private readonly deferredWork = new Set<TicketName>();
+	private readonly partialMergeProbe = new Set<TicketName>();
+	private readonly staleMergeBlocked = new Set<TicketName>();
+	private readonly extraAttempts = new Map<TicketName, number>();
 	private readonly main: MainCaller = { kind: "main", agentId: "Main", sessionId: "replay-main", sessionFile: null };
 	private readonly controller: DispatchController;
+	private readonly stopOnFinding: boolean;
+	private loaded: { readonly version: number; readonly agenda: ReadonlyAgenda } | null = null;
 	private lastCall: Call = { kind: "none" };
 	private agenda: string | null = null;
 	private step = 0;
-	constructor(private readonly root: string) {
+	constructor(root: string, risks: Readonly<Record<TicketName, Risk>>, workflow: Workflow, stopOnFinding: boolean) {
+		this.github = new GitHubRecord(risks);
+		this.files = createAgendaFiles(root);
+		this.stopOnFinding = stopOnFinding;
 		this.controller = new DispatchController({
 			issue: ISSUES.t1,
-			files: createAgendaFiles(root),
+			files: this.files,
 			github: this.github.port(),
 			host: this.host.port(),
 			process: new ProcessTable().spawn(PID, "replay"),
 			cwd: root,
-			workflow: async () => ({ ok: true, value: WORKFLOW }),
+			workflow: async () => ({ ok: true, value: workflow }),
 			intervalSeconds: 3600,
 			meerkat: null,
 			onChange: () => {},
@@ -647,9 +939,10 @@ class Replay {
 				if (!(await this.apply(step))) break;
 				await this.check(expected);
 				replayed = this.step;
+				if (this.stopOnFinding && this.findings.length > 0) break;
 			}
 		}
-		const observed = await this.observe();
+		const observed = await this.observe(true);
 		await this.controller.shutdown();
 		return { name: trace.name, replayed, findings: this.findings, observed };
 	}
@@ -670,15 +963,29 @@ class Replay {
 				const launched = await this.controller.execute(this.main, { op: "launch", ticketId: step.ticket });
 				if (!launched.ok) return this.rejected("launch", launched.error);
 				await this.settle();
-				this.lastCall = { kind: "registerTicket", ticket: step.ticket, contract: this.contract(step.ticket) };
+				this.lastCall = { kind: "registerTicket", ticket: step.ticket, contract: this.contract(step.ticket), risk: this.risk(step.ticket) };
 				return true;
 			}
-			case "launchWork":
+			case "launchWork": {
+				const seat = this.host.pending(step.ticket, "work");
+				if (seat) {
+					this.deferredWork.delete(step.ticket);
+					seat.model = step.seat;
+					return true;
+				}
+				const ticket = this.ticket(step.ticket);
+				if (ticket && this.deferredWork.has(step.ticket)) {
+					this.deferredWork.delete(step.ticket);
+					this.host.addConcurrentWork(ticket, step.seat, this.contract(step.ticket));
+					return true;
+				}
+				this.port(`a pending work launch for ${step.ticket}`, this.liveSeats());
+				return false;
+			}
 			case "launchJudge": {
-				const kind = step.kind === "launchWork" ? "work" : "judge";
-				const seat = this.host.pending(step.ticket, kind);
+				const seat = this.host.pending(step.ticket, "judge", WORKFLOW_ROLE[step.role]);
 				if (!seat) {
-					this.port(`a pending ${kind} launch for ${step.ticket}`, this.liveSeats());
+					this.port(`a pending ${step.role} judge launch for ${step.ticket}`, this.liveSeats());
 					return false;
 				}
 				seat.model = step.seat;
@@ -687,6 +994,19 @@ class Replay {
 			case "workHandoff": {
 				const seat = this.seat(step.seat);
 				if (!seat) return false;
+				if (seat.synthetic) {
+					const pull = this.github.pull(step.ticket);
+					if (!pull) {
+						this.port(`a pull request for ${step.ticket}`, "none");
+						return false;
+					}
+					pull.checks = PENDING;
+					this.handedOff.add(step.seat);
+					this.extraAttempts.set(step.ticket, (this.extraAttempts.get(step.ticket) ?? 0) + 1);
+					await this.settle();
+					this.lastCall = { kind: "acceptWorkHandoff", seat: step.seat, ticket: step.ticket };
+					return true;
+				}
 				const head = this.github.push(step.ticket);
 				const submitted = await this.controller.execute(this.caller(seat), {
 					op: "submit",
@@ -699,13 +1019,33 @@ class Replay {
 				});
 				if (!submitted.ok) return this.rejected("submit", submitted.error);
 				this.handedOff.add(step.seat);
+				this.staleMergeBlocked.delete(step.ticket);
+				this.partialMergeProbe.delete(step.ticket);
 				await this.settle();
 				this.lastCall = { kind: "acceptWorkHandoff", seat: step.seat, ticket: step.ticket };
+				return true;
+			}
+			case "deterministicGate": {
+				const pull = this.github.pull(step.ticket);
+				if (!pull) {
+					this.port(`a pull request for ${step.ticket}`, "none");
+					return false;
+				}
+				pull.checks = step.verdict === "allGreen" ? PASSING : FAILING;
+				await this.settle();
+				this.lastCall = { kind: "recordGateVerdict", ticket: step.ticket, verdict: step.verdict };
 				return true;
 			}
 			case "workSubmitEscalation": {
 				const seat = this.seat(step.seat);
 				if (!seat) return false;
+				if (seat.synthetic && this.merged(step.ticket)) {
+					this.github.reopen(step.ticket);
+					this.handedOff.add(step.seat);
+					await this.settle();
+					this.lastCall = { kind: "submitEscalation", seat: step.seat, ticket: step.ticket, cause: step.cause, result: "accepted" };
+					return true;
+				}
 				const escalated = await this.controller.execute(this.caller(seat), {
 					op: "escalate",
 					ticketId: step.ticket,
@@ -734,12 +1074,13 @@ class Replay {
 				if (stop.kind === "nudge") {
 					this.reminders.set(step.seat, reminders + 1);
 					this.nudged.add(step.seat);
-				} else this.exit(step.seat, seat, stop.kind === "abandon" ? stop.reason : null);
-				await this.settle();
+				} else {
+					this.exit(step.seat, seat, stop.kind === "abandon" ? stop.reason : null);
+					await this.settle();
+				}
 				return true;
 			}
-			case "seatExitWork":
-			case "seatExitJudge": {
+			case "stopHookRelease": {
 				const seat = this.seat(step.seat);
 				if (!seat) return false;
 				const stop = this.controller.seatStopping(binding(seat), this.handedOff.has(step.seat), this.reminders.get(step.seat) ?? 0);
@@ -747,6 +1088,18 @@ class Replay {
 					this.port(`release of ${step.seat}`, stop.kind);
 					return false;
 				}
+				this.released.add(step.seat);
+				return true;
+			}
+			case "seatExitWork":
+			case "seatExitJudge": {
+				const seat = this.seat(step.seat);
+				if (!seat) return false;
+				if (!this.released.has(step.seat)) {
+					this.port(`exit release for ${step.seat}`, "unreleased");
+					return false;
+				}
+				this.released.delete(step.seat);
 				this.exit(step.seat, seat, null);
 				await this.settle();
 				return true;
@@ -762,8 +1115,13 @@ class Replay {
 					ok: true,
 					note: `${step.seat} approves ${step.ticket}.`,
 				});
-				if (verdict.ok) this.handedOff.add(step.seat);
-				else {
+				if (verdict.ok) {
+					this.handedOff.add(step.seat);
+					this.staleMergeBlocked.delete(step.ticket);
+					const after = this.ticket(step.ticket);
+					if (after?.state === "Reviewing") this.partialMergeProbe.add(step.ticket);
+					else this.partialMergeProbe.delete(step.ticket);
+				} else {
 					const stop = this.controller.seatStopping(binding(seat), false, this.reminders.get(step.seat) ?? 0);
 					if (stop.kind !== "release") {
 						this.port(`release of the refused judge ${step.seat}`, stop.kind);
@@ -777,6 +1135,7 @@ class Replay {
 					kind: "recordJudgeApproval",
 					seat: step.seat,
 					ticket: step.ticket,
+					role: step.role,
 					contract: seat.contract,
 					result: verdict.ok ? "accepted" : "rejected",
 				};
@@ -813,11 +1172,16 @@ class Replay {
 				pull.mergeable = "yes";
 				await this.settle();
 				if (pull.state.kind === "open") pull.mergeable = "unknown";
-				await this.settle();
+				const accepted = !before && this.merged(step.ticket);
+				if (!accepted) {
+					this.partialMergeProbe.delete(step.ticket);
+					const ticket = this.ticket(step.ticket);
+					if (ticket && (ticket.state === "Merging" || ticket.state === "FastMerging")) this.staleMergeBlocked.add(step.ticket);
+				}
 				this.lastCall = {
 					kind: "authorizeMerge",
 					ticket: step.ticket,
-					result: !before && this.merged(step.ticket) ? "accepted" : "rejected",
+					result: accepted ? "accepted" : "rejected",
 				};
 				return true;
 			}
@@ -825,17 +1189,48 @@ class Replay {
 				const ticket = this.ticket(step.ticket);
 				if (!ticket) return false;
 				const effects = this.unsettled(step.ticket, (kind) => (step.retry && kind === "merge" ? "retry" : "cancel"));
+				const liveJudges =
+					step.ruling === "operational" && !step.retry && !step.postMerge
+						? this.host.liveJudges(step.ticket, this.contract(step.ticket))
+						: [];
+				if (step.postMerge) this.github.close(step.ticket);
+				const to = step.postMerge
+					? "Done"
+					: step.retry
+						? this.mergeState(step.ticket)
+						: liveJudges.length
+							? this.judgeState(step.ticket)
+							: "Coding";
+				const rebound = liveJudges.map((seat) => ({ seat, model: seat.model!, role: seat.input.role }));
+				for (const item of rebound) item.seat.live = false;
 				const resolved = await this.controller.execute(this.main, {
 					op: "resolve",
 					kind: step.ruling,
 					ticketId: step.ticket,
 					revision: ticket.revision,
 					ruling: `Main rules ${step.ruling}ly on ${step.ticket}.`,
-					to: step.retry ? "Merging" : "Coding",
+					to,
 					...(effects.length ? { effects } : {}),
 				});
 				if (!resolved.ok) return this.rejected("resolve", resolved.error);
 				await this.settle();
+				if (rebound.length) {
+					for (const item of rebound) {
+						const fresh = this.host.pending(step.ticket, "judge", item.role);
+						if (!fresh) {
+							this.port(`a refreshed ${item.role} judge launch for ${step.ticket}`, this.liveSeats());
+							return false;
+						}
+						fresh.model = item.model;
+					}
+					this.deferredWork.add(step.ticket);
+				} else if (step.retry) {
+					this.staleMergeBlocked.delete(step.ticket);
+				} else if (!step.postMerge) {
+					this.deferredWork.delete(step.ticket);
+					this.partialMergeProbe.delete(step.ticket);
+					this.staleMergeBlocked.delete(step.ticket);
+				}
 				this.lastCall = { kind: "resolveTicket", ticket: step.ticket, ruling: step.ruling, next: this.contract(step.ticket) };
 				return true;
 			}
@@ -851,6 +1246,11 @@ class Replay {
 					reason: `Main finds ${step.ticket} impossible for a ${step.cause} reason.`,
 					...(effects.length ? { effects } : {}),
 				});
+				if (declared.ok) {
+					this.deferredWork.delete(step.ticket);
+					this.partialMergeProbe.delete(step.ticket);
+					this.staleMergeBlocked.delete(step.ticket);
+				}
 				await this.settle();
 				this.lastCall = {
 					kind: "declareUnimplemented",
@@ -871,6 +1271,16 @@ class Replay {
 	private contract(ticket: TicketName): string {
 		const found = this.controller.snapshot()?.tickets.find((item) => item.id === ticket);
 		return found ? `c${found.contract.revision}` : "none";
+	}
+	private risk(ticket: TicketName): Risk {
+		const found = this.controller.snapshot()?.tickets.find((item) => item.id === ticket);
+		return found ? riskFromBody(found.contract.body) : "low";
+	}
+	private judgeState(ticket: TicketName): "ContractVerifying" | "Reviewing" {
+		return this.risk(ticket) === "low" ? "ContractVerifying" : "Reviewing";
+	}
+	private mergeState(ticket: TicketName): "FastMerging" | "Merging" {
+		return this.risk(ticket) === "low" ? "FastMerging" : "Merging";
 	}
 	private merged(ticket: TicketName): boolean {
 		return this.controller.snapshot()?.tickets.find((item) => item.id === ticket)?.terminal?.kind === "merged";
@@ -907,7 +1317,7 @@ class Replay {
 	private liveSeats(): string {
 		return `[${this.host.seats
 			.filter((seat) => seat.live)
-			.map((seat) => `${seat.model ?? "unbound"}:${seat.input.ticketId}:${seat.input.seat}@${seat.input.revision}`)
+			.map((seat) => `${seat.model ?? "unbound"}:${seat.input.ticketId}:${seat.input.role}@${seat.input.revision}`)
 			.join(",")}]`;
 	}
 	private port(expected: string, actual: string): void {
@@ -919,27 +1329,32 @@ class Replay {
 	}
 	private async settle(): Promise<void> {
 		for (let round = 0; round < 64; round++) {
-			const tick = Promise.withResolvers<void>();
-			setTimeout(tick.resolve, 0);
-			await tick.promise;
+			this.host.retireSupersededUnbound(this.controller.snapshot());
 			const version = this.controller.snapshot()?.version,
 				launches = this.host.launches;
 			await this.controller.run();
+			this.host.retireSupersededUnbound(this.controller.snapshot());
 			if (this.controller.snapshot()?.version === version && this.host.launches === launches) return;
 		}
 		this.findings.push({ kind: "error", step: this.step, message: "the controller did not settle" });
 	}
-	private async observe(): Promise<Lines | null> {
+	private async observe(force = false): Promise<Lines | null> {
 		if (!this.agenda) return null;
-		const loaded = await createAgendaFiles(this.root).load(this.agenda);
-		if (!loaded.ok) {
-			this.findings.push({ kind: "error", step: this.step, message: `saved agenda: ${loaded.error.message}` });
-			return null;
+		const version = this.controller.snapshot()?.version;
+		if (force || !this.loaded || this.loaded.version !== version) {
+			const loaded = await this.files.load(this.agenda);
+			if (!loaded.ok) {
+				this.findings.push({ kind: "error", step: this.step, message: `saved agenda: ${loaded.error.message}` });
+				return null;
+			}
+			this.loaded = { version: loaded.value.version, agenda: loaded.value };
 		}
-		const agenda = loaded.value;
+		const agenda = this.loaded.agenda;
 		const live = this.host.seats.filter((seat) => seat.live && seat.model !== null);
 		const seated = (ticket: string, revision: number, kind: SeatLaunch["seat"]) =>
 			live.some((seat) => seat.input.ticketId === ticket && seat.input.revision === revision && seat.input.seat === kind);
+		const seatedRole = (ticket: string, revision: number, role: Role) =>
+			live.some((seat) => seat.input.ticketId === ticket && seat.input.revision === revision && seat.input.role === role);
 		const retrying = agenda.tickets
 			.filter(
 				(ticket) =>
@@ -954,39 +1369,75 @@ class Replay {
 			.map((ticket) => ticket.id);
 		const started = agenda.tickets.filter((ticket) => ticket.started);
 		const attempts: Record<TicketName, number> = { t1: 0, t2: 0 };
-		for (const ticket of agenda.tickets) attempts[ticketName(ticket.id)] = ticket.attempts;
+		for (const ticket of agenda.tickets) {
+			const name = ticketName(ticket.id);
+			attempts[name] = ticket.attempts + (this.extraAttempts.get(name) ?? 0);
+		}
 		const sorted = (items: readonly string[]) => [...items].sort();
+		const unique = (items: readonly string[]) => [...new Set(items)].sort();
 		return {
 			contractOf: sorted(started.map((ticket) => `${ticket.id}=c${ticket.contract.revision}`)),
-			approvedContract: sorted(
-				agenda.tickets.flatMap((ticket) => {
-					const gate = ticket.gates.Reviewing;
-					return gate?.verdicts.every((verdict) => verdict.status === "passed") ? [`${ticket.id}=c${gate.stamp.contractRevision}`] : [];
-				}),
+			riskOf: sorted(started.map((ticket) => `${ticket.id}=${riskFromBody(ticket.contract.body)}`)),
+			approvals: sorted(
+				agenda.tickets.flatMap((ticket) =>
+					Object.values(ticket.gates).flatMap((gate) =>
+						gate.verdicts.flatMap((verdict) => {
+							const role = MODEL_ROLE[verdict.role];
+							return verdict.status === "passed" && role ? [`${ticket.id}:${role}=c${gate.stamp.contractRevision}`] : [];
+						}),
+					),
+				),
 			),
 			handedOffSeats: sorted([...this.handedOff]),
 			openEscalations: sorted(agenda.tickets.filter((ticket) => ticket.state === "Escalated").map((ticket) => ticket.id)),
 			unimplemented: sorted(agenda.tickets.filter((ticket) => ticket.state === "Unimplemented").map((ticket) => ticket.id)),
-			readyToWork: sorted(
-				started.filter((ticket) => ticket.state === "Coding" && !seated(ticket.id, ticket.revision, "work")).map((ticket) => ticket.id),
+			gateGreen: sorted(
+				started.filter((ticket) => this.github.pull(ticketName(ticket.id))?.checks.kind === "passing").map((ticket) => ticket.id),
 			),
+			readyToWork: unique([
+				...started.filter((ticket) => ticket.state === "Coding" && !seated(ticket.id, ticket.revision, "work")).map((ticket) => ticket.id),
+				...this.deferredWork,
+			]),
 			activeWork: sorted(live.filter((seat) => seat.input.seat === "work").map((seat) => `${seat.model}:${seat.input.ticketId}`)),
-			readyToJudge: sorted(
+			toGate: sorted(
 				started
 					.filter(
 						(ticket) =>
-							ticket.state === "Reviewing" &&
-							ticket.gates.Reviewing?.verdicts.some((verdict) => verdict.status === "pending") &&
-							!seated(ticket.id, ticket.revision, "judge"),
+							ticket.state === "AwaitingChecks" ||
+							(this.github.pull(ticketName(ticket.id))?.checks.kind === "pending" && ticket.state !== "Unimplemented"),
 					)
 					.map((ticket) => ticket.id),
 			),
-			activeJudge: sorted(
-				live.filter((seat) => seat.input.seat === "judge").map((seat) => `${seat.model}:${seat.input.ticketId}:${seat.contract}`),
+			readyToJudge: sorted(
+				started.flatMap((ticket) => {
+					const gate = ticket.state === "ContractVerifying" || ticket.state === "Reviewing" ? ticket.gates[ticket.state] : undefined;
+					if (!gate) return [];
+					return gate.verdicts.flatMap((verdict) => {
+						const role = MODEL_ROLE[verdict.role];
+						return verdict.status === "pending" && role && !seatedRole(ticket.id, ticket.revision, verdict.role)
+							? [`${ticket.id}:${role}`]
+							: [];
+					});
+				}),
 			),
-			readyToMerge: sorted([...agenda.tickets.filter((ticket) => ticket.state === "Merging").map((ticket) => ticket.id), ...retrying]),
+			activeJudge: sorted(
+				live
+					.filter((seat) => seat.input.seat === "judge")
+					.map((seat) => `${seat.model}:${seat.input.ticketId}:${seat.judgeRole}:${seat.contract}`),
+			),
+			readyToMerge: unique([
+				...agenda.tickets
+					.filter(
+						(ticket) =>
+							(ticket.state === "Merging" || ticket.state === "FastMerging") && !this.staleMergeBlocked.has(ticketName(ticket.id)),
+					)
+					.map((ticket) => ticket.id),
+				...retrying,
+				...this.partialMergeProbe,
+			]),
 			opRetryPending: sorted(retrying),
 			stopNudges: sorted([...this.nudged]),
+			exitReleased: sorted([...this.released]),
 			exitedSeats: sorted([...this.exited]),
 			merged: sorted(
 				agenda.tickets.filter((ticket) => ticket.terminal?.kind === "merged").map((ticket) => `${ticket.id}:c${ticket.contract.revision}`),
@@ -1016,8 +1467,11 @@ class Replay {
 		for (const seat of seen.exitedSeats) if (!seen.handedOffSeats.includes(seat)) safety("noUnverifiedSeatExit", seat);
 		for (const entry of seen.merged) {
 			const [ticket, contract] = entry.split(":");
+			const risk = riskOfTicket(seen, ticket ?? "");
+			const required = risk ? ROLES_FOR_RISK[risk] : [];
 			if (
-				!seen.approvedContract.includes(`${ticket}=${contract}`) ||
+				!risk ||
+				!required.every((role) => seen.approvals.includes(`${ticket}:${role}=${contract}`)) ||
 				!seen.contractOf.includes(`${ticket}=${contract}`) ||
 				seen.unimplemented.includes(ticket ?? "")
 			)
@@ -1030,13 +1484,20 @@ class Replay {
 				seen.openEscalations.includes(ticket)
 			)
 				safety("unimplementedRequiresExhaustion", ticket);
+		for (const entry of seen.readyToJudge) {
+			const ticket = entry.split(":")[0] ?? "";
+			if (!seen.gateGreen.includes(ticket)) safety("reviewOnlyAfterGreenGate", entry);
+		}
+		for (const ticket of seen.toGate) if (seen.gateGreen.includes(ticket)) safety("mergeOnlyOnCurrentGreenGate", ticket);
+		if (seen.lastCall.kind === "authorizeMerge" && seen.lastCall.result === "accepted" && !seen.gateGreen.includes(seen.lastCall.ticket))
+			safety("mergeOnlyOnCurrentGreenGate", seen.lastCall.ticket);
 	}
 }
 
-export async function replaySeatArbitration(trace: ArbitrationTrace): Promise<ReplayReport> {
+export async function replaySeatArbitration(trace: ArbitrationTrace, options: ReplayOptions = {}): Promise<ReplayReport> {
 	const root = await mkdtemp(join(tmpdir(), "dispatch-seat-arbitration-"));
 	try {
-		return await new Replay(root).run(trace);
+		return await new Replay(root, traceRisks(trace), options.workflow ?? WORKFLOW, options.stopOnFinding ?? false).run(trace);
 	} finally {
 		await rm(root, { recursive: true, force: true });
 	}

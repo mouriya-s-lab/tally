@@ -3,6 +3,11 @@
 	"module": "tests/replay/seatArbitrationSerial.qnt",
 	"main": "seatArbitrationSerial",
 	"step": "serialStep",
+	"sources": {
+		"design/behavior/seatArbitration.qnt": "b75650ab44edb4b2128af5a622babbf6f605a1663ce040c3503aaa0d1a91559b",
+		"design/.gen/contract.qnt": "45a2f0794314c1ce4cff4fffe85c5e0fb9cdaef0ac072c42e2bdd1853cd27146",
+		"tests/replay/seatArbitrationSerial.qnt": "d5c3c241c6dcc77d81dfd7cf715ecc9017317eb3b66c230e3ae920fc90e8c695"
+	},
 	"traces": [
 		{
 			"file": "witnessBlockedStopThenExit-0x1.itf.json",
@@ -10,7 +15,7 @@
 			"witness": "witnessBlockedStopThenExit",
 			"seed": "0x1",
 			"maxSteps": 30,
-			"states": 9
+			"states": 17
 		},
 		{
 			"file": "witnessBlockedStopThenExit-0x2.itf.json",
@@ -18,7 +23,7 @@
 			"witness": "witnessBlockedStopThenExit",
 			"seed": "0x2",
 			"maxSteps": 30,
-			"states": 16
+			"states": 14
 		},
 		{
 			"file": "witnessBlockedStopThenExit-0x3.itf.json",
@@ -26,7 +31,7 @@
 			"witness": "witnessBlockedStopThenExit",
 			"seed": "0x3",
 			"maxSteps": 30,
-			"states": 8
+			"states": 13
 		},
 		{
 			"file": "witnessOperationalRetryPreservesApproval-0x1.itf.json",
@@ -34,7 +39,7 @@
 			"witness": "witnessOperationalRetryPreservesApproval",
 			"seed": "0x1",
 			"maxSteps": 40,
-			"states": 28
+			"states": 23
 		},
 		{
 			"file": "witnessOperationalRetryPreservesApproval-0x2.itf.json",
@@ -42,7 +47,7 @@
 			"witness": "witnessOperationalRetryPreservesApproval",
 			"seed": "0x2",
 			"maxSteps": 40,
-			"states": 23
+			"states": 40
 		},
 		{
 			"file": "witnessOperationalRetryPreservesApproval-0x3.itf.json",
@@ -50,7 +55,7 @@
 			"witness": "witnessOperationalRetryPreservesApproval",
 			"seed": "0x3",
 			"maxSteps": 40,
-			"states": 19
+			"states": 30
 		},
 		{
 			"file": "witnessStaleJudgeRejected-0x1.itf.json",
@@ -58,7 +63,7 @@
 			"witness": "witnessStaleJudgeRejected",
 			"seed": "0x1",
 			"maxSteps": 45,
-			"states": 21
+			"states": 22
 		},
 		{
 			"file": "witnessStaleJudgeRejected-0x2.itf.json",
@@ -66,7 +71,7 @@
 			"witness": "witnessStaleJudgeRejected",
 			"seed": "0x2",
 			"maxSteps": 45,
-			"states": 17
+			"states": 15
 		},
 		{
 			"file": "witnessStaleJudgeRejected-0x3.itf.json",
@@ -74,31 +79,103 @@
 			"witness": "witnessStaleJudgeRejected",
 			"seed": "0x3",
 			"maxSteps": 45,
-			"states": 10
+			"states": 30
 		},
 		{
 			"file": "witnessMergedOnRevisedContract-0x1.itf.json",
 			"kind": "witness",
 			"witness": "witnessMergedOnRevisedContract",
 			"seed": "0x1",
-			"maxSteps": 50,
-			"states": 31
+			"maxSteps": 60,
+			"states": 44
 		},
 		{
 			"file": "witnessMergedOnRevisedContract-0x2.itf.json",
 			"kind": "witness",
 			"witness": "witnessMergedOnRevisedContract",
 			"seed": "0x2",
-			"maxSteps": 50,
-			"states": 31
+			"maxSteps": 60,
+			"states": 44
 		},
 		{
 			"file": "witnessMergedOnRevisedContract-0x3.itf.json",
 			"kind": "witness",
 			"witness": "witnessMergedOnRevisedContract",
 			"seed": "0x3",
-			"maxSteps": 50,
-			"states": 46
+			"maxSteps": 60,
+			"states": 57
+		},
+		{
+			"file": "witnessHighRiskPartialApprovalRejected-0x1.itf.json",
+			"kind": "witness",
+			"witness": "witnessHighRiskPartialApprovalRejected",
+			"seed": "0x1",
+			"maxSteps": 40,
+			"states": 29
+		},
+		{
+			"file": "witnessHighRiskPartialApprovalRejected-0x2.itf.json",
+			"kind": "witness",
+			"witness": "witnessHighRiskPartialApprovalRejected",
+			"seed": "0x2",
+			"maxSteps": 40,
+			"states": 25
+		},
+		{
+			"file": "witnessHighRiskPartialApprovalRejected-0x3.itf.json",
+			"kind": "witness",
+			"witness": "witnessHighRiskPartialApprovalRejected",
+			"seed": "0x3",
+			"maxSteps": 40,
+			"states": 17
+		},
+		{
+			"file": "witnessHighRiskMergedAfterBothApprovals-0x1.itf.json",
+			"kind": "witness",
+			"witness": "witnessHighRiskMergedAfterBothApprovals",
+			"seed": "0x1",
+			"maxSteps": 40,
+			"states": 36
+		},
+		{
+			"file": "witnessHighRiskMergedAfterBothApprovals-0x2.itf.json",
+			"kind": "witness",
+			"witness": "witnessHighRiskMergedAfterBothApprovals",
+			"seed": "0x2",
+			"maxSteps": 40,
+			"states": 41
+		},
+		{
+			"file": "witnessHighRiskMergedAfterBothApprovals-0x3.itf.json",
+			"kind": "witness",
+			"witness": "witnessHighRiskMergedAfterBothApprovals",
+			"seed": "0x3",
+			"maxSteps": 40,
+			"states": 20
+		},
+		{
+			"file": "witnessPostMergeEscalationSettled-0x1.itf.json",
+			"kind": "witness",
+			"witness": "witnessPostMergeEscalationSettled",
+			"seed": "0x1",
+			"maxSteps": 80,
+			"states": 42
+		},
+		{
+			"file": "witnessPostMergeEscalationSettled-0x2.itf.json",
+			"kind": "witness",
+			"witness": "witnessPostMergeEscalationSettled",
+			"seed": "0x2",
+			"maxSteps": 80,
+			"states": 47
+		},
+		{
+			"file": "witnessPostMergeEscalationSettled-0x3.itf.json",
+			"kind": "witness",
+			"witness": "witnessPostMergeEscalationSettled",
+			"seed": "0x3",
+			"maxSteps": 80,
+			"states": 50
 		},
 		{
 			"file": "witnessUnimplementedAfterExhaustion-0x1.itf.json",
@@ -106,7 +183,7 @@
 			"witness": "witnessUnimplementedAfterExhaustion",
 			"seed": "0x1",
 			"maxSteps": 50,
-			"states": 30
+			"states": 46
 		},
 		{
 			"file": "witnessUnimplementedAfterExhaustion-0x2.itf.json",
@@ -114,7 +191,7 @@
 			"witness": "witnessUnimplementedAfterExhaustion",
 			"seed": "0x2",
 			"maxSteps": 50,
-			"states": 37
+			"states": 36
 		},
 		{
 			"file": "witnessUnimplementedAfterExhaustion-0x3.itf.json",
@@ -122,7 +199,7 @@
 			"witness": "witnessUnimplementedAfterExhaustion",
 			"seed": "0x3",
 			"maxSteps": 50,
-			"states": 39
+			"states": 46
 		},
 		{
 			"file": "witnessInfraRejected-0x1.itf.json",
@@ -130,7 +207,7 @@
 			"witness": "witnessInfraRejected",
 			"seed": "0x1",
 			"maxSteps": 30,
-			"states": 15
+			"states": 14
 		},
 		{
 			"file": "witnessInfraRejected-0x2.itf.json",
@@ -138,7 +215,7 @@
 			"witness": "witnessInfraRejected",
 			"seed": "0x2",
 			"maxSteps": 30,
-			"states": 10
+			"states": 18
 		},
 		{
 			"file": "witnessInfraRejected-0x3.itf.json",
@@ -146,7 +223,55 @@
 			"witness": "witnessInfraRejected",
 			"seed": "0x3",
 			"maxSteps": 30,
-			"states": 4
+			"states": 6
+		},
+		{
+			"file": "witnessGateRedReworkWithoutReview-0x1.itf.json",
+			"kind": "witness",
+			"witness": "witnessGateRedReworkWithoutReview",
+			"seed": "0x1",
+			"maxSteps": 30,
+			"states": 12
+		},
+		{
+			"file": "witnessGateRedReworkWithoutReview-0x2.itf.json",
+			"kind": "witness",
+			"witness": "witnessGateRedReworkWithoutReview",
+			"seed": "0x2",
+			"maxSteps": 30,
+			"states": 8
+		},
+		{
+			"file": "witnessGateRedReworkWithoutReview-0x3.itf.json",
+			"kind": "witness",
+			"witness": "witnessGateRedReworkWithoutReview",
+			"seed": "0x3",
+			"maxSteps": 30,
+			"states": 8
+		},
+		{
+			"file": "witnessStaleGreenGateBlocksMerge-0x1.itf.json",
+			"kind": "witness",
+			"witness": "witnessStaleGreenGateBlocksMerge",
+			"seed": "0x1",
+			"maxSteps": 80,
+			"states": 42
+		},
+		{
+			"file": "witnessStaleGreenGateBlocksMerge-0x2.itf.json",
+			"kind": "witness",
+			"witness": "witnessStaleGreenGateBlocksMerge",
+			"seed": "0x2",
+			"maxSteps": 80,
+			"states": 71
+		},
+		{
+			"file": "witnessStaleGreenGateBlocksMerge-0x3.itf.json",
+			"kind": "witness",
+			"witness": "witnessStaleGreenGateBlocksMerge",
+			"seed": "0x3",
+			"maxSteps": 80,
+			"states": 41
 		},
 		{
 			"file": "random-0x2a-0.itf.json",
@@ -216,21 +341,21 @@
 			"kind": "random",
 			"seed": "0x2a",
 			"maxSteps": 30,
-			"states": 24
+			"states": 31
 		},
 		{
 			"file": "random-0x2a-10.itf.json",
 			"kind": "random",
 			"seed": "0x2a",
 			"maxSteps": 30,
-			"states": 22
+			"states": 31
 		},
 		{
 			"file": "random-0x2a-11.itf.json",
 			"kind": "random",
 			"seed": "0x2a",
 			"maxSteps": 30,
-			"states": 17
+			"states": 31
 		}
 	]
 }

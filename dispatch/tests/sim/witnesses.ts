@@ -1,13 +1,8 @@
 import type { ControllerOptions } from "../../src/runtime/controller.ts";
+import type { WitnessName as SeatArbitrationWitnessName } from "../replay/seat-arbitration.ts";
 import type { WitnessName } from "../replay/write-recovery.ts";
 
-export type SeatArbitrationWitness =
-	| "witnessBlockedStopThenExit"
-	| "witnessOperationalRetryPreservesApproval"
-	| "witnessStaleJudgeRejected"
-	| "witnessMergedOnRevisedContract"
-	| "witnessUnimplementedAfterExhaustion"
-	| "witnessInfraRejected";
+export type SeatArbitrationWitness = SeatArbitrationWitnessName;
 export type Concern =
 	| { readonly model: "writeRecovery"; readonly witness: WitnessName }
 	| { readonly model: "seatArbitration"; readonly witness: SeatArbitrationWitness }
@@ -24,6 +19,8 @@ export type RegisterEntry =
 	  }
 	| { readonly kind: "unreplayed"; readonly concern: Concern; readonly reason: string };
 
+const confirmed: Concern = { model: "writeRecovery", witness: "witnessConfirmed" };
+const failed: Concern = { model: "writeRecovery", witness: "witnessFailed" };
 const crashAfterApply: Concern = { model: "writeRecovery", witness: "witnessCrashAfterApply" };
 const reconciledAfterCrash: Concern = { model: "writeRecovery", witness: "witnessReconciledAfterCrash" };
 const lateApply: Concern = { model: "writeRecovery", witness: "witnessLateApplyAfterUncertain" };
@@ -31,13 +28,21 @@ const takeover: Concern = { model: null, risk: "killedCoordinatorTakeover" };
 const blockedStop: Concern = { model: "seatArbitration", witness: "witnessBlockedStopThenExit" };
 const infraRejected: Concern = { model: "seatArbitration", witness: "witnessInfraRejected" };
 const operationalRetry: Concern = { model: "seatArbitration", witness: "witnessOperationalRetryPreservesApproval" };
-const unimplementedAfterExhaustion: Concern = { model: "seatArbitration", witness: "witnessUnimplementedAfterExhaustion" };
+const staleJudgeRejected: Concern = { model: "seatArbitration", witness: "witnessStaleJudgeRejected" };
 const mergedOnRevised: Concern = { model: "seatArbitration", witness: "witnessMergedOnRevisedContract" };
+const highRiskPartial: Concern = { model: "seatArbitration", witness: "witnessHighRiskPartialApprovalRejected" };
+const highRiskMerged: Concern = { model: "seatArbitration", witness: "witnessHighRiskMergedAfterBothApprovals" };
+const postMergeEscalation: Concern = { model: "seatArbitration", witness: "witnessPostMergeEscalationSettled" };
+const unimplementedAfterExhaustion: Concern = { model: "seatArbitration", witness: "witnessUnimplementedAfterExhaustion" };
+const gateRedRework: Concern = { model: "seatArbitration", witness: "witnessGateRedReworkWithoutReview" };
+const staleGreenGate: Concern = { model: "seatArbitration", witness: "witnessStaleGreenGateBlocksMerge" };
 const STATE_MACHINE = "tests/ticket-state-machine.test.ts";
 const UNIMPLEMENTED_UNIT =
 	"an unimplemented declaration needs an admissible cause and two attempts, lets finish complete, and a later ruling reopens it";
 
 export const REGISTER: readonly RegisterEntry[] = [
+	{ kind: "scenario", concern: confirmed, cases: ["restart-meerkat/arrived"] },
+	{ kind: "scenario", concern: failed, cases: ["restart-meerkat/dropped"] },
 	{ kind: "scenario", concern: crashAfterApply, cases: ["restart-meerkat/arrived"] },
 	{ kind: "scenario", concern: reconciledAfterCrash, cases: ["restart-meerkat/arrived"] },
 	{ kind: "scenario", concern: lateApply, cases: ["restart-meerkat/lost"] },
@@ -104,7 +109,7 @@ export const REGISTER: readonly RegisterEntry[] = [
 	{ kind: "scenario", concern: mergedOnRevised, cases: ["tree"] },
 	{
 		kind: "unit",
-		concern: { model: "seatArbitration", witness: "witnessStaleJudgeRejected" },
+		concern: staleJudgeRejected,
 		file: STATE_MACHINE,
 		tests: [
 			"both gate approvals merge and postMerge complete the ticket",
@@ -122,6 +127,54 @@ export const REGISTER: readonly RegisterEntry[] = [
 			"a drifted PR head after both approvals cancels the merge and escalates",
 			"a removed closing keyword after both approvals escalates without an authorized merge",
 			"a failed parent close can be cancelled through resolve and the parent re-reviewed",
+		],
+	},
+	{
+		kind: "unit",
+		concern: highRiskPartial,
+		file: STATE_MACHINE,
+		tests: ["a custom pullRequest roster requires both named judges before enqueuing merge"],
+	},
+	{ kind: "scenario", concern: highRiskMerged, cases: ["tree"] },
+	{
+		kind: "unit",
+		concern: highRiskMerged,
+		file: STATE_MACHINE,
+		tests: ["both gate approvals merge and postMerge complete the ticket"],
+	},
+	{
+		kind: "unit",
+		concern: highRiskMerged,
+		file: "tests/workflow-tier.test.ts",
+		tests: ["standard, critical and unmarked tickets take the dual white-box and black-box review"],
+	},
+	{
+		kind: "unit",
+		concern: postMergeEscalation,
+		file: STATE_MACHINE,
+		tests: ["reopening a Done issue escalates the final-state invariant"],
+	},
+	{ kind: "scenario", concern: gateRedRework, cases: ["ci"] },
+	{
+		kind: "unit",
+		concern: gateRedRework,
+		file: "tests/ghc-gate.test.ts",
+		tests: ["a failing ghc gate sends the PR back to the Owner's own session with its diagnostics before any reviewer seat opens"],
+	},
+	{
+		kind: "unit",
+		concern: gateRedRework,
+		file: STATE_MACHINE,
+		tests: ["review and accept open only once the PR is mergeable with passing required checks"],
+	},
+	{ kind: "scenario", concern: staleGreenGate, cases: ["head"] },
+	{
+		kind: "unit",
+		concern: staleGreenGate,
+		file: STATE_MACHINE,
+		tests: [
+			"merge waits without an effect while checks are pending and resumes when they pass",
+			"a drifted PR head after both approvals cancels the merge and escalates",
 		],
 	},
 ];

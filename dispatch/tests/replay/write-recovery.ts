@@ -1,7 +1,7 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { z } from "@oh-my-pi/omptype/zod";
+import { z } from "@oh-my-pi/omptype/zod";
 import { YAML } from "bun";
 import { bodyHash } from "../../src/domain/identity.ts";
 import type { Action, Caller, CreatedIssueObservation, Facts, IssueRef, PortError, PortInput, Result } from "../../src/domain/model.ts";
@@ -22,7 +22,6 @@ import {
 	itfStates,
 	itfString,
 	itfTag,
-	manifestSchemaOf,
 	pick,
 	TraceCompileError,
 } from "./itf.ts";
@@ -222,7 +221,20 @@ export const WITNESSES: Readonly<Record<WitnessName, (seen: Observation) => bool
 		EFFECTS.some((effect) => seen.outcomes[effect] === "confirmed" && seen.replies.some((reply) => reply.effect === effect)),
 };
 
-export const manifestSchema = manifestSchemaOf(WITNESS_NAMES);
+const sampledTrace = { file: z.string(), seed: z.string(), maxSteps: z.number().int(), states: z.number().int() };
+export const manifestSchema = z.object({
+	quint: z.string(),
+	module: z.string(),
+	main: z.string(),
+	step: z.string(),
+	sources: z.record(z.string(), z.string().regex(/^[0-9a-f]{64}$/)),
+	traces: z.array(
+		z.union([
+			z.object({ ...sampledTrace, kind: z.literal("witness"), witness: z.enum(WITNESS_NAMES) }),
+			z.object({ ...sampledTrace, kind: z.literal("random") }),
+		]),
+	),
+});
 export type TraceManifest = z.infer<typeof manifestSchema>;
 
 const REPOSITORY = { owner: "test", name: "dispatch" };

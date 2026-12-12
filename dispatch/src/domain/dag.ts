@@ -1,4 +1,4 @@
-import { refKey } from "./identity.ts";
+import { parseRepoReference, refKey } from "./identity.ts";
 import {
 	DEFAULT_RISK_TIER,
 	type DispatchMeta,
@@ -18,6 +18,7 @@ export type AgendaSource = { readonly children: readonly AgendaIssue[]; readonly
 export type DependencySource = "none" | "prose" | "meta" | "agreed";
 export type AgendaNode = {
 	readonly issue: IssueRef;
+	readonly targetRepo: Repo;
 	readonly state: IssueState;
 	readonly meta: DispatchMeta | null;
 	readonly tier: RiskTier;
@@ -50,10 +51,15 @@ export type ConveneOutcome =
 	| { readonly kind: "ConveneReady"; readonly graph: CompiledAgendaGraph; readonly launch: readonly IssueRef[] }
 	| { readonly kind: "ConveneEscalated"; readonly diagnostics: readonly GraphDiagnostic[]; readonly launch: readonly [] };
 
-const REFERENCE = String.raw`(?:[\w.-]+\/[\w.-]+)?#\d+\b`;
-const SEPARATOR = String.raw`(?:\s*,\s*(?:and\s+)?|\s+and\s+|\s*&\s*)`;
-const DEPENDS_ON = new RegExp(String.raw`\bdepends\s+on\s+(${REFERENCE}(?:${SEPARATOR}${REFERENCE})*)`, "gi");
+const REFERENCE = String.raw`(?:\`(?:[\w.-]+\/[\w.-]+)?#\d+\b\`|(?:[\w.-]+\/[\w.-]+)?#\d+\b)`;
+const SEPARATOR = String.raw`(?:[ \t]*[,，、;；&][ \t]*(?:and[ \t]+)?|[ \t]+and[ \t]+|[ \t]+)`;
+const DEPENDS_ON = new RegExp(
+	String.raw`\bdepends[ \t]+on(?:\*\*)?(?:[ \t]*[:：](?:\*\*)?[ \t]*|[ \t]+)(${REFERENCE}(?:${SEPARATOR}${REFERENCE})*)`,
+	"gi",
+);
 const ISSUE_REFERENCE = /(?:([\w.-]+)\/([\w.-]+))?#(\d+)\b/g;
+const TARGET_REPO_LINE =
+	/^[ \t]*(?:[-*][ \t]+)?(?:\*\*)?repo(?:\*\*)?[ \t]*(?:[:：](?:\*\*)?[ \t]*|[ \t]+)(?:`([^`\r\n]+)`|([^\s`\r\n]+))[ \t]*$/i;
 
 export function issueKey(ref: IssueRef): string {
 	return refKey(ref).toLowerCase();
@@ -79,6 +85,17 @@ export function proseDependencies(body: string, repo: Repo): IssueRef[] {
 			if (number >= 1) refs.push({ repo: match[1] && match[2] ? { owner: match[1], name: match[2] } : repo, number });
 		}
 	return unique(refs);
+}
+
+export function proseTargetRepo(body: string): Repo | null {
+	for (const line of body.split(/\r?\n/)) {
+		const match = TARGET_REPO_LINE.exec(line);
+		const raw = match?.[1] ?? match?.[2];
+		if (!raw) continue;
+		const parsed = parseRepoReference(raw.trim());
+		if (parsed.ok) return parsed.value;
+	}
+	return null;
 }
 
 function stronglyConnected(keys: readonly string[], edges: ReadonlyMap<string, readonly string[]>): string[][] {
@@ -173,9 +190,11 @@ export function compileAgendaDAG(source: AgendaSource): Result<CompiledAgendaGra
 			else if (external.state === "open") diagnostics.push({ kind: "openOutsideDependency", issue: issue.ref, dependency });
 			else satisfiedOutside.push(external.ref);
 		}
+		const targetRepo = meta?.target?.repo ?? proseTargetRepo(issue.body) ?? issue.ref.repo;
 		edges.set(key, inTree.map(issueKey));
 		drafts.set(key, {
 			issue: issue.ref,
+			targetRepo,
 			state: issue.state,
 			meta,
 			tier: meta?.tier ?? DEFAULT_RISK_TIER,
@@ -252,8 +271,8 @@ export function agendaConvene(
 	const id = (ref: IssueRef) => (qualified ? `${ref.repo.owner}-${short(ref)}` : short(ref));
 	const tickets: Entry[] = [];
 	for (const node of nodes) {
-		const base = node.meta?.target ? null : defaultBase(node.issue.repo);
-		const target = node.meta?.target ?? (base === null ? null : { repo: node.issue.repo, base });
+		const base = node.meta?.target ? null : defaultBase(node.targetRepo);
+		const target = node.meta?.target ?? (base === null ? null : { repo: node.targetRepo, base });
 		if (!target) return { ok: false, error: { kind: "missingTarget", issue: node.issue } };
 		tickets.push({ id: id(node.issue), issue: node.issue, target, dependsOn: node.dependsOn.map(id), adoptPr: null });
 	}

@@ -1,22 +1,9 @@
 import { expect, test } from "bun:test";
-import type { Agenda } from "../src/domain/model.ts";
+import type { ReadonlyAgenda } from "../src/domain/model.ts";
 import { RuntimeExit } from "../src/runtime/exit.ts";
 
-function agenda(lifecycle: "active" | "completed", id = "agenda-1"): Agenda {
-	return {
-		id,
-		version: 1,
-		nextId: 1,
-		convenedAt: 1,
-		lifecycle,
-		parent: null,
-		workflow: { ticket: { states: {} }, parent: { states: {} } },
-		tickets: [],
-		closure: null,
-		effects: [],
-		run: { kind: "detached" },
-		summary: null,
-	} as unknown as Agenda;
+function agenda(lifecycle: "active" | "completed", id = "agenda-1"): Pick<ReadonlyAgenda, "id" | "lifecycle"> {
+	return { id, lifecycle };
 }
 
 test("a granted exit fires once at a completed agenda", () => {

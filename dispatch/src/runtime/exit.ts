@@ -7,7 +7,7 @@ export class RuntimeExit {
 	grant(request: () => void): void {
 		this.granted ??= request;
 	}
-	commit(finished: boolean, agenda: ReadonlyAgenda | null): void {
+	commit(finished: boolean, agenda: Pick<ReadonlyAgenda, "id" | "lifecycle"> | null): void {
 		if (this.requested || !finished) return;
 		if (!this.granted) return;
 		if (agenda?.lifecycle !== "completed") return;

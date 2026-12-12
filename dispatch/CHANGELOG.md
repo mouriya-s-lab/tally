@@ -2,6 +2,31 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- Workflow files may no longer name a state `SuspendedOnGraph`, which is reserved for tickets suspended behind a worktree collision
+
+### Added
+
+- Added the standalone coordinator `omp-dispatch-coordinator --dispatch <owner>/<repo>#<number> [--cwd <dir>] [--preset <preset>]`, which compiles the issue's native sub-issues and their `Depends on #N` prose into an agenda, convenes, launches and finishes it in code, and wakes a hub only for an escalated ticket, a failed effect, a suspended ticket, an invalid issue graph or a seat question; a pane on its terminal shows the agenda, live seats, the hub and recent transitions without a model call
+- Added the `hubHarness`, `hubRuntime`, `hubModel` and `hubEffort` settings: `oar` runs the hub on an OAR runtime such as `antigravity` (`agy acp`) without changing that runtime's configuration, `omp` runs it as a top-level omp in a Tern session named `dispatch-hub`, and both reach `dispatch_status`, `dispatch_tickets`, `dispatch_read`, `dispatch_ticket`, `dispatch_step` and `dispatch_answer_ask` through a credential-free loopback MCP server; while `hubHarness` is set for a `cwd`, launcher clicks and GitHub App deliveries start the standalone coordinator there instead of `omp --dispatch`
+- Added the `omp-tern` seat harness, a top-level `omp` in its own Tern block with a dedicated `--afk-solver` ask broker, and the `oar:<runtime>` seat harness for any OAR runtime; both reach their Dispatch tools through a loopback MCP binding, and the `defaultSeatHarness` setting picks the harness when neither `dispatch:meta` nor the workflow names one
+- Added the `<!-- dispatch:meta {...} -->` issue-body marker, which sets a ticket's work seat and judge route (`harness`, `runtime`, `agent`, `model`, `effort`, `cacheTtl`, `profile`, `forkMode`), its risk `tier`, its `dependsOn` and its `target`
+- Added seat profiles `minimal`, `default` and `{kind: named, ...}`, chosen by `dispatch:meta`, a work state, judge state or judge entry, or the workflow's top-level `seatProfile`: an `omp-tern` seat turns its profile into omp flags (`--no-extensions`, `--no-skills` or `--skills`, `--tools`, `--profile`, `--config`), and an `omp-inproc` seat applies the listed `tools`, `skills` and `extensions` or the named profile's settings
+- Added the `workflowPreset` setting (`OMP_DISPATCH_WORKFLOW_PRESET`) with three built-in presets: `role-split`, the existing default workflow; `ghc-pr`, which gates every PR head with `ghc`, required checks and mergeability before blank reviewers are seated and escalates on the Owner's fifth `Coding` round; and `single-node`, which seats one `lead` on `omp-tern` with the `default` profile and leaves publishing, merging and closing to GitHub effects
+- Added the workflow conditions `{tier: fast|standard|critical}` and `{ghc: passing|failing|unknown}`, the `ghcFailed` observe event, the per-seat state fields `harness`, `runtime`, `model`, `effort`, `cacheTtl` and `profile`, and a judge `stance` (`whiteBox`, `blackBox`, `contractVerifier` or `postMerge`) checked against the judge state's subject
+- Added the ghc gate: a workflow that reads `{ghc}` or observes `ghcFailed` runs `ghc lint`, `ghc ev check` and `ghc merge-ready` on the current PR head on every refresh, and a failing gate leads where `ghcFailed` says with the diagnostics as a `ghc` note
+- Added worktree collision handling to the standalone coordinator: when the running work seats of two tickets in one repository really conflict under `git merge-tree`, the later one moves to `SuspendedOnGraph` with its worktree saved as an overlay patch, which the next work seat replays on a fresh base
+- Added the `repoWorkspaces` setting, so in `label` trigger mode a labelled issue without a launcher link starts a coordinator through Tern in the checkout mapped to its repository
+- Added question triage for `omp-tern` seats: a question about the contract or a local defect is answered at once, and one that would change the contract goes to the intent guardians, the hub, or Main
+
+### Changed
+
+- The `role-split` workflow sends a `fast` ticket through one `contractVerifier` judge (`ContractVerifying → FastMerging → FastClosing`) instead of review, acceptance and post-merge verification, and its `review`, `accept` and `postMerge` judges carry distinct stances and briefs
+- A seat whose model request fails with a transient error waits 5 seconds, doubling up to 5 minutes, and resumes its own session up to five times before its ticket escalates, instead of escalating at once; a provider rate limit is waited out until the provider's reset time
+- Every seat carries a cache policy by role, a `1h` cache with a 180k-token context budget for work seats and a `5m` cache with 120k for judges, which an `omp-inproc` seat applies as its `compaction.thresholdTokens` and provider cache retention and records in a `dispatch-cache-policy` session entry
+- A work seat's session raises a positive `task.maxRecursionDepth` by one, so under OMP's default `1` work seats get `task` and delegate one level; judges still get `task` only at `2` or higher, and the user's setting is never changed
+
 ## [0.5.0] - 2026-12-10
 
 ### Breaking Changes

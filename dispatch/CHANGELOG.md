@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-12
+
 ### Breaking Changes
 
 - Workflow files may no longer name a state `SuspendedOnGraph`, which is reserved for tickets suspended behind a worktree collision

@@ -2,12 +2,15 @@ import { describe, expect, test } from "bun:test";
 import {
 	type AgendaIssue,
 	type AgendaSource,
+	agendaConvene,
 	type CompiledAgendaGraph,
 	compileAgendaDAG,
 	conveneOutcome,
 	type GraphDiagnostic,
 	issueKey,
 	type OutsideIssue,
+	proseDependencies,
+	proseTargetRepo,
 } from "../src/domain/dag.ts";
 import type { IssueRef, Repo } from "../src/domain/model.ts";
 
@@ -156,5 +159,154 @@ describe("agenda DAG compilation", () => {
 		const ready = conveneOutcome(compileAgendaDAG(source));
 		expect(ready.kind).toBe("ConveneReady");
 		expect(ready.launch).toEqual(refs(1));
+	});
+
+	test("proseDependencies handles #618-style colons, Chinese explanations, space-separated cross-repo refs, backticks and newline boundaries", () => {
+		const configRepo: Repo = { owner: "oh-my-omp", name: "omp-config" };
+		const askRepo: Repo = { owner: "oh-my-omp", name: "omp-ask-ng" };
+		const todoRepo: Repo = { owner: "oh-my-omp", name: "omp-todo-ng" };
+		const memRepo: Repo = { owner: "oh-my-omp", name: "omp-memory" };
+		const planRepo: Repo = { owner: "oh-my-omp", name: "omp-plan" };
+		const reviewRepo: Repo = { owner: "oh-my-omp", name: "omp-review" };
+		const researchRepo: Repo = { owner: "oh-my-omp", name: "omp-research" };
+		const dispatchRepo: Repo = { owner: "oh-my-omp", name: "omp-dispatch" };
+		const syncRepo: Repo = { owner: "oh-my-omp", name: "omp-sync" };
+
+		expect(proseDependencies("- Depends on: 无\n- Related: #99", configRepo)).toEqual([]);
+		expect(
+			proseDependencies("- Depends on: oh-my-omp/omp-config#619：提供最终版 shared 契约（参考 #999）\n- Next: #88", configRepo),
+		).toEqual([ref(619, configRepo)]);
+		expect(proseDependencies("- Depends on: #1\n#99\n- See #100", REPO)).toEqual([ref(1)]);
+		expect(proseDependencies("- Depends on: `oh-my-omp/omp-config#619`、`oh-my-omp/omp-ask-ng#74`；`#620`", configRepo)).toEqual([
+			ref(74, askRepo),
+			ref(619, configRepo),
+			ref(620, configRepo),
+		]);
+		expect(
+			proseDependencies(
+				"- Depends on: oh-my-omp/omp-config#619 oh-my-omp/omp-ask-ng#74 oh-my-omp/omp-todo-ng#162 oh-my-omp/omp-memory#11 oh-my-omp/omp-plan#33 oh-my-omp/omp-review#44 oh-my-omp/omp-research#22 oh-my-omp/omp-dispatch#55 oh-my-omp/omp-sync#66 oh-my-omp/omp-config#620\n- Notes: #777",
+				configRepo,
+			),
+		).toEqual([
+			ref(74, askRepo),
+			ref(619, configRepo),
+			ref(620, configRepo),
+			ref(55, dispatchRepo),
+			ref(11, memRepo),
+			ref(33, planRepo),
+			ref(22, researchRepo),
+			ref(44, reviewRepo),
+			ref(66, syncRepo),
+			ref(162, todoRepo),
+		]);
+	});
+
+	test("proseTargetRepo parses context repo lines and obeys dispatch:meta > proseTargetRepo > issue.ref.repo precedence", () => {
+		const sharedRepo: Repo = { owner: "oh-my-omp", name: "shared" };
+		const metaRepo: Repo = { owner: "oh-my-omp", name: "override-repo" };
+		const configRepo: Repo = { owner: "oh-my-omp", name: "omp-config" };
+
+		expect(proseTargetRepo("- **Repo**: `oh-my-omp/shared`")).toEqual(sharedRepo);
+		expect(proseTargetRepo("- Repo: `oh-my-omp/shared`")).toEqual(sharedRepo);
+		expect(proseTargetRepo("* **Repo**: oh-my-omp/shared")).toEqual(sharedRepo);
+		expect(proseTargetRepo("Repo: oh-my-omp/shared")).toEqual(sharedRepo);
+		expect(proseTargetRepo("- **Repo**：`oh-my-omp/shared`")).toEqual(sharedRepo);
+		expect(proseTargetRepo("No repo declaration here.")).toBeNull();
+		expect(proseTargetRepo("- **Repo**: `oh-my-omp/shared`\n- **Repo**: `oh-my-omp/omp-config`")).toEqual(sharedRepo);
+
+		const graph = compiled([
+			{
+				ref: ref(1, configRepo),
+				body: `- **Repo**: \`oh-my-omp/shared\`\n${meta({ target: "oh-my-omp/override-repo@release" })}`,
+				state: "open",
+			},
+			{
+				ref: ref(2, configRepo),
+				body: "- **Repo**: `oh-my-omp/shared`",
+				state: "open",
+			},
+			{
+				ref: ref(3, configRepo),
+				body: "Plain issue in own repo.",
+				state: "open",
+			},
+		]);
+
+		expect(graph.nodes.get(issueKey(ref(1, configRepo)))?.targetRepo).toEqual(metaRepo);
+		expect(graph.nodes.get(issueKey(ref(2, configRepo)))?.targetRepo).toEqual(sharedRepo);
+		expect(graph.nodes.get(issueKey(ref(3, configRepo)))?.targetRepo).toEqual(configRepo);
+
+		const convened = agendaConvene(ref(618, configRepo), graph, (repo) => (repo.name === "shared" ? "trunk" : "main"));
+		if (!convened.ok) throw new Error(`expected convene input, got ${JSON.stringify(convened.error)}`);
+		expect(convened.value.tickets.map((ticket) => [ticket.id, ticket.target])).toEqual([
+			["omp-config-1", { repo: metaRepo, base: "release" }],
+			["omp-config-2", { repo: sharedRepo, base: "trunk" }],
+			["omp-config-3", { repo: configRepo, base: "main" }],
+		]);
+
+		const missing = agendaConvene(ref(618, configRepo), graph, (repo) => (repo.name === "shared" ? null : "main"));
+		expect(missing).toEqual({ ok: false, error: { kind: "missingTarget", issue: ref(2, configRepo) } });
+	});
+
+	test("full 11-child #618 cross-repo agenda compiles into 3 waves and maps #619 to oh-my-omp/shared@main", () => {
+		const configRepo: Repo = { owner: "oh-my-omp", name: "omp-config" };
+		const sharedRepo: Repo = { owner: "oh-my-omp", name: "shared" };
+		const parent = ref(618, configRepo);
+		const root619 = ref(619, configRepo);
+		const final621 = ref(621, configRepo);
+		const followers: readonly IssueRef[] = [
+			ref(74, { owner: "oh-my-omp", name: "omp-ask-ng" }),
+			ref(620, configRepo),
+			ref(55, { owner: "oh-my-omp", name: "omp-dispatch" }),
+			ref(11, { owner: "oh-my-omp", name: "omp-memory" }),
+			ref(33, { owner: "oh-my-omp", name: "omp-plan" }),
+			ref(22, { owner: "oh-my-omp", name: "omp-research" }),
+			ref(44, { owner: "oh-my-omp", name: "omp-review" }),
+			ref(66, { owner: "oh-my-omp", name: "omp-sync" }),
+			ref(162, { owner: "oh-my-omp", name: "omp-todo-ng" }),
+		];
+		const depLine = [root619, ...followers].map((item) => `${item.repo.owner}/${item.repo.name}#${item.number}`).join(" ");
+		const children: AgendaIssue[] = [
+			{
+				ref: final621,
+				body: `- **Repo**: \`oh-my-omp/omp-config\`\n- Depends on: ${depLine}\n- Verification: #618`,
+				state: "open",
+			},
+			...followers.map((item) => ({
+				ref: item,
+				body: `- **Repo**: \`${item.repo.owner}/${item.repo.name}\`\n- Depends on: oh-my-omp/omp-config#619：提供最终版 shared 契约`,
+				state: "open" as const,
+			})),
+			{
+				ref: root619,
+				body: "- **Repo**: `oh-my-omp/shared`\n- Depends on: 无",
+				state: "open",
+			},
+		];
+
+		const graph = compiled(children);
+		expect(graph.levels).toEqual([[root619], [...followers], [final621]]);
+		expect(graph.ready).toEqual([root619]);
+		expect(graph.nodes.get(issueKey(root619))?.targetRepo).toEqual(sharedRepo);
+
+		const convened = agendaConvene(parent, graph, () => "main");
+		if (!convened.ok) throw new Error(`expected convene input, got ${JSON.stringify(convened.error)}`);
+		expect(convened.value.parent).toEqual(parent);
+		expect(convened.value.tickets).toHaveLength(11);
+		const ticket619 = convened.value.tickets.find((ticket) => ticket.id === "omp-config-619");
+		expect(ticket619).toEqual({
+			id: "omp-config-619",
+			issue: root619,
+			target: { repo: sharedRepo, base: "main" },
+			dependsOn: [],
+			adoptPr: null,
+		});
+		const ticket621 = convened.value.tickets.find((ticket) => ticket.id === "omp-config-621");
+		expect(ticket621?.target).toEqual({ repo: configRepo, base: "main" });
+		expect(ticket621?.dependsOn).toHaveLength(10);
+		expect(ticket621?.dependsOn).toContain("omp-config-619");
+		expect(ticket621?.dependsOn).toContain("omp-ask-ng-74");
+		expect(ticket621?.dependsOn).toContain("omp-todo-ng-162");
+		expect(ticket621?.dependsOn).toContain("omp-config-620");
 	});
 });

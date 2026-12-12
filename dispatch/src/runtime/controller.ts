@@ -22,7 +22,7 @@ import {
 	ticketDefinition,
 	workerStarted,
 } from "../domain/engine.ts";
-import { refKey, sameRef } from "../domain/identity.ts";
+import { refKey, sameRef, sameRepo } from "../domain/identity.ts";
 import {
 	type Agenda,
 	type Caller,
@@ -59,7 +59,7 @@ import type {
 	StateError,
 	WorkflowError,
 } from "../ports/contracts.ts";
-import { createGhcGate } from "../ports/ghc-gate.ts";
+import { createGhcGate, type GhcGatePort } from "../ports/ghc-gate.ts";
 import { createSourceReader, type SourceReceipt } from "./source.ts";
 
 export type RuntimeError =
@@ -87,6 +87,7 @@ export type ControllerOptions = {
 	workflow: () => Promise<Result<Workflow, WorkflowError>>;
 	intervalSeconds: number;
 	meerkat: { context: MeerkatContext; guardians: GuardiansPort } | null;
+	readonly ghc?: GhcGatePort;
 	onChange: () => void;
 	onError: (error: RuntimeError) => void;
 };
@@ -97,7 +98,7 @@ function domain(kind: DomainError["kind"], message: string): { ok: false; error:
 export class DispatchController {
 	readonly runId = randomUUID();
 	private readonly source;
-	private readonly ghc = createGhcGate();
+	private readonly ghc: GhcGatePort;
 	private state: ReadonlyAgenda | null = null;
 	private main: Extract<Caller, { kind: "main" }> | null = null;
 	private tail: Promise<void> = Promise.resolve();
@@ -107,6 +108,7 @@ export class DispatchController {
 	private closed = false;
 	constructor(private readonly options: ControllerOptions) {
 		this.source = createSourceReader(options.github);
+		this.ghc = options.ghc ?? createGhcGate();
 	}
 	setMain(caller: Extract<Caller, { kind: "main" }>): void {
 		if (this.main && this.main.sessionId !== caller.sessionId) throw new Error("The coordinator session cannot change within a run");
@@ -413,7 +415,10 @@ export class DispatchController {
 			else return null;
 		} else if (closure && closureRoles(state).includes(role)) {
 			revision = closure.revision;
-			workspace = { kind: "base", target: state.tickets[0]!.target };
+			const parentRepo = state.parent?.repo;
+			const target =
+				(parentRepo ? state.tickets.find((item) => sameRepo(item.target.repo, parentRepo))?.target : undefined) ?? state.tickets[0]!.target;
+			workspace = { kind: "base", target };
 		} else return null;
 		const ask = this.options.meerkat?.context.ask ?? null;
 		const resume =

@@ -8,6 +8,7 @@ import {
 	issueKey,
 	type OutsideIssue,
 	proseDependencies,
+	proseTargetRepo,
 } from "../domain/dag.ts";
 import { refKey } from "../domain/identity.ts";
 import { parseDispatchMeta } from "../domain/meta.ts";
@@ -74,8 +75,16 @@ export function githubAgendaReader(github: GitHubPort): AgendaReader {
 		const children: AgendaIssue[] = snapshots.map((snapshot) => ({ ref: snapshot.ref, body: snapshot.body, state: snapshot.state }));
 		const inTree = new Set(children.map((child) => issueKey(child.ref)));
 		const wanted = new Map<string, IssueRef>();
+		const repos = new Map<string, Repo>();
+		const addRepo = (repo: Repo | null | undefined) => {
+			if (repo && !repos.has(repoKey(repo))) repos.set(repoKey(repo), repo);
+		};
+		addRepo(parent?.repo);
 		for (const child of children) {
+			addRepo(child.ref.repo);
+			addRepo(proseTargetRepo(child.body));
 			const meta = parseDispatchMeta(child.body);
+			if (meta.ok) addRepo(meta.value?.target?.repo);
 			const declared = meta.ok && meta.value?.dependsOn ? meta.value.dependsOn.map((number) => ({ repo: child.ref.repo, number })) : [];
 			for (const dependency of [...proseDependencies(child.body, child.ref.repo), ...declared])
 				if (!inTree.has(issueKey(dependency))) wanted.set(issueKey(dependency), dependency);
@@ -85,7 +94,6 @@ export function githubAgendaReader(github: GitHubPort): AgendaReader {
 			const read = await github.issue(dependency);
 			if (read.ok) outside.push({ ref: read.value.ref, state: read.value.state });
 		}
-		const repos = new Map(children.map((child) => [repoKey(child.ref.repo), child.ref.repo] as const));
 		const facts = await github.facts(
 			{
 				issues: [],

@@ -3,6 +3,6 @@
 	"compilerOptions": {
 		"exactOptionalPropertyTypes": false
 	},
-	"include": ["**/*.ts", "../omomp-shared/host-stub.ts"],
+	"include": ["**/*.ts", "../omomp-shared/host-stub.ts", "../omomp-shared/omp-trace.ts"],
 	"exclude": []
 }

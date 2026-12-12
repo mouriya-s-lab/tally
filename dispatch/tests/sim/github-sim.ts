@@ -1,17 +1,29 @@
 import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmdirSync, writeFileSync, writeSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { type ZodLikeSchema, z } from "@oh-my-pi/omptype/zod";
-import { type Args, evaluate, type Node, QueryError, type Value } from "./graphql.ts";
+import { type Args, evaluate, type Node, paginate, QueryError, type Value } from "./graphql.ts";
 
 const ciStateSchema = z.enum(["PENDING", "SUCCESS", "FAILURE"]);
 export type CiState = z.infer<typeof ciStateSchema>;
-const repoSchema = z.object({ owner: z.string(), name: z.string(), defaultBranch: z.string(), requiredChecks: z.array(z.string()) });
+const repoSchema = z.object({
+	owner: z.string(),
+	name: z.string(),
+	defaultBranch: z.string(),
+	requiredChecks: z.array(z.string()),
+	ciDefault: ciStateSchema.optional(),
+	ciFailMarker: z.string().nullable().optional(),
+});
 export type SimRepo = z.infer<typeof repoSchema>;
+const childRefSchema = z.object({ owner: z.string(), name: z.string(), number: z.number() });
+export type SimIssueRef = z.infer<typeof childRefSchema>;
+export type SimChildInput = number | SimIssueRef;
+const childSchema = z.union([z.number(), childRefSchema]);
 const eventSchema = z.object({ kind: z.enum(["closed", "reopened"]), id: z.string(), createdAt: z.string() });
 type SimEvent = z.infer<typeof eventSchema>;
 const commentSchema = z.object({ id: z.number(), body: z.string(), author: z.string(), createdAt: z.string() });
 const issueSchema = z.object({
+	id: z.number(),
 	repo: z.string(),
 	number: z.number(),
 	title: z.string(),
@@ -21,10 +33,10 @@ const issueSchema = z.object({
 	createdAt: z.string(),
 	updatedAt: z.string(),
 	events: z.array(eventSchema),
-	children: z.array(z.number()),
+	children: z.array(childSchema),
 	comments: z.array(commentSchema),
 });
-type SimIssue = z.infer<typeof issueSchema>;
+export type SimIssue = z.infer<typeof issueSchema>;
 const projectItemSchema = z.object({
 	id: z.string(),
 	repo: z.string(),
@@ -34,6 +46,7 @@ const projectItemSchema = z.object({
 });
 const prSchema = z.object({
 	repo: z.string(),
+	headRepo: z.string().optional(),
 	number: z.number(),
 	headBranch: z.string(),
 	base: z.string(),
@@ -46,10 +59,12 @@ const prSchema = z.object({
 	mergedAt: z.string().nullable(),
 	updatedAt: z.string(),
 });
-type SimPr = z.infer<typeof prSchema>;
+export type SimPr = z.infer<typeof prSchema>;
 const stateSchema = z.object({
 	viewer: z.string(),
 	nextNumber: z.number(),
+	nextNumbers: z.record(z.string(), z.number()),
+	nextIssueId: z.number(),
 	nextEvent: z.number(),
 	repos: z.record(z.string(), repoSchema),
 	issues: z.array(issueSchema),
@@ -68,9 +83,90 @@ const stateSchema = z.object({
 export type SimState = z.infer<typeof stateSchema>;
 const payloadSchema = z.record(z.string(), z.unknown());
 
+export type SimCommentSeed = { readonly body: string; readonly author?: string };
+export type SimIssueSeed = {
+	readonly repo?: string;
+	readonly number?: number;
+	readonly title: string;
+	readonly body?: string;
+	readonly state?: "OPEN" | "CLOSED";
+	readonly author?: string;
+	readonly children?: readonly SimChildInput[];
+	readonly comments?: readonly SimCommentSeed[];
+};
+export type SimRepoRecordEntry = {
+	readonly defaultBranch?: string;
+	readonly files: Record<string, string>;
+	readonly requiredChecks?: readonly string[];
+	readonly ciDefault?: CiState;
+	readonly failMarker?: string | null;
+	readonly ciFailMarker?: string | null;
+	readonly issues?: readonly Omit<SimIssueSeed, "repo">[];
+};
+export type SimRepoArrayEntry = SimRepo & {
+	readonly files: Record<string, string>;
+	readonly failMarker?: string | null;
+	readonly issues?: readonly Omit<SimIssueSeed, "repo">[];
+};
+export type GitHubSeed = {
+	readonly viewer?: string;
+	readonly repos: readonly SimRepoArrayEntry[] | Record<string, SimRepoRecordEntry>;
+	readonly issues?: readonly (SimIssueSeed & { readonly repo: string })[];
+	readonly ciDefault?: CiState;
+	readonly ciFailMarker?: string | null;
+	readonly mergeFailures?: number;
+	readonly project?: { readonly owner: string; readonly number: number };
+	readonly commentHold?: SimState["commentHold"];
+};
+
 const SCRIPT = fileURLToPath(import.meta.url);
 const remoteOf = (dir: string, repo: string) => join(dir, "remotes", `${repo}.git`);
 const now = () => new Date().toISOString();
+
+function splitRepo(repo: string): { owner: string; name: string } {
+	const slash = repo.indexOf("/");
+	if (slash <= 0 || slash === repo.length - 1 || repo.indexOf("/", slash + 1) >= 0)
+		throw new Error(`Invalid repository key ${JSON.stringify(repo)}`);
+	return { owner: repo.slice(0, slash), name: repo.slice(slash + 1) };
+}
+
+function normalizeChild(parentRepo: string, child: SimChildInput): SimIssueRef {
+	if (typeof child === "number") {
+		const { owner, name } = splitRepo(parentRepo);
+		return { owner, name, number: child };
+	}
+	return { owner: child.owner, name: child.name, number: child.number };
+}
+
+function sameChildRef(left: SimIssueRef, right: SimIssueRef): boolean {
+	return (
+		left.owner.toLowerCase() === right.owner.toLowerCase() &&
+		left.name.toLowerCase() === right.name.toLowerCase() &&
+		left.number === right.number
+	);
+}
+
+function findRepoKey(state: SimState, repo: string): string | null {
+	if (state.repos[repo]) return repo;
+	const lower = repo.toLowerCase();
+	return Object.keys(state.repos).find((key) => key.toLowerCase() === lower) ?? null;
+}
+
+function canonicalRepo(state: SimState, repo: string): string {
+	return findRepoKey(state, repo) ?? repo;
+}
+
+function allocateNumber(state: SimState, repo: string): number {
+	const used = new Set<number>([
+		...state.issues.filter((item) => item.repo.toLowerCase() === repo.toLowerCase()).map((item) => item.number),
+		...state.prs.filter((item) => item.repo.toLowerCase() === repo.toLowerCase()).map((item) => item.number),
+	]);
+	let next = state.nextNumbers[repo] ?? 1;
+	while (used.has(next)) next++;
+	state.nextNumbers[repo] = next + 1;
+	state.nextNumber = Math.max(state.nextNumber, next + 1);
+	return next;
+}
 
 export function git(cwd: string, args: string[], allowFailure = false): { code: number; stdout: string; stderr: string } {
 	const run = Bun.spawnSync(["git", ...args], {
@@ -86,6 +182,10 @@ export function git(cwd: string, args: string[], allowFailure = false): { code: 
 	const result = { code: run.exitCode ?? -1, stdout: run.stdout.toString().trim(), stderr: run.stderr.toString().trim() };
 	if (result.code !== 0 && !allowFailure) throw new Error(`git ${args.join(" ")} failed in ${cwd}: ${result.stderr}`);
 	return result;
+}
+
+export function readState(dir: string): SimState {
+	return stateSchema.parse(JSON.parse(readFileSync(join(dir, "state.json"), "utf8")));
 }
 
 export function withState<T>(dir: string, work: (state: SimState) => T): T {
@@ -111,21 +211,48 @@ export function withState<T>(dir: string, work: (state: SimState) => T): T {
 	}
 }
 
-export function seedGitHub(
-	dir: string,
-	seed: {
-		viewer: string;
-		repos: (SimRepo & { files: Record<string, string> })[];
-		issues: { repo: string; title: string; body: string; children?: number[] }[];
-		ciDefault: CiState;
-		ciFailMarker: string | null;
-		mergeFailures: number;
-		commentHold: SimState["commentHold"];
-	},
-): string {
+export function seedGitHub(dir: string, seed: GitHubSeed): string {
 	mkdirSync(join(dir, "bin"), { recursive: true });
+	const viewer = seed.viewer ?? "sim";
+	const repoSeeds: (SimRepo & {
+		files: Record<string, string>;
+		issues?: readonly Omit<SimIssueSeed, "repo">[];
+	})[] = Array.isArray(seed.repos)
+		? seed.repos.map((entry) => ({
+				owner: entry.owner,
+				name: entry.name,
+				defaultBranch: entry.defaultBranch,
+				requiredChecks: [...entry.requiredChecks],
+				...(entry.ciDefault !== undefined ? { ciDefault: entry.ciDefault } : {}),
+				...(entry.failMarker !== undefined
+					? { ciFailMarker: entry.failMarker }
+					: entry.ciFailMarker !== undefined
+						? { ciFailMarker: entry.ciFailMarker }
+						: {}),
+				files: entry.files,
+				issues: entry.issues,
+			}))
+		: Object.entries(seed.repos).map(([key, entry]) => {
+				const { owner, name } = splitRepo(key);
+				return {
+					owner,
+					name,
+					defaultBranch: entry.defaultBranch ?? "main",
+					requiredChecks: [...(entry.requiredChecks ?? [])],
+					...(entry.ciDefault !== undefined ? { ciDefault: entry.ciDefault } : {}),
+					...(entry.failMarker !== undefined
+						? { ciFailMarker: entry.failMarker }
+						: entry.ciFailMarker !== undefined
+							? { ciFailMarker: entry.ciFailMarker }
+							: {}),
+					files: entry.files,
+					issues: entry.issues,
+				};
+			});
 	const repos: Record<string, SimRepo> = {};
-	for (const repo of seed.repos) {
+	const nextNumbers: Record<string, number> = {};
+	const combinedIssues: (SimIssueSeed & { repo: string })[] = [];
+	for (const repo of repoSeeds) {
 		const key = `${repo.owner}/${repo.name}`;
 		const remote = remoteOf(dir, key);
 		mkdirSync(remote, { recursive: true });
@@ -133,43 +260,91 @@ export function seedGitHub(
 		const work = join(dir, "seed", key);
 		mkdirSync(work, { recursive: true });
 		git(work, ["init", "--quiet", `--initial-branch=${repo.defaultBranch}`]);
-		for (const [path, content] of Object.entries(repo.files)) writeFileSync(join(work, path), content);
+		const fileEntries = Object.entries(repo.files);
+		for (const [path, content] of fileEntries) {
+			const target = join(work, path);
+			mkdirSync(dirname(target), { recursive: true });
+			writeFileSync(target, content);
+		}
 		git(work, ["add", "-A"]);
-		git(work, ["commit", "--quiet", "-m", "baseline"]);
+		git(work, ["commit", "--quiet", ...(fileEntries.length === 0 ? ["--allow-empty"] : []), "-m", "baseline"]);
 		git(work, ["push", "--quiet", remote, `HEAD:refs/heads/${repo.defaultBranch}`]);
-		repos[key] = { owner: repo.owner, name: repo.name, defaultBranch: repo.defaultBranch, requiredChecks: repo.requiredChecks };
+		repos[key] = {
+			owner: repo.owner,
+			name: repo.name,
+			defaultBranch: repo.defaultBranch,
+			requiredChecks: repo.requiredChecks,
+			...(repo.ciDefault !== undefined ? { ciDefault: repo.ciDefault } : {}),
+			...(repo.ciFailMarker !== undefined ? { ciFailMarker: repo.ciFailMarker } : {}),
+		};
+		nextNumbers[key] = 1;
+		for (const issue of repo.issues ?? []) combinedIssues.push({ ...issue, repo: key });
 	}
+	for (const issue of seed.issues ?? []) combinedIssues.push(issue);
 	const created = now();
 	const state: SimState = {
-		viewer: seed.viewer,
+		viewer,
 		nextNumber: 1,
+		nextNumbers,
+		nextIssueId: 100_001,
 		nextEvent: 1,
 		repos,
 		issues: [],
 		prs: [],
 		ci: {},
-		ciDefault: seed.ciDefault,
-		ciFailMarker: seed.ciFailMarker,
+		ciDefault: seed.ciDefault ?? "SUCCESS",
+		ciFailMarker: seed.ciFailMarker ?? null,
 		mergeableUnknown: [],
-		mergeFailures: seed.mergeFailures,
+		mergeFailures: seed.mergeFailures ?? 0,
 		nextComment: 4_000_000_001,
-		project: { owner: seed.viewer, number: 1, items: [] },
-		commentHold: seed.commentHold,
+		project: { owner: seed.project?.owner ?? viewer, number: seed.project?.number ?? 1, items: [] },
+		commentHold: seed.commentHold ?? null,
 	};
-	for (const issue of seed.issues)
+	const reserved = new Map<string, Set<number>>();
+	for (const issue of combinedIssues) {
+		if (issue.number === undefined) continue;
+		const key = canonicalRepo(state, issue.repo);
+		const set = reserved.get(key) ?? new Set<number>();
+		if (set.has(issue.number)) throw new Error(`Duplicate seeded issue ${key}#${issue.number}`);
+		set.add(issue.number);
+		reserved.set(key, set);
+	}
+	for (const issue of combinedIssues) {
+		const repoKey = canonicalRepo(state, issue.repo);
+		const repoReserved = reserved.get(repoKey);
+		let number: number;
+		if (issue.number !== undefined) {
+			number = issue.number;
+		} else {
+			let candidate = state.nextNumbers[repoKey] ?? 1;
+			while (repoReserved?.has(candidate) || state.issues.some((existing) => existing.repo === repoKey && existing.number === candidate))
+				candidate++;
+			number = candidate;
+		}
+		state.nextNumbers[repoKey] = Math.max(state.nextNumbers[repoKey] ?? 1, number + 1);
+		state.nextNumber = Math.max(state.nextNumber, number + 1);
+		const events: SimEvent[] = issue.state === "CLOSED" ? [{ kind: "closed", id: `CE_${state.nextEvent++}`, createdAt: created }] : [];
+		const comments = (issue.comments ?? []).map((comment) => ({
+			id: state.nextComment++,
+			body: comment.body,
+			author: comment.author ?? viewer,
+			createdAt: created,
+		}));
 		state.issues.push({
-			repo: issue.repo,
-			number: state.nextNumber++,
+			id: state.nextIssueId++,
+			repo: repoKey,
+			number,
 			title: issue.title,
-			body: issue.body,
-			state: "OPEN",
-			author: seed.viewer,
+			body: issue.body ?? "",
+			state: issue.state ?? "OPEN",
+			author: issue.author ?? viewer,
 			createdAt: created,
 			updatedAt: created,
-			events: [],
-			children: issue.children ?? [],
-			comments: [],
+			events,
+			children: (issue.children ?? []).map((child) => normalizeChild(repoKey, child)),
+			comments,
 		});
+	}
 	writeFileSync(join(dir, "state.json"), JSON.stringify(state, null, 1));
 	writeFileSync(join(dir, "requests.jsonl"), "");
 	const shim = join(dir, "bin", "gh");
@@ -180,7 +355,7 @@ export function seedGitHub(
 
 export const remotePath = remoteOf;
 
-function branchHead(dir: string, repo: string, branch: string): string | null {
+export function branchHead(dir: string, repo: string, branch: string): string | null {
 	const result = git(remoteOf(dir, repo), ["rev-parse", "--verify", "--quiet", `refs/heads/${branch}^{commit}`], true);
 	return result.code === 0 ? result.stdout : null;
 }
@@ -198,32 +373,38 @@ function isAncestor(dir: string, repo: string, ancestor: string, descendant: str
 function ciOf(dir: string, state: SimState, repo: string, sha: string): CiState {
 	const explicit = state.ci[sha];
 	if (explicit) return explicit;
-	if (state.ciFailMarker && git(remoteOf(dir, repo), ["cat-file", "-e", `${sha}:${state.ciFailMarker}`], true).code === 0) return "FAILURE";
-	return state.ciDefault;
+	const repoConfig = state.repos[repo];
+	const failMarker = repoConfig?.ciFailMarker !== undefined ? repoConfig.ciFailMarker : state.ciFailMarker;
+	if (failMarker && git(remoteOf(dir, repo), ["cat-file", "-e", `${sha}:${failMarker}`], true).code === 0) return "FAILURE";
+	return repoConfig?.ciDefault ?? state.ciDefault;
 }
 
 function syncPullRefs(dir: string, state: SimState): void {
 	for (const pr of state.prs) {
 		if (pr.state !== "OPEN") continue;
-		const head = branchHead(dir, pr.repo, pr.headBranch);
+		const headRepo = pr.headRepo ?? pr.repo;
+		const head = branchHead(dir, headRepo, pr.headBranch);
 		if (head && head !== pr.lastHead) {
 			pr.lastHead = head;
 			pr.updatedAt = now();
 		}
-		git(remoteOf(dir, pr.repo), ["update-ref", `refs/pull/${pr.number}/head`, pr.lastHead]);
+		if (headRepo === pr.repo) git(remoteOf(dir, pr.repo), ["update-ref", `refs/pull/${pr.number}/head`, pr.lastHead]);
 	}
 }
 
-function closedIssues(pr: SimPr): number[] {
-	const numbers: number[] = [];
+type RepoIssueRef = { repo: string; number: number };
+
+function closedIssues(state: SimState, pr: SimPr): RepoIssueRef[] {
+	const refs: RepoIssueRef[] = [];
 	for (const match of pr.body.matchAll(
-		/\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+(?:https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/issues\/(\d+)|(?:([\w.-]+\/[\w.-]+))?#(\d+))/gi,
+		/\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+(?:https:\/\/github\.com\/([\w.-]+)\/([\w.-]+)\/issues\/(\d+)|(?:([\w.-]+)\/([\w.-]+))?#(\d+))/gi,
 	)) {
-		const repo = match[1] ?? match[3] ?? pr.repo;
-		const number = Number(match[2] ?? match[4]);
-		if (repo.toLowerCase() === pr.repo.toLowerCase() && !numbers.includes(number)) numbers.push(number);
+		const rawRepo = match[1] && match[2] ? `${match[1]}/${match[2]}` : match[4] && match[5] ? `${match[4]}/${match[5]}` : pr.repo;
+		const repo = canonicalRepo(state, rawRepo);
+		const number = Number(match[3] ?? match[6]);
+		if (!refs.some((item) => item.repo.toLowerCase() === repo.toLowerCase() && item.number === number)) refs.push({ repo, number });
 	}
-	return numbers;
+	return refs;
 }
 
 function node(typename: string, fields: Record<string, Value | ((args: Args) => Value)>, allowedArgs: Record<string, string[]> = {}): Node {
@@ -239,17 +420,24 @@ function node(typename: string, fields: Record<string, Value | ((args: Args) => 
 }
 
 const PAGE_ARGS = ["first", "after"];
-const connection = (nodes: Value[]): Node =>
-	node("Connection", { pageInfo: node("PageInfo", { hasNextPage: false, endCursor: null }), nodes });
+const connection = (nodes: Value[], args: Args = {}): Node => {
+	const page = paginate(nodes, args);
+	return node("Connection", { pageInfo: node("PageInfo", page.pageInfo), nodes: page.nodes });
+};
 const login = (name: string) => node("Actor", { login: name });
-const nameNode = (repo: string) => node("Repository", { nameWithOwner: repo });
-const reference = (repo: string, number: number) => node("Reference", { number, repository: nameNode(repo) });
+const nameNode = (repo: string) => {
+	const { owner, name } = splitRepo(repo);
+	return node("Repository", { nameWithOwner: repo, name, owner: login(owner) });
+};
+const issueNodeId = (repo: string, number: number) => `I_${repo}#${number}`;
+const issueReference = (repo: string, number: number) =>
+	node("Issue", { id: issueNodeId(repo, number), number, repository: nameNode(repo) });
+const prReference = (repo: string, number: number) => node("PullRequest", { number, repository: nameNode(repo) });
 const PROJECT_ID = "PVT_sim",
 	STATUS_FIELD = "Status",
 	STATUS_FIELD_ID = "PVTSSF_sim_status";
 const STATUS_OPTIONS = ["Todo", "In Progress", "Done", "Superseded"];
 const optionId = (name: string) => `opt_${name.replaceAll(" ", "_")}`;
-const issueNodeId = (repo: string, number: number) => `I_${repo}#${number}`;
 
 function buildRoot(dir: string, state: SimState): Node {
 	const repoNode = (key: string): Node => {
@@ -257,22 +445,69 @@ function buildRoot(dir: string, state: SimState): Node {
 		return node(
 			"Repository",
 			{
+				name: repo.name,
+				owner: login(repo.owner),
 				nameWithOwner: key,
 				viewerPermission: "ADMIN",
 				defaultBranchRef: () => refNode(key, repo.defaultBranch),
 				ref: (args) => refNode(key, String(args.qualifiedName).replace(/^refs\/heads\//, "")),
 				issue: (args) => issueNode(key, Number(args.number)),
+				issues: (args) => {
+					const list = state.issues.filter((item) => item.repo === key);
+					const order = z
+						.object({ field: z.object({ enum: z.string() }).optional(), direction: z.object({ enum: z.string() }).optional() })
+						.optional()
+						.safeParse(args.orderBy);
+					const direction = order.success ? order.data?.direction?.enum : undefined;
+					const sorted = [...list].sort((left, right) => {
+						const diff = Date.parse(left.createdAt) - Date.parse(right.createdAt) || left.number - right.number;
+						return direction === "DESC" ? -diff : diff;
+					});
+					return connection(
+						sorted.map((item) =>
+							node("Issue", {
+								id: issueNodeId(key, item.number),
+								number: item.number,
+								repository: nameNode(key),
+								title: item.title,
+								body: item.body,
+								createdAt: item.createdAt,
+								updatedAt: item.updatedAt,
+								state: item.state,
+								author: login(item.author),
+							}),
+						),
+						args,
+					);
+				},
 				pullRequest: (args) => prNode(key, Number(args.number)),
-				pullRequests: (args) =>
-					connection(
+				pullRequests: (args) => {
+					const states = Array.isArray(args.states)
+						? z
+								.array(z.object({ enum: z.string() }))
+								.parse(args.states)
+								.map((item) => item.enum)
+						: null;
+					return connection(
 						state.prs
-							.filter((pr) => pr.repo === key && pr.state === "OPEN" && pr.headBranch === args.headRefName && pr.base === args.baseRefName)
-							.map((pr) => node("PullRequest", { number: pr.number, repository: nameNode(key), headRepository: nameNode(key) })),
-					),
+							.filter(
+								(pr) =>
+									pr.repo === key &&
+									(states === null ? pr.state === "OPEN" : states.includes(pr.state)) &&
+									(args.headRefName === undefined || pr.headBranch === args.headRefName) &&
+									(args.baseRefName === undefined || pr.base === args.baseRefName),
+							)
+							.map((pr) =>
+								node("PullRequest", { number: pr.number, repository: nameNode(key), headRepository: nameNode(pr.headRepo ?? key) }),
+							),
+						args,
+					);
+				},
 			},
 			{
 				ref: ["qualifiedName"],
 				issue: ["number"],
+				issues: ["first", "after", "orderBy"],
 				pullRequest: ["number"],
 				pullRequests: ["first", "states", "headRefName", "baseRefName", "after"],
 			},
@@ -298,7 +533,12 @@ function buildRoot(dir: string, state: SimState): Node {
 			? null
 			: node(
 					"Ref",
-					{ name: branch, target: node("Commit", { oid: head }), branchProtectionRule: null, rules: () => connection(ruleNodes(key)) },
+					{
+						name: branch,
+						target: node("Commit", { oid: head }),
+						branchProtectionRule: null,
+						rules: (args) => connection(ruleNodes(key), args),
+					},
 					{ rules: PAGE_ARGS },
 				);
 	};
@@ -322,7 +562,14 @@ function buildRoot(dir: string, state: SimState): Node {
 				createdAt: issue.createdAt,
 				state: issue.state,
 				author: login(issue.author),
-				subIssues: () => connection(issue.children.map((child) => reference(key, child))),
+				subIssues: (args) =>
+					connection(
+						issue.children.map((child) => {
+							const target = normalizeChild(key, child);
+							return issueReference(canonicalRepo(state, `${target.owner}/${target.name}`), target.number);
+						}),
+						args,
+					),
 				timelineItems: (args) => {
 					const types = z
 						.array(z.object({ enum: z.string() }))
@@ -332,9 +579,31 @@ function buildRoot(dir: string, state: SimState): Node {
 						throw new QueryError(`Unsupported timelineItems ${JSON.stringify(args)}`);
 					return connection(lastOf(types[0] === "CLOSED_EVENT" ? "closed" : "reopened"));
 				},
-				closedByPullRequestsReferences: () =>
-					connection(state.prs.filter((pr) => pr.repo === key && closedIssues(pr).includes(number)).map((pr) => reference(key, pr.number))),
-				comments: () => connection(issue.comments.map((comment) => node("IssueComment", { databaseId: comment.id, body: comment.body }))),
+				closedByPullRequestsReferences: (args) =>
+					connection(
+						state.prs
+							.filter(
+								(pr) =>
+									(args.includeClosedPrs === true || pr.state === "OPEN") &&
+									closedIssues(state, pr).some((target) => target.repo.toLowerCase() === key.toLowerCase() && target.number === number),
+							)
+							.map((pr) => prReference(pr.repo, pr.number)),
+						args,
+					),
+				comments: (args) =>
+					connection(
+						issue.comments.map((comment) =>
+							node("IssueComment", {
+								id: `IC_${comment.id}`,
+								databaseId: comment.id,
+								body: comment.body,
+								author: login(comment.author),
+								createdAt: comment.createdAt,
+								url: `https://github.com/${key}/issues/${number}#issuecomment-${comment.id}`,
+							}),
+						),
+						args,
+					),
 			},
 			{
 				subIssues: PAGE_ARGS,
@@ -380,6 +649,7 @@ function buildRoot(dir: string, state: SimState): Node {
 									{ fieldValueByName: ["name"] },
 								),
 							),
+						args,
 					);
 				},
 			},
@@ -389,8 +659,9 @@ function buildRoot(dir: string, state: SimState): Node {
 		const pr = state.prs.find((item) => item.repo === key && item.number === number);
 		if (!pr) return null;
 		const repo = state.repos[key]!;
+		const headRepoKey = pr.headRepo ?? key;
 		const base = branchHead(dir, key, pr.base);
-		const branch = branchHead(dir, key, pr.headBranch);
+		const branch = branchHead(dir, headRepoKey, pr.headBranch);
 		let mergeable = "MERGEABLE",
 			mergeState = "CLEAN";
 		if (pr.state !== "OPEN") mergeState = "UNKNOWN";
@@ -413,7 +684,7 @@ function buildRoot(dir: string, state: SimState): Node {
 				headRefOid: pr.lastHead,
 				headRefName: pr.headBranch,
 				baseRefName: pr.base,
-				headRepository: repoNode(key),
+				headRepository: repoNode(headRepoKey),
 				headRef: branch === null ? null : node("Ref", { target: node("Commit", { oid: branch }) }),
 				baseRef: () => refNode(key, pr.base),
 				baseRepository: repoNode(key),
@@ -423,12 +694,16 @@ function buildRoot(dir: string, state: SimState): Node {
 				mergeStateStatus: mergeState,
 				mergedAt: pr.mergedAt,
 				mergeCommit: pr.mergeCommit ? node("Commit", { oid: pr.mergeCommit }) : null,
-				closingIssuesReferences: () => connection(closedIssues(pr).map((issue) => reference(key, issue))),
+				closingIssuesReferences: (args) =>
+					connection(
+						closedIssues(state, pr).map((target) => issueReference(target.repo, target.number)),
+						args,
+					),
 				statusCheckRollup: repo.requiredChecks.length
 					? node(
 							"StatusCheckRollup",
 							{
-								contexts: () =>
+								contexts: (args) =>
 									connection(
 										repo.requiredChecks.map((context) =>
 											node(
@@ -437,6 +712,7 @@ function buildRoot(dir: string, state: SimState): Node {
 												{ isRequired: ["pullRequestNumber"] },
 											),
 										),
+										args,
 									),
 							},
 							{ contexts: PAGE_ARGS },
@@ -450,7 +726,10 @@ function buildRoot(dir: string, state: SimState): Node {
 		"Query",
 		{
 			viewer: login(state.viewer),
-			repository: (args) => (state.repos[`${args.owner}/${args.name}`] ? repoNode(`${args.owner}/${args.name}`) : null),
+			repository: (args) => {
+				const found = findRepoKey(state, `${args.owner}/${args.name}`);
+				return found ? repoNode(found) : null;
+			},
 			repositoryOwner: (args) =>
 				args.login === state.project.owner
 					? node(
@@ -479,7 +758,7 @@ function buildMutation(state: SimState): Node {
 				if (!issue) throw new QueryError(`Unknown project content ${contentId}`);
 				let item = state.project.items.find((entry) => entry.repo === issue.repo && entry.number === issue.number);
 				if (!item) {
-					item = { id: `PVTI_${issue.number}`, repo: issue.repo, number: issue.number, status: null, history: [] };
+					item = { id: `PVTI_${issue.repo}#${issue.number}`, repo: issue.repo, number: issue.number, status: null, history: [] };
 					state.project.items.push(item);
 				}
 				return node("AddProjectV2ItemByIdPayload", { item: node("ProjectV2Item", { id: item.id }) });
@@ -503,8 +782,21 @@ function buildMutation(state: SimState): Node {
 				item.history.push(status);
 				return node("UpdateProjectV2ItemFieldValuePayload", { projectV2Item: node("ProjectV2Item", { id: item.id }) });
 			},
+			addSubIssue: (args) => {
+				const fields = input(z.object({ issueId: z.string(), subIssueId: z.string() }).strict(), args);
+				const parent = state.issues.find((item) => issueNodeId(item.repo, item.number) === fields.issueId);
+				const child = state.issues.find((item) => issueNodeId(item.repo, item.number) === fields.subIssueId);
+				if (!parent || !child) throw new QueryError(`Unknown issue or sub-issue ${fields.issueId} -> ${fields.subIssueId}`);
+				const childParts = splitRepo(child.repo);
+				const ref: SimIssueRef = { owner: childParts.owner, name: childParts.name, number: child.number };
+				if (!parent.children.some((existing) => sameChildRef(normalizeChild(parent.repo, existing), ref))) parent.children.push(ref);
+				return node("AddSubIssuePayload", {
+					issue: issueReference(parent.repo, parent.number),
+					subIssue: issueReference(child.repo, child.number),
+				});
+			},
 		},
-		{ addProjectV2ItemById: ["input"], updateProjectV2ItemFieldValue: ["input"] },
+		{ addProjectV2ItemById: ["input"], updateProjectV2ItemFieldValue: ["input"], addSubIssue: ["input"] },
 	);
 }
 
@@ -523,12 +815,12 @@ function setIssueState(state: SimState, issue: SimIssue, open: boolean): void {
 function rest(dir: string, state: SimState, method: string, endpoint: string, payload: Record<string, unknown>): Reply | null {
 	const path = /^repos\/([^/]+)\/([^/]+)(?:\/(.*))?$/.exec(endpoint);
 	if (!path) return null;
-	const key = `${decodeURIComponent(path[1]!)}/${decodeURIComponent(path[2]!)}`;
-	const repo = state.repos[key];
-	if (!repo) return reply(404, { message: "Not Found" });
-	const rest = path[3] ?? "";
-	if (method === "GET" && rest === "") return reply(200, { full_name: key });
-	const compare = /^compare\/([0-9a-f]+)\.\.\.([0-9a-f]+)$/.exec(rest);
+	const requestedKey = `${decodeURIComponent(path[1]!)}/${decodeURIComponent(path[2]!)}`;
+	const key = findRepoKey(state, requestedKey);
+	if (!key) return reply(404, { message: "Not Found" });
+	const restPath = path[3] ?? "";
+	if (method === "GET" && restPath === "") return reply(200, { full_name: key });
+	const compare = /^compare\/([0-9a-f]+)\.\.\.([0-9a-f]+)$/.exec(restPath);
 	if (method === "GET" && compare) {
 		const [ancestor, descendant] = [compare[1]!, compare[2]!];
 		const forward = isAncestor(dir, key, ancestor, descendant);
@@ -537,13 +829,69 @@ function rest(dir: string, state: SimState, method: string, endpoint: string, pa
 			ancestor === descendant ? "identical" : forward ? "ahead" : isAncestor(dir, key, descendant, ancestor) ? "behind" : "diverged";
 		return reply(200, { status, base_commit: { sha: ancestor }, commits: [] });
 	}
-	const issuePath = /^issues\/(\d+)(\/sub_issues|\/comments)?$/.exec(rest);
+	if (method === "POST" && restPath === "issues") {
+		if (typeof payload.title !== "string" || !payload.title.length) return reply(422, { message: "Title is required" });
+		const at = now();
+		const issue: SimIssue = {
+			id: state.nextIssueId++,
+			repo: key,
+			number: allocateNumber(state, key),
+			title: payload.title,
+			body: typeof payload.body === "string" ? payload.body : "",
+			state: "OPEN",
+			author: state.viewer,
+			createdAt: at,
+			updatedAt: at,
+			events: [],
+			children: [],
+			comments: [],
+		};
+		state.issues.push(issue);
+		return reply(201, {
+			id: issue.id,
+			number: issue.number,
+			node_id: issueNodeId(key, issue.number),
+			title: issue.title,
+			body: issue.body,
+			state: "open",
+			user: { login: issue.author },
+		});
+	}
+	const commentById = /^issues\/comments\/(\d+)$/.exec(restPath);
+	if (method === "GET" && commentById) {
+		const commentId = Number(commentById[1]);
+		for (const issue of state.issues.filter((item) => item.repo === key)) {
+			const comment = issue.comments.find((entry) => entry.id === commentId);
+			if (comment)
+				return reply(200, {
+					id: comment.id,
+					body: comment.body,
+					user: { login: comment.author },
+					issue_url: `https://api.github.com/repos/${key}/issues/${issue.number}`,
+				});
+		}
+		return reply(404, { message: "Not Found" });
+	}
+	const issuePath = /^issues\/(\d+)(\/sub_issues|\/comments)?$/.exec(restPath);
 	if (issuePath) {
 		const issue = state.issues.find((item) => item.repo === key && item.number === Number(issuePath[1]));
 		if (!issue) return reply(404, { message: "Not Found" });
-		if (method === "GET" && !issuePath[2]) return reply(200, { id: 100_000 + issue.number, number: issue.number });
+		if (method === "GET" && !issuePath[2])
+			return reply(200, {
+				id: issue.id,
+				number: issue.number,
+				node_id: issueNodeId(key, issue.number),
+				title: issue.title,
+				body: issue.body,
+				state: issue.state.toLowerCase(),
+				user: { login: issue.author },
+			});
 		if (method === "PATCH" && !issuePath[2]) {
 			if (typeof payload.state === "string") setIssueState(state, issue, payload.state === "open");
+			if (typeof payload.title === "string") {
+				issue.title = payload.title;
+				issue.updatedAt = now();
+			}
 			if (typeof payload.body === "string") {
 				issue.body = payload.body;
 				issue.updatedAt = now();
@@ -551,31 +899,52 @@ function rest(dir: string, state: SimState, method: string, endpoint: string, pa
 			return reply(200, { number: issue.number });
 		}
 		if (method === "POST" && issuePath[2] === "/sub_issues") {
-			const child = state.issues.find((item) => 100_000 + item.number === payload.sub_issue_id);
+			const child = state.issues.find((item) => item.id === payload.sub_issue_id);
 			if (!child) return reply(422, { message: "Unknown sub-issue" });
-			if (!issue.children.includes(child.number)) issue.children.push(child.number);
-			return reply(201, { number: issue.number });
+			const childParts = splitRepo(child.repo);
+			const ref: SimIssueRef = { owner: childParts.owner, name: childParts.name, number: child.number };
+			if (!issue.children.some((existing) => sameChildRef(normalizeChild(key, existing), ref))) issue.children.push(ref);
+			return reply(201, { id: child.id, number: child.number });
 		}
 		if (method === "POST" && issuePath[2] === "/comments" && typeof payload.body === "string") {
 			const comment = { id: state.nextComment++, body: payload.body, author: state.viewer, createdAt: now() };
 			issue.comments.push(comment);
-			return reply(201, { id: comment.id, body: comment.body });
+			return reply(201, {
+				id: comment.id,
+				body: comment.body,
+				user: { login: comment.author },
+				html_url: `https://github.com/${key}/issues/${issue.number}#issuecomment-${comment.id}`,
+			});
 		}
 	}
-	if (method === "POST" && rest === "pulls") {
-		const head = String(payload.head),
+	if (method === "POST" && restPath === "pulls") {
+		const rawHead = String(payload.head),
 			base = String(payload.base);
-		const headOid = branchHead(dir, key, head);
+		let headRepoKey = key;
+		let head = rawHead;
+		const colon = rawHead.indexOf(":");
+		if (colon > 0) {
+			const headOwner = rawHead.slice(0, colon);
+			const headRepoName = typeof payload.head_repo === "string" && payload.head_repo ? payload.head_repo : splitRepo(key).name;
+			const resolvedHeadRepo = findRepoKey(state, `${headOwner}/${headRepoName}`);
+			if (!resolvedHeadRepo) return reply(422, { message: "Head repository does not exist" });
+			headRepoKey = resolvedHeadRepo;
+			head = rawHead.slice(colon + 1);
+		}
+		const headOid = branchHead(dir, headRepoKey, head);
 		if (!headOid || !branchHead(dir, key, base)) return reply(422, { message: "Head or base branch does not exist" });
-		if (state.prs.some((pr) => pr.repo === key && pr.headBranch === head && pr.state === "OPEN"))
+		if (
+			state.prs.some((pr) => pr.repo === key && (pr.headRepo ?? pr.repo) === headRepoKey && pr.headBranch === head && pr.state === "OPEN")
+		)
 			return reply(422, { message: "A pull request already exists for this head" });
 		const pr: SimPr = {
 			repo: key,
-			number: state.nextNumber++,
+			...(headRepoKey !== key ? { headRepo: headRepoKey } : {}),
+			number: allocateNumber(state, key),
 			headBranch: head,
 			base,
-			title: String(payload.title),
-			body: String(payload.body),
+			title: String(payload.title ?? ""),
+			body: String(payload.body ?? ""),
 			author: state.viewer,
 			state: "OPEN",
 			lastHead: headOid,
@@ -584,22 +953,26 @@ function rest(dir: string, state: SimState, method: string, endpoint: string, pa
 			updatedAt: now(),
 		};
 		state.prs.push(pr);
-		git(remoteOf(dir, key), ["update-ref", `refs/pull/${pr.number}/head`, headOid]);
+		if (headRepoKey === key) git(remoteOf(dir, key), ["update-ref", `refs/pull/${pr.number}/head`, headOid]);
 		return reply(201, { number: pr.number });
 	}
-	const pull = /^pulls\/(\d+)$/.exec(rest);
+	const pull = /^pulls\/(\d+)$/.exec(restPath);
 	if (method === "PATCH" && pull) {
 		const pr = state.prs.find((item) => item.repo === key && item.number === Number(pull[1]));
 		if (!pr) return reply(404, { message: "Not Found" });
 		if (typeof payload.title === "string") pr.title = payload.title;
 		if (typeof payload.body === "string") pr.body = payload.body;
+		if (payload.state === "closed" && pr.state === "OPEN") pr.state = "CLOSED";
+		if (payload.state === "open" && pr.state === "CLOSED") pr.state = "OPEN";
 		pr.updatedAt = now();
 		return reply(200, { number: pr.number });
 	}
 	return null;
 }
 
-function merge(dir: string, state: SimState, key: string, number: number, expectedHead: string): string | null {
+function merge(dir: string, state: SimState, requestedRepo: string, number: number, expectedHead: string): string | null {
+	const key = findRepoKey(state, requestedRepo);
+	if (!key) return `Unknown repository ${requestedRepo}`;
 	const pr = state.prs.find((item) => item.repo === key && item.number === number);
 	if (pr?.state !== "OPEN") return "Pull request is not open";
 	if (pr.lastHead !== expectedHead) return "Head branch was modified";
@@ -622,8 +995,8 @@ function merge(dir: string, state: SimState, key: string, number: number, expect
 	const at = now();
 	Object.assign(pr, { state: "MERGED", mergeCommit: commit, mergedAt: at, updatedAt: at });
 	if (pr.base === state.repos[key]!.defaultBranch)
-		for (const issueNumber of closedIssues(pr)) {
-			const issue = state.issues.find((item) => item.repo === key && item.number === issueNumber);
+		for (const target of closedIssues(state, pr)) {
+			const issue = state.issues.find((item) => item.repo.toLowerCase() === target.repo.toLowerCase() && item.number === target.number);
 			if (issue) setIssueState(state, issue, false);
 		}
 	return null;
@@ -640,10 +1013,11 @@ async function main(): Promise<number> {
 	const log = (entry: Record<string, unknown>) =>
 		appendFileSync(join(dir, "requests.jsonl"), `${JSON.stringify({ at: now(), argv, ...entry })}\n`);
 	if (argv[0] === "repo" && argv[1] === "clone") {
-		const [repo, target] = [argv[2]!, argv[3]!];
+		const [requestedRepo, target] = [argv[2]!, argv[3]!];
+		const repo = existsSync(join(dir, "state.json")) ? canonicalRepo(readState(dir), requestedRepo) : requestedRepo;
 		if (!existsSync(remoteOf(dir, repo))) {
 			log({ unhandled: true });
-			process.stderr.write(`Simulated GitHub has no repository ${repo}\n`);
+			process.stderr.write(`Simulated GitHub has no repository ${requestedRepo}\n`);
 			return 1;
 		}
 		git(process.cwd(), ["clone", "--bare", "--quiet", remoteOf(dir, repo), target]);

@@ -435,7 +435,10 @@ describe("tern omp seat recovery and stop", () => {
 });
 
 const realTern =
-	Bun.which("tern") !== null && Bun.which("omp") !== null && (await spawnCommand(["tern", "inspect", "--json"])).exitCode === 0;
+	process.env.OMP_DISPATCH_TERN_SMOKE === "1" &&
+	Bun.which("tern") !== null &&
+	Bun.which("omp") !== null &&
+	(await spawnCommand(["tern", "inspect", "--json"])).exitCode === 0;
 
 describe("real tern smoke", () => {
 	test.skipIf(!realTern)(

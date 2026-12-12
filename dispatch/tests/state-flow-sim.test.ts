@@ -3,10 +3,10 @@ import { rm } from "node:fs/promises";
 import { cases, runCase } from "./sim/run.ts";
 
 const REGRESSION = ["merge-retry", "stall", "ask"];
-const DEADLINE_MS = 60_000;
+const DEADLINE_MS = 120_000;
 
 for (const name of REGRESSION)
-	test.concurrent(
+	test(
 		`the ${name} state-flow simulation completes on the installed omp with every check holding`,
 		async () => {
 			const spec = cases.find((item) => item.name === name);

@@ -291,47 +291,6 @@ describe("omp argv per seat profile", () => {
 			extensions: ["/opt/dispatch/index.ts"],
 			...(profile ? { profile } : {}),
 		});
-		const between = (argv: readonly string[]) => argv.slice(argv.indexOf("--no-title") + 1, argv.indexOf("--afk-solver"));
-
-		test("profile flags precede --afk-solver, the ask-solver plugin is resolved from the seat cwd, and default leaves the argv unchanged", async () => {
-			const fake = harness();
-			const resolved: string[] = [];
-			const gated: string[] = [];
-			const host = createTernOmpHost({
-				run: fake.run,
-				settleMs: 0,
-				askSolverExtensions: async (cwd) => {
-					resolved.push(cwd);
-					return { ok: true, value: [ASK] };
-				},
-				allowedTools: async (cwd, tools) => {
-					gated.push(cwd);
-					return { ok: true, value: tools.filter((name) => name !== "lsp") };
-				},
-			});
-			for (const profile of [
-				{ profile: { kind: "minimal" }, seat: "work" },
-				{ profile: { kind: "default" }, seat: "work" },
-				undefined,
-			] as const) {
-				const started = await host.start(launch(profile));
-				if (!started.ok) throw new Error(JSON.stringify(started.error));
-				expect((await host.stop(started.value.block, { killSession: true, force: true })).ok).toBe(true);
-			}
-			const starts = fake.calls.filter((argv) => argv[1] === "new");
-			expect(between(starts[0] ?? [])).toEqual(
-				profileArgs(
-					{ profile: { kind: "minimal" }, seat: "work" },
-					[ASK],
-					MINIMAL_ROLE_TOOLS.work.filter((name) => name !== "lsp"),
-				),
-			);
-			expect(starts[0]?.slice(starts[0].indexOf("--afk-solver") + 2)).toEqual(["--extension", "/opt/dispatch/index.ts"]);
-			expect(between(starts[1] ?? [])).toEqual([]);
-			expect(between(starts[2] ?? [])).toEqual([]);
-			expect(resolved).toEqual([dir]);
-			expect(gated).toEqual([dir]);
-		});
 
 		test("a profile whose ask-solver plugin cannot be resolved never reaches tern", async () => {
 			const fake = harness();

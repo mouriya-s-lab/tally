@@ -83,6 +83,58 @@ describe("built-in workflow presets", () => {
 			await rm(root, { recursive: true, force: true });
 		}
 	});
+
+	test("workflowFile loads project-relative files, refuses missing or invalid values, and yields to OMP_DISPATCH_WORKFLOW", async () => {
+		const source = await Bun.file(new URL("../src/default-workflow.yml", import.meta.url)).text();
+		const root = await mkdtemp("/tmp/dispatch-workflow-file-settings-"),
+			saved = { file: process.env.OMP_DISPATCH_WORKFLOW, preset: process.env.OMP_DISPATCH_WORKFLOW_PRESET };
+		try {
+			delete process.env.OMP_DISPATCH_WORKFLOW;
+			delete process.env.OMP_DISPATCH_WORKFLOW_PRESET;
+			await mkdir(join(root, ".omp"));
+			await writeFile(join(root, "selected.yml"), source.replace("agent: dispatch-owner", "agent: project-owner"));
+			const overrides = join(root, ".omp", "plugin-overrides.json");
+			await writeFile(overrides, JSON.stringify({ settings: { "omp-dispatch": { workflowFile: "selected.yml" } } }));
+			const selected = await configuredWorkflow(root, join(root, "data"));
+			expect(selected).toMatchObject({ ok: true, value: { ticket: { states: { Coding: { agent: "project-owner" } } } } });
+
+			await writeFile(overrides, JSON.stringify({ settings: { "omp-dispatch": { workflowFile: "missing.yml" } } }));
+			expect(await configuredWorkflow(root, join(root, "data"))).toMatchObject({
+				ok: false,
+				error: { source: join(root, "missing.yml") },
+			});
+
+			process.env.OMP_DISPATCH_WORKFLOW = "selected.yml";
+			expect(await configuredWorkflow(root, join(root, "data"))).toEqual(selected);
+
+			process.env.OMP_DISPATCH_WORKFLOW = " ";
+			expect(await configuredWorkflow(root, join(root, "data"))).toMatchObject({
+				ok: false,
+				error: { source: "omp-dispatch.workflowFile" },
+			});
+
+			delete process.env.OMP_DISPATCH_WORKFLOW;
+			await writeFile(overrides, JSON.stringify({ settings: { "omp-dispatch": { workflowFile: 42 } } }));
+			expect(await configuredWorkflow(root, join(root, "data"))).toMatchObject({
+				ok: false,
+				error: { source: "omp-dispatch.workflowFile" },
+			});
+
+			await writeFile(overrides, JSON.stringify({ settings: { "omp-dispatch": {} } }));
+			expect(await configuredWorkflow(root, join(root, "data"))).toMatchObject({
+				ok: true,
+				value: { ticket: { states: { Coding: { agent: "dispatch-owner" } } } },
+			});
+		} finally {
+			for (const [key, value] of [
+				["OMP_DISPATCH_WORKFLOW", saved.file],
+				["OMP_DISPATCH_WORKFLOW_PRESET", saved.preset],
+			] as const)
+				if (value === undefined) delete process.env[key];
+				else process.env[key] = value;
+			await rm(root, { recursive: true, force: true });
+		}
+	});
 });
 
 describe("preset state flow", () => {

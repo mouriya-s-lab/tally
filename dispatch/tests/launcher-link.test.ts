@@ -1,4 +1,6 @@
 import { describe, expect, test } from "bun:test";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import type { Runner, RunResult } from "../src/launcher/exec.ts";
 import { launchFrontend } from "../src/launcher/frontends.ts";
 import { isUserNavigation, launcherLinks, parseLinkPath, resolveTarget } from "../src/launcher/link.ts";
@@ -174,15 +176,22 @@ describe("Tern frontend: coordinator discovery and launch decision", () => {
 		).toBe("5");
 	});
 
-	test("invalid coordinator settings fail the launch before Tern is touched", async () => {
-		const { calls, runner } = fakeRunner({});
-		const outcome = await launchFrontend({ kind: "tern" }, target, runner, async () => ({
-			ok: false,
-			error: "omp-dispatch.hubRuntime, hubModel and hubEffort need omp-dispatch.hubHarness",
-		}));
-		expect(outcome.kind).toBe("frontendFailed");
-		if (outcome.kind === "frontendFailed") expect(outcome.output).toContain("need omp-dispatch.hubHarness");
-		expect(calls).toEqual([]);
+	test("invalid project coordinator settings fail the launch via real readCoordinatorSettings before Tern is touched", async () => {
+		const root = await mkdtemp("/tmp/dispatch-launcher-settings-");
+		try {
+			await mkdir(join(root, ".omp"));
+			await writeFile(
+				join(root, ".omp", "plugin-overrides.json"),
+				JSON.stringify({ settings: { "omp-dispatch": { hubHarness: "", hubRuntime: "antigravity" } } }),
+			);
+			const { calls, runner } = fakeRunner({});
+			const outcome = await launchFrontend({ kind: "tern" }, { reference, cwd: root }, runner);
+			expect(outcome.kind).toBe("frontendFailed");
+			if (outcome.kind === "frontendFailed") expect(outcome.output).toContain("need omp-dispatch.hubHarness");
+			expect(calls).toEqual([]);
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
 	});
 
 	test("opens a window before launching when the daemon has none", async () => {

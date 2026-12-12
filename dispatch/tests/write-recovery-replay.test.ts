@@ -1,4 +1,8 @@
 import { expect, test } from "bun:test";
+import { createHash } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { ESCALATES_ON_FAILURE, REPLAYABLE } from "../src/domain/engine.ts";
 import {
 	type CompiledStep,
@@ -10,10 +14,13 @@ import {
 	type ReplayReport,
 	replayWriteRecovery,
 	type TraceManifest,
+	WITNESS_NAMES,
 	WITNESSES,
 	type WriteTrace,
 } from "./replay/write-recovery.ts";
+import { REGISTER } from "./sim/witnesses.ts";
 
+const root = fileURLToPath(new URL("..", import.meta.url));
 const bundle = new URL("./replay/traces/writeRecovery/", import.meta.url);
 const manifest = manifestSchema.parse(await Bun.file(new URL("manifest.json", bundle)).json());
 const traces: readonly { readonly entry: TraceManifest["traces"][number]; readonly trace: WriteTrace }[] = await Promise.all(
@@ -24,9 +31,7 @@ const traces: readonly { readonly entry: TraceManifest["traces"][number]; readon
 );
 
 async function replayAll(): Promise<ReplayReport[]> {
-	const reports: ReplayReport[] = [];
-	for (const { trace } of traces) reports.push(await replayWriteRecovery(trace));
-	return reports;
+	return Promise.all(traces.map(({ trace }) => replayWriteRecovery(trace)));
 }
 
 async function withEntry<T>(table: object, key: string, value: boolean, work: () => Promise<T>): Promise<T> {
@@ -51,6 +56,29 @@ function firstStep(trace: WriteTrace, red: (step: CompiledStep, before: ModelSta
 function holdsUncertain(state: ModelState): boolean {
 	return EFFECTS.some((effect) => state.outcomes[effect] === "uncertain");
 }
+
+test("manifest sources match current SSoT and serial module digests on disk", async () => {
+	expect(Object.keys(manifest.sources).sort()).toEqual(
+		["design/behavior/writeRecovery.qnt", "design/.gen/contract.qnt", manifest.module].sort(),
+	);
+	for (const [path, expectedHash] of Object.entries(manifest.sources)) {
+		const actualHash = createHash("sha256")
+			.update(await readFile(join(root, path)))
+			.digest("hex");
+		expect(actualHash).toBe(expectedHash);
+	}
+});
+
+test("every witness declared in design/behavior/writeRecovery.qnt is exported, sampled and registered", async () => {
+	const source = await readFile(join(root, "design/behavior/writeRecovery.qnt"), "utf8");
+	const declared = [...source.matchAll(/^\s*val\s+(witness[A-Za-z0-9_]*)\b/gm)].map((match) => match[1]!).sort();
+	expect(declared.length).toBeGreaterThan(0);
+	expect(declared).toEqual([...WITNESS_NAMES].sort());
+	const inManifest = [...new Set(manifest.traces.flatMap((entry) => (entry.kind === "witness" ? [entry.witness] : [])))].sort();
+	expect(declared).toEqual(inManifest);
+	const registered = new Set(REGISTER.flatMap((entry) => (entry.concern.model === "writeRecovery" ? [entry.concern.witness] : [])));
+	for (const witness of declared) expect(registered.has(witness as (typeof WITNESS_NAMES)[number])).toBe(true);
+});
 
 for (const { entry, trace } of traces)
 	test(`${entry.file} replays on the real controller, agenda files and serial executor with zero findings`, async () => {

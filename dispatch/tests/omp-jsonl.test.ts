@@ -370,9 +370,30 @@ describe("failures, asks and heartbeats", () => {
 		expect(Object.keys(pulse)).not.toContain("lastAssistantText");
 
 		const late = clock(busy, 900, 901);
-		const stalled = judge(busy, { pane, clock: late });
-		expect(stalled).toMatchObject({ kind: "stalled", stalledSeconds: 901, working: true });
-		const diagnosis = heartbeat({ status: stalled, observation: busy, broker: NO_ASKS, clock: late, surfaceTail: "last screen" });
+		const stillWorking = judge(busy, { pane, clock: late });
+		expect(stillWorking).toMatchObject({ kind: "working", pendingJobs: [{ jobId: "job-1" }] });
+		expect(heartbeat({ status: stillWorking, observation: busy, broker: NO_ASKS, clock: late, surfaceTail: "last screen" })).toMatchObject({
+			kind: "diagnostic",
+			healthy: true,
+			status: "working",
+			stalledSec: 901,
+			pendingJobs: [{ jobId: "job-1" }],
+		});
+
+		const hungForeground = observe(
+			user(1),
+			assistant(2, "toolUse", [call("bash", "b1", { command: "sleep 9999" }), say("x".repeat(10_000))]),
+		);
+		const lateForeground = clock(hungForeground, 900, 901);
+		const stalled = judge(hungForeground, { pane, clock: lateForeground });
+		expect(stalled).toMatchObject({ kind: "stalled", stalledSeconds: 901, working: true, pendingJobs: [] });
+		const diagnosis = heartbeat({
+			status: stalled,
+			observation: hungForeground,
+			broker: NO_ASKS,
+			clock: lateForeground,
+			surfaceTail: "last screen",
+		});
 		expect(diagnosis).toMatchObject({
 			kind: "diagnostic",
 			healthy: false,
@@ -380,8 +401,8 @@ describe("failures, asks and heartbeats", () => {
 			stalledSec: 901,
 			surfaceTail: "last screen",
 			lastAssistantText: "x".repeat(10_000),
-			pendingJobs: [{ jobId: "job-1" }],
-			recentTools: [{ name: "task", id: "t1" }],
+			pendingJobs: [],
+			recentTools: [{ name: "bash", id: "b1" }],
 			stopErrorKind: null,
 			errorMessage: null,
 		});
@@ -396,6 +417,46 @@ describe("failures, asks and heartbeats", () => {
 		expect(idleLate).toMatchObject({ kind: "diagnostic", healthy: true, status: "done" });
 		expect(judge(EMPTY_OBSERVATION, { pane, clock: { now: T0 + 2_000_000, since: T0, stallSeconds: 900 } })).toMatchObject({
 			kind: "stalled",
+		});
+	});
+
+	test("long-running async wait jobs never stall past stallSeconds while pendingJobs is non-empty, whereas hung foreground bash still stalls", () => {
+		const waitingOnBuild = observe(
+			user(1),
+			assistant(2, "toolUse", [call("bash", "b1", { command: "bun run engine:build" })]),
+			result(3, "b1", "bash", {
+				operation: "bash",
+				status: "running",
+				running: true,
+				job_id: "pty-build",
+				on_exit: "none",
+				command: "bun run engine:build",
+			}),
+			assistant(4, "toolUse", [call("wait", "w1")]),
+		);
+		expect(waitingOnBuild.pendingJobs).toMatchObject([{ kind: "terminal", jobId: "pty-build" }]);
+		const pastWindow = clock(waitingOnBuild, 600, 650);
+		expect(judge(waitingOnBuild, { pane: { working: true, quietMs: 650_000, exited: null }, clock: pastWindow })).toMatchObject({
+			kind: "working",
+			pendingJobs: [{ kind: "terminal", jobId: "pty-build" }],
+		});
+		expect(judge(waitingOnBuild, { pane: { working: false, quietMs: 650_000, exited: null }, clock: pastWindow })).toMatchObject({
+			kind: "waiting_async",
+			pendingJobs: [{ kind: "terminal", jobId: "pty-build" }],
+		});
+
+		const hungForegroundBash = observe(user(1), assistant(2, "toolUse", [call("bash", "b1", { command: "bun run hang" })]));
+		expect(hungForegroundBash.pendingJobs).toEqual([]);
+		expect(
+			judge(hungForegroundBash, {
+				pane: { working: true, quietMs: 601_000, exited: null },
+				clock: clock(hungForegroundBash, 600, 601),
+			}),
+		).toEqual({
+			kind: "stalled",
+			stalledSeconds: 601,
+			working: true,
+			pendingJobs: [],
 		});
 	});
 

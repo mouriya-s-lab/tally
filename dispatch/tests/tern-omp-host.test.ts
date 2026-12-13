@@ -387,7 +387,7 @@ describe("tern omp seat recovery and stop", () => {
 		expect((await host.stop(seat.block, { killSession: true, force: true })).ok).toBe(true);
 	});
 
-	test("restoreSession retires the old session and restores in the same worktree on the same broker", async () => {
+	test("restoreSession retires the old session and restores in the same worktree on the same broker without passing a prompt", async () => {
 		const fake = fakeTern();
 		const host = createTernOmpHost({ run: fake.run, settleMs: 0 });
 		const first = await started(host, { ompArgs: ["--model", MODEL] });
@@ -396,10 +396,8 @@ describe("tern omp seat recovery and stop", () => {
 		const pane = fake.pane(first.block);
 		pane.omp_session_file = sessionFile;
 		pane.exited = 137;
-		const resume = join(dir, "resume.md");
-		await Bun.write(resume, "Resume T1.");
 
-		const restored = await host.restoreSession(dir, sessionFile, resume);
+		const restored = await host.restoreSession(dir, sessionFile);
 		if (!restored.ok) throw new Error(JSON.stringify(restored.error));
 		expect(fake.named("kill")).toEqual([["tern", "kill", "session", first.sessionId]]);
 		expect(fake.calls.at(-1)?.slice(13)).toEqual([
@@ -411,7 +409,6 @@ describe("tern omp seat recovery and stop", () => {
 			MODEL,
 			"--restore",
 			sessionFile,
-			`@${resume}`,
 		]);
 		expect(restored.value).toMatchObject({
 			cwd: dir,
@@ -425,12 +422,90 @@ describe("tern omp seat recovery and stop", () => {
 		fake.pane(restored.value.block).omp_session_file = sessionFile;
 		expect(await host.status(restored.value.block, { stallSeconds: 900 })).toMatchObject({ ok: true, value: { status: { kind: "idle" } } });
 
-		expect(await host.restoreSession(join(dir, "elsewhere"), sessionFile, resume)).toMatchObject({
+		expect(await host.restoreSession(join(dir, "elsewhere"), sessionFile)).toMatchObject({
 			ok: false,
 			error: { kind: "unknownWorktree" },
 		});
 		expect((await host.stop(restored.value.block, { killSession: true, force: true })).ok).toBe(true);
 		expect(await Bun.file(first.tokenFile).exists()).toBe(false);
+	});
+
+	test("restoreSession strips --fork and omits @prompt while keeping seat flags and profile args", async () => {
+		const fake = fakeTern();
+		const host = createTernOmpHost({
+			run: fake.run,
+			settleMs: 0,
+			askSolverExtensions: async () => ({ ok: true, value: ["/opt/ask-ng/index.ts"] }),
+			allowedTools: async () => ({ ok: true, value: ["read", "bash"] }),
+		});
+		const brief = join(dir, "brief.md");
+		await Bun.write(brief, "Initial brief.");
+		const priorFile = join(dir, "prior.jsonl");
+		const sessionFile = join(dir, "session.jsonl");
+		await Bun.write(sessionFile, userLine("go"));
+		const first = await started(host, {
+			promptFile: brief,
+			extensions: ["/opt/bridge/dispatch-bridge.ts"],
+			profile: { profile: { kind: "minimal" }, seat: "work" },
+			ompArgs: [
+				"--approval-mode",
+				"yolo",
+				"--session-dir",
+				join(dir, "sessions"),
+				"--agent-name",
+				"dispatch-owner",
+				"--append-system-prompt",
+				join(dir, "profile.md"),
+				"--model",
+				MODEL,
+				"--fork",
+				priorFile,
+				`--fork=${priorFile}`,
+			],
+		});
+
+		const restored = await host.restoreSession(dir, sessionFile, join(dir, "missing-resume.md"));
+		if (!restored.ok) throw new Error(JSON.stringify(restored.error));
+		const restoredArgv = fake.calls.at(-1) ?? [];
+		const ompSlice = restoredArgv.slice(restoredArgv.indexOf("omp"));
+		expect(ompSlice).toEqual([
+			"omp",
+			"--no-title",
+			"--no-extensions",
+			"--extension",
+			"/opt/ask-ng/index.ts",
+			"--no-skills",
+			"--tools=read,bash,dispatch_seat,dispatch_submit,dispatch_escalate",
+			"--afk-solver",
+			first.brokerUrl,
+			"--extension",
+			"/opt/bridge/dispatch-bridge.ts",
+			"--approval-mode",
+			"yolo",
+			"--session-dir",
+			join(dir, "sessions"),
+			"--agent-name",
+			"dispatch-owner",
+			"--append-system-prompt",
+			join(dir, "profile.md"),
+			"--model",
+			MODEL,
+			"--restore",
+			sessionFile,
+		]);
+		expect(ompSlice.some((arg) => arg === "--fork" || arg.startsWith("--fork="))).toBe(false);
+		expect(ompSlice.some((arg) => arg.startsWith("@"))).toBe(false);
+		expect((await host.stop(restored.value.block, { killSession: true, force: true })).ok).toBe(true);
+
+		const directRestore = await started(host, {
+			promptFile: join(dir, "missing-brief.md"),
+			restore: sessionFile,
+			ompArgs: ["--fork", priorFile, "--model", MODEL],
+		});
+		const directArgv = fake.calls.at(-1) ?? [];
+		const directOmp = directArgv.slice(directArgv.indexOf("omp"));
+		expect(directOmp).toEqual(["omp", "--no-title", "--afk-solver", directRestore.brokerUrl, "--model", MODEL, "--restore", sessionFile]);
+		expect((await host.stop(directRestore.block, { killSession: true, force: true })).ok).toBe(true);
 	});
 });
 

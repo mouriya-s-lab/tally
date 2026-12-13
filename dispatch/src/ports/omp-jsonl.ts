@@ -632,9 +632,10 @@ export function judgeSeat(input: JudgeInput): SeatStatus {
 	}
 	const { pendingJobs } = observation;
 	const stalled = stalledSeconds(observation, input.clock);
-	if (pane.working || pendingJobs.length) {
+	if (pendingJobs.length) return pane.working ? { kind: "working", pendingJobs } : { kind: "waiting_async", pendingJobs };
+	if (pane.working) {
 		if (stalled >= input.clock.stallSeconds) return { kind: "stalled", stalledSeconds: stalled, working: pane.working, pendingJobs };
-		return pane.working ? { kind: "working", pendingJobs } : { kind: "waiting_async", pendingJobs };
+		return { kind: "working", pendingJobs };
 	}
 	if (observation.stopError) return { kind: "error", error: observation.stopError };
 	if (observation.lastRole !== "assistant") return { kind: "idle" };

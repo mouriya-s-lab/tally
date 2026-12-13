@@ -76,6 +76,7 @@ type RoutedSeat = {
 const PACKAGE_AGENTS = fileURLToPath(new URL("../../agents/", import.meta.url));
 const FRONTMATTER = /^---\r?\n[\s\S]*?\r?\n---\r?\n?/;
 const headerIdSchema = z.object({ type: z.literal("session"), id: z.string().min(1) });
+const HEADER_SCAN_LIMIT = 64;
 export const EXTERNAL_SEAT_NOTE =
 	"This seat runs outside the coordinator process, so `read dispatch://seat` is unavailable here: call the `dispatch_seat` tool for your bound seat context and ticket snapshot, and hand off with the `dispatch_submit`, `dispatch_verdict` or `dispatch_escalate` tool your seat lists (a runtime may show them with an MCP server prefix).";
 
@@ -131,7 +132,7 @@ export function ternFailure(status: SeatStatus, quietMs: number | null, stallSec
 				? { kind: "provider_refusal", message: status.error.message }
 				: modelFailure({ errorMessage: status.error.message });
 		case "stalled":
-			return { kind: "stalled_process", stalledSeconds: status.stalledSeconds };
+			return status.pendingJobs.length > 0 ? "running" : { kind: "stalled_process", stalledSeconds: status.stalledSeconds };
 		case "exited":
 			return { kind: "process_exited", code: status.code, signal: null };
 		case "gone":
@@ -141,14 +142,28 @@ export function ternFailure(status: SeatStatus, quietMs: number | null, stallSec
 	}
 }
 
-async function sessionIdOf(file: string): Promise<string | null> {
-	const first = (await readFile(file, "utf8").catch(() => "")).split("\n", 1)[0] ?? "";
-	try {
-		const header = headerIdSchema.safeParse(JSON.parse(first));
-		return header.success ? header.data.id : null;
-	} catch {
-		return null;
+export async function sessionIdOf(file: string): Promise<string | null> {
+	const text = await readFile(file, "utf8").catch(() => "");
+	let start = 0;
+	let seen = 0;
+	while (start < text.length && seen < HEADER_SCAN_LIMIT) {
+		const end = text.indexOf("\n", start);
+		const line = (end === -1 ? text.slice(start) : text.slice(start, end)).trim();
+		start = end === -1 ? text.length : end + 1;
+		if (!line) continue;
+		seen += 1;
+		let json: unknown;
+		try {
+			json = JSON.parse(line);
+		} catch {
+			return null;
+		}
+		const header = headerIdSchema.safeParse(json);
+		if (header.success) return header.data.id;
+		const type = typeof json === "object" && json !== null && !Array.isArray(json) ? (json as Record<string, unknown>).type : null;
+		if (type === "message" || type === "custom" || type === "custom_message") return null;
 	}
+	return null;
 }
 
 export function createSeatRouter(options: SeatRouterOptions): SeatRouter {
@@ -347,11 +362,16 @@ export function createSeatRouter(options: SeatRouterOptions): SeatRouter {
 				const { decision, prompt } = plan.step;
 				if (decision.kind === "backoff_retry") await pause(decision.delaySeconds * 1_000, signal);
 				if (signal.aborted) continue;
-				const file = await promptFile(seat, `recover-${Object.values(attempts).reduce((sum, count) => sum + (count ?? 0), 0)}`, prompt);
 				switch (decision.kind) {
 					case "interrupt_subprocess": {
 						const interrupted = await options.tern.interruptSubprocess(current);
-						if (!interrupted.ok) options.onSeatError(input.ticketId, `subprocess interrupt failed: ${JSON.stringify(interrupted.error)}`);
+						if (!interrupted.ok) {
+							if (interrupted.error.kind === "interruptRefused" && interrupted.error.reason === "omp_foreground" && seat.pendingJobs > 0) {
+								attempts = { ...attempts, stalled_process: 0 };
+								break;
+							}
+							options.onSeatError(input.ticketId, `subprocess interrupt failed: ${JSON.stringify(interrupted.error)}`);
+						}
 						break;
 					}
 					case "restore_session": {
@@ -362,7 +382,7 @@ export function createSeatRouter(options: SeatRouterOptions): SeatRouter {
 								stop,
 								registration,
 							);
-						const restored = await options.tern.restoreSession(seat.workspace.path, seat.sessionFile, file);
+						const restored = await options.tern.restoreSession(seat.workspace.path, seat.sessionFile);
 						if (!restored.ok)
 							return conclude(
 								seat,
@@ -375,6 +395,7 @@ export function createSeatRouter(options: SeatRouterOptions): SeatRouter {
 					}
 					case "backoff_retry":
 					case "steer": {
+						const file = await promptFile(seat, `recover-${Object.values(attempts).reduce((sum, count) => sum + (count ?? 0), 0)}`, prompt);
 						const steered = await options.tern.steer(current, file);
 						if (!steered.ok) options.onSeatError(input.ticketId, `steering failed: ${JSON.stringify(steered.error)}`);
 						break;

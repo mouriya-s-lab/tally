@@ -154,7 +154,6 @@ export async function treeStatus(rootRef: Ref): Promise<TreeStatus> {
   const treePrs: { repo: Repo; pr: Ref }[] = [];
   const ordered = [...repos.filter((r) => !sameRepo(r, root.ref.repo)), ...repos.filter((r) => sameRepo(r, root.ref.repo))];
   for (const repo of ordered) {
-    const isRoot = sameRepo(repo, root.ref.repo);
     const tip = await branchHead(repo, buffer);
     if (tip === null) {
       if ((await prsFrom(repo, buffer, "merged")).length === 0) d.push(err(repoKey(repo), `没有缓冲分支 ${buffer}`));
@@ -187,11 +186,6 @@ export async function treeStatus(rootRef: Ref): Promise<TreeStatus> {
         if (c.name.startsWith("evidence/")) continue;
         if (c.state === "pending") d.push(err(refKey(r), `${c.name}：pending（检查仍在运行，等待完成）`));
         else if (c.state !== "success") d.push(err(refKey(r), `${c.name}：${c.state}（先修复失败检查）`));
-      }
-      if (isRoot && repos.length > 1) {
-        for (const other of repos.filter((x) => !sameRepo(x, root.ref.repo))) {
-          if ((await prsFrom(other, buffer, "open")).length > 0) d.push(err(refKey(r), `先合并 ${repoKey(other)} 的 tree PR，根 repo 的 tree PR 关闭树根，最后合并`));
-        }
       }
       treePrs.push({ repo, pr: r });
     }

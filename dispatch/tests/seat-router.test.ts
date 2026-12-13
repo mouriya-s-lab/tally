@@ -58,6 +58,7 @@ function ticket(body: string, state = "Coding"): Ticket {
 		started: true,
 		pr: null,
 		gates: {},
+		checkGates: {},
 		rulings: [],
 		notes: [],
 		terminal: null,

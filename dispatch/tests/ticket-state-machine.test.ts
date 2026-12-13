@@ -10,7 +10,9 @@ import {
 	defaultBranchLanded,
 	effectPrecondition,
 	failEffect,
+	REPLAYABLE,
 	satisfiedResult,
+	settleCheck,
 } from "../src/domain/engine.ts";
 import type {
 	Agenda,
@@ -2862,5 +2864,774 @@ describe("non-default branch delivery and default-branch landing invariants", ()
 			"finish via Closing",
 		);
 		expect(finishedViaClosing.lifecycle).toBe("completed");
+	});
+});
+
+describe("workflow check gates and command actions", () => {
+	const MAIN_CALLER: Caller = {
+		agentId: "main-agent",
+		sessionId: "main-session",
+		sessionFile: "/tmp/dispatch/main.json",
+		kind: "main",
+	};
+
+	function checkAndCommandWorkflow(options: { mergeKind?: "merge" | "command"; closeKind?: "closeIssue" | "command" } = {}): Workflow {
+		const mergeState =
+			options.mergeKind === "merge"
+				? {
+						kind: "action",
+						action: "merge",
+						requires: ["LintGate", "Reviewing"],
+						observe: { checksFailed: "Coding", conflict: "Coding", behind: "Coding", drift: "LintGate" },
+						on: { done: "PostCheck" },
+					}
+				: {
+						kind: "action",
+						action: "command",
+						confirm: "merged",
+						subject: "pullRequest",
+						workspace: "coordinator",
+						timeoutSeconds: 60,
+						requires: ["LintGate", "Reviewing"],
+						command: ["ext-cli", "land", "{{pr.ref}}", "{{issue.ref}}"],
+						observe: { checksFailed: "Coding", conflict: "Coding", behind: "Coding", drift: "LintGate" },
+						on: { done: "PostCheck" },
+					};
+		const closeState =
+			options.closeKind === "closeIssue"
+				? {
+						kind: "action",
+						action: "closeIssue",
+						requires: ["PostCheck"],
+						on: { done: "Done" },
+					}
+				: {
+						kind: "action",
+						action: "command",
+						confirm: "issueClosed",
+						subject: "mergeCommit",
+						workspace: "coordinator",
+						timeoutSeconds: 45,
+						requires: ["PostCheck"],
+						command: ["ext-cli", "close", "{{issue.ref}}", "{{merge.sha}}"],
+						on: { done: "Done" },
+					};
+		return unwrap(
+			parseWorkflow({
+				ticket: {
+					initial: "Coding",
+					adopted: { pullRequest: "LintGate", mergeCommit: "PostCheck" },
+					states: {
+						Coding: {
+							kind: "work",
+							role: "owner",
+							agent: "dispatch-owner",
+							brief: "Deliver the ticket.",
+							on: { submitted: "Publishing", escalated: "escalate" },
+						},
+						Publishing: {
+							kind: "action",
+							action: "publishPr",
+							on: { done: "LintGate" },
+						},
+						LintGate: {
+							kind: "check",
+							subject: "pullRequest",
+							workspace: "coordinator",
+							timeoutSeconds: 30,
+							command: ["ext-cli", "lint", "{{pr.ref}}", "{{pr.head}}", "{{issue.ref}}"],
+							observe: { checksFailed: "Coding", conflict: "Coding", behind: "Coding", drift: "LintGate" },
+							on: {
+								passed: "Reviewing",
+								failed: [{ when: { visits: { state: "LintGate", atLeast: 2 } }, to: "escalate" }, { to: "Coding" }],
+								error: "escalate",
+							},
+						},
+						Reviewing: {
+							kind: "judge",
+							subject: "pullRequest",
+							judges: [{ role: "review", agent: "dispatch-reviewer", brief: "Review PR." }],
+							observe: { checksFailed: "Coding", conflict: "Coding", behind: "Coding", drift: "LintGate" },
+							on: { passed: "PreLandHook", rejected: "Coding", escalated: "escalate" },
+						},
+						PreLandHook: {
+							kind: "action",
+							action: "command",
+							confirm: "exitZero",
+							subject: "pullRequest",
+							workspace: "coordinator",
+							timeoutSeconds: 20,
+							requires: ["LintGate", "Reviewing"],
+							command: ["ext-cli", "tag", "{{pr.ref}}"],
+							observe: { checksFailed: "Coding", conflict: "Coding", behind: "Coding", drift: "LintGate" },
+							on: { done: "Merging" },
+						},
+						Merging: mergeState,
+						PostCheck: {
+							kind: "check",
+							subject: "mergeCommit",
+							workspace: "commit",
+							timeoutSeconds: 30,
+							command: ["ext-cli", "post", "{{merge.sha}}"],
+							on: { passed: "Closing", failed: "escalate", error: "escalate" },
+						},
+						Closing: closeState,
+						Done: { kind: "final" },
+					},
+				},
+				parent: {
+					initial: "ParentCheck",
+					states: {
+						ParentCheck: {
+							kind: "check",
+							workspace: "coordinator",
+							timeoutSeconds: 30,
+							command: ["ext-cli", "parent-check", "{{parent.ref}}"],
+							on: { passed: "ParentHook", failed: "escalate", error: "escalate" },
+						},
+						ParentHook: {
+							kind: "action",
+							action: "command",
+							confirm: "exitZero",
+							workspace: "coordinator",
+							timeoutSeconds: 30,
+							requires: ["ParentCheck"],
+							command: ["ext-cli", "parent-hook", "{{parent.ref}}"],
+							on: { done: "ParentLand" },
+						},
+						ParentLand: {
+							kind: "action",
+							action: "command",
+							confirm: "parentClosed",
+							workspace: "coordinator",
+							timeoutSeconds: 60,
+							requires: ["ParentCheck"],
+							command: ["ext-cli", "parent-land", "{{parent.ref}}"],
+							on: { done: "Done" },
+						},
+						Done: { kind: "final" },
+					},
+				},
+			}),
+			"check and command workflow",
+		);
+	}
+
+	function openPrSnapshot(overrides: Partial<PrSnapshot> = {}): PrSnapshot {
+		const body = overrides.body ?? PR_BODY;
+		return {
+			ref: PR,
+			headRepo: REPO,
+			headBranch: BRANCH,
+			head: HEAD,
+			target: TARGET,
+			title: PR_TITLE,
+			body,
+			bodyHash: sha256(body),
+			updatedAt: AT,
+			state: { kind: "open" },
+			closes: [ISSUE],
+			mergeable: "yes",
+			checks: { kind: "passing", required: [] },
+			...overrides,
+		};
+	}
+
+	function openPrFacts(prOverrides: Partial<PrSnapshot> = {}, issueBody = CONTRACT): Facts {
+		return buildFacts({
+			issues: [issueSnapshot("open", null, issueBody)],
+			repos: [repoSnapshot(BASE)],
+			branches: [{ repo: REPO, name: BRANCH, state: { kind: "present", head: prOverrides.head ?? HEAD } }],
+			prs: [openPrSnapshot(prOverrides)],
+			maintenance: [MAINTAINABLE],
+		});
+	}
+
+	function conveneAdoptedPr(workflow: Workflow, facts = openPrFacts()): Agenda {
+		const created = unwrap(
+			createAgenda(
+				{ op: "convene", parent: null, tickets: [{ id: TICKET, issue: ISSUE, target: TARGET, dependsOn: [], adoptPr: PR }] },
+				workflow,
+				facts,
+				AT,
+				"11111111-2222-4333-8444-555555555555",
+			),
+			"convene adopted PR",
+		);
+		created.run = {
+			kind: "attached",
+			id: "run-1",
+			mainAgentId: MAIN_CALLER.agentId,
+			mainSessionId: MAIN_CALLER.sessionId,
+			pid: 1,
+			startedAt: "2026-12-13T00:00:00Z",
+		};
+		return created;
+	}
+
+	test("ticket pullRequest check enqueues interpolated runCheck, settles passed/failed/error, and escalates on visit limit", () => {
+		const workflow = checkAndCommandWorkflow();
+		const facts = openPrFacts();
+		let agenda = conveneAdoptedPr(workflow, facts);
+
+		expect(ticketOf(agenda).state).toBe("LintGate");
+		expect(ticketOf(agenda).checkGates.LintGate?.status).toBe("pending");
+		const check1 = effectOf(agenda, (item) => item.action.kind === "runCheck");
+		expect(check1.action).toMatchObject({
+			kind: "runCheck",
+			state: "LintGate",
+			subject: "pullRequest",
+			argv: ["ext-cli", "lint", "RiriAgent/dispatch-lifecycle#99", HEAD, "RiriAgent/dispatch-lifecycle#189"],
+			workspace: { kind: "coordinator" },
+			timeoutSeconds: 30,
+		});
+		if (check1.action.kind !== "runCheck") throw new Error("expected runCheck");
+		expect(check1.action.stampHash).toMatch(/^[a-f0-9]{64}$/);
+		expect(effectPrecondition(agenda, check1, facts)).toBeNull();
+
+		const passAgenda = structuredClone(agenda);
+		const passEffect = effectOf(passAgenda, (item) => item.id === check1.id);
+		settleCheck(passAgenda, passEffect, { ok: true, value: { exitCode: 0, stdout: "lint ok\n", stderr: "" } }, facts, AT + 1);
+		expect(passEffect.state).toEqual({
+			kind: "confirmed",
+			result: { kind: "checked", outcome: "passed", exitCode: 0, note: "lint ok" },
+		});
+		expect(ticketOf(passAgenda).checkGates.LintGate).toMatchObject({ status: "passed", exitCode: 0, note: "lint ok" });
+		expect(ticketOf(passAgenda).state).toBe("Reviewing");
+
+		const softFailWorkflow = structuredClone(encodeWorkflow(workflow)) as {
+			ticket: { states: Record<string, Record<string, unknown>> };
+		};
+		softFailWorkflow.ticket.states.LintGate!.on = { passed: "Reviewing", failed: "Reviewing", error: "escalate" };
+		const softFailAgenda = conveneAdoptedPr(unwrap(parseWorkflow(softFailWorkflow), "soft fail workflow"), facts);
+		const softFailEffect = effectOf(softFailAgenda, (item) => item.action.kind === "runCheck");
+		settleCheck(softFailAgenda, softFailEffect, { ok: true, value: { exitCode: 1, stdout: "", stderr: "advisory fail" } }, facts, AT + 1);
+		expect(ticketOf(softFailAgenda).state).toBe("Reviewing");
+		expect(ticketOf(softFailAgenda).checkGates.LintGate).toMatchObject({ status: "failed", exitCode: 1, note: "advisory fail" });
+
+		const errAgenda = structuredClone(agenda);
+		const errEffect = effectOf(errAgenda, (item) => item.id === check1.id);
+		settleCheck(errAgenda, errEffect, { ok: false, error: { kind: "unavailable", message: "binary missing" } }, facts, AT + 1);
+		expect(errEffect.state).toMatchObject({ kind: "failed", error: { kind: "unavailable", message: "binary missing" } });
+		expect(ticketOf(errAgenda).state).toBe("Escalated");
+		expect(ticketOf(errAgenda).checkGates).toEqual({});
+		expect(ticketOf(errAgenda).notes).toEqual(
+			expect.arrayContaining([
+				expect.objectContaining({
+					author: { kind: "system" },
+					kind: "escalation",
+					text: "LintGate error: binary missing",
+				}),
+			]),
+		);
+
+		settleCheck(agenda, check1, { ok: true, value: { exitCode: 1, stdout: "", stderr: "missing contract header" } }, facts, AT + 1);
+		expect(ticketOf(agenda).state).toBe("Coding");
+		expect(ticketOf(agenda).checkGates).toEqual({});
+		expect(ticketOf(agenda).notes.at(-1)).toMatchObject({
+			author: { kind: "system" },
+			kind: "finding",
+			text: "LintGate failed (exit 1): missing contract header",
+		});
+
+		const rev = ticketOf(agenda).revision;
+		agenda = unwrap(
+			applyOperation(
+				agenda,
+				{ op: "submit", ticketId: TICKET, revision: rev, branch: BRANCH, head: HEAD, title: PR_TITLE, body: PR_BODY },
+				seat("owner", OWNER_SESSION, rev),
+				facts,
+				AT + 2,
+				null,
+			),
+			"resubmit after lint failure",
+		);
+		const publish = effectOf(agenda, (item) => item.action.kind === "publishPr" && item.state.kind === "ready");
+		confirmEffect(agenda, publish, { kind: "published", pr: PR }, facts, AT + 3);
+		expect(ticketOf(agenda).state).toBe("LintGate");
+		expect(ticketOf(agenda).visits.LintGate).toBe(2);
+
+		const check2 = effectOf(agenda, (item) => item.action.kind === "runCheck" && item.state.kind === "ready");
+		settleCheck(agenda, check2, { ok: true, value: { exitCode: 2, stdout: "still broken", stderr: "" } }, facts, AT + 4);
+		expect(ticketOf(agenda).state).toBe("Escalated");
+		expect(ticketOf(agenda).notes.some((item) => item.kind === "finding" && item.text.includes("still broken"))).toBe(true);
+	});
+
+	test("PR head/body drift cancels in-flight runCheck and stale or missing checkGates block merge and command(merged)", () => {
+		for (const mergeKind of ["merge", "command"] as const) {
+			const workflow = checkAndCommandWorkflow({ mergeKind });
+			const facts = openPrFacts();
+			const agenda = conveneAdoptedPr(workflow, facts);
+			const inFlight = effectOf(agenda, (item) => item.action.kind === "runCheck");
+
+			const headDrifted = openPrFacts({ head: DRIFTED_HEAD });
+			const bodyDrifted = openPrFacts({ body: `${PR_BODY}\n\nExtra detail` });
+
+			const cancelByHead = structuredClone(agenda);
+			const effHead = effectOf(cancelByHead, (item) => item.id === inFlight.id);
+			settleCheck(cancelByHead, effHead, { ok: true, value: { exitCode: 0, stdout: "ok", stderr: "" } }, headDrifted, AT + 1);
+			expect(effHead.state.kind).toBe("cancelled");
+			expect(ticketOf(cancelByHead).checkGates.LintGate?.status).not.toBe("passed");
+
+			const cancelByBody = structuredClone(agenda);
+			const effBody = effectOf(cancelByBody, (item) => item.id === inFlight.id);
+			settleCheck(cancelByBody, effBody, { ok: true, value: { exitCode: 0, stdout: "ok", stderr: "" } }, bodyDrifted, AT + 1);
+			expect(effBody.state.kind).toBe("cancelled");
+
+			settleCheck(agenda, inFlight, { ok: true, value: { exitCode: 0, stdout: "ok", stderr: "" } }, facts, AT + 1);
+			expect(ticketOf(agenda).state).toBe("Reviewing");
+
+			const rev = ticketOf(agenda).revision;
+			const afterReview = unwrap(
+				applyOperation(
+					agenda,
+					{ op: "verdict", ticketId: TICKET, revision: rev, role: "review", ok: true, note: "LGTM" },
+					seat("review", REVIEW_SESSION, rev),
+					facts,
+					AT + 2,
+					null,
+				),
+				"review pass",
+			);
+			expect(ticketOf(afterReview).state).toBe("PreLandHook");
+			const hook = effectOf(afterReview, (item) => item.action.kind === "runCommand" && item.action.confirm === "exitZero");
+			confirmEffect(afterReview, hook, { kind: "command", exitCode: 0, output: "tagged" }, facts, AT + 3);
+			expect(ticketOf(afterReview).state).toBe("Merging");
+			const mergeEffect = effectOf(
+				afterReview,
+				(item) => item.action.kind === (mergeKind === "merge" ? "merge" : "runCommand") && item.state.kind === "ready",
+			);
+			expect(effectPrecondition(afterReview, mergeEffect, facts)).toBeNull();
+
+			const missingGate = structuredClone(afterReview);
+			delete ticketOf(missingGate).checkGates.LintGate;
+			expect(effectPrecondition(missingGate, mergeEffect, facts)).toContain("Fresh gates");
+
+			const failedGate = structuredClone(afterReview);
+			ticketOf(failedGate).checkGates.LintGate!.status = "failed";
+			expect(effectPrecondition(failedGate, mergeEffect, facts)).toContain("Fresh gates");
+
+			const oldHeadGate = structuredClone(afterReview);
+			const oldStamp = ticketOf(oldHeadGate).checkGates.LintGate!.stamp;
+			if (oldStamp.kind !== "pullRequest") throw new Error("expected pullRequest stamp");
+			oldStamp.head = DRIFTED_HEAD;
+			expect(effectPrecondition(oldHeadGate, mergeEffect, facts)).toContain("Fresh gates");
+
+			const oldContractFacts = openPrFacts({}, DRIFTED_CONTRACT);
+			expect(effectPrecondition(afterReview, mergeEffect, oldContractFacts)).toContain("Fresh gates");
+		}
+	});
+
+	test("normative resolve clears checkGates, operational resolve preserves passing checkGates on unchanged stamp, and entering work clears checkGates", () => {
+		const workflow = checkAndCommandWorkflow();
+		const facts = openPrFacts();
+		const agenda = conveneAdoptedPr(workflow, facts);
+		const check = effectOf(agenda, (item) => item.action.kind === "runCheck");
+		settleCheck(agenda, check, { ok: true, value: { exitCode: 0, stdout: "clean", stderr: "" } }, facts, AT + 1);
+		expect(ticketOf(agenda).state).toBe("Reviewing");
+		expect(ticketOf(agenda).checkGates.LintGate?.status).toBe("passed");
+
+		const escalated = unwrap(
+			applyOperation(
+				agenda,
+				{
+					op: "escalate",
+					ticketId: TICKET,
+					revision: ticketOf(agenda).revision,
+					kind: "blocked",
+					cause: "external",
+					reason: "Need ruling",
+				},
+				seat("review", REVIEW_SESSION, ticketOf(agenda).revision),
+				facts,
+				AT + 2,
+				null,
+			),
+			"escalate for resolve test",
+		);
+		expect(ticketOf(escalated).state).toBe("Escalated");
+		expect(ticketOf(escalated).checkGates.LintGate?.status).toBe("passed");
+
+		const operational = unwrap(
+			applyOperation(
+				structuredClone(escalated),
+				{
+					op: "resolve",
+					ticketId: TICKET,
+					revision: ticketOf(escalated).revision,
+					kind: "operational",
+					ruling: "Continue reviewing on the same PR head.",
+					to: "Reviewing",
+				},
+				MAIN_CALLER,
+				facts,
+				AT + 3,
+				null,
+			),
+			"operational resolve",
+		);
+		expect(ticketOf(operational).checkGates.LintGate?.status).toBe("passed");
+
+		const normativeFacts = openPrFacts({}, DRIFTED_CONTRACT);
+		const normative = unwrap(
+			applyOperation(
+				structuredClone(escalated),
+				{
+					op: "resolve",
+					ticketId: TICKET,
+					revision: ticketOf(escalated).revision,
+					kind: "normative",
+					ruling: "Contract changed; re-verify PR.",
+					to: "Reviewing",
+				},
+				MAIN_CALLER,
+				normativeFacts,
+				AT + 3,
+				null,
+			),
+			"normative resolve",
+		);
+		expect(ticketOf(normative).checkGates).toEqual({});
+
+		const backToWork = unwrap(
+			applyOperation(
+				structuredClone(escalated),
+				{
+					op: "resolve",
+					ticketId: TICKET,
+					revision: ticketOf(escalated).revision,
+					kind: "operational",
+					ruling: "Send back to Coding.",
+					to: "Coding",
+				},
+				MAIN_CALLER,
+				facts,
+				AT + 3,
+				null,
+			),
+			"resolve to work",
+		);
+		expect(ticketOf(backToWork).state).toBe("Coding");
+		expect(ticketOf(backToWork).checkGates).toEqual({});
+	});
+
+	test("command actions confirm merged, issueClosed (including non-default tree skip), exitZero, and parentClosed with two-hop squash landing enforcement", () => {
+		const workflow = checkAndCommandWorkflow({ mergeKind: "command", closeKind: "command" });
+		const facts = openPrFacts();
+		const agenda = conveneAdoptedPr(workflow, facts);
+
+		const lint = effectOf(agenda, (item) => item.action.kind === "runCheck");
+		settleCheck(agenda, lint, { ok: true, value: { exitCode: 0, stdout: "ok", stderr: "" } }, facts, AT + 1);
+		const reviewed = unwrap(
+			applyOperation(
+				agenda,
+				{ op: "verdict", ticketId: TICKET, revision: ticketOf(agenda).revision, role: "review", ok: true, note: "LGTM" },
+				seat("review", REVIEW_SESSION, ticketOf(agenda).revision),
+				facts,
+				AT + 2,
+				null,
+			),
+			"review pass",
+		);
+		const preLand = effectOf(reviewed, (item) => item.action.kind === "runCommand" && item.action.confirm === "exitZero");
+		expect(satisfiedResult(reviewed, preLand, facts)).toBeNull();
+		confirmEffect(reviewed, preLand, { kind: "command", exitCode: 0, output: "tagged" }, facts, AT + 3);
+
+		expect(ticketOf(reviewed).state).toBe("Merging");
+		const mergeCmd = effectOf(reviewed, (item) => item.action.kind === "runCommand" && item.action.confirm === "merged");
+		expect(satisfiedResult(reviewed, mergeCmd, facts)).toBeNull();
+
+		const mergedFacts = buildFacts({
+			issues: [issueSnapshot("open", null)],
+			repos: [repoSnapshot(MERGE)],
+			branches: [],
+			prs: [openPrSnapshot({ state: { kind: "merged", sha: MERGE, at: MERGED_AT } })],
+			maintenance: [MAINTAINABLE],
+		});
+		mergedFacts.commits.push({ repo: REPO, ancestor: MERGE, descendant: MERGE, result: "contains" });
+
+		const mergedResult = satisfiedResult(reviewed, mergeCmd, mergedFacts);
+		expect(mergedResult).toEqual({ kind: "merged", pr: PR, mergeSha: MERGE, at: MERGED_AT });
+		confirmEffect(reviewed, mergeCmd, mergedResult!, mergedFacts, AT + 4);
+		expect(ticketOf(reviewed).state).toBe("PostCheck");
+
+		const postCheck = effectOf(reviewed, (item) => item.action.kind === "runCheck" && item.action.subject === "mergeCommit");
+		expect(postCheck.action).toMatchObject({
+			kind: "runCheck",
+			subject: "mergeCommit",
+			argv: ["ext-cli", "post", MERGE],
+			workspace: { kind: "commit", repo: REPO, sha: MERGE, pull: null },
+		});
+		settleCheck(reviewed, postCheck, { ok: true, value: { exitCode: 0, stdout: "post ok", stderr: "" } }, mergedFacts, AT + 5);
+		expect(ticketOf(reviewed).state).toBe("Closing");
+
+		const closeCmd = effectOf(reviewed, (item) => item.action.kind === "runCommand" && item.action.confirm === "issueClosed");
+		expect(satisfiedResult(reviewed, closeCmd, mergedFacts)).toBeNull();
+		const closedFacts = structuredClone(mergedFacts);
+		closedFacts.issues[0]!.state = "closed";
+		closedFacts.issues[0]!.lastClose = { id: "close-189", at: CLOSED_AT };
+		const closedResult = satisfiedResult(reviewed, closeCmd, closedFacts);
+		expect(closedResult).toEqual({ kind: "issueState", issue: ISSUE, open: false });
+		confirmEffect(reviewed, closeCmd, closedResult!, closedFacts, AT + 6);
+		expect(ticketOf(reviewed).state).toBe("Done");
+
+		const PARENT_ISSUE: IssueRef = { repo: REPO, number: 500 };
+		const CHILD_ISSUE: IssueRef = { repo: REPO, number: 501 };
+		const CHILD_PR: IssueRef = { repo: REPO, number: 502 };
+		const LANDING_PR: IssueRef = { repo: REPO, number: 503 };
+		const TREE_BASE = "staging/epic-500";
+		const CHILD_MERGE = "a".repeat(40);
+		const LANDING_HEAD = "b".repeat(40);
+		const LANDING_SQUASH = "c".repeat(40);
+
+		const preLandTreeFacts = buildFacts({
+			issues: [
+				{
+					ref: PARENT_ISSUE,
+					body: "Parent 500",
+					bodyHash: sha256("Parent 500"),
+					updatedAt: AT,
+					state: "open",
+					lastClose: null,
+					lastReopen: null,
+					children: [CHILD_ISSUE],
+					meerkat: null,
+				},
+				{
+					ref: CHILD_ISSUE,
+					body: "Child 501",
+					bodyHash: sha256("Child 501"),
+					updatedAt: AT,
+					state: "open",
+					lastClose: null,
+					lastReopen: null,
+					children: [],
+					meerkat: null,
+				},
+			],
+			repos: [
+				{
+					repo: REPO,
+					defaultBranch: "main",
+					defaultHead: BASE,
+					bases: [
+						{
+							name: "main",
+							state: { kind: "present", head: BASE, isDefault: true, rules: { required: [], strict: true, constraints: [] } },
+						},
+						{
+							name: TREE_BASE,
+							state: { kind: "present", head: CHILD_MERGE, isDefault: false, rules: { required: [], strict: false, constraints: [] } },
+						},
+					],
+				},
+			],
+			prs: [
+				{
+					ref: CHILD_PR,
+					headRepo: REPO,
+					headBranch: "feature/501",
+					head: HEAD,
+					target: { repo: REPO, base: TREE_BASE },
+					title: "Child 501",
+					body: "Closes #501",
+					bodyHash: sha256("Closes #501"),
+					updatedAt: AT,
+					state: { kind: "merged", sha: CHILD_MERGE, at: MERGED_AT },
+					closes: [CHILD_ISSUE],
+					mergeable: "unknown",
+					checks: { kind: "passing", required: [] },
+				},
+			],
+		});
+		preLandTreeFacts.commits.push(
+			{ repo: REPO, ancestor: CHILD_MERGE, descendant: CHILD_MERGE, result: "contains" },
+			{ repo: REPO, ancestor: CHILD_MERGE, descendant: BASE, result: "notContained" },
+		);
+
+		const treeAgenda = unwrap(
+			createAgenda(
+				{
+					op: "convene",
+					parent: PARENT_ISSUE,
+					tickets: [{ id: "C1", issue: CHILD_ISSUE, target: { repo: REPO, base: TREE_BASE }, dependsOn: [], adoptPr: CHILD_PR }],
+				},
+				workflow,
+				preLandTreeFacts,
+				AT,
+				"22222222-3333-4444-8555-666666666666",
+			),
+			"convene non-default tree parent agenda",
+		);
+		const childPost = effectOf(treeAgenda, (item) => item.ticketId === "C1" && item.action.kind === "runCheck");
+		settleCheck(treeAgenda, childPost, { ok: true, value: { exitCode: 0, stdout: "ok", stderr: "" } }, preLandTreeFacts, AT + 1);
+		expect(ticketOf(treeAgenda, "C1").state).toBe("Done");
+		expect(
+			treeAgenda.effects.some(
+				(item) => item.ticketId === "C1" && item.action.kind === "runCommand" && item.action.confirm === "issueClosed",
+			),
+		).toBe(false);
+		expect(treeAgenda.closure?.state).toBe("ParentCheck");
+
+		const parentCheck = effectOf(treeAgenda, (item) => item.ticketId === treeAgenda.closure!.id && item.action.kind === "runCheck");
+		settleCheck(treeAgenda, parentCheck, { ok: true, value: { exitCode: 0, stdout: "parent ok", stderr: "" } }, preLandTreeFacts, AT + 2);
+		expect(treeAgenda.closure?.state).toBe("ParentHook");
+
+		const parentHook = effectOf(
+			treeAgenda,
+			(item) => item.ticketId === treeAgenda.closure!.id && item.action.kind === "runCommand" && item.action.confirm === "exitZero",
+		);
+		expect(satisfiedResult(treeAgenda, parentHook, preLandTreeFacts)).toBeNull();
+		confirmEffect(treeAgenda, parentHook, { kind: "command", exitCode: 0, output: "hook ok" }, preLandTreeFacts, AT + 3);
+		expect(treeAgenda.closure?.state).toBe("ParentLand");
+
+		const parentLand = effectOf(
+			treeAgenda,
+			(item) => item.ticketId === treeAgenda.closure!.id && item.action.kind === "runCommand" && item.action.confirm === "parentClosed",
+		);
+		expect(effectPrecondition(treeAgenda, parentLand, preLandTreeFacts)).toBeNull();
+
+		const closedButUnlandedFacts = structuredClone(preLandTreeFacts);
+		closedButUnlandedFacts.issues[0]!.state = "closed";
+		closedButUnlandedFacts.issues[0]!.lastClose = { id: "close-500", at: CLOSED_AT };
+		closedButUnlandedFacts.issues[1]!.state = "closed";
+		closedButUnlandedFacts.issues[1]!.lastClose = { id: "close-501", at: CLOSED_AT };
+		expect(satisfiedResult(treeAgenda, parentLand, closedButUnlandedFacts)).toBeNull();
+
+		const squashLandedFacts = structuredClone(closedButUnlandedFacts);
+		squashLandedFacts.repos[0]!.defaultHead = LANDING_SQUASH;
+		squashLandedFacts.repos[0]!.bases[0] = {
+			name: "main",
+			state: { kind: "present", head: LANDING_SQUASH, isDefault: true, rules: { required: [], strict: true, constraints: [] } },
+		};
+		squashLandedFacts.prs.push({
+			ref: LANDING_PR,
+			headRepo: REPO,
+			headBranch: TREE_BASE,
+			head: LANDING_HEAD,
+			target: { repo: REPO, base: "main" },
+			title: "Land epic 500",
+			body: "Closes #500",
+			bodyHash: sha256("Closes #500"),
+			updatedAt: AT + 5,
+			state: { kind: "merged", sha: LANDING_SQUASH, at: MERGED_AT + 100 },
+			closes: [PARENT_ISSUE],
+			mergeable: "unknown",
+			checks: { kind: "passing", required: [] },
+		});
+		squashLandedFacts.commits.push(
+			{ repo: REPO, ancestor: CHILD_MERGE, descendant: LANDING_SQUASH, result: "notContained" },
+			{ repo: REPO, ancestor: CHILD_MERGE, descendant: LANDING_HEAD, result: "contains" },
+			{ repo: REPO, ancestor: LANDING_SQUASH, descendant: LANDING_SQUASH, result: "contains" },
+		);
+
+		const parentClosedResult = satisfiedResult(treeAgenda, parentLand, squashLandedFacts);
+		expect(parentClosedResult).toEqual({ kind: "issueState", issue: PARENT_ISSUE, open: false });
+		confirmEffect(treeAgenda, parentLand, parentClosedResult!, squashLandedFacts, AT + 6);
+		expect(treeAgenda.closure?.state).toBe("Done");
+	});
+
+	test("REPLAYABLE marks runCheck replayable and runCommand non-replayable, and failEffect marks executing runCommand uncertain", () => {
+		expect(REPLAYABLE.runCheck).toBe(true);
+		expect(REPLAYABLE.runCommand).toBe(false);
+
+		const workflow = checkAndCommandWorkflow();
+		const facts = openPrFacts();
+		const agenda = conveneAdoptedPr(workflow, facts);
+		const checkEffect = effectOf(agenda, (item) => item.action.kind === "runCheck");
+		checkEffect.attempt = 1;
+		checkEffect.state = { kind: "executing", startedAt: AT + 1 };
+		if (REPLAYABLE[checkEffect.action.kind]) checkEffect.state = { kind: "ready" };
+		expect(checkEffect.state).toEqual({ kind: "ready" });
+
+		settleCheck(agenda, checkEffect, { ok: true, value: { exitCode: 0, stdout: "ok", stderr: "" } }, facts, AT + 2);
+		const reviewed = unwrap(
+			applyOperation(
+				agenda,
+				{ op: "verdict", ticketId: TICKET, revision: ticketOf(agenda).revision, role: "review", ok: true, note: "ok" },
+				seat("review", REVIEW_SESSION, ticketOf(agenda).revision),
+				facts,
+				AT + 3,
+				null,
+			),
+			"review pass",
+		);
+		const cmdEffect = effectOf(reviewed, (item) => item.action.kind === "runCommand");
+		cmdEffect.attempt = 1;
+		cmdEffect.state = { kind: "executing", startedAt: AT + 4 };
+		expect(REPLAYABLE[cmdEffect.action.kind]).toBe(false);
+		failEffect(reviewed, cmdEffect, { kind: "uncertainOutcome", message: "Executing intent has no source-confirmed result" }, true, AT + 5);
+		expect(effectOf(reviewed, (item) => item.id === cmdEffect.id).state.kind).toBe("uncertain");
+		expect(ticketOf(reviewed).state).toBe("Escalated");
+	});
+
+	test("parseAgenda validates ticket.checkGates and closure.checkGates against the frozen workflow and defaults missing legacy checkGates to {}", () => {
+		const workflow = checkAndCommandWorkflow();
+		const facts = openPrFacts();
+		const agenda = conveneAdoptedPr(workflow, facts);
+		const encoded = encodeAgenda(agenda) as Record<string, unknown>;
+		const tickets = encoded.tickets as Record<string, unknown>[];
+
+		const legacyTicket = structuredClone(encoded) as { tickets: Record<string, unknown>[] };
+		delete legacyTicket.tickets[0]!.checkGates;
+		const parsedLegacy = parseAgenda(legacyTicket);
+		expect(parsedLegacy.ok).toBe(true);
+		if (parsedLegacy.ok) expect(parsedLegacy.value.tickets[0]!.checkGates).toEqual({});
+
+		const validStamp = ticketOf(agenda).checkGates.LintGate!.stamp;
+		const unknownTicketGate = structuredClone(encoded) as { tickets: Record<string, unknown>[] };
+		unknownTicketGate.tickets[0]!.checkGates = {
+			NonExistentCheck: { stamp: validStamp, status: "passed", exitCode: 0, note: "" },
+		};
+		expect(parseAgenda(unknownTicketGate)).toMatchObject({ ok: false });
+
+		const wrongSubjectTicketGate = structuredClone(encoded) as { tickets: Record<string, unknown>[] };
+		wrongSubjectTicketGate.tickets[0]!.checkGates = {
+			PostCheck: { stamp: validStamp, status: "passed", exitCode: 0, note: "" },
+		};
+		expect(parseAgenda(wrongSubjectTicketGate)).toMatchObject({ ok: false });
+
+		const judgeAsCheckGate = structuredClone(encoded) as { tickets: Record<string, unknown>[] };
+		judgeAsCheckGate.tickets[0]!.checkGates = {
+			Reviewing: { stamp: validStamp, status: "passed", exitCode: 0, note: "" },
+		};
+		expect(parseAgenda(judgeAsCheckGate)).toMatchObject({ ok: false });
+
+		const parentStamp = {
+			kind: "parent",
+			parent: ISSUE,
+			bodyHash: sha256(CONTRACT),
+			children: [],
+			targets: [],
+			rulingsHash: sha256("[]"),
+		};
+		const legacyClosure = structuredClone(encoded);
+		legacyClosure.parent = ISSUE;
+		legacyClosure.closure = {
+			id: `${agenda.id}/closure/1`,
+			revision: 1,
+			state: "ParentCheck",
+			stamp: parentStamp,
+			visits: { ParentCheck: 1 },
+			gates: {},
+			rulings: [],
+			notes: [],
+		};
+		const parsedLegacyClosure = parseAgenda(legacyClosure);
+		expect(parsedLegacyClosure.ok).toBe(true);
+		if (parsedLegacyClosure.ok) expect(parsedLegacyClosure.value.closure?.checkGates).toEqual({});
+
+		const badClosureGate = structuredClone(legacyClosure);
+		(badClosureGate.closure as Record<string, unknown>).checkGates = {
+			UnknownParentCheck: { stamp: parentStamp, status: "passed", exitCode: 0, note: "" },
+		};
+		expect(parseAgenda(badClosureGate)).toMatchObject({ ok: false });
+
+		const validClosureGate = structuredClone(legacyClosure);
+		(validClosureGate.closure as Record<string, unknown>).checkGates = {
+			ParentCheck: { stamp: parentStamp, status: "passed", exitCode: 0, note: "ok" },
+		};
+		expect(parseAgenda(validClosureGate).ok).toBe(true);
+		expect(tickets.length).toBe(1);
 	});
 });

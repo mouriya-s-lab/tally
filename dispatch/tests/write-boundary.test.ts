@@ -19,11 +19,12 @@ const CASES: readonly Case[] = [
 		files: {
 			"src/runtime/controller.ts": [
 				`import type { Agenda, IssueRef, IssueWrite, PrRef, PrWrite, Repo, Sha } from "${MODEL_IMPORT}";`,
-				`import type { AgendaFiles, AskRequest, GitHubPort, GuardiansPort } from "${CONTRACTS_IMPORT}";`,
+				`import type { AgendaFiles, AskRequest, CommandPort, CommandRequest, GitHubPort, GuardiansPort } from "${CONTRACTS_IMPORT}";`,
 				"export async function run(",
 				"\tfiles: AgendaFiles,",
 				"\tgithub: GitHubPort,",
 				"\tguardians: GuardiansPort,",
+				"\tcommand: CommandPort,",
 				"\tagenda: Agenda,",
 				"\tissue: IssueRef,",
 				"\tpr: PrRef,",
@@ -32,6 +33,7 @@ const CASES: readonly Case[] = [
 				"\tissueWrite: IssueWrite,",
 				"\tprWrite: PrWrite,",
 				"\task: AskRequest,",
+				"\tcmd: CommandRequest,",
 				") {",
 				"\tawait files.save(null, agenda);",
 				"\tawait github.createIssue(issueWrite);",
@@ -45,6 +47,7 @@ const CASES: readonly Case[] = [
 				'\tawait github.comment(issue, "ok");',
 				'\tawait github.setProjectField(issue, "status", "Done");',
 				"\tawait guardians.requestAnswer(ask);",
+				"\tawait command.run(cmd);",
 				"}",
 			],
 			"src/ports/host.ts": [
@@ -86,8 +89,8 @@ const CASES: readonly Case[] = [
 				"\tawait github.issue(issue);",
 				"\tpi.registerTool(omompTool(def));",
 				"\tpi.registerTool(wrapped);",
-				"\tconst cache = { save: (key: string) => key, register: (name: string) => name };",
-				'\treturn [cache.save("k"), cache.register("r")];',
+				"\tconst cache = { save: (key: string) => key, register: (name: string) => name, run: (cmd: string) => cmd };",
+				'\treturn [cache.save("k"), cache.register("r"), cache.run("echo")];',
 				"}",
 			],
 		},
@@ -302,6 +305,33 @@ const CASES: readonly Case[] = [
 			"github-write-home src/runtime/fake-exempt.ts:7 GitHubPort.mergePr",
 		],
 	},
+	{
+		name: "CommandPort.run calls outside src/runtime/controller.ts fail command-run-home directly and via bypasses",
+		files: {
+			"src/runtime/rogue-command.ts": [
+				`import type { PortError, Result } from "${MODEL_IMPORT}";`,
+				`import type { CommandOutcome, CommandPort, CommandRequest } from "${CONTRACTS_IMPORT}";`,
+				"export async function badCommand(",
+				"\tcommand: CommandPort,",
+				'\tpicked: Pick<CommandPort, "run">,',
+				"\tstructural: { run(request: CommandRequest): Promise<Result<CommandOutcome, PortError>> },",
+				"\treq: CommandRequest,",
+				") {",
+				"\tawait command.run(req);",
+				"\tconst { run: execCmd } = command;",
+				"\tawait execCmd(req);",
+				"\tawait picked.run(req);",
+				"\tawait structural.run(req);",
+				"}",
+			],
+		},
+		expected: [
+			"command-run-home src/runtime/rogue-command.ts:9 CommandPort.run",
+			"command-run-home src/runtime/rogue-command.ts:11 CommandPort.run",
+			"command-run-home src/runtime/rogue-command.ts:12 CommandPort.run",
+			"command-run-home src/runtime/rogue-command.ts:13 CommandPort.run",
+		],
+	},
 ];
 
 function caseDir(name: string): string {
@@ -336,6 +366,7 @@ test("all production code respects authoritative write homes, seat launch homes 
 	expect(report.scanned).toEqual(
 		expect.arrayContaining([
 			"index.ts",
+			"src/ports/command.ts",
 			"src/runtime/controller.ts",
 			"src/ports/host.ts",
 			"omomp-shared/active-tools.ts",

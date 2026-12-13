@@ -41,6 +41,7 @@ function agenda(): Agenda {
 				started: false,
 				pr: null,
 				gates: {},
+				checkGates: {},
 				rulings: [],
 				notes: [],
 				terminal: null,

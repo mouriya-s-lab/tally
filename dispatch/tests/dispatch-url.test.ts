@@ -121,6 +121,7 @@ function makeAgenda(): Agenda {
 		},
 		visits: {},
 		gates: {},
+		checkGates: {},
 		rulings: [],
 		notes: [],
 	};

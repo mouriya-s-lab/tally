@@ -20,3 +20,9 @@ jobs:
           persist-credentials: false
       - uses: oven-sh/setup-bun@main
       - run: bun test
+      - name: dispatch
+        working-directory: dispatch
+        run: |
+          bun install --frozen-lockfile
+          bun run check
+          bun run test

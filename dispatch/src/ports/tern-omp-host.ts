@@ -122,7 +122,7 @@ export type TernOmpHost = {
 	status(block: string, options: StatusOptions): Promise<Result<SeatReport, TernOmpError>>;
 	steer(block: string, promptFile: string): Promise<Result<SteerReport, TernOmpError>>;
 	interruptSubprocess(block: string): Promise<Result<InterruptReport, TernOmpError>>;
-	restoreSession(worktree: string, sessionFile: string, resumePromptFile: string): Promise<Result<TernOmpSeat, TernOmpError>>;
+	restoreSession(worktree: string, sessionFile: string, resumePromptFile?: string | null): Promise<Result<TernOmpSeat, TernOmpError>>;
 	stop(block: string, options?: StopOptions): Promise<Result<StopReport, TernOmpError>>;
 };
 
@@ -236,6 +236,20 @@ async function readObservation(sessionFile: string | null): Promise<OmpObservati
 	return (await file.exists()) ? observeOmpSession(await file.text()) : EMPTY_OBSERVATION;
 }
 
+function stripForkArgs(args: readonly string[]): string[] {
+	const cleaned: string[] = [];
+	for (let index = 0; index < args.length; index += 1) {
+		const arg = args[index]!;
+		if (arg === "--fork") {
+			index += 1;
+			continue;
+		}
+		if (arg.startsWith("--fork=")) continue;
+		cleaned.push(arg);
+	}
+	return cleaned;
+}
+
 export function createTernOmpHost(options: TernOmpHostOptions = {}): TernOmpHost {
 	const run = options.run ?? spawnCommand;
 	const tern = options.tern ?? "tern";
@@ -307,6 +321,8 @@ export function createTernOmpHost(options: TernOmpHostOptions = {}): TernOmpHost
 				? await allowedTools(cwd, MINIMAL_ROLE_TOOLS[profile.seat])
 				: { ok: true, value: [] };
 		if (!roleTools.ok) return { ok: false, error: { kind: "profileUnavailable", reason: roleTools.error } };
+		const restore = launch.restore === undefined ? undefined : resolve(launch.restore);
+		const ompArgs = restore === undefined ? (launch.ompArgs ?? []) : stripForkArgs(launch.ompArgs ?? []);
 		const argv = [
 			tern,
 			"new",
@@ -328,9 +344,9 @@ export function createTernOmpHost(options: TernOmpHostOptions = {}): TernOmpHost
 			"--afk-solver",
 			broker.url,
 			...(launch.extensions ?? []).flatMap((path) => ["--extension", resolve(path)]),
-			...(launch.ompArgs ?? []),
-			...(launch.restore === undefined ? [] : ["--restore", resolve(launch.restore)]),
-			...(launch.promptFile === null ? [] : [`@${resolve(launch.promptFile)}`]),
+			...ompArgs,
+			...(restore === undefined ? [] : ["--restore", restore]),
+			...(restore === undefined && launch.promptFile !== null ? [`@${resolve(launch.promptFile)}`] : []),
 		];
 		const created = await runJson(argv);
 		if (!created.ok) return created;
@@ -356,7 +372,7 @@ export function createTernOmpHost(options: TernOmpHostOptions = {}): TernOmpHost
 
 	return {
 		async start(launch) {
-			if (launch.promptFile !== null && (await promptMissing(resolve(launch.promptFile))))
+			if (launch.restore === undefined && launch.promptFile !== null && (await promptMissing(resolve(launch.promptFile))))
 				return { ok: false, error: { kind: "promptMissing", path: resolve(launch.promptFile) } };
 			if (launch.broker) return launchSeat(launch, launch.broker, false, 0);
 			const started = await startAskBroker(launch.onAsk ? { source: launch.source, onAsk: launch.onAsk } : { source: launch.source });
@@ -442,12 +458,10 @@ export function createTernOmpHost(options: TernOmpHostOptions = {}): TernOmpHost
 			}
 			return { ok: true, value: { foreground, sent, cleared: false } };
 		},
-		async restoreSession(worktree, sessionFile, resumePromptFile) {
+		async restoreSession(worktree, sessionFile) {
 			const cwd = resolve(worktree);
 			const previous = [...seats.values()].filter((entry) => entry.seat.cwd === cwd).at(-1);
 			if (!previous) return { ok: false, error: { kind: "unknownWorktree", worktree: cwd } };
-			const prompt = resolve(resumePromptFile);
-			if (await promptMissing(prompt)) return { ok: false, error: { kind: "promptMissing", path: prompt } };
 			const { seat } = previous;
 			const view = await inspectView(seat.block, seat.sessionId);
 			if (!view.ok) return view;
@@ -463,7 +477,12 @@ export function createTernOmpHost(options: TernOmpHostOptions = {}): TernOmpHost
 			seats.delete(seat.block);
 			const restore = resolve(sessionFile);
 			const { userCount } = await readObservation(restore);
-			const launched = await launchSeat({ ...previous.launch, promptFile: prompt, restore }, previous.broker, seat.brokerOwned, userCount);
+			const launched = await launchSeat(
+				{ ...previous.launch, promptFile: null, ompArgs: stripForkArgs(previous.launch.ompArgs ?? []), restore },
+				previous.broker,
+				seat.brokerOwned,
+				userCount,
+			);
 			if (!launched.ok && seat.brokerOwned) await previous.broker.close();
 			return launched;
 		},

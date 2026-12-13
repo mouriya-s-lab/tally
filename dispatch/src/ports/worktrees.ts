@@ -26,9 +26,16 @@ const pointerSchema = z
 	.object({ kind: z.literal(OAR_SESSION_POINTER), runtime: z.string().min(1), sessionId: z.string().min(1), cwd: z.string().min(1) })
 	.strict();
 const headerSchema = z.object({ type: z.literal("session"), cwd: z.string().min(1) });
+const HEADER_SCAN_LIMIT = 64;
 
 function errorText(error: unknown): string {
 	return error instanceof Error ? error.message : String(error);
+}
+
+function recordType(value: unknown): string | null {
+	if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
+	const type = (value as Record<string, unknown>).type;
+	return typeof type === "string" ? type : null;
 }
 
 export function oarSessionPointer(runtime: string, sessionId: string, cwd: string): string {
@@ -42,22 +49,37 @@ export async function readPriorSession(file: string): Promise<Result<PriorSessio
 	} catch (error) {
 		return { ok: false, error: `The prior seat session ${file} is unreadable: ${errorText(error)}` };
 	}
-	const first = text.split("\n", 1)[0] ?? "";
-	let json: unknown;
-	try {
-		json = JSON.parse(first);
-	} catch {
-		return { ok: false, error: `The prior seat session ${file} has no JSON header` };
+	let start = 0;
+	let seen = 0;
+	while (start < text.length && seen < HEADER_SCAN_LIMIT) {
+		const end = text.indexOf("\n", start);
+		const line = (end === -1 ? text.slice(start) : text.slice(start, end)).trim();
+		start = end === -1 ? text.length : end + 1;
+		if (!line) continue;
+		let json: unknown;
+		try {
+			json = JSON.parse(line);
+		} catch {
+			return seen === 0
+				? { ok: false, error: `The prior seat session ${file} has no JSON header` }
+				: { ok: false, error: `The prior seat session ${file} is neither an omp session nor an OAR session pointer` };
+		}
+		if (seen === 0) {
+			const pointer = pointerSchema.safeParse(json);
+			if (pointer.success)
+				return {
+					ok: true,
+					value: { kind: "oar", file, cwd: pointer.data.cwd, runtime: pointer.data.runtime, sessionId: pointer.data.sessionId },
+				};
+		}
+		seen += 1;
+		const header = headerSchema.safeParse(json);
+		if (header.success) return { ok: true, value: { kind: "omp", file, cwd: header.data.cwd } };
+		const type = recordType(json);
+		if (type === "message" || type === "custom" || type === "custom_message") break;
 	}
-	const pointer = pointerSchema.safeParse(json);
-	if (pointer.success)
-		return {
-			ok: true,
-			value: { kind: "oar", file, cwd: pointer.data.cwd, runtime: pointer.data.runtime, sessionId: pointer.data.sessionId },
-		};
-	const header = headerSchema.safeParse(json);
-	return header.success
-		? { ok: true, value: { kind: "omp", file, cwd: header.data.cwd } }
+	return seen === 0
+		? { ok: false, error: `The prior seat session ${file} has no JSON header` }
 		: { ok: false, error: `The prior seat session ${file} is neither an omp session nor an OAR session pointer` };
 }
 

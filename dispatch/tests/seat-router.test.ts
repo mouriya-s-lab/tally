@@ -13,9 +13,16 @@ import type { SeatStop } from "../src/domain/seat-stop.ts";
 import type { SeatOptions } from "../src/domain/workflow.ts";
 import type { HostPort, SeatEnd, SeatLaunch, SeatMonitor, SeatTelemetry } from "../src/ports/contracts.ts";
 import { type DispatchMcpServer, serveDispatchMcp } from "../src/ports/mcp-server.ts";
-import { EMPTY_OBSERVATION, type SeatStatus } from "../src/ports/omp-jsonl.ts";
-import { createSeatRouter, EXTERNAL_SEAT_NOTE, type SeatRouter, type SeatRouterOptions } from "../src/ports/seat-router.ts";
-import type { SeatLaunch as TernLaunch, TernOmpHost, TernOmpSeat } from "../src/ports/tern-omp-host.ts";
+import { EMPTY_OBSERVATION, type OmpObservation, type PendingJob, type SeatStatus } from "../src/ports/omp-jsonl.ts";
+import {
+	createSeatRouter,
+	EXTERNAL_SEAT_NOTE,
+	type SeatRouter,
+	type SeatRouterOptions,
+	sessionIdOf,
+	ternFailure,
+} from "../src/ports/seat-router.ts";
+import type { SeatLaunch as TernLaunch, TernOmpError, TernOmpHost, TernOmpSeat } from "../src/ports/tern-omp-host.ts";
 import { callMcp, fakeRuntime, mcpCall, mcpUrl } from "./oar-fixture.ts";
 
 const SHA = "e".repeat(40);
@@ -201,17 +208,31 @@ describe("seat recovery steps", () => {
 	});
 });
 
-type TernCalls = { starts: TernLaunch[]; steers: string[]; stops: string[] };
+type TernCalls = {
+	starts: TernLaunch[];
+	steers: string[];
+	stops: string[];
+	interrupts: string[];
+	restores: { worktree: string; sessionFile: string; resumePromptFile: string | null | undefined }[];
+};
 
-function fakeTern(sessionFile: string): {
+function fakeTern(
+	sessionFile: string,
+	behavior: {
+		interruptError?: TernOmpError;
+		restoreOk?: boolean;
+	} = {},
+): {
 	host: TernOmpHost;
 	calls: TernCalls;
 	steered: Promise<string>;
-	set: (status: SeatStatus) => void;
+	set: (status: SeatStatus, observation?: OmpObservation) => void;
 } {
-	const calls: TernCalls = { starts: [], steers: [], stops: [] };
+	const calls: TernCalls = { starts: [], steers: [], stops: [], interrupts: [], restores: [] };
 	const steered = Promise.withResolvers<string>();
 	let current: SeatStatus = { kind: "working", pendingJobs: [] };
+	let currentObservation: OmpObservation = EMPTY_OBSERVATION;
+	let nextBlock = 41;
 	const seat = (block: string): TernOmpSeat => ({
 		block,
 		sessionId: "tern-session",
@@ -227,7 +248,7 @@ function fakeTern(sessionFile: string): {
 	const host: TernOmpHost = {
 		start: async (input) => {
 			calls.starts.push(input);
-			return { ok: true, value: seat("41") };
+			return { ok: true, value: seat(String(nextBlock++)) };
 		},
 		seat: () => null,
 		broker: () => null,
@@ -241,9 +262,17 @@ function fakeTern(sessionFile: string): {
 				seat: seat(block),
 				pane: null,
 				sessionFile,
-				observation: EMPTY_OBSERVATION,
+				observation: currentObservation,
 				status: current,
-				heartbeat: { kind: "pulse", healthy: true, status: current.kind, stalledSec: 0, pendingJobs: 0, openAsks: 0, lastEventAt: null },
+				heartbeat: {
+					kind: "pulse",
+					healthy: true,
+					status: current.kind,
+					stalledSec: 0,
+					pendingJobs: currentObservation.pendingJobs.length,
+					openAsks: 0,
+					lastEventAt: null,
+				},
 			},
 		}),
 		steer: async (_block, file) => {
@@ -251,14 +280,30 @@ function fakeTern(sessionFile: string): {
 			steered.resolve(file);
 			return { ok: true, value: { mode: "paste", bytes: 1, baselineUsers: 1 } };
 		},
-		interruptSubprocess: async (block) => ({ ok: false, error: { kind: "unknownSeat", block } }),
-		restoreSession: async () => ({ ok: false, error: { kind: "unknownSeat", block: "41" } }),
+		interruptSubprocess: async (block) => {
+			calls.interrupts.push(block);
+			return { ok: false, error: behavior.interruptError ?? { kind: "unknownSeat", block } };
+		},
+		restoreSession: async (worktree, file, resumePromptFile) => {
+			calls.restores.push({ worktree, sessionFile: file, resumePromptFile });
+			return behavior.restoreOk
+				? { ok: true, value: seat(String(nextBlock++)) }
+				: { ok: false, error: { kind: "unknownSeat", block: "41" } };
+		},
 		stop: async (block) => {
 			calls.stops.push(block);
 			return { ok: true, value: { action: "kill_session", broker: { kind: "detached" } } };
 		},
 	};
-	return { host, calls, steered: steered.promise, set: (status) => (current = status) };
+	return {
+		host,
+		calls,
+		steered: steered.promise,
+		set: (status, observation = currentObservation) => {
+			current = status;
+			currentObservation = observation;
+		},
+	};
 }
 
 type Harness = {
@@ -269,11 +314,23 @@ type Harness = {
 	readonly tern: ReturnType<typeof fakeTern>;
 };
 
-function harness(overrides: { inproc?: boolean; runtime?: Runtime; stopping?: SeatRouterOptions["stopping"] } = {}): Harness {
+function harness(
+	overrides: {
+		inproc?: boolean;
+		runtime?: Runtime;
+		stopping?: SeatRouterOptions["stopping"];
+		sessionContent?: string;
+		interruptError?: TernOmpError;
+		restoreOk?: boolean;
+	} = {},
+): Harness {
 	const dataDir = mkdtempSync(join(tmpdir(), "seat-router-"));
 	const sessionFile = join(dataDir, "seat.jsonl");
-	writeFileSync(sessionFile, `${JSON.stringify({ type: "session", id: "omp-session-1", cwd: dataDir })}\n`);
-	const tern = fakeTern(sessionFile);
+	writeFileSync(sessionFile, overrides.sessionContent ?? `${JSON.stringify({ type: "session", id: "omp-session-1", cwd: dataDir })}\n`);
+	const tern = fakeTern(sessionFile, {
+		...(overrides.interruptError ? { interruptError: overrides.interruptError } : {}),
+		...(overrides.restoreOk !== undefined ? { restoreOk: overrides.restoreOk } : {}),
+	});
 	const executed: { caller: Caller; input: PortInput }[] = [];
 	const inprocLaunches: SeatLaunch[] = [];
 	const ended = Promise.withResolvers<{ seat: SeatBinding; end: SeatEnd }>();
@@ -449,5 +506,90 @@ describe("seat router", () => {
 		expect(flaky.opened).toHaveLength(1);
 		expect(flaky.inputs).toHaveLength(2);
 		expect(flaky.inputs[1]).toStartWith("Dispatch resumed this seat in the same session after transient error");
+	});
+
+	test("sessionIdOf and omp-tern launch extract session id past omp 19.5.1 leading title header lines", async () => {
+		const dataDir = mkdtempSync(join(tmpdir(), "seat-router-title-"));
+		const titleFirst = [
+			JSON.stringify({ type: "title", v: 1, title: "Dispatch rework" }),
+			JSON.stringify({
+				type: "session",
+				version: 3,
+				id: "019d8000-0000-7000-8000-000000000999",
+				timestamp: "2026-12-12T12:08:53.000Z",
+				cwd: dataDir,
+			}),
+			JSON.stringify({ type: "message", timestamp: "2026-12-12T12:08:54.000Z", message: { role: "user", content: "go" } }),
+		].join("\n");
+		const file = join(dataDir, "title-first.jsonl");
+		writeFileSync(file, `${titleFirst}\n`);
+		expect(await sessionIdOf(file)).toBe("019d8000-0000-7000-8000-000000000999");
+
+		const badFile = join(dataDir, "bad.jsonl");
+		writeFileSync(badFile, `not-json\n${JSON.stringify({ type: "session", id: "ignored" })}\n`);
+		expect(await sessionIdOf(badFile)).toBeNull();
+
+		const lateFile = join(dataDir, "late.jsonl");
+		writeFileSync(
+			lateFile,
+			`${JSON.stringify({ type: "message", message: { role: "user", content: "go" } })}\n${JSON.stringify({ type: "session", id: "late" })}\n`,
+		);
+		expect(await sessionIdOf(lateFile)).toBeNull();
+
+		const seat = harness({ sessionContent: `${titleFirst}\n` });
+		const launched = await seat.router.launch(launch("Deliver it.", "work"));
+		if (!launched.ok) throw new Error(JSON.stringify(launched.error));
+		expect(launched.value.sessionId).toBe("019d8000-0000-7000-8000-000000000999");
+		const start = seat.tern.calls.starts[0]!;
+		const reply = await mcpCall(start.mcpServerUrl!, "dispatch_submit", { branch: "dispatch-7", head: SHA, title: "T", body: "Closes #7" });
+		expect(reply.isError).toBe(false);
+		expect(seat.executed[0]?.caller).toMatchObject({ kind: "seat", sessionId: "019d8000-0000-7000-8000-000000000999" });
+		await seat.router.dispose();
+	});
+
+	test("ternFailure treats stalled status with pendingJobs as running, and omp_foreground refusal with pendingJobs never escalates to restoreSession", async () => {
+		const buildJob: PendingJob = {
+			kind: "terminal",
+			key: "pty:pty-build",
+			jobId: "pty-build",
+			toolCallId: "b1",
+			toolName: "bash",
+			summary: "bun run engine:build",
+			startedAt: 1_000,
+			monitored: false,
+			wakeArmed: false,
+		};
+		expect(ternFailure({ kind: "stalled", stalledSeconds: 650, working: true, pendingJobs: [buildJob] }, 650_000, 600)).toBe("running");
+		expect(ternFailure({ kind: "stalled", stalledSeconds: 650, working: true, pendingJobs: [] }, 650_000, 600)).toEqual({
+			kind: "stalled_process",
+			stalledSeconds: 650,
+		});
+
+		const ompForeground: TernOmpError = {
+			kind: "interruptRefused",
+			block: "41",
+			reason: "omp_foreground",
+			foreground: { pid: 100, name: "19.5.1", argv: ["omp", "--no-title"] },
+		};
+		const waiting = harness({ interruptError: ompForeground, restoreOk: true });
+		expect((await waiting.router.launch(launch("Deliver it.", "work"))).ok).toBe(true);
+		waiting.tern.set(
+			{ kind: "stalled", stalledSeconds: 650, working: true, pendingJobs: [] },
+			{ ...EMPTY_OBSERVATION, pendingJobs: [buildJob] },
+		);
+		await Bun.sleep(60);
+		expect(waiting.tern.calls.interrupts.length).toBeGreaterThanOrEqual(2);
+		expect(waiting.tern.calls.restores).toEqual([]);
+		await waiting.router.dispose();
+
+		const trulyStalled = harness({ interruptError: ompForeground, restoreOk: true });
+		expect((await trulyStalled.router.launch(launch("Deliver it.", "work"))).ok).toBe(true);
+		trulyStalled.tern.set({ kind: "stalled", stalledSeconds: 650, working: true, pendingJobs: [] }, EMPTY_OBSERVATION);
+		const deadline = Date.now() + 2_000;
+		while (trulyStalled.tern.calls.restores.length === 0 && Date.now() < deadline) await Bun.sleep(10);
+		expect(trulyStalled.tern.calls.interrupts).toHaveLength(1);
+		expect(trulyStalled.tern.calls.restores).toHaveLength(1);
+		expect(trulyStalled.tern.calls.restores[0]?.resumePromptFile).toBeUndefined();
+		await trulyStalled.router.dispose();
 	});
 });

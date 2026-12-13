@@ -149,6 +149,74 @@ describe("worktrees session pointers and prior session parsing", () => {
 				`${JSON.stringify({ kind: OAR_SESSION_POINTER, runtime: "codex", sessionId: "s1", cwd: "/tmp", extra: true })}\n`,
 			);
 			expect((await readPriorSession(strictFail)).ok).toBe(false);
+
+			const empty = join(dir, "empty.jsonl");
+			await writeFile(empty, "\n   \n");
+			const emptyRes = await readPriorSession(empty);
+			expect(emptyRes.ok).toBe(false);
+			if (!emptyRes.ok) expect(emptyRes.error).toContain("has no JSON header");
+		} finally {
+			await rm(dir, { recursive: true, force: true });
+		}
+	});
+
+	test("readPriorSession handles omp 19.5.1 title-first JSONL headers and rejects missing or late session headers", async () => {
+		const dir = await mkdtemp("/tmp/dispatch-omp-195-");
+		try {
+			const titleFirst = join(dir, "omp-19-5.jsonl");
+			await writeFile(
+				titleFirst,
+				[
+					JSON.stringify({ type: "title", v: 1, title: "Ticket #619 rework" }),
+					JSON.stringify({
+						type: "session",
+						version: 3,
+						id: "019d8000-0000-7000-8000-000000000619",
+						timestamp: "2026-12-12T12:08:53.000Z",
+						cwd: "/tmp/worktree-omp-195",
+					}),
+					JSON.stringify({ type: "message", timestamp: "2026-12-12T12:08:54.000Z", message: { role: "user", content: "go" } }),
+				].join("\n"),
+			);
+			expect(await readPriorSession(titleFirst)).toEqual({
+				ok: true,
+				value: { kind: "omp", file: titleFirst, cwd: "/tmp/worktree-omp-195" },
+			});
+
+			const badFirstLine = join(dir, "bad-first.jsonl");
+			await writeFile(badFirstLine, `not-json\n${JSON.stringify({ type: "session", version: 3, id: "s1", cwd: "/tmp/wt" })}\n`);
+			const badFirst = await readPriorSession(badFirstLine);
+			expect(badFirst.ok).toBe(false);
+			if (!badFirst.ok) expect(badFirst.error).toContain("has no JSON header");
+
+			const titleOnly = join(dir, "title-only.jsonl");
+			await writeFile(
+				titleOnly,
+				[
+					JSON.stringify({ type: "title", v: 1, title: "No session header" }),
+					JSON.stringify({ type: "message", message: { role: "user", content: "hi" } }),
+				].join("\n"),
+			);
+			const noHeader = await readPriorSession(titleOnly);
+			expect(noHeader.ok).toBe(false);
+			if (!noHeader.ok) expect(noHeader.error).toContain("neither an omp session nor an OAR session pointer");
+
+			const lateSession = join(dir, "late-session.jsonl");
+			await writeFile(
+				lateSession,
+				[
+					JSON.stringify({ type: "message", message: { role: "user", content: "hi" } }),
+					JSON.stringify({ type: "session", version: 3, id: "s1", cwd: "/tmp/wt" }),
+				].join("\n"),
+			);
+			expect((await readPriorSession(lateSession)).ok).toBe(false);
+
+			const lateOar = join(dir, "late-oar.jsonl");
+			await writeFile(
+				lateOar,
+				`${JSON.stringify({ type: "title", v: 1, title: "Wrong" })}\n${oarSessionPointer("codex", "s-1", "/tmp/wt")}`,
+			);
+			expect((await readPriorSession(lateOar)).ok).toBe(false);
 		} finally {
 			await rm(dir, { recursive: true, force: true });
 		}

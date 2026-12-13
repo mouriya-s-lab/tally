@@ -99,6 +99,11 @@ async function launchdLoaded(): Promise<boolean> {
 	return printed.code === 0;
 }
 
+async function waitForUnload(patienceMs = 10_000): Promise<void> {
+	const started = Date.now();
+	while (Date.now() - started < patienceMs && (await launchdLoaded())) await delay(200);
+}
+
 async function status(): Promise<LauncherStatus> {
 	return { plist: plistPath, installed: existsSync(plistPath), loaded: await launchdLoaded(), responding: await portAnswers(500) };
 }
@@ -111,6 +116,7 @@ export async function installLauncher(): Promise<Result<LauncherReport, Launcher
 	await mkdir(dirname(logPath("out")), { recursive: true });
 	await writeFile(plistPath, plistDocument(interpreter, onPath("trusted-run")), "utf8");
 	await run("launchctl", ["bootout", launchctlTarget], {});
+	await waitForUnload();
 	const bootstrapped = await run("launchctl", ["bootstrap", `gui/${process.getuid?.() ?? ""}`, plistPath], {});
 	if (bootstrapped.code !== 0)
 		return failure(diagnosticText({ kind: "bootstrap", detail: bootstrapped.stderr.trim() || bootstrapped.stdout.trim() }));

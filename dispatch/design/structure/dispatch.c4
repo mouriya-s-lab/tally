@@ -1,0 +1,256 @@
+specification {
+  element actor
+  element system
+  element container
+  element store
+  element component
+
+  tag external
+  tag contract
+  tag untrusted
+
+  deploymentNode host
+}
+
+model {
+  operator = actor 'Operator' {
+    description '在 GitHub 上编写 issue 树、发起交付并在必要时引导兜底裁决的人'
+  }
+
+  dispatch = system 'omp-dispatch' {
+    description '以指标驱动收敛的外部工作流状态机与按需兜底仲裁驱动按显式 Profile 预设运行的席位，将 GitHub issue 图交付为已合并的 PR 与已关闭的 issue'
+
+    launcher = container 'Launcher' {
+      technology '本机 HTTP 服务'
+      description '受理手动启动链接、GitHub App 事件与配置校验，并经终端前端打开交付面板'
+    }
+
+    coordinator = container 'Coordinator' {
+      technology 'Tern TSP 交付进程'
+      description '按所选工作流预设以程序化状态机编排一棵 issue 树的交付，按席位 Profile 运行并监督席位，为中枢与席位提供工具与提问接口，并在异常时唤醒兜底代理'
+
+      surface = component 'Dispatch Surface' {
+        description '在 Tern 中渲染交付概览界面，按操作员操作展开席位窗格并转交其对兜底代理的指示'
+        metadata {
+          group '控制面'
+        }
+      }
+      controller = component 'Workflow Controller' {
+        description '加载工作流预设、编译议程依赖图并为每个席位解析 Profile 预设，按先确定性门禁、后独立评审的收敛指标自动推进工作流状态迁移，并监测并行席位的工作区碰撞'
+        metadata {
+          group '控制面'
+        }
+      }
+      bridge = component 'Seat Bridge' {
+        #contract
+        description '校验席位提交的交接、评审与上报，执行不停机退出拦截、立场隔离，以及要求当前提交确定性门禁全绿并按风险层级集齐评审通过的合并门禁'
+        metadata {
+          group '控制面'
+        }
+      }
+      fallback = component 'Fallback Arbiter' {
+        description '作为星型拓扑唯一中枢按需处理建图修复、运维或规范裁决、修复工单注入与不可实现终判'
+        metadata {
+          group '控制面'
+        }
+      }
+      ompHost = component 'OMP Seat Host' {
+        description '在隔离工作区中按席位 Profile 预设以原生顶层 omp 进程运行席位，按流转场景选择分叉模式，并无侵入观测席位活性、按故障类别恢复席位'
+        metadata {
+          group '席位宿主'
+        }
+      }
+      oarHost = component 'OAR Seat Host' {
+        technology '@botiverse/oar'
+        description '仅以用户提示驱动外部 harness 会话，承载运行在其上的中枢与席位'
+        metadata {
+          group '席位宿主'
+        }
+      }
+      mcpServer = component 'Dispatch MCP Server' {
+        description '为运行在外部 harness 上的中枢与各角色席位开设工具端点，并把工具调用转交内部组件'
+        metadata {
+          group '代理接口'
+        }
+      }
+      askBroker = component 'Ask Broker' {
+        description '受理原生席位的提问，即时答复一般问题，把规范、越界与仲裁问题转为工单提问或交给中枢'
+        metadata {
+          group '代理接口'
+        }
+      }
+      sourceReader = component 'Source Reader' {
+        description '读取 GitHub 上的 issue、子议题、PR、检查、确定性契约与证据门禁结论及看板事实，以及 Meerkat 配置'
+        metadata {
+          group '外部端口'
+        }
+      }
+      effects = component 'Effect Executor' {
+        description '执行对 GitHub 与 Meerkat 的外部写入并记录每次写入的来源确认结局'
+        metadata {
+          group '外部端口'
+        }
+      }
+    }
+
+    agendaStore = store 'Agenda State' {
+      #contract
+      technology '本机状态文件'
+      description '交付议程、依赖图代次与每次外部写入的权威记录'
+    }
+
+    repoCache = store 'Repository Cache' {
+      technology '本机 git 仓库'
+      description '每个仓库的本机裸克隆，以及由它派生的各席位独立工作区'
+    }
+
+    sessionStore = store 'Session Files' {
+      technology 'omp 会话文件'
+      description '原生席位会话记录与上下文快照，供同角色返工与分叉接续'
+    }
+  }
+
+  github = system 'GitHub' {
+    #external
+    description '托管 issue 图、PR、检查与项目看板，并投递 issue 事件的代码平台'
+  }
+
+  tern = system 'Tern' {
+    #external
+    description '承载交付面板并管理停靠席位窗格的终端前端'
+  }
+
+  modelProvider = system 'Model Provider' {
+    #external
+    description '为席位与兜底代理生成推理回复的大模型服务'
+  }
+
+  meerkat = system 'Meerkat' {
+    #external
+    description '提供配置并回答交付中提出的问题的外部协作系统'
+  }
+
+  oar = system 'OAR Harnesses' {
+    #external
+    description '经 @botiverse/oar 驱动的外部 agent harness（如 agy acp、Claude Code、Codex），可承载中枢与席位会话'
+  }
+
+  // 顶层
+  operator -> github '编写 issue 树及其交付参数'
+  operator -> tern '查看交付面板并展开席位窗格'
+  operator -> dispatch '发起交付并引导兜底裁决'
+  github -> dispatch '投递 issue 事件'
+  meerkat -> dispatch '请求校验配置改动'
+  dispatch -> tern '打开交付面板并管理席位窗格'
+  tern -> dispatch '运行交付面板进程'
+  dispatch -> github '读写 issue、PR 与代码'
+  dispatch -> modelProvider '请求模型回复'
+  dispatch -> meerkat '读取配置并提出问题'
+  dispatch -> oar '委派中枢与席位会话'
+  oar -> dispatch '调用 Dispatch 工具'
+
+  // dispatch 容器层
+  operator -> dispatch.launcher '点击启动链接'
+  operator -> dispatch.coordinator '通过交付面板查看状态并下达兜底指示'
+  github -> dispatch.launcher '投递 issue 事件'
+  meerkat -> dispatch.launcher '请求校验配置改动'
+  dispatch.launcher -> tern '打开或聚焦交付面板'
+  tern -> dispatch.coordinator '运行交付面板进程'
+  dispatch.coordinator -> tern '渲染交付界面并管理停靠席位窗格'
+  dispatch.coordinator -> github '读写 issue、PR 与代码'
+  dispatch.coordinator -> modelProvider '请求模型回复'
+  dispatch.coordinator -> meerkat '读取配置并提出问题'
+  dispatch.coordinator -> oar '委派中枢与席位会话'
+  oar -> dispatch.coordinator '调用按角色裁剪的 Dispatch 工具'
+  dispatch.coordinator -> dispatch.agendaStore '持久化交付进度与外部写入'
+  dispatch.coordinator -> dispatch.repoCache '更新克隆并检出工作区'
+  dispatch.coordinator -> dispatch.sessionStore '新建并分叉席位会话'
+
+  // coordinator 组件层
+  operator -> dispatch.coordinator.surface '查看进度并输入兜底指示'
+  tern -> dispatch.coordinator.surface '运行交付面板并投递交互事件'
+  dispatch.coordinator.surface -> tern '渲染面板并展开或聚焦席位窗格'
+  dispatch.coordinator.surface -> dispatch.coordinator.controller '读取议程与席位实时状态'
+  dispatch.coordinator.surface -> dispatch.coordinator.fallback '转交操作员对兜底代理的指示'
+  dispatch.coordinator.controller -> dispatch.coordinator.sourceReader '读取来源事实、确定性门禁结论与子议题图'
+  dispatch.coordinator.controller -> dispatch.coordinator.effects '请求外部写入'
+  dispatch.coordinator.controller -> dispatch.coordinator.bridge '记录门禁结论并校验流转门槛、评审结论与未决上报'
+  dispatch.coordinator.controller -> dispatch.coordinator.fallback '为建图缺陷、碰撞或未决上报唤醒兜底代理'
+  dispatch.coordinator.controller -> dispatch.coordinator.ompHost '按席位 Profile 启停原生 omp 席位'
+  dispatch.coordinator.controller -> dispatch.coordinator.oarHost '启停外部运行时席位'
+  dispatch.coordinator.controller -> dispatch.agendaStore '持久化议程与工作流进度'
+  dispatch.coordinator.ompHost -> dispatch.coordinator.bridge '通过受限工具桥提交交接、评审或上报'
+  dispatch.coordinator.fallback -> dispatch.coordinator.bridge '提交运维或规范裁决及不可实现终判'
+  dispatch.coordinator.bridge -> dispatch.coordinator.controller '交付已校验的流转与裁决'
+  dispatch.coordinator.fallback -> modelProvider '请求兜底推理回复'
+  dispatch.coordinator.fallback -> dispatch.coordinator.oarHost '在外部 harness 上运行中枢会话'
+  dispatch.coordinator.fallback -> dispatch.coordinator.controller '查询交付状态并下达推进指令'
+  dispatch.coordinator.fallback -> dispatch.coordinator.askBroker '答复席位提问'
+  dispatch.coordinator.ompHost -> dispatch.coordinator.askBroker '转交席位提问并接收答复'
+  dispatch.coordinator.askBroker -> dispatch.coordinator.fallback '请求中枢答复或裁决提问'
+  dispatch.coordinator.askBroker -> dispatch.coordinator.controller '把规范与越界提问转为工单提问'
+  dispatch.coordinator.oarHost -> dispatch.coordinator.mcpServer '为每次绑定开设工具端点'
+  oar -> dispatch.coordinator.mcpServer '调用按角色裁剪的 Dispatch 工具'
+  dispatch.coordinator.mcpServer -> dispatch.coordinator.bridge '转交席位的交接、评审与上报'
+  dispatch.coordinator.mcpServer -> dispatch.coordinator.fallback '转交中枢的工具调用'
+  dispatch.coordinator.ompHost -> dispatch.repoCache '更新克隆并检出工作区'
+  dispatch.coordinator.ompHost -> dispatch.sessionStore '新建、分叉并重读席位会话'
+  dispatch.coordinator.ompHost -> modelProvider '请求席位模型回复'
+  dispatch.coordinator.ompHost -> github '拉取并推送代码分支'
+  dispatch.coordinator.ompHost -> tern '在停靠区创建、关闭并检视席位窗格'
+  dispatch.coordinator.oarHost -> dispatch.repoCache '检出外部席位工作区'
+  dispatch.coordinator.oarHost -> oar '经用户提示创建并驱动外部 harness 会话'
+  dispatch.coordinator.sourceReader -> github '读取 issue、PR、检查、门禁结论与看板'
+  dispatch.coordinator.sourceReader -> meerkat '读取配置'
+  dispatch.coordinator.effects -> dispatch.agendaStore '记录外部写入及其结局'
+  dispatch.coordinator.effects -> github '写入 issue、PR 与看板'
+  dispatch.coordinator.effects -> meerkat '发送提问请求'
+}
+
+deployment {
+  host workstation '操作员本机' {
+    description '操作员的本机：运行启动器、交付面板进程、终端前端、Meerkat、外部本地运行时与全部本机状态'
+    instanceOf dispatch.launcher
+    instanceOf dispatch.coordinator
+    instanceOf dispatch.agendaStore
+    instanceOf dispatch.repoCache
+    instanceOf dispatch.sessionStore
+    instanceOf tern
+    instanceOf meerkat
+    instanceOf oar
+  }
+  host internet '互联网服务' {
+    #untrusted
+    description '经公网访问的外部服务，在操作员本机的信任边界之外'
+    instanceOf github
+    instanceOf modelProvider
+  }
+}
+
+views {
+  view index {
+    title 'omp-dispatch 系统上下文'
+    description 'omp-dispatch 为谁服务，与哪些外部系统交互'
+    include *
+  }
+
+  view dispatchView of dispatch {
+    title 'omp-dispatch 容器图'
+    description 'omp-dispatch 由哪些运行单元与数据存储组成，它们彼此以及与外部怎样调用'
+    include *
+  }
+
+  view coordinatorView of dispatch.coordinator {
+    title 'Coordinator 组件图'
+    description 'Coordinator 内部由哪些功能块组成，它们之间以及与外部怎样调用'
+    include *
+  }
+
+  deployment view deployed {
+    title 'omp-dispatch 部署图'
+    description 'omp-dispatch 的容器与数据存储运行在哪里，信任边界在哪里'
+    include workstation.**
+    include internet.**
+    exclude * -> * where source.kind is component or target.kind is component
+  }
+}

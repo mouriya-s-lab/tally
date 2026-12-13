@@ -37,7 +37,7 @@ npx skills update writing-issue writing-complex-issues delivering-issues writing
 cd dispatch && bun install && bun src/launcher/cli.ts install
 ```
 
-它创建 omp profile `ti`（`~/.omp/profiles/ti`）：以 `omp plugin link` 接入这个检出的 `dispatch/`，安装提供 `--afk-solver` 的 omp-ask-ng，把 skill 限定为 `skills/` 下的七个；然后安装启动器 LaunchAgent（`127.0.0.1:47591`）。issue 里的启动链接经启动器在 Tern 新标签页运行 `omp --profile ti --dispatch <owner>/<repo>#<number>`。`ti` profile 有自己的凭据与模型配置，第一次使用前在 `omp --profile ti` 里登录模型提供方。工作流、seat 与设置见 [dispatch/README.md](dispatch/README.md)。
+它创建 omp profile `ti`（`~/.omp/profiles/ti`）：以 `omp plugin link` 接入这个检出的 `dispatch/`，安装提供 `--afk-solver` 的 omp-ask-ng，把 skill 限定为 `skills/` 下的七个；然后安装启动器 LaunchAgent（`127.0.0.1:47591`）。issue 里的启动链接经启动器在 Tern 新标签页运行 `omp --profile ti --dispatch <owner>/<repo>#<number>`。`ti` profile 有自己的凭据与模型配置，第一次点启动链接前先运行一次 `omp --profile ti`，走完 omp 的首次设置（登录模型提供方、选模型）；没走完时，协调者标签页会先停在这个设置上。工作流、seat 与设置见 [dispatch/README.md](dispatch/README.md)。
 
 ## 开发
 

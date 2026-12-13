@@ -309,4 +309,47 @@ describe("agenda DAG compilation", () => {
 		expect(ticket621?.dependsOn).toContain("omp-todo-ng-162");
 		expect(ticket621?.dependsOn).toContain("omp-config-620");
 	});
+
+	test("agendaConvene tree deliveryMode targets tree/<owner>-<repo>-<number> while preserving meta.target overrides and direct defaults", () => {
+		const configRepo: Repo = { owner: "oh-my-omp", name: "omp-config" };
+		const sharedRepo: Repo = { owner: "oh-my-omp", name: "shared" };
+		const overrideRepo: Repo = { owner: "oh-my-omp", name: "custom-target" };
+		const parent = ref(618, configRepo);
+		const graph = compiled([
+			{ ref: ref(619, configRepo), body: "- **Repo**: `oh-my-omp/shared`", state: "open" },
+			{ ref: ref(620, configRepo), body: "In root repo.", state: "open" },
+			{
+				ref: ref(621, configRepo),
+				body: meta({ target: "oh-my-omp/custom-target@release" }),
+				state: "open",
+			},
+		]);
+
+		const treeConvened = agendaConvene(parent, graph, (repo) => (repo.name === "shared" ? "trunk" : "main"), "tree");
+		if (!treeConvened.ok) throw new Error(`expected tree convene input, got ${JSON.stringify(treeConvened.error)}`);
+		expect(treeConvened.value.tickets.map((ticket) => [ticket.id, ticket.target])).toEqual([
+			["omp-config-619", { repo: sharedRepo, base: "tree/oh-my-omp-omp-config-618" }],
+			["omp-config-620", { repo: configRepo, base: "tree/oh-my-omp-omp-config-618" }],
+			["omp-config-621", { repo: overrideRepo, base: "release" }],
+		]);
+
+		const standaloneTree = agendaConvene(null, graph, (repo) => (repo.name === "shared" ? "trunk" : "main"), "tree");
+		if (!standaloneTree.ok) throw new Error(`expected standalone convene input, got ${JSON.stringify(standaloneTree.error)}`);
+		expect(standaloneTree.value.tickets.map((ticket) => [ticket.id, ticket.target])).toEqual([
+			["omp-config-619", { repo: sharedRepo, base: "trunk" }],
+			["omp-config-620", { repo: configRepo, base: "main" }],
+			["omp-config-621", { repo: overrideRepo, base: "release" }],
+		]);
+
+		const directDefault = agendaConvene(parent, graph, (repo) => (repo.name === "shared" ? "trunk" : "main"));
+		if (!directDefault.ok) throw new Error(`expected direct convene input, got ${JSON.stringify(directDefault.error)}`);
+		expect(directDefault.value.tickets.map((ticket) => [ticket.id, ticket.target])).toEqual([
+			["omp-config-619", { repo: sharedRepo, base: "trunk" }],
+			["omp-config-620", { repo: configRepo, base: "main" }],
+			["omp-config-621", { repo: overrideRepo, base: "release" }],
+		]);
+
+		const missingInTree = agendaConvene(parent, graph, (repo) => (repo.name === "shared" ? null : "main"), "tree");
+		expect(missingInTree).toEqual({ ok: false, error: { kind: "missingTarget", issue: ref(619, configRepo) } });
+	});
 });

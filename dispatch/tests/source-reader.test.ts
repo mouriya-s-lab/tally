@@ -644,4 +644,291 @@ describe("createSourceReader parent-children expansion, merge observation, and c
 			expect(sameRef(result.value.createdIssues[0]!.issue, issueRef(60))).toBe(true);
 		}
 	});
+
+	test("collects tree scope, openPrsByHead, maintenanceIntents, and two-hop contains reads for tree actions and closure.treePrs", async () => {
+		const BUFFER = "tree/acme-app-1";
+		const BUFFER_HEAD_A = "c".repeat(40);
+		const BUFFER_HEAD_B = "d".repeat(40);
+		const TREE_PR_HEAD_B = "e".repeat(40);
+		const TREE_MERGE_SHA_A = "f".repeat(40);
+		const TREE_MERGE_SHA_B = "9".repeat(40);
+
+		const agenda = makeAgenda();
+		agenda.workflow = { ...agenda.workflow, deliveryMode: "tree", mergeStrategy: "squash" };
+		agenda.tickets = [
+			{
+				...agenda.tickets[0]!,
+				id: "T1",
+				issue: issueRef(2, REPO_A),
+				target: { repo: REPO_A, base: BUFFER },
+				terminal: { kind: "merged", pr: prRef(10, REPO_A), mergeSha: MERGE_SHA_1, at: 2_000 },
+			},
+			{
+				...agenda.tickets[0]!,
+				id: "T2",
+				issue: issueRef(3, REPO_B),
+				target: { repo: REPO_B, base: BUFFER },
+				terminal: { kind: "merged", pr: prRef(11, REPO_B), mergeSha: MERGE_SHA_2, at: 2_500 },
+			},
+		];
+		agenda.closure = {
+			id: `${agenda.id}/closure`,
+			revision: 2,
+			state: "LandingNonRoot",
+			stamp: {
+				kind: "parent",
+				parent: issueRef(1),
+				bodyHash: bodyHash("parent"),
+				children: [],
+				targets: [
+					{ repo: REPO_A, base: BUFFER },
+					{ repo: REPO_B, base: BUFFER },
+				],
+				rulingsHash: bodyHash("[]"),
+			},
+			visits: { Reviewing: 1, LandingNonRoot: 1 },
+			gates: {},
+			rulings: [],
+			notes: [],
+			treePrs: [
+				{
+					repo: REPO_B,
+					isRoot: false,
+					headBranch: BUFFER,
+					baseBranch: "release",
+					pr: prRef(401, REPO_B),
+					head: TREE_PR_HEAD_B,
+					mergeSha: TREE_MERGE_SHA_B,
+					mergedAt: 3_000,
+				},
+				{
+					repo: REPO_A,
+					isRoot: true,
+					headBranch: BUFFER,
+					baseBranch: "main",
+					pr: prRef(402, REPO_A),
+					head: BUFFER_HEAD_A,
+					mergeSha: null,
+					mergedAt: null,
+				},
+			],
+		};
+		agenda.effects = [
+			makeEffect(
+				"e-ensure",
+				{ kind: "ensureBranch", repo: REPO_B, branch: BUFFER, fromBranch: "release", fromHead: BASE_B },
+				{ kind: "confirmed", result: { kind: "branchEnsured", repo: REPO_B, branch: BUFFER, head: BASE_B } },
+			),
+			makeEffect(
+				"e-publish-tree-pending",
+				{
+					kind: "publishTreePr",
+					parent: issueRef(1),
+					repo: REPO_A,
+					headBranch: BUFFER,
+					head: BUFFER_HEAD_A,
+					baseBranch: "main",
+					pr: null,
+					expectedBodyHash: null,
+					title: "Tree acme/app#1",
+					body: "Tree acme/app#1",
+				},
+				{ kind: "executing", startedAt: 2_800 },
+			),
+			makeEffect(
+				"e-publish-tree-confirmed",
+				{
+					kind: "publishTreePr",
+					parent: issueRef(1),
+					repo: REPO_B,
+					headBranch: BUFFER,
+					head: BUFFER_HEAD_B,
+					baseBranch: "release",
+					pr: null,
+					expectedBodyHash: null,
+					title: "Tree acme/app#1",
+					body: "Tree acme/app#1",
+				},
+				{ kind: "confirmed", result: { kind: "treePrPublished", repo: REPO_B, pr: prRef(401, REPO_B) } },
+			),
+			makeEffect(
+				"e-merge-tree-root",
+				{
+					kind: "mergeTreePr",
+					parent: issueRef(1),
+					repo: REPO_A,
+					pr: prRef(402, REPO_A),
+					head: BUFFER_HEAD_A,
+					baseBranch: "main",
+					stampHash: bodyHash("stamp"),
+				},
+				{ kind: "ready" },
+			),
+			makeEffect(
+				"e-merge-tree-done",
+				{
+					kind: "mergeTreePr",
+					parent: issueRef(1),
+					repo: REPO_B,
+					pr: prRef(401, REPO_B),
+					head: TREE_PR_HEAD_B,
+					baseBranch: "release",
+					stampHash: bodyHash("stamp"),
+				},
+				{
+					kind: "confirmed",
+					result: { kind: "treePrMerged", repo: REPO_B, pr: prRef(401, REPO_B), mergeSha: TREE_MERGE_SHA_B, at: 3_000 },
+				},
+			),
+		];
+
+		const seenScopes: SourceScope[] = [];
+		const openHeadCalls: Array<{ repo: string; branch: string; base: string }> = [];
+		const containsCalls: Array<{ repo: string; ancestor: string; descendant: string }> = [];
+
+		const treeFacts = makeFacts({
+			issues: [
+				{
+					ref: issueRef(1),
+					body: "parent",
+					bodyHash: bodyHash("parent"),
+					updatedAt: 10,
+					state: "open",
+					lastClose: null,
+					lastReopen: null,
+					children: [issueRef(2, REPO_A), issueRef(3, REPO_B)],
+					meerkat: null,
+				},
+				{
+					ref: issueRef(2, REPO_A),
+					body: "ticket 1",
+					bodyHash: bodyHash("ticket 1"),
+					updatedAt: 10,
+					state: "open",
+					lastClose: null,
+					lastReopen: null,
+					children: [],
+					meerkat: null,
+				},
+				{
+					ref: issueRef(3, REPO_B),
+					body: "ticket 2",
+					bodyHash: bodyHash("ticket 2"),
+					updatedAt: 10,
+					state: "open",
+					lastClose: null,
+					lastReopen: null,
+					children: [],
+					meerkat: null,
+				},
+			],
+			repos: [
+				{
+					repo: REPO_A,
+					defaultBranch: "main",
+					defaultHead: BASE_A,
+					bases: [
+						{
+							name: "main",
+							state: { kind: "present", head: BASE_A, isDefault: true, rules: { required: [], strict: false, constraints: [] } },
+						},
+						{
+							name: BUFFER,
+							state: { kind: "present", head: BUFFER_HEAD_A, isDefault: false, rules: { required: [], strict: false, constraints: [] } },
+						},
+					],
+				},
+				{
+					repo: REPO_B,
+					defaultBranch: "release",
+					defaultHead: BASE_B,
+					bases: [
+						{
+							name: "release",
+							state: { kind: "present", head: BASE_B, isDefault: true, rules: { required: [], strict: false, constraints: [] } },
+						},
+						{
+							name: BUFFER,
+							state: { kind: "present", head: BUFFER_HEAD_B, isDefault: false, rules: { required: [], strict: false, constraints: [] } },
+						},
+					],
+				},
+			],
+			prs: [
+				{
+					...makePr(prRef(401, REPO_B), { kind: "merged", sha: TREE_MERGE_SHA_B, at: 3_000 }, { repo: REPO_B, base: "release" }),
+					headRepo: REPO_B,
+					headBranch: BUFFER,
+					head: TREE_PR_HEAD_B,
+				},
+				{
+					...makePr(prRef(402, REPO_A), { kind: "merged", sha: TREE_MERGE_SHA_A, at: 3_500 }, { repo: REPO_A, base: "main" }),
+					headRepo: REPO_A,
+					headBranch: BUFFER,
+					head: BUFFER_HEAD_A,
+				},
+			],
+		});
+
+		const reader = createSourceReader(
+			stubGitHub({
+				openPrsByHead: async (headRepo, branch, target) => {
+					openHeadCalls.push({ repo: `${headRepo.owner}/${headRepo.name}`, branch, base: target.base });
+					return {
+						ok: true,
+						value: [
+							{
+								...makePr(prRef(405, REPO_A), { kind: "open" }, { repo: REPO_A, base: "main" }),
+								headRepo: REPO_A,
+								headBranch: BUFFER,
+								head: BUFFER_HEAD_A,
+							},
+						],
+					};
+				},
+				facts: async (scope) => {
+					seenScopes.push(structuredClone(scope));
+					return { ok: true, value: structuredClone(treeFacts) };
+				},
+				contains: async (repo, ancestor, descendant) => {
+					containsCalls.push({ repo: `${repo.owner}/${repo.name}`, ancestor, descendant });
+					return { ok: true, value: "contains" };
+				},
+			}),
+		);
+
+		const read = await reader.read(agenda, null, "tree-refresh", {
+			effectId: "e-publish-tree-pending",
+			result: { kind: "treePrPublished", repo: REPO_A, pr: prRef(402, REPO_A) },
+		});
+		expect(read.ok).toBe(true);
+		expect(openHeadCalls).toEqual([{ repo: "acme/app", branch: BUFFER, base: "main" }]);
+
+		const scope = seenScopes[0]!;
+		expect(scope.repos.find((item) => item.repo.name === "app")?.bases).toEqual(expect.arrayContaining(["main", BUFFER]));
+		expect(scope.repos.find((item) => item.repo.name === "lib")?.bases).toEqual(expect.arrayContaining(["release", BUFFER]));
+		expect(scope.branches).toEqual(
+			expect.arrayContaining([
+				{ repo: REPO_A, name: BUFFER },
+				{ repo: REPO_B, name: BUFFER },
+			]),
+		);
+		expect(scope.prs.map((item) => `${item.repo.name}#${item.number}`)).toEqual(
+			expect.arrayContaining(["app#10", "lib#11", "lib#401", "app#402", "app#405"]),
+		);
+		expect(scope.maintenanceIntents).toEqual([
+			{ kind: "systemCreated", pr: prRef(401, REPO_B), effectId: "e-publish-tree-confirmed" },
+			{ kind: "systemCreated", pr: prRef(402, REPO_A), effectId: "e-publish-tree-pending" },
+		]);
+
+		expect(containsCalls).toEqual([
+			{ repo: "acme/app", ancestor: MERGE_SHA_1, descendant: BUFFER_HEAD_A },
+			{ repo: "acme/app", ancestor: MERGE_SHA_1, descendant: BASE_A },
+			{ repo: "acme/lib", ancestor: MERGE_SHA_2, descendant: BUFFER_HEAD_B },
+			{ repo: "acme/lib", ancestor: MERGE_SHA_2, descendant: BASE_B },
+			{ repo: "acme/lib", ancestor: MERGE_SHA_2, descendant: TREE_PR_HEAD_B },
+			{ repo: "acme/lib", ancestor: TREE_MERGE_SHA_B, descendant: BASE_B },
+			{ repo: "acme/app", ancestor: TREE_MERGE_SHA_A, descendant: BASE_A },
+		]);
+	});
 });

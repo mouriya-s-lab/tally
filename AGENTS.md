@@ -6,8 +6,8 @@
 
 改动进入 `main` 后，由 agent 在同一任务内部署，不留给用户执行：
 
-1. 运行 README「安装」一节的 `npx skills update … --global --yes`。`~/.agents/skills/<name>` 是安装副本，不在里面改文件。
-2. 核对：`~/.agents/skills/<name>` 的内容是新版本；`~/.local/bin/ghc` 指向 `~/.agents/skills/gh-contract/bin/ghc`，`ghc help` 能运行。
+1. 运行 README「安装」一节的 `npx skills update … --global --yes`。`~/.agents/skills/<name>` 与 `~/.gemini/config/skills/<name>` 是安装副本，不在里面改文件。
+2. 核对：两处副本的内容都是新版本；`~/.local/bin/ghc` 指向 `~/.agents/skills/gh-contract/bin/ghc`，`ghc help` 能运行。
 
 ## 跨仓库引用
 

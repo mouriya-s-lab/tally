@@ -17,11 +17,11 @@
 需要 `bun`、`git` 与已登录的 `gh`。
 
 ```bash
-npx skills add mouriya-s-lab/trusted-iteration --skill writing-issue writing-complex-issues delivering-issues writing-pr review-pr gh-contract gh-attachment --global --agent codex claude-code --yes
+npx skills add mouriya-s-lab/trusted-iteration --skill writing-issue writing-complex-issues delivering-issues writing-pr review-pr gh-contract gh-attachment --global --agent codex claude-code antigravity antigravity-cli --yes
 ln -sfn ~/.agents/skills/gh-contract/bin/ghc ~/.local/bin/ghc
 ```
 
-`~/.local/bin` 需在 `PATH` 上。`ghc` 软链指向安装副本，之后更新 skill 不必重建软链：
+Codex、Claude Code 与 omp 读 `~/.agents/skills/` 的安装副本，Antigravity 与 Antigravity CLI 读 `~/.gemini/config/skills/` 的副本。`~/.local/bin` 需在 `PATH` 上。`ghc` 软链指向安装副本，之后更新 skill 不必重建软链：
 
 ```bash
 npx skills update writing-issue writing-complex-issues delivering-issues writing-pr review-pr gh-contract gh-attachment --global --yes

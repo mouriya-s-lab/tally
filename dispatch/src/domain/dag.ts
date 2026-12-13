@@ -1,4 +1,4 @@
-import { parseRepoReference, refKey } from "./identity.ts";
+import { parseRepoReference, refKey, treeBufferBranch } from "./identity.ts";
 import {
 	DEFAULT_RISK_TIER,
 	type DispatchMeta,
@@ -8,7 +8,7 @@ import {
 	parseDispatchMeta,
 	type RiskTier,
 } from "./meta.ts";
-import type { ConveneInput, Entry, IssueRef, Repo, Result } from "./model.ts";
+import type { ConveneInput, DeliveryMode, Entry, IssueRef, Repo, Result } from "./model.ts";
 
 export type IssueState = "open" | "closed";
 export type AgendaIssue = { readonly ref: IssueRef; readonly body: string; readonly state: IssueState };
@@ -264,15 +264,17 @@ export function agendaConvene(
 	parent: IssueRef | null,
 	graph: CompiledAgendaGraph,
 	defaultBase: (repo: Repo) => string | null,
+	deliveryMode: DeliveryMode = "direct",
 ): Result<ConveneInput, MissingTarget> {
 	const nodes = graph.order.map((ref) => graph.nodes.get(issueKey(ref))!);
 	const short = (ref: IssueRef) => `${ref.repo.name}-${ref.number}`;
 	const qualified = new Set(nodes.map((node) => short(node.issue).toLowerCase())).size !== nodes.length;
 	const id = (ref: IssueRef) => (qualified ? `${ref.repo.owner}-${short(ref)}` : short(ref));
+	const treeBase = deliveryMode === "tree" && parent !== null ? treeBufferBranch(parent) : null;
 	const tickets: Entry[] = [];
 	for (const node of nodes) {
 		const base = node.meta?.target ? null : defaultBase(node.targetRepo);
-		const target = node.meta?.target ?? (base === null ? null : { repo: node.targetRepo, base });
+		const target = node.meta?.target ?? (base === null ? null : { repo: node.targetRepo, base: treeBase ?? base });
 		if (!target) return { ok: false, error: { kind: "missingTarget", issue: node.issue } };
 		tickets.push({ id: id(node.issue), issue: node.issue, target, dependsOn: node.dependsOn.map(id), adoptPr: null });
 	}

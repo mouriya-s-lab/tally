@@ -1,5 +1,7 @@
 workflowPreset: ghc-pr
 seatProfile: minimal
+deliveryMode: tree
+mergeStrategy: squash
 ticket:
   initial: Coding
   adopted: {pullRequest: GhcChecks, mergeCommit: Verifying}
@@ -53,7 +55,13 @@ ticket:
           agent: dispatch-reviewer
           stance: postMerge
           brief: Verify the merge commit still delivers the complete current issue contract and Main's rulings on the target branch. Report every failed criterion or regression with the command you ran and its output.
-      on: {passed: Closing, rejected: escalate, escalated: escalate}
+      on:
+        passed:
+          - when: {inTree: true}
+            to: Done
+          - to: Closing
+        rejected: escalate
+        escalated: escalate
     Closing:
       kind: action
       action: closeIssue
@@ -70,11 +78,18 @@ parent:
       judges:
         - role: closure
           agent: dispatch-reviewer
-          brief: Verify the target branch delivers the complete parent issue across every child ticket.
-      on: {passed: Closing, rejected: escalate, escalated: escalate}
-    Closing:
+          brief: Verify all touched tree buffer branches and integration evidence deliver the complete parent issue across every child ticket before landing to each repository default branch.
+      on: {passed: LandingNonRoot, rejected: escalate, escalated: escalate}
+    LandingNonRoot:
       kind: action
-      action: closeParent
+      action: landTree
+      phase: nonRoot
+      requires: [Reviewing]
+      on: {done: LandingRoot}
+    LandingRoot:
+      kind: action
+      action: landTree
+      phase: root
       requires: [Reviewing]
       on: {done: Done}
     Done:

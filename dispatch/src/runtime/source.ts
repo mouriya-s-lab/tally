@@ -1,4 +1,4 @@
-import { sameRef, sameRepo, targetHead } from "../domain/identity.ts";
+import { sameRef, sameRepo, targetHead, treeBufferBranch } from "../domain/identity.ts";
 import type {
 	Action,
 	ConveneInput,
@@ -86,6 +86,23 @@ export function createSourceReader(github: GitHubPort) {
 						pr(value.pr);
 						scope.checkRuns.push({ repo: value.repo, runId: value.workflowRunId });
 						break;
+					case "ensureBranch":
+						target({ repo: value.repo, base: value.fromBranch });
+						target({ repo: value.repo, base: value.branch });
+						branch(value.repo, value.branch);
+						break;
+					case "publishTreePr":
+						issue(value.parent);
+						target({ repo: value.repo, base: value.baseBranch });
+						target({ repo: value.repo, base: value.headBranch });
+						branch(value.repo, value.headBranch);
+						if (value.pr) pr(value.pr);
+						break;
+					case "mergeTreePr":
+						issue(value.parent);
+						target({ repo: value.repo, base: value.baseBranch });
+						pr(value.pr);
+						break;
 				}
 			}
 			function result(value: EffectResult): void {
@@ -109,10 +126,22 @@ export function createSourceReader(github: GitHubPort) {
 					case "rerun":
 						repo(value.repo);
 						break;
+					case "branchEnsured":
+						target({ repo: value.repo, base: value.branch });
+						branch(value.repo, value.branch);
+						break;
+					case "treePrPublished":
+					case "treePrMerged":
+						repo(value.repo);
+						pr(value.pr);
+						break;
 				}
 			}
 			if (state) {
-				if (state.parent) issue(state.parent);
+				if (state.parent) {
+					issue(state.parent);
+					if (state.workflow.deliveryMode === "tree") target({ repo: state.parent.repo, base: treeBufferBranch(state.parent) });
+				}
 				for (const ticket of state.tickets) {
 					issue(ticket.issue);
 					target(ticket.target);
@@ -122,12 +151,20 @@ export function createSourceReader(github: GitHubPort) {
 					}
 					if (ticket.terminal?.kind === "merged") pr(ticket.terminal.pr);
 				}
+				for (const record of state.closure?.treePrs ?? []) {
+					target({ repo: record.repo, base: record.baseBranch });
+					target({ repo: record.repo, base: record.headBranch });
+					branch(record.repo, record.headBranch);
+					if (record.pr) pr(record.pr);
+				}
 				for (const effect of state.effects) {
 					if (effect.state.kind === "cancelled") continue;
 					action(effect.action);
 					if (effect.state.kind === "confirmed") {
 						result(effect.state.result);
 						if (effect.action.kind === "publishPr" && effect.action.pr === null && effect.state.result.kind === "published")
+							scope.maintenanceIntents?.push({ kind: "systemCreated", pr: effect.state.result.pr, effectId: effect.id });
+						if (effect.action.kind === "publishTreePr" && effect.action.pr === null && effect.state.result.kind === "treePrPublished")
 							scope.maintenanceIntents?.push({ kind: "systemCreated", pr: effect.state.result.pr, effectId: effect.id });
 					}
 				}
@@ -160,6 +197,8 @@ export function createSourceReader(github: GitHubPort) {
 				const effect = state?.effects.find((effect) => effect.id === receipt.effectId);
 				if (effect?.action.kind === "publishPr" && effect.action.pr === null && receipt.result.kind === "published")
 					scope.maintenanceIntents?.push({ kind: "systemCreated", pr: receipt.result.pr, effectId: effect.id });
+				if (effect?.action.kind === "publishTreePr" && effect.action.pr === null && receipt.result.kind === "treePrPublished")
+					scope.maintenanceIntents?.push({ kind: "systemCreated", pr: receipt.result.pr, effectId: effect.id });
 			}
 			if (state)
 				for (const effect of state.effects) {
@@ -170,6 +209,19 @@ export function createSourceReader(github: GitHubPort) {
 						effect.state.kind !== "cancelled"
 					) {
 						const candidates = await github.openPrsByHead(effect.action.headRepo, effect.action.branch, effect.action.target);
+						if (!candidates.ok) return candidates;
+						for (const candidate of candidates.value) pr(candidate.ref);
+					}
+					if (
+						effect.action.kind === "publishTreePr" &&
+						effect.action.pr === null &&
+						effect.state.kind !== "confirmed" &&
+						effect.state.kind !== "cancelled"
+					) {
+						const candidates = await github.openPrsByHead(effect.action.repo, effect.action.headBranch, {
+							repo: effect.action.repo,
+							base: effect.action.baseBranch,
+						});
 						if (!candidates.ok) return candidates;
 						for (const candidate of candidates.value) pr(candidate.ref);
 					}
@@ -192,18 +244,20 @@ export function createSourceReader(github: GitHubPort) {
 				)
 					return { ok: false, error: { kind: "unavailable", message: "Parent children changed during the complete read" } };
 			}
-			async function observeMerge(target: Target, merge: string | null): Promise<Result<null, PortError>> {
-				const head = targetHead(facts, target);
+			async function observeCommit(repository: Repo, ancestor: string | null, descendant: string | null): Promise<Result<null, PortError>> {
 				if (
-					merge &&
-					head &&
-					!facts.commits.some((item) => sameRepo(item.repo, target.repo) && item.ancestor === merge && item.descendant === head)
+					ancestor &&
+					descendant &&
+					!facts.commits.some((item) => sameRepo(item.repo, repository) && item.ancestor === ancestor && item.descendant === descendant)
 				) {
-					const contained = await github.contains(target.repo, merge, head);
+					const contained = await github.contains(repository, ancestor, descendant);
 					if (!contained.ok) return contained;
-					facts.commits.push({ repo: target.repo, ancestor: merge, descendant: head, result: contained.value });
+					facts.commits.push({ repo: repository, ancestor, descendant, result: contained.value });
 				}
 				return { ok: true, value: null };
+			}
+			async function observeMerge(target: Target, merge: string | null): Promise<Result<null, PortError>> {
+				return observeCommit(target.repo, merge, targetHead(facts, target));
 			}
 			if (state)
 				for (const ticket of state.tickets) {
@@ -218,8 +272,44 @@ export function createSourceReader(github: GitHubPort) {
 								: ticket.terminal?.kind === "merged"
 									? ticket.terminal.mergeSha
 									: null;
-					const compared = await observeMerge(resolution?.target ?? ticket.target, merge);
+					const effectiveTarget = resolution?.target ?? ticket.target;
+					const compared = await observeMerge(effectiveTarget, merge);
 					if (!compared.ok) return compared;
+					if (merge) {
+						const repoSnap = facts.repos.find((item) => sameRepo(item.repo, effectiveTarget.repo));
+						if (repoSnap && effectiveTarget.base !== repoSnap.defaultBranch) {
+							const direct = await observeCommit(effectiveTarget.repo, merge, repoSnap.defaultHead);
+							if (!direct.ok) return direct;
+						}
+					}
+				}
+			if (state?.closure)
+				for (const record of state.closure.treePrs ?? []) {
+					const observedPr = record.pr ? facts.prs.find((item) => sameRef(item.ref, record.pr!)) : undefined;
+					const treeHead = observedPr?.head ?? record.head;
+					if (treeHead) {
+						for (const ticket of state.tickets) {
+							if (ticket.terminal?.kind === "merged" && sameRepo(ticket.target.repo, record.repo)) {
+								const pre = await observeCommit(record.repo, ticket.terminal.mergeSha, treeHead);
+								if (!pre.ok) return pre;
+							}
+						}
+					}
+					const treeMerge = observedPr?.state.kind === "merged" ? observedPr.state.sha : record.mergeSha;
+					const repoSnap = facts.repos.find((item) => sameRepo(item.repo, record.repo));
+					const post = await observeCommit(record.repo, treeMerge, repoSnap?.defaultHead ?? null);
+					if (!post.ok) return post;
+				}
+			if (state)
+				for (const effect of state.effects) {
+					const current = effect.action;
+					if (current.kind !== "mergeTreePr" || effect.state.kind === "cancelled") continue;
+					const observedPr = facts.prs.find((item) => sameRef(item.ref, current.pr));
+					if (observedPr?.state.kind === "merged") {
+						const repoSnap = facts.repos.find((item) => sameRepo(item.repo, current.repo));
+						const post = await observeCommit(current.repo, observedPr.state.sha, repoSnap?.defaultHead ?? null);
+						if (!post.ok) return post;
+					}
 				}
 			const entries = operation?.op === "convene" ? operation.tickets : operation?.op === "resolve" ? (operation.add ?? []) : [];
 			for (const entry of entries) {

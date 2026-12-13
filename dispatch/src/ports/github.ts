@@ -1294,10 +1294,11 @@ export function createGitHubPort(options: { actor?: string; meerkat: MeerkatProj
 				await api(`${pathRepo(reference.repo)}/pulls/${reference.number}`, "PATCH", { title: input.title, body: input.body }, "publishPr");
 				return null;
 			}),
-		mergePr: (reference, head) =>
+		mergePr: (reference, head, options) =>
 			result(async () => {
 				if (Date.now() < blockedUntil)
 					throw new SourceFailure({ kind: "rateLimited", message: "Source rate limit reset has not been reached", resetAt: blockedUntil });
+				const method = options?.method === "squash" ? "--squash" : "--merge";
 				const output = await command(
 					[
 						"pr",
@@ -1305,7 +1306,8 @@ export function createGitHubPort(options: { actor?: string; meerkat: MeerkatProj
 						String(reference.number),
 						"--repo",
 						`${reference.repo.owner}/${reference.repo.name}`,
-						"--merge",
+						method,
+						...(options?.deleteBranch ? ["--delete-branch"] : []),
 						"--match-head-commit",
 						head,
 					],
@@ -1314,10 +1316,13 @@ export function createGitHubPort(options: { actor?: string; meerkat: MeerkatProj
 				);
 				if (output.timedOut) fail("uncertainOutcome", "Merge request timed out; source confirmation required");
 				if (output.code !== 0) {
-					// The CLI can perform multiple requests before failing. Without source
-					// confirmation its exit status alone cannot prove that no merge happened.
 					fail("uncertainOutcome", sanitize(output.stderr || "gh merge failed; source confirmation required"));
 				}
+				return null;
+			}),
+		createBranch: (repository, branch, sha) =>
+			result(async () => {
+				await api(`${pathRepo(repository)}/git/refs`, "POST", { ref: `refs/heads/${branch}`, sha }, "ensureBranch");
 				return null;
 			}),
 		rerunCheck: (repository, workflowRunId) =>

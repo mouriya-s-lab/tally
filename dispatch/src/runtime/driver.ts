@@ -12,7 +12,7 @@ import {
 } from "../domain/dag.ts";
 import { refKey } from "../domain/identity.ts";
 import { parseDispatchMeta } from "../domain/meta.ts";
-import type { Caller, IssueRef, IssueSnapshot, PortError, ReadonlyAgenda, Repo, Result } from "../domain/model.ts";
+import type { Caller, DeliveryMode, IssueRef, IssueSnapshot, PortError, ReadonlyAgenda, Repo, Result } from "../domain/model.ts";
 import type { CollisionEvidence } from "../ports/collision.ts";
 import { captureSuspendedOverlay, describeCollisionError, scanActiveWorktreeCollisions } from "../ports/collision.ts";
 import type { GitHubPort, HostPort, SeatMonitor } from "../ports/contracts.ts";
@@ -41,6 +41,7 @@ export type DriverOptions = {
 	readonly suspendedDir: string;
 	readonly collisions: CollisionEvidence;
 	readonly onTransition: (text: string) => void;
+	readonly deliveryMode?: DeliveryMode;
 	readonly now?: () => number;
 };
 
@@ -177,7 +178,13 @@ export class ProgrammaticDriver {
 		const compiled = compileAgendaDAG({ children: read.value.children, outside: read.value.outside });
 		if (!compiled.ok) return this.escalate(compiled.error.map(describeGraphDiagnostic));
 		const defaults = read.value.defaultBranches;
-		const convene = agendaConvene(read.value.parent, compiled.value, (repo) => defaults.get(repoKey(repo)) ?? null);
+		let deliveryMode: DeliveryMode = this.options.deliveryMode ?? "direct";
+		if (this.options.deliveryMode === undefined && typeof controller.workflowDeliveryMode === "function") {
+			const mode = await controller.workflowDeliveryMode();
+			if (!mode.ok) return this.escalate([runtimeErrorText(mode.error)]);
+			deliveryMode = mode.value;
+		}
+		const convene = agendaConvene(read.value.parent, compiled.value, (repo) => defaults.get(repoKey(repo)) ?? null, deliveryMode);
 		if (!convene.ok)
 			return this.escalate([
 				`${refKey(convene.error.issue)} has no target branch: add a dispatch:meta target or make the repository readable`,

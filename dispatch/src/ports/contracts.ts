@@ -7,6 +7,7 @@ import type {
 	Caller,
 	CheckAttempt,
 	ClosureGate,
+	CommandWorkspace,
 	CoordinatorProcess,
 	CreatedIssueObservation,
 	DeepReadonly,
@@ -57,6 +58,21 @@ export interface GitHubPort {
 export type AskRequest = { issue: IssueRef; comment: number; question: string; tier: Tier };
 export interface GuardiansPort {
 	requestAnswer(request: AskRequest): Promise<Result<200 | 202, PortError>>;
+}
+export type CommandRequest = {
+	readonly agendaId: AgendaId;
+	readonly argv: readonly string[];
+	readonly workspace: CommandWorkspace;
+	readonly timeoutSeconds: number;
+	readonly env: Readonly<Record<string, string>>;
+};
+export type CommandOutcome = {
+	readonly exitCode: number;
+	readonly stdout: string;
+	readonly stderr: string;
+};
+export interface CommandPort {
+	run(request: CommandRequest): Promise<Result<CommandOutcome, PortError>>;
 }
 export type StateError = { kind: "notFound" | "unsupportedFormat" | "corruptState" | "versionConflict" | "unavailable"; message: string };
 export type WorkflowError = { source: string; reason: string };

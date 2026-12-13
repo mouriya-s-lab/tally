@@ -27,12 +27,68 @@ export type JudgeSubject = "pullRequest" | "mergeCommit" | "parent";
 export type SeatOptions = { harness?: HarnessSpec; model?: string; effort?: string; cacheTtl?: CacheTtl; profile?: SeatProfile };
 export type StateProfile = { profile?: SeatProfile };
 export type Judge = { role: Role; agent: string; brief: string; stance?: JudgeStance } & SeatOptions;
+export const COMMAND_WORKSPACES = ["coordinator", "commit", "base"] as const;
+export type CommandWorkspaceKind = (typeof COMMAND_WORKSPACES)[number];
+export const TICKET_COMMAND_CONFIRMS = ["merged", "issueClosed", "exitZero"] as const;
+export type TicketCommandConfirm = (typeof TICKET_COMMAND_CONFIRMS)[number];
+export const PARENT_COMMAND_CONFIRMS = ["parentClosed", "exitZero"] as const;
+export type ParentCommandConfirm = (typeof PARENT_COMMAND_CONFIRMS)[number];
+export type CommandSubject = "ticket" | "pullRequest" | "mergeCommit";
+export const DEFAULT_CHECK_TIMEOUT_SECONDS = 60;
+export const DEFAULT_COMMAND_TIMEOUT_SECONDS = 120;
 export type Observe = { checksFailed: string; conflict: string; behind: string; drift: string };
 export type TicketAction =
 	| { kind: "publishPr" }
 	| { kind: "merge"; requires: string[]; observe: Observe }
 	| { kind: "closeIssue"; requires: string[] }
-	| { kind: "rerunChecks" };
+	| { kind: "rerunChecks" }
+	| {
+			kind: "command";
+			command: string[];
+			confirm: "merged";
+			subject: "pullRequest";
+			workspace: "coordinator" | "commit";
+			timeoutSeconds: number;
+			requires: string[];
+			observe: Observe;
+	  }
+	| {
+			kind: "command";
+			command: string[];
+			confirm: "issueClosed";
+			subject: "mergeCommit";
+			workspace: "coordinator" | "commit";
+			timeoutSeconds: number;
+			requires: string[];
+	  }
+	| {
+			kind: "command";
+			command: string[];
+			confirm: "exitZero";
+			subject: "ticket";
+			workspace: "coordinator" | "base";
+			timeoutSeconds: number;
+			requires: string[];
+	  }
+	| {
+			kind: "command";
+			command: string[];
+			confirm: "exitZero";
+			subject: "pullRequest";
+			workspace: "coordinator" | "commit";
+			timeoutSeconds: number;
+			requires: string[];
+			observe: Observe;
+	  }
+	| {
+			kind: "command";
+			command: string[];
+			confirm: "exitZero";
+			subject: "mergeCommit";
+			workspace: "coordinator" | "commit";
+			timeoutSeconds: number;
+			requires: string[];
+	  };
 export type TicketState =
 	| ({
 			kind: "work";
@@ -57,12 +113,48 @@ export type TicketState =
 			guard: Guard | null;
 			on: { passed: Route; rejected: Route; escalated: Route };
 	  } & StateProfile)
+	| {
+			kind: "check";
+			subject: "pullRequest";
+			command: string[];
+			workspace: "coordinator" | "commit";
+			timeoutSeconds: number;
+			guard: Guard | null;
+			observe: Observe;
+			on: { passed: Route; failed: Route; error: Route };
+	  }
+	| {
+			kind: "check";
+			subject: "mergeCommit";
+			command: string[];
+			workspace: "coordinator" | "commit";
+			timeoutSeconds: number;
+			guard: Guard | null;
+			on: { passed: Route; failed: Route; error: Route };
+	  }
 	| { kind: "action"; action: TicketAction; guard: Guard | null; on: { done: Route } }
 	| { kind: "decision"; guard: Guard | null; observe: Observe; branches: Branch[]; otherwise: string | null }
 	| { kind: "final"; guard: Guard | null };
-export type ParentAction = { kind: "closeParent"; requires: string[] };
+export type ParentAction =
+	| { kind: "closeParent"; requires: string[] }
+	| {
+			kind: "command";
+			command: string[];
+			confirm: ParentCommandConfirm;
+			workspace: "coordinator" | "base";
+			timeoutSeconds: number;
+			requires: string[];
+	  };
 export type ParentState =
 	| ({ kind: "judge"; judges: Judge[]; guard: Guard | null; on: { passed: Route; rejected: Route; escalated: Route } } & StateProfile)
+	| {
+			kind: "check";
+			command: string[];
+			workspace: "coordinator" | "base";
+			timeoutSeconds: number;
+			guard: Guard | null;
+			on: { passed: Route; failed: Route; error: Route };
+	  }
 	| { kind: "action"; action: ParentAction; guard: Guard | null; on: { done: Route } }
 	| { kind: "decision"; guard: Guard | null; branches: Branch[]; otherwise: string | null }
 	| { kind: "final"; guard: Guard | null };
@@ -236,6 +328,94 @@ function observe(value: unknown, path: string): Observe {
 		drift: target("drift"),
 	};
 }
+const TICKET_BASE_VARS: ReadonlySet<string> = new Set([
+	"agenda.id",
+	"ticket.id",
+	"issue.ref",
+	"issue.owner",
+	"issue.repo",
+	"issue.number",
+	"target.repo",
+	"target.owner",
+	"target.name",
+	"target.base",
+]);
+const PULL_REQUEST_VARS: ReadonlySet<string> = new Set([
+	...TICKET_BASE_VARS,
+	"pr.ref",
+	"pr.owner",
+	"pr.repo",
+	"pr.number",
+	"pr.head",
+	"pr.branch",
+	"pr.headRepo",
+]);
+const MERGE_COMMIT_VARS: ReadonlySet<string> = new Set([...TICKET_BASE_VARS, "merge.sha", "pr.ref", "pr.owner", "pr.repo", "pr.number"]);
+const PARENT_VARS: ReadonlySet<string> = new Set(["agenda.id", "closure.id", "parent.ref", "parent.owner", "parent.repo", "parent.number"]);
+
+function scanTemplate(value: string, resolve: (variable: string) => Result<string, string>): Result<string, string> {
+	let output = "";
+	let cursor = 0;
+	while (cursor < value.length) {
+		const open = value.indexOf("{{", cursor);
+		const close = value.indexOf("}}", cursor);
+		if (close !== -1 && (open === -1 || close < open)) return { ok: false, error: "stray '}}' in command template" };
+		if (open === -1) {
+			output += value.slice(cursor);
+			break;
+		}
+		output += value.slice(cursor, open);
+		const end = value.indexOf("}}", open + 2);
+		if (end === -1) return { ok: false, error: "unclosed '{{' in command template" };
+		const nested = value.indexOf("{{", open + 2);
+		if (nested !== -1 && nested < end) return { ok: false, error: "unclosed '{{' in command template" };
+		const variable = value.slice(open + 2, end);
+		if (variable.trim().length === 0) return { ok: false, error: "empty '{{}}' placeholder in command template" };
+		if (variable !== variable.trim()) return { ok: false, error: `placeholder '{{${variable}}}' must not contain surrounding whitespace` };
+		const substituted = resolve(variable);
+		if (!substituted.ok) return substituted;
+		output += substituted.value;
+		cursor = end + 2;
+	}
+	return { ok: true, value: output };
+}
+
+export function interpolateCommand(argv: readonly string[], vars: Readonly<Record<string, string>>): Result<string[], string> {
+	const result: string[] = [];
+	for (const [index, arg] of argv.entries()) {
+		const resolved = scanTemplate(arg, (variable) =>
+			Object.hasOwn(vars, variable)
+				? { ok: true, value: vars[variable]! }
+				: { ok: false, error: `missing template variable '{{${variable}}}' in command[${index}]` },
+		);
+		if (!resolved.ok) return resolved;
+		result.push(resolved.value);
+	}
+	return { ok: true, value: result };
+}
+
+function commandArgs(value: unknown, path: string, allowed: ReadonlySet<string>): string[] {
+	const items = list(value, path);
+	if (!items.length) throw new Invalid(path, "must list at least one command argument");
+	return items.map((item, index) => {
+		const itemPath = `${path}[${index}]`;
+		const arg = text(item, itemPath);
+		const checked = scanTemplate(arg, (variable) =>
+			allowed.has(variable)
+				? { ok: true, value: "" }
+				: { ok: false, error: `unknown template variable '{{${variable}}}'; allowed: ${[...allowed].join(", ")}` },
+		);
+		if (!checked.ok) throw new Invalid(itemPath, checked.error);
+		return arg;
+	});
+}
+
+function timeoutSeconds(value: unknown, path: string, fallback: number): number {
+	if (value === undefined) return fallback;
+	if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1) throw new Invalid(path, "must be a positive whole number");
+	return value;
+}
+
 function requires(value: unknown, path: string): string[] {
 	return value === undefined ? [] : list(value, path).map((item, index) => name(item, `${path}[${index}]`));
 }
@@ -253,13 +433,17 @@ function ticketState(value: unknown, path: string): TicketState {
 			"subject",
 			"judges",
 			"action",
+			"command",
+			"confirm",
+			"workspace",
+			"timeoutSeconds",
 			"requires",
 			"observe",
 			"branches",
 			"on",
 		]).kind,
 		`${path}.kind`,
-		["work", "judge", "action", "decision", "final"],
+		["work", "judge", "check", "action", "decision", "final"],
 	);
 	switch (kind) {
 		case "work": {
@@ -297,13 +481,183 @@ function ticketState(value: unknown, path: string): TicketState {
 				? { kind, subject, ...common, observe: observe(raw.observe, `${path}.observe`) }
 				: { kind, subject, ...common };
 		}
+		case "check": {
+			const subject = oneOf(
+				record(value, path, ["kind", ...GUARD, "subject", "command", "workspace", "timeoutSeconds", "observe", "on"]).subject,
+				`${path}.subject`,
+				["pullRequest", "mergeCommit"],
+			);
+			const raw = record(
+				value,
+				path,
+				subject === "pullRequest"
+					? ["kind", ...GUARD, "subject", "command", "workspace", "timeoutSeconds", "observe", "on"]
+					: ["kind", ...GUARD, "subject", "command", "workspace", "timeoutSeconds", "on"],
+			);
+			const workspace = raw.workspace === undefined ? "coordinator" : oneOf(raw.workspace, `${path}.workspace`, ["coordinator", "commit"]);
+			const common = {
+				command: commandArgs(raw.command, `${path}.command`, subject === "pullRequest" ? PULL_REQUEST_VARS : MERGE_COMMIT_VARS),
+				workspace,
+				timeoutSeconds: timeoutSeconds(raw.timeoutSeconds, `${path}.timeoutSeconds`, DEFAULT_CHECK_TIMEOUT_SECONDS),
+				guard: guard(raw, path),
+				on: outcomes(raw.on, `${path}.on`, ["passed", "failed", "error"]),
+			};
+			return subject === "pullRequest"
+				? { kind, subject, ...common, observe: observe(raw.observe, `${path}.observe`) }
+				: { kind, subject, ...common };
+		}
 		case "action": {
-			const action = oneOf(record(value, path, ["kind", ...GUARD, "action", "requires", "observe", "on"]).action, `${path}.action`, [
-				"publishPr",
-				"merge",
-				"closeIssue",
-				"rerunChecks",
+			const prelim = record(value, path, [
+				"kind",
+				...GUARD,
+				"action",
+				"command",
+				"confirm",
+				"subject",
+				"workspace",
+				"timeoutSeconds",
+				"requires",
+				"observe",
+				"on",
 			]);
+			const action = oneOf(prelim.action, `${path}.action`, ["publishPr", "merge", "closeIssue", "rerunChecks", "command"]);
+			if (action === "command") {
+				const confirm = oneOf(prelim.confirm, `${path}.confirm`, TICKET_COMMAND_CONFIRMS);
+				if (confirm === "merged") {
+					const subject = prelim.subject === undefined ? "pullRequest" : oneOf(prelim.subject, `${path}.subject`, ["pullRequest"]);
+					const raw = record(value, path, [
+						"kind",
+						...GUARD,
+						"action",
+						"command",
+						"confirm",
+						"subject",
+						"workspace",
+						"timeoutSeconds",
+						"requires",
+						"observe",
+						"on",
+					]);
+					return {
+						kind,
+						action: {
+							kind: "command",
+							command: commandArgs(raw.command, `${path}.command`, PULL_REQUEST_VARS),
+							confirm,
+							subject,
+							workspace: raw.workspace === undefined ? "coordinator" : oneOf(raw.workspace, `${path}.workspace`, ["coordinator", "commit"]),
+							timeoutSeconds: timeoutSeconds(raw.timeoutSeconds, `${path}.timeoutSeconds`, DEFAULT_COMMAND_TIMEOUT_SECONDS),
+							requires: requires(raw.requires, `${path}.requires`),
+							observe: observe(raw.observe, `${path}.observe`),
+						},
+						guard: guard(raw, path),
+						on: outcomes(raw.on, `${path}.on`, ["done"]),
+					};
+				}
+				if (confirm === "issueClosed") {
+					const subject = prelim.subject === undefined ? "mergeCommit" : oneOf(prelim.subject, `${path}.subject`, ["mergeCommit"]);
+					const raw = record(value, path, [
+						"kind",
+						...GUARD,
+						"action",
+						"command",
+						"confirm",
+						"subject",
+						"workspace",
+						"timeoutSeconds",
+						"requires",
+						"on",
+					]);
+					return {
+						kind,
+						action: {
+							kind: "command",
+							command: commandArgs(raw.command, `${path}.command`, MERGE_COMMIT_VARS),
+							confirm,
+							subject,
+							workspace: raw.workspace === undefined ? "coordinator" : oneOf(raw.workspace, `${path}.workspace`, ["coordinator", "commit"]),
+							timeoutSeconds: timeoutSeconds(raw.timeoutSeconds, `${path}.timeoutSeconds`, DEFAULT_COMMAND_TIMEOUT_SECONDS),
+							requires: requires(raw.requires, `${path}.requires`),
+						},
+						guard: guard(raw, path),
+						on: outcomes(raw.on, `${path}.on`, ["done"]),
+					};
+				}
+				const subject =
+					prelim.subject === undefined ? "ticket" : oneOf(prelim.subject, `${path}.subject`, ["ticket", "pullRequest", "mergeCommit"]);
+				if (subject === "pullRequest") {
+					const raw = record(value, path, [
+						"kind",
+						...GUARD,
+						"action",
+						"command",
+						"confirm",
+						"subject",
+						"workspace",
+						"timeoutSeconds",
+						"requires",
+						"observe",
+						"on",
+					]);
+					return {
+						kind,
+						action: {
+							kind: "command",
+							command: commandArgs(raw.command, `${path}.command`, PULL_REQUEST_VARS),
+							confirm,
+							subject,
+							workspace: raw.workspace === undefined ? "coordinator" : oneOf(raw.workspace, `${path}.workspace`, ["coordinator", "commit"]),
+							timeoutSeconds: timeoutSeconds(raw.timeoutSeconds, `${path}.timeoutSeconds`, DEFAULT_COMMAND_TIMEOUT_SECONDS),
+							requires: requires(raw.requires, `${path}.requires`),
+							observe: observe(raw.observe, `${path}.observe`),
+						},
+						guard: guard(raw, path),
+						on: outcomes(raw.on, `${path}.on`, ["done"]),
+					};
+				}
+				const raw = record(value, path, [
+					"kind",
+					...GUARD,
+					"action",
+					"command",
+					"confirm",
+					"subject",
+					"workspace",
+					"timeoutSeconds",
+					"requires",
+					"on",
+				]);
+				if (subject === "mergeCommit") {
+					return {
+						kind,
+						action: {
+							kind: "command",
+							command: commandArgs(raw.command, `${path}.command`, MERGE_COMMIT_VARS),
+							confirm,
+							subject,
+							workspace: raw.workspace === undefined ? "coordinator" : oneOf(raw.workspace, `${path}.workspace`, ["coordinator", "commit"]),
+							timeoutSeconds: timeoutSeconds(raw.timeoutSeconds, `${path}.timeoutSeconds`, DEFAULT_COMMAND_TIMEOUT_SECONDS),
+							requires: requires(raw.requires, `${path}.requires`),
+						},
+						guard: guard(raw, path),
+						on: outcomes(raw.on, `${path}.on`, ["done"]),
+					};
+				}
+				return {
+					kind,
+					action: {
+						kind: "command",
+						command: commandArgs(raw.command, `${path}.command`, TICKET_BASE_VARS),
+						confirm,
+						subject,
+						workspace: raw.workspace === undefined ? "coordinator" : oneOf(raw.workspace, `${path}.workspace`, ["coordinator", "base"]),
+						timeoutSeconds: timeoutSeconds(raw.timeoutSeconds, `${path}.timeoutSeconds`, DEFAULT_COMMAND_TIMEOUT_SECONDS),
+						requires: requires(raw.requires, `${path}.requires`),
+					},
+					guard: guard(raw, path),
+					on: outcomes(raw.on, `${path}.on`, ["done"]),
+				};
+			}
 			const raw = record(
 				value,
 				path,
@@ -336,9 +690,23 @@ function ticketState(value: unknown, path: string): TicketState {
 }
 function parentState(value: unknown, path: string): ParentState {
 	const kind = oneOf(
-		record(value, path, ["kind", "when", "otherwise", "judges", "profile", "action", "requires", "branches", "on"]).kind,
+		record(value, path, [
+			"kind",
+			"when",
+			"otherwise",
+			"judges",
+			"profile",
+			"action",
+			"command",
+			"confirm",
+			"workspace",
+			"timeoutSeconds",
+			"requires",
+			"branches",
+			"on",
+		]).kind,
 		`${path}.kind`,
-		["judge", "action", "decision", "final"],
+		["judge", "check", "action", "decision", "final"],
 	);
 	switch (kind) {
 		case "judge": {
@@ -351,9 +719,57 @@ function parentState(value: unknown, path: string): ParentState {
 				...stateProfile(raw, path),
 			};
 		}
+		case "check": {
+			const raw = record(value, path, ["kind", ...GUARD, "command", "workspace", "timeoutSeconds", "on"]);
+			return {
+				kind,
+				command: commandArgs(raw.command, `${path}.command`, PARENT_VARS),
+				workspace: raw.workspace === undefined ? "coordinator" : oneOf(raw.workspace, `${path}.workspace`, ["coordinator", "base"]),
+				timeoutSeconds: timeoutSeconds(raw.timeoutSeconds, `${path}.timeoutSeconds`, DEFAULT_CHECK_TIMEOUT_SECONDS),
+				guard: guard(raw, path),
+				on: outcomes(raw.on, `${path}.on`, ["passed", "failed", "error"]),
+			};
+		}
 		case "action": {
+			const prelim = record(value, path, [
+				"kind",
+				...GUARD,
+				"action",
+				"command",
+				"confirm",
+				"workspace",
+				"timeoutSeconds",
+				"requires",
+				"on",
+			]);
+			const action = oneOf(prelim.action, `${path}.action`, ["closeParent", "command"]);
+			if (action === "command") {
+				const raw = record(value, path, [
+					"kind",
+					...GUARD,
+					"action",
+					"command",
+					"confirm",
+					"workspace",
+					"timeoutSeconds",
+					"requires",
+					"on",
+				]);
+				return {
+					kind,
+					action: {
+						kind: "command",
+						command: commandArgs(raw.command, `${path}.command`, PARENT_VARS),
+						confirm: oneOf(raw.confirm, `${path}.confirm`, PARENT_COMMAND_CONFIRMS),
+						workspace: raw.workspace === undefined ? "coordinator" : oneOf(raw.workspace, `${path}.workspace`, ["coordinator", "base"]),
+						timeoutSeconds: timeoutSeconds(raw.timeoutSeconds, `${path}.timeoutSeconds`, DEFAULT_COMMAND_TIMEOUT_SECONDS),
+						requires: requires(raw.requires, `${path}.requires`),
+					},
+					guard: guard(raw, path),
+					on: outcomes(raw.on, `${path}.on`, ["done"]),
+				};
+			}
 			const raw = record(value, path, ["kind", ...GUARD, "action", "requires", "on"]);
-			const action = oneOf(raw.action, `${path}.action`, ["closeParent"]);
 			return {
 				kind,
 				action: { kind: action, requires: requires(raw.requires, `${path}.requires`) },
@@ -414,7 +830,7 @@ function targets(state: AnyState): string[] {
 	const observed =
 		"observe" in state
 			? Object.values(state.observe)
-			: state.kind === "action" && state.action.kind === "merge"
+			: state.kind === "action" && "observe" in state.action
 				? Object.values(state.action.observe)
 				: [];
 	return [
@@ -516,26 +932,29 @@ function validate(workflow: Workflow): void {
 			if (!accepts(path.startsWith("parent") ? parent[item] : ticket[item]))
 				throw new Invalid(path, `requires ${item}, which is not ${what}`);
 	};
+	const isPrGate = (item: AnyState | undefined) =>
+		(item?.kind === "judge" || item?.kind === "check") && "subject" in item && item.subject === "pullRequest";
+	const isMergeCommitGate = (item: AnyState | undefined) =>
+		(item?.kind === "judge" || item?.kind === "check") && "subject" in item && item.subject === "mergeCommit";
+	const isParentGate = (item: AnyState | undefined) => item?.kind === "judge" || item?.kind === "check";
 	for (const [key, state] of Object.entries(ticket))
 		if (state.kind === "action") {
 			if (state.action.kind === "merge")
-				required(
-					`ticket.states.${key}.requires`,
-					state.action.requires,
-					(item) => item?.kind === "judge" && "subject" in item && item.subject === "pullRequest",
-					"a pullRequest judge state",
-				);
+				required(`ticket.states.${key}.requires`, state.action.requires, isPrGate, "a pullRequest judge or check state");
 			if (state.action.kind === "closeIssue")
-				required(
-					`ticket.states.${key}.requires`,
-					state.action.requires,
-					(item) => item?.kind === "judge" && "subject" in item && item.subject === "mergeCommit",
-					"a mergeCommit judge state",
-				);
+				required(`ticket.states.${key}.requires`, state.action.requires, isMergeCommitGate, "a mergeCommit judge or check state");
+			if (state.action.kind === "command") {
+				if (state.action.subject === "ticket") {
+					if (state.action.requires.length > 0)
+						throw new Invalid(`ticket.states.${key}.requires`, "ticket-subject command actions cannot declare requires");
+				} else if (state.action.subject === "pullRequest")
+					required(`ticket.states.${key}.requires`, state.action.requires, isPrGate, "a pullRequest judge or check state");
+				else required(`ticket.states.${key}.requires`, state.action.requires, isMergeCommitGate, "a mergeCommit judge or check state");
+			}
 		}
 	for (const [key, state] of Object.entries(parent))
 		if (state.kind === "action")
-			required(`parent.states.${key}.requires`, state.action.requires, (item) => item?.kind === "judge", "a parent judge state");
+			required(`parent.states.${key}.requires`, state.action.requires, isParentGate, "a parent judge or check state");
 }
 
 export function parseWorkflow(value: unknown): Result<Workflow, ParseError> {
@@ -670,8 +1089,33 @@ export function encodeWorkflow(workflow: Workflow): unknown {
 					...(state.subject === "pullRequest" ? { observe: state.observe } : {}),
 					on: on(state.on),
 				};
+			case "check":
+				return {
+					kind: state.kind,
+					...guard(state.guard),
+					subject: state.subject,
+					command: state.command,
+					workspace: state.workspace,
+					timeoutSeconds: state.timeoutSeconds,
+					...(state.subject === "pullRequest" ? { observe: state.observe } : {}),
+					on: on(state.on),
+				};
 			case "action": {
 				const action = state.action;
+				if (action.kind === "command")
+					return {
+						kind: state.kind,
+						...guard(state.guard),
+						action: action.kind,
+						command: action.command,
+						confirm: action.confirm,
+						subject: action.subject,
+						workspace: action.workspace,
+						timeoutSeconds: action.timeoutSeconds,
+						requires: action.requires,
+						...(action.subject === "pullRequest" ? { observe: action.observe } : {}),
+						on: on(state.on),
+					};
 				return {
 					kind: state.kind,
 					...guard(state.guard),
@@ -691,7 +1135,28 @@ export function encodeWorkflow(workflow: Workflow): unknown {
 		switch (state.kind) {
 			case "judge":
 				return { kind: state.kind, ...guard(state.guard), judges: judges(state.judges), ...stateProfile(state), on: on(state.on) };
+			case "check":
+				return {
+					kind: state.kind,
+					...guard(state.guard),
+					command: state.command,
+					workspace: state.workspace,
+					timeoutSeconds: state.timeoutSeconds,
+					on: on(state.on),
+				};
 			case "action":
+				if (state.action.kind === "command")
+					return {
+						kind: state.kind,
+						...guard(state.guard),
+						action: state.action.kind,
+						command: state.action.command,
+						confirm: state.action.confirm,
+						workspace: state.action.workspace,
+						timeoutSeconds: state.action.timeoutSeconds,
+						requires: state.action.requires,
+						on: on(state.on),
+					};
 				return {
 					kind: state.kind,
 					...guard(state.guard),

@@ -40,6 +40,7 @@ export type WriteBoundaryRule =
 	| "agenda-save-home"
 	| "github-write-home"
 	| "guardians-write-home"
+	| "command-run-home"
 	| "create-agent-session-home"
 	| "oar-launch-home"
 	| "active-tools-home"
@@ -64,6 +65,7 @@ type ContractTypes = {
 	readonly agendaFiles: Type | undefined;
 	readonly gitHubPort: Type | undefined;
 	readonly guardiansPort: Type | undefined;
+	readonly commandPort: Type | undefined;
 	readonly extensionApi: Type | undefined;
 	readonly internalUrlRouter: Type | undefined;
 };
@@ -94,6 +96,7 @@ const WATCHED_TARGETS: ReadonlySet<string> = new Set([
 	"save",
 	...GITHUB_MUTATORS,
 	"requestAnswer",
+	"run",
 	"createAgentSession",
 	...OAR_LAUNCHERS,
 	"setActiveTools",
@@ -483,14 +486,15 @@ async function loadContractTypes(project: Project, root: string): Promise<Contra
 	const contractsFile = path.join(root, "src/ports/contracts.ts");
 	const activeToolsFile = path.join(root, "omomp-shared/active-tools.ts");
 	const internalUrlFile = path.join(root, "omomp-shared/internal-url.ts");
-	const [agendaFiles, gitHubPort, guardiansPort, extensionApi, internalUrlRouter] = await Promise.all([
+	const [agendaFiles, gitHubPort, guardiansPort, commandPort, extensionApi, internalUrlRouter] = await Promise.all([
 		declaredTypeInFile(project, contractsFile, "AgendaFiles"),
 		declaredTypeInFile(project, contractsFile, "GitHubPort"),
 		declaredTypeInFile(project, contractsFile, "GuardiansPort"),
+		declaredTypeInFile(project, contractsFile, "CommandPort"),
 		importedTypeInFile(project, activeToolsFile, "ExtensionAPI"),
 		importedTypeInFile(project, internalUrlFile, "InternalUrlRouter"),
 	]);
-	return { agendaFiles, gitHubPort, guardiansPort, extensionApi, internalUrlRouter };
+	return { agendaFiles, gitHubPort, guardiansPort, commandPort, extensionApi, internalUrlRouter };
 }
 
 function isContractOwner(target: ResolvedTarget, ownerName: string): boolean {
@@ -541,6 +545,16 @@ async function checkCall(
 			(await matchesContract(project.checker, contracts.guardiansPort, target.receiverType, "requestAnswer", calleeType));
 		if (isGuardiansWrite && !CONTROLLER_HOME.test(file)) {
 			failures.push({ rule: "guardians-write-home", file, line, target: "GuardiansPort.requestAnswer", text });
+		}
+		return;
+	}
+
+	if (target.name === "run") {
+		const isCommandRun =
+			isContractOwner(target, "CommandPort") ||
+			(await matchesContract(project.checker, contracts.commandPort, target.receiverType, "run", calleeType));
+		if (isCommandRun && !CONTROLLER_HOME.test(file)) {
+			failures.push({ rule: "command-run-home", file, line, target: "CommandPort.run", text });
 		}
 		return;
 	}

@@ -1,11 +1,11 @@
 import { agendaConcluded, awaitsLaunch, ESCALATES_ON_FAILURE } from "../domain/engine.ts";
-import type { Action, ReadonlyAgenda, Role } from "../domain/model.ts";
+import type { EffectAction, ReadonlyAgenda, Role } from "../domain/model.ts";
 import { ESCALATED, parentSeatRoles, SUSPENDED_ON_GRAPH, ticketSeatRoles } from "../domain/workflow.ts";
 
 export type AttentionItem =
 	| { readonly kind: "launch"; readonly ticket: string }
 	| { readonly kind: "escalated"; readonly ticket: string; readonly revision: number }
-	| { readonly kind: "failed"; readonly ticket: string; readonly effect: string; readonly action: Action["kind"] }
+	| { readonly kind: "failed"; readonly ticket: string; readonly effect: string; readonly action: EffectAction["kind"] }
 	| { readonly kind: "suspended"; readonly ticket: string; readonly revision: number; readonly leader: string }
 	| { readonly kind: "finish" };
 

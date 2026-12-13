@@ -1,7 +1,8 @@
 import { contains, repoKey, sameRef, sameRepo, targetHead } from "../domain/identity.ts";
 import type {
-	Action,
 	ConveneInput,
+	DeepReadonly,
+	EffectAction,
 	EffectResult,
 	Facts,
 	IssueRef,
@@ -55,7 +56,7 @@ export function createSourceReader(github: GitHubPort) {
 				repo(value);
 				if (!scope.branches.some((item) => sameRepo(item.repo, value) && item.name === name)) scope.branches.push({ repo: value, name });
 			}
-			function action(value: Action): void {
+			function action(value: DeepReadonly<EffectAction>): void {
 				switch (value.kind) {
 					case "publishPr":
 						issue(value.issue);
@@ -86,6 +87,17 @@ export function createSourceReader(github: GitHubPort) {
 						pr(value.pr);
 						scope.checkRuns.push({ repo: value.repo, runId: value.workflowRunId });
 						break;
+					case "runCheck":
+						if (value.workspace.kind === "base") target(value.workspace.target);
+						else if (value.workspace.kind === "commit") repo(value.workspace.repo);
+						break;
+					case "runCommand":
+						if (value.issue) issue(value.issue);
+						if (value.pr) pr(value.pr);
+						if (value.target) target(value.target);
+						if (value.workspace.kind === "base") target(value.workspace.target);
+						else if (value.workspace.kind === "commit") repo(value.workspace.repo);
+						break;
 				}
 			}
 			function result(value: EffectResult): void {
@@ -108,6 +120,9 @@ export function createSourceReader(github: GitHubPort) {
 						break;
 					case "rerun":
 						repo(value.repo);
+						break;
+					case "checked":
+					case "command":
 						break;
 				}
 			}

@@ -100,9 +100,51 @@ export type {
 	BrokerAskRecord,
 	BrokerAskState,
 } from "./triage.ts";
-export type { JudgeStance, JudgeSubject, ParentAction, SeatOptions } from "./workflow.ts";
+export type {
+	CommandSubject,
+	CommandWorkspaceKind,
+	JudgeStance,
+	JudgeSubject,
+	ParentAction,
+	ParentCommandConfirm,
+	SeatOptions,
+	TicketCommandConfirm,
+} from "./workflow.ts";
 export type { Workflow };
 export type Action = z.infer<typeof actionSchema>;
+export const commandWorkspaceSchema = z.union([
+	object({ kind: z.literal("coordinator") }),
+	object({ kind: z.literal("commit"), repo: repoSchema, sha: shaSchema, pull: revision.nullable() }),
+	object({ kind: z.literal("base"), target: targetSchema }),
+]);
+export type CommandWorkspace = z.infer<typeof commandWorkspaceSchema>;
+export const runCheckActionSchema = object({
+	kind: z.literal("runCheck"),
+	state: text,
+	subject: z.enum(["pullRequest", "mergeCommit", "parent"]),
+	argv: z.array(text).min(1),
+	workspace: commandWorkspaceSchema,
+	timeoutSeconds: revision,
+	stampHash: hashSchema,
+});
+export type RunCheckAction = z.infer<typeof runCheckActionSchema>;
+export const runCommandActionSchema = object({
+	kind: z.literal("runCommand"),
+	state: text,
+	confirm: z.enum(["merged", "issueClosed", "parentClosed", "exitZero"]),
+	subject: z.enum(["ticket", "pullRequest", "mergeCommit", "parent"]),
+	argv: z.array(text).min(1),
+	workspace: commandWorkspaceSchema,
+	timeoutSeconds: revision,
+	issue: issueRefSchema.nullable(),
+	pr: prRefSchema.nullable(),
+	head: shaSchema.nullable(),
+	target: targetSchema.nullable(),
+	stampHash: hashSchema.nullable(),
+});
+export type RunCommandAction = z.infer<typeof runCommandActionSchema>;
+export const effectActionSchema = z.union([actionSchema, runCheckActionSchema, runCommandActionSchema]);
+export type EffectAction = z.infer<typeof effectActionSchema>;
 export const lifecycleEventSchema = object({ id: text, at: millisSchema });
 export type LifecycleEvent = z.infer<typeof lifecycleEventSchema>;
 export const issueMeerkatSchema = object({
@@ -328,6 +370,20 @@ export const ticketGateSchema = object({
 export type TicketGate = z.infer<typeof ticketGateSchema>;
 export const parentGateSchema = object({ stamp: parentStampSchema, verdicts: z.array(verdictSchema) });
 export type ParentGate = z.infer<typeof parentGateSchema>;
+export const ticketCheckGateSchema = object({
+	stamp: z.union([pullRequestStampSchema, mergeCommitStampSchema]),
+	status: z.enum(["pending", "passed", "failed"]),
+	exitCode: z.number().int().nullable(),
+	note: z.string(),
+});
+export type TicketCheckGate = z.infer<typeof ticketCheckGateSchema>;
+export const parentCheckGateSchema = object({
+	stamp: parentStampSchema,
+	status: z.enum(["pending", "passed", "failed"]),
+	exitCode: z.number().int().nullable(),
+	note: z.string(),
+});
+export type ParentCheckGate = z.infer<typeof parentCheckGateSchema>;
 const visitsSchema = z.record(z.string(), ordinal);
 export const noteAuthorSchema = z.union([
 	object({ kind: z.literal("seat"), role: roleSchema }),
@@ -356,6 +412,7 @@ export const ticketSchema = object({
 		body: z.string(),
 	}).nullable(),
 	gates: z.record(z.string(), ticketGateSchema),
+	checkGates: z.record(z.string(), ticketCheckGateSchema).default(() => ({})),
 	rulings: z.array(object({ at: millisSchema, summary: text })),
 	notes: z.array(
 		object({
@@ -405,12 +462,23 @@ export const effectResultSchema = z.union([
 		comment: revision,
 		status: z.union([z.literal(200), z.literal(202)]),
 	}),
+	object({
+		kind: z.literal("checked"),
+		outcome: z.enum(["passed", "failed"]),
+		exitCode: z.number().int(),
+		note: z.string(),
+	}),
+	object({
+		kind: z.literal("command"),
+		exitCode: z.literal(0),
+		output: z.string(),
+	}),
 ]);
 export type EffectResult = z.infer<typeof effectResultSchema>;
 export const effectSchema = object({
 	id: idSchema,
 	ticketId: idSchema,
-	action: actionSchema,
+	action: effectActionSchema,
 	origin: object({ state: text, revision }).nullable(),
 	attempt: ordinal,
 	state: z.union([
@@ -429,6 +497,7 @@ export const closureSchema = object({
 	stamp: parentStampSchema,
 	visits: visitsSchema,
 	gates: z.record(z.string(), parentGateSchema),
+	checkGates: z.record(z.string(), parentCheckGateSchema).default(() => ({})),
 	rulings: z.array(object({ at: millisSchema, summary: text })),
 	notes: z.array(text),
 });

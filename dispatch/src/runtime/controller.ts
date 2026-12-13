@@ -6,16 +6,19 @@ import {
 	availableRoles,
 	awaitsLaunch,
 	belongsTo,
+	buildCommandContextJson,
 	closureRoles,
 	confirmEffect,
 	createAgenda,
 	currentSeat,
 	effectPrecondition,
 	failEffect,
+	formatCommandOutput,
 	REPLAYABLE,
 	reconciled,
 	type SuspendRequest,
 	satisfiedResult,
+	settleCheck,
 	statusOnDone,
 	suspendTicket,
 	ticketDefinition,
@@ -23,6 +26,7 @@ import {
 } from "../domain/engine.ts";
 import { refKey, sameRef, sameRepo } from "../domain/identity.ts";
 import {
+	type Action,
 	type Agenda,
 	type Caller,
 	type DeepReadonly,
@@ -45,8 +49,11 @@ import {
 import { defaultSeatProfile } from "../domain/profile.ts";
 import { type SeatStop, seatStop } from "../domain/seat-stop.ts";
 import { parentSeatRoles, type SeatOptions, ticketSeatRoles, workflowAgents } from "../domain/workflow.ts";
+import { createCommandPort } from "../ports/command.ts";
 import type {
 	AgendaFiles,
+	CommandOutcome,
+	CommandPort,
 	GitHubPort,
 	GuardiansPort,
 	HostPort,
@@ -82,6 +89,8 @@ export type ControllerOptions = {
 	host: HostPort;
 	process: ProcessPort;
 	cwd: string;
+	dataDir?: string;
+	command?: CommandPort;
 	workflow: () => Promise<Result<Workflow, WorkflowError>>;
 	intervalSeconds: number;
 	meerkat: { context: MeerkatContext; guardians: GuardiansPort } | null;
@@ -95,6 +104,7 @@ function domain(kind: DomainError["kind"], message: string): { ok: false; error:
 export class DispatchController {
 	readonly runId = randomUUID();
 	private readonly source;
+	private readonly command: CommandPort;
 	private state: ReadonlyAgenda | null = null;
 	private main: Extract<Caller, { kind: "main" }> | null = null;
 	private tail: Promise<void> = Promise.resolve();
@@ -104,6 +114,7 @@ export class DispatchController {
 	private closed = false;
 	constructor(private readonly options: ControllerOptions) {
 		this.source = createSourceReader(options.github);
+		this.command = options.command ?? createCommandPort({ cwd: options.cwd, ...(options.dataDir ? { dataDir: options.dataDir } : {}) });
 	}
 	setMain(caller: Extract<Caller, { kind: "main" }>): void {
 		if (this.main && this.main.sessionId !== caller.sessionId) throw new Error("The coordinator session cannot change within a run");
@@ -516,12 +527,20 @@ export class DispatchController {
 				this.options.onError(seated.error);
 				return;
 			}
-			const runnable = (effect: Effect): boolean => {
+			const runnable = (effect: DeepReadonly<Effect>): boolean => {
 				if (effect.state.kind !== "ready") return false;
-				if (effect.action.kind !== "merge") return true;
-				const reference = effect.action.pr;
-				const pr = observed.value.prs.find((pr) => sameRef(pr.ref, reference));
-				return pr?.mergeable === "yes" && pr.checks.kind === "passing";
+				if (effect.action.kind === "merge") {
+					const reference = effect.action.pr;
+					const pr = observed.value.prs.find((pr) => sameRef(pr.ref, reference));
+					return pr?.mergeable === "yes" && pr.checks.kind === "passing";
+				}
+				if (effect.action.kind === "runCommand" && effect.action.confirm === "merged") {
+					const reference = effect.action.pr;
+					if (!reference) return false;
+					const pr = observed.value.prs.find((pr) => sameRef(pr.ref, reference));
+					return pr?.mergeable === "yes" && pr.checks.kind === "passing";
+				}
+				return true;
 			};
 			const effect =
 				this.state.effects.find((effect) => effect.state.kind === "executing") ??
@@ -540,6 +559,20 @@ export class DispatchController {
 			}
 			if (this.state.effects.some((effect) => runnable(effect) || effect.state.kind === "executing")) this.kick();
 		});
+	}
+	private commandEnv(
+		state: ReadonlyAgenda,
+		effect: DeepReadonly<Effect>,
+		facts: Facts,
+		stateName: string,
+		purpose: "check" | "command",
+	): Record<string, string> {
+		const entity =
+			state.tickets.find((ticket) => ticket.id === effect.ticketId) ?? (state.closure?.id === effect.ticketId ? state.closure : null);
+		return {
+			OMP_DISPATCH_AGENDA_ID: state.id,
+			...(entity ? { OMP_DISPATCH_CONTEXT_JSON: buildCommandContextJson(state, entity, facts, stateName, purpose) } : {}),
+		};
 	}
 	private async drive(effect: DeepReadonly<Effect>, facts: Facts): Promise<Result<null, RuntimeError>> {
 		if (!this.state) return domain("notFound", "Agenda was detached");
@@ -576,21 +609,115 @@ export class DispatchController {
 			return this.save(next, this.state.version);
 		}
 		const executing = draftAgenda(this.state),
-			item = executing.effects.find((item) => item.id === effect.id)!;
+			item = executing.effects.find((candidate) => candidate.id === effect.id)!;
 		item.attempt++;
 		item.state = { kind: "executing", startedAt: Date.now() };
 		executing.version++;
 		const started = await this.save(executing, this.state.version);
 		if (!started.ok) return started;
+		if (item.action.kind === "runCheck") {
+			let called: Result<CommandOutcome, PortError>;
+			try {
+				called = await this.command.run({
+					agendaId: this.state.id,
+					argv: item.action.argv,
+					workspace: item.action.workspace,
+					timeoutSeconds: item.action.timeoutSeconds,
+					env: this.commandEnv(this.state, item, facts, item.action.state, "check"),
+				});
+			} catch (error) {
+				called = { ok: false, error: { kind: "unavailable", message: error instanceof Error ? error.message : String(error) } };
+			}
+			const observed = await this.source.read(this.state, null, "checkConfirmation");
+			const next = draftAgenda(this.state),
+				current = next.effects.find((candidate) => candidate.id === item.id)!;
+			if (!observed.ok) {
+				current.state = { kind: "ready" };
+				next.version++;
+				const saved = await this.save(next, this.state.version);
+				return saved.ok ? { ok: false, error: { kind: "source", error: observed.error } } : saved;
+			}
+			settleCheck(next, current, called, observed.value, Date.now());
+			next.version++;
+			return this.save(next, this.state.version);
+		}
+		if (item.action.kind === "runCommand") {
+			let called: Result<CommandOutcome, PortError>;
+			try {
+				called = await this.command.run({
+					agendaId: this.state.id,
+					argv: item.action.argv,
+					workspace: item.action.workspace,
+					timeoutSeconds: item.action.timeoutSeconds,
+					env: this.commandEnv(this.state, item, facts, item.action.state, "command"),
+				});
+			} catch (error) {
+				called = { ok: false, error: { kind: "uncertainOutcome", message: error instanceof Error ? error.message : String(error) } };
+			}
+			if (item.action.confirm === "exitZero") {
+				if (called.ok && called.value.exitCode === 0) {
+					const observed = await this.source.read(this.state, null, "effectConfirmation");
+					const next = draftAgenda(this.state),
+						current = next.effects.find((candidate) => candidate.id === item.id)!;
+					if (!observed.ok) {
+						failEffect(next, current, observed.error, true, Date.now());
+					} else {
+						const output = formatCommandOutput(called.value.stdout, called.value.stderr);
+						confirmEffect(next, current, { kind: "command", exitCode: 0, output }, observed.value, Date.now());
+					}
+					next.version++;
+					return this.save(next, this.state.version);
+				}
+				const next = draftAgenda(this.state),
+					current = next.effects.find((candidate) => candidate.id === item.id)!;
+				if (called.ok) {
+					const output = formatCommandOutput(called.value.stdout, called.value.stderr);
+					const message = output
+						? `Command exited with code ${called.value.exitCode}: ${output}`
+						: `Command exited with code ${called.value.exitCode}`;
+					failEffect(next, current, { kind: "precondition", message }, false, Date.now());
+				} else {
+					failEffect(next, current, called.error, true, Date.now());
+				}
+				next.version++;
+				return this.save(next, this.state.version);
+			}
+			const observed = await this.source.read(this.state, null, "effectConfirmation");
+			const next = draftAgenda(this.state),
+				current = next.effects.find((candidate) => candidate.id === item.id)!;
+			const result = observed.ok ? satisfiedResult(next, current, observed.value) : null;
+			if (result && observed.ok) confirmEffect(next, current, result, observed.value, Date.now());
+			else {
+				let error: PortError;
+				if (!observed.ok) error = observed.error;
+				else if (!called.ok) error = called.error;
+				else if (called.value.exitCode !== 0) {
+					const output = formatCommandOutput(called.value.stdout, called.value.stderr);
+					error = {
+						kind: "precondition",
+						message: output
+							? `Command exited with code ${called.value.exitCode}: ${output}`
+							: `Command exited with code ${called.value.exitCode}`,
+					};
+				} else error = { kind: "uncertainOutcome", message: "Command exited 0 without source confirmation" };
+				const knownFailure =
+					(called.ok && called.value.exitCode !== 0 && observed.ok) ||
+					(!called.ok && ["permission", "precondition", "rateLimited"].includes(called.error.kind));
+				failEffect(next, current, error, !knownFailure, Date.now());
+			}
+			next.version++;
+			return this.save(next, this.state.version);
+		}
+		const action = item.action;
 		let called: Result<EffectResult | null, PortError>;
 		try {
-			called = await this.call(item);
+			called = await this.call(action);
 		} catch (error) {
 			called = { ok: false, error: { kind: "uncertainOutcome", message: error instanceof Error ? error.message : String(error) } };
 		}
-		if (REPLAYABLE[item.action.kind]) {
+		if (REPLAYABLE[action.kind]) {
 			const next = draftAgenda(this.state),
-				current = next.effects.find((effect) => effect.id === item.id)!;
+				current = next.effects.find((candidate) => candidate.id === item.id)!;
 			if (called.ok && called.value) confirmEffect(next, current, called.value, facts, Date.now());
 			else
 				failEffect(
@@ -606,7 +733,7 @@ export class DispatchController {
 		const receipt: SourceReceipt | undefined = called.ok && called.value ? { effectId: item.id, result: called.value } : undefined;
 		const observed = await this.source.read(this.state, null, "effectConfirmation", receipt);
 		const next = draftAgenda(this.state),
-			current = next.effects.find((effect) => effect.id === item.id)!;
+			current = next.effects.find((candidate) => candidate.id === item.id)!;
 		const result = observed.ok ? satisfiedResult(next, current, observed.value) : null;
 		if (result && observed.ok) confirmEffect(next, current, result, observed.value, Date.now());
 		else {
@@ -621,9 +748,8 @@ export class DispatchController {
 		next.version++;
 		return this.save(next, this.state.version);
 	}
-	private async call(effect: DeepReadonly<Effect>): Promise<Result<EffectResult | null, PortError>> {
-		const action = effect.action,
-			github = this.options.github;
+	private async call(action: DeepReadonly<Action>): Promise<Result<EffectResult | null, PortError>> {
+		const github = this.options.github;
 		switch (action.kind) {
 			case "publishPr": {
 				const input = {

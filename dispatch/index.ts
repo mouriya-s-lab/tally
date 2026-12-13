@@ -16,6 +16,7 @@ import { parseDispatchStepParameters, parseDispatchTicketParameters } from "./sr
 import { buildPublicGrammar } from "./src/domain/public-grammar.ts";
 import { launcherCommand } from "./src/launcher/commands.ts";
 import { loadMeerkatConfig, type MeerkatConfig } from "./src/meerkat/config.ts";
+import { createCommandPort } from "./src/ports/command.ts";
 import type { HostPort, SeatEnd } from "./src/ports/contracts.ts";
 import { createGitHubPort } from "./src/ports/github.ts";
 import { createGuardiansPort } from "./src/ports/guardians.ts";
@@ -210,6 +211,8 @@ class ProcessRuntime {
 			host: this.host,
 			process: createProcessPort(),
 			cwd: ctx.cwd,
+			dataDir: directory,
+			command: createCommandPort({ cwd: ctx.cwd, dataDir: directory }),
 			meerkat: meerkat
 				? {
 						context: {

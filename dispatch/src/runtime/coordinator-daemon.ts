@@ -15,7 +15,8 @@ import type {
 } from "../domain/model.ts";
 import type { SeatRouting } from "../domain/routing.ts";
 import type { CollisionEvidence } from "../ports/collision.ts";
-import type { AgendaFiles, GitHubPort, GuardiansPort, ProcessPort, WorkflowError } from "../ports/contracts.ts";
+import { createCommandPort } from "../ports/command.ts";
+import type { AgendaFiles, CommandPort, GitHubPort, GuardiansPort, ProcessPort, WorkflowError } from "../ports/contracts.ts";
 import { type DispatchMcpEntry, type DispatchMcpServer, serveDispatchMcp, type ToolReply } from "../ports/mcp-server.ts";
 import { openOarHub } from "../ports/oar-host.ts";
 import { type AgentProfiles, createSeatRouter, describeOarOpenError, type SeatRouter } from "../ports/seat-router.ts";
@@ -40,6 +41,7 @@ export type CoordinatorDaemonOptions = {
 	readonly hubLabel: string;
 	readonly hub: HubFactory;
 	readonly github: GitHubPort;
+	readonly command?: CommandPort;
 	readonly files: AgendaFiles;
 	readonly process: ProcessPort;
 	readonly workflow: () => Promise<Result<Workflow, WorkflowError>>;
@@ -253,6 +255,8 @@ export class CoordinatorDaemon {
 			host: this.router,
 			process: options.process,
 			cwd: options.cwd,
+			dataDir: options.dataDir,
+			command: options.command ?? createCommandPort({ cwd: options.cwd, dataDir: options.dataDir }),
 			workflow: options.workflow,
 			intervalSeconds: options.intervalSeconds,
 			meerkat: options.meerkat,

@@ -5,7 +5,6 @@ import type {
 	Caller,
 	Effect,
 	Facts,
-	GhcGateFacts,
 	IssueRef,
 	PrSnapshot,
 	Repo,
@@ -42,12 +41,7 @@ export async function preset(name: WorkflowPreset): Promise<Workflow> {
 const sha256 = (value: string) => createHash("sha256").update(value).digest("hex");
 export const ticketOf = (state: Agenda): Ticket => state.tickets.find((item) => item.id === TICKET)!;
 
-export function facts(input: {
-	pr?: PrSnapshot["state"];
-	issue?: "open" | "closed";
-	baseHead?: string;
-	ghc?: GhcGateFacts["result"];
-}): Facts {
+export function facts(input: { pr?: PrSnapshot["state"]; issue?: "open" | "closed"; baseHead?: string }): Facts {
 	return {
 		viewer: "RiriAgent",
 		issues: [
@@ -121,7 +115,6 @@ export function facts(input: {
 		commits: [],
 		checkAttempts: [],
 		createdIssues: [],
-		...(input.ghc ? { ghc: [{ pr: PR, head: HEAD, result: input.ghc }] } : {}),
 	};
 }
 export const OPEN = facts({ pr: { kind: "open" } });

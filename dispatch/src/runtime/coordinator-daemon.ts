@@ -126,6 +126,7 @@ export type TernHubOptions = {
 	readonly run?: CommandRunner;
 	readonly tern?: string;
 	readonly omp?: string;
+	readonly ompProfile?: string | undefined;
 };
 
 export function ternOmpHub(options: TernHubOptions): HubFactory {
@@ -160,6 +161,7 @@ export function ternOmpHub(options: TernHubOptions): HubFactory {
 							"env",
 							`${MCP_URL_ENV}=${mcp.url}`,
 							options.omp ?? "omp",
+							...(options.ompProfile === undefined ? [] : [`--profile=${options.ompProfile}`]),
 							"--no-title",
 							"--extension",
 							options.extension,

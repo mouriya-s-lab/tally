@@ -2,9 +2,11 @@
 import { hostname } from "node:os";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { getActiveProfile } from "@oh-my-pi/pi-utils";
 import { tr } from "../../omomp-shared/i18n.ts";
 import { harnessFields } from "../domain/harness.ts";
 import { parseWorkflowPreset, WORKFLOW_PRESETS } from "../domain/profile.ts";
+import { activateTiProfile } from "../launcher/ti-profile.ts";
 import { loadMeerkatConfig, type MeerkatConfig } from "../meerkat/config.ts";
 import { createGitHubPort } from "../ports/github.ts";
 import { createGuardiansPort } from "../ports/guardians.ts";
@@ -32,6 +34,7 @@ function option(args: readonly string[], name: string): string | null {
 }
 
 if (import.meta.main) {
+	activateTiProfile();
 	const args = process.argv.slice(2);
 	const identity = parseCoordinatorFlag(option(args, "--dispatch") ?? undefined);
 	if (!identity.ok)
@@ -75,7 +78,7 @@ if (import.meta.main) {
 		hub:
 			hub.harness.kind === "oar"
 				? oarHub(hub.harness, cwd)
-				: ternOmpHub({ cwd, dataDir, extension: EXTENSION, model: hub.model, effort: hub.effort }),
+				: ternOmpHub({ cwd, dataDir, extension: EXTENSION, model: hub.model, effort: hub.effort, ompProfile: getActiveProfile() }),
 		github: createGitHubPort({
 			meerkat: meerkat
 				? {
@@ -88,7 +91,7 @@ if (import.meta.main) {
 		files: createAgendaFiles(dataDir),
 		process: createProcessPort(),
 		workflow: () => configuredWorkflow(cwd, dataDir, preset),
-		tern: createTernOmpHost(),
+		tern: createTernOmpHost({ ompProfile: getActiveProfile() }),
 		workspaces: bareCacheWorkspaces(dataDir),
 		profiles: packageAgentProfiles(),
 		extension: EXTENSION,

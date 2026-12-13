@@ -4,6 +4,7 @@ import { type AppRegistration, credentialsPath, defaultAppName, readAppCredentia
 import { installLauncher, type LauncherStatus, launcherLogPaths, launcherStatus, portAnswers, uninstallLauncher } from "./launch-agent.ts";
 import { LAUNCHER_PORT } from "./link.ts";
 import { readLauncherSettings, type WebhookAddress } from "./settings.ts";
+import { describeTiProfile, installTiProfile, tiProfileState } from "./ti-profile.ts";
 
 export function launcherUsage(): string {
 	return tr(
@@ -50,6 +51,11 @@ export function describeGitHubApp(
 	return [app, listener].join("\n");
 }
 
+async function profileStatus(): Promise<string> {
+	const state = await tiProfileState();
+	return state.ok ? describeTiProfile(state.value) : state.error;
+}
+
 async function githubAppStatus(): Promise<string> {
 	const settings = await readLauncherSettings();
 	const webhook: Result<{ address: WebhookAddress; answering: boolean }, string> = settings.ok
@@ -73,11 +79,13 @@ function flags(args: readonly string[]): Result<ReadonlyMap<string, string>, str
 export async function launcherCommand(args: readonly string[]): Promise<Result<string, string>> {
 	const command = args[0] ?? "status";
 	if (command === "install") {
+		const profile = await installTiProfile();
+		if (!profile.ok) return profile;
 		const result = await installLauncher();
 		return result.ok
 			? {
 					ok: true,
-					value: `${tr("Dispatch launcher installed.", "调度启动器已安装。")}\n${tr("interpreter:", "解释器：")} ${result.value.interpreter}\n${describeLauncher(result.value.status)}\n${await githubAppStatus()}`,
+					value: `${tr("ti profile and Dispatch launcher installed.", "ti profile 与调度启动器已安装。")}\n${await profileStatus()}\n${tr("interpreter:", "解释器：")} ${result.value.interpreter}\n${describeLauncher(result.value.status)}\n${await githubAppStatus()}`,
 				}
 			: { ok: false, error: result.error.message };
 	}
@@ -90,7 +98,7 @@ export async function launcherCommand(args: readonly string[]): Promise<Result<s
 	if (command === "status") {
 		const result = await launcherStatus();
 		return result.ok
-			? { ok: true, value: `${describeLauncher(result.value)}\n${await githubAppStatus()}` }
+			? { ok: true, value: `${await profileStatus()}\n${describeLauncher(result.value)}\n${await githubAppStatus()}` }
 			: { ok: false, error: result.error.message };
 	}
 	if (command === "github-app" && args[1] === "register") {

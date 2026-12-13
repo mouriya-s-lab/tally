@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { availableRoles, currentSeat, ghcProbes } from "../src/domain/engine.ts";
 import type { GhcGateFacts, GhcProbe } from "../src/domain/model.ts";
 import { ESCALATED } from "../src/domain/workflow.ts";
-import { createGhcGate, ghcOutcome } from "../src/ports/ghc-gate.ts";
+import { createGhcGate, ghcOutcome, ghcTreeOutcome } from "../src/ports/ghc-gate.ts";
 import type { CommandOutput } from "../src/ports/tern-omp-host.ts";
 import { AT, convene, facts, HEAD, ISSUE, OPEN, PR, preset, submitAndPublish, TICKET, ticketOf } from "./preset-fixture.ts";
 import { checkedReconcile as reconcile } from "./reconcile-check.ts";
@@ -90,6 +90,42 @@ describe("ghc exit codes", () => {
 			),
 		).toEqual({ kind: "failing", diagnostics: [{ check: "mergeReady", where: "mergeReady", message: "not ready" }] });
 	});
+
+	test("ghc ev check exit 2 with 无代码变更 passes while other exit 2 outputs stay unknown", () => {
+		expect(ghcOutcome("evidence", envelope(2, { summary: "#621 是无代码变更 issue，不需要 PR 证据" }))).toEqual({ kind: "passing" });
+		expect(ghcOutcome("evidence", { exitCode: 2, stdout: "", stderr: "error: issue 是无代码变更 issue\n" })).toEqual({ kind: "passing" });
+		expect(ghcOutcome("evidence", { exitCode: 2, stdout: "无代码变更", stderr: "" })).toEqual({ kind: "passing" });
+		expect(ghcOutcome("evidence", envelope(2, { summary: "gh auth failed" }))).toEqual({
+			kind: "unknown",
+			reason: "ghc evidence exited 2: gh auth failed",
+		});
+		expect(ghcOutcome("lint", envelope(2, { summary: "无代码变更" }))).toEqual({
+			kind: "unknown",
+			reason: "ghc lint exited 2: 无代码变更",
+		});
+	});
+
+	test("ghcTreeOutcome preserves all tree errors including where=pr/review/checks/evidence", () => {
+		expect(ghcTreeOutcome(envelope(0, { summary: "tree ready" }))).toEqual({ kind: "passing" });
+		const treeDiagnostics: Diagnostic[] = [
+			{ severity: "error", where: "pr", message: "先合并 oh-my-omp/omp-ask-ng 的 tree PR，根 repo 的 tree PR 关闭树根，最后合并" },
+			{ severity: "error", where: "evidence", message: "总体验收 issue 缺少证据评论" },
+			{ severity: "error", where: "checks", message: "ci 尚未通过" },
+			{ severity: "error", where: "review", message: "缺少审核" },
+		];
+		expect(ghcTreeOutcome(envelope(1, { summary: "tree not ready", diagnostics: treeDiagnostics }))).toEqual({
+			kind: "failing",
+			diagnostics: treeDiagnostics.map((item) => ({ check: "mergeReady", where: item.where, message: item.message })),
+		});
+		expect(ghcTreeOutcome(envelope(2, { summary: "network failure" }))).toEqual({
+			kind: "unknown",
+			reason: "ghc mergeReady exited 2: network failure",
+		});
+		expect(ghcTreeOutcome({ exitCode: 1, stdout: "not json", stderr: "" })).toEqual({
+			kind: "unknown",
+			reason: "ghc mergeReady printed no JSON envelope: not json",
+		});
+	});
 });
 
 describe("ghc-pr gate routing", () => {
@@ -176,6 +212,87 @@ describe("ghc gate probe", () => {
 		expect(failing.gate.result).toEqual({
 			kind: "failing",
 			diagnostics: [{ check: "evidence", where: "evidence", message: "结果 2 没有证据" }],
+		});
+	});
+
+	test("probeTreePrLint and probeTree invoke ghc lint and ghc merge-ready --tree and handle pass, fail, and unknown", async () => {
+		const treePr = { repo: REPO, number: 55 };
+		const rootIssue = { repo: REPO, number: 618 };
+		const treeHead = "a".repeat(40);
+		const runWith = async (output: CommandOutput) => {
+			const calls: string[][] = [];
+			const gate = createGhcGate({
+				ghc: "/opt/ghc",
+				exec: async (argv) => {
+					calls.push([...argv]);
+					return output;
+				},
+			});
+			return { gate, calls };
+		};
+
+		const lintPass = await runWith(envelope(0, { summary: "tree lint ok" }));
+		expect(await lintPass.gate.probeTreePrLint!(treePr, treeHead)).toEqual({
+			pr: treePr,
+			head: treeHead,
+			result: { kind: "passing" },
+		});
+		expect(lintPass.calls).toEqual([["/opt/ghc", "lint", "RiriAgent/no-test-playground#55", "--json"]]);
+
+		const lintFail = await runWith(
+			envelope(1, {
+				summary: "tree lint failed",
+				diagnostics: [{ severity: "error", where: "pr", message: "Closes 列表不匹配" }],
+			}),
+		);
+		expect(await lintFail.gate.probeTreePrLint!(treePr, treeHead)).toEqual({
+			pr: treePr,
+			head: treeHead,
+			result: { kind: "failing", diagnostics: [{ check: "lint", where: "pr", message: "Closes 列表不匹配" }] },
+		});
+
+		const lintUnknown = await runWith(envelope(2, { summary: "gh unavailable" }));
+		expect(await lintUnknown.gate.probeTreePrLint!(treePr, treeHead)).toEqual({
+			pr: treePr,
+			head: treeHead,
+			result: { kind: "unknown", reason: "ghc lint exited 2: gh unavailable" },
+		});
+
+		const treePass = await runWith(envelope(0, { summary: "tree merge ready" }));
+		expect(await treePass.gate.probeTree!(rootIssue)).toEqual({
+			root: rootIssue,
+			result: { kind: "passing" },
+		});
+		expect(treePass.calls).toEqual([["/opt/ghc", "merge-ready", "RiriAgent/no-test-playground#618", "--tree", "--json"]]);
+
+		const treeFail = await runWith(
+			envelope(1, {
+				summary: "tree blocked",
+				diagnostics: [
+					{ severity: "error", where: "pr", message: "先合并 oh-my-omp/shared 的 tree PR，根 repo 的 tree PR 关闭树根，最后合并" },
+					{ severity: "error", where: "evidence", message: "总体验收缺少证据" },
+				],
+			}),
+		);
+		expect(await treeFail.gate.probeTree!(rootIssue)).toEqual({
+			root: rootIssue,
+			result: {
+				kind: "failing",
+				diagnostics: [
+					{
+						check: "mergeReady",
+						where: "pr",
+						message: "先合并 oh-my-omp/shared 的 tree PR，根 repo 的 tree PR 关闭树根，最后合并",
+					},
+					{ check: "mergeReady", where: "evidence", message: "总体验收缺少证据" },
+				],
+			},
+		});
+
+		const treeUnknown = await runWith(envelope(2, { summary: "rate limited" }));
+		expect(await treeUnknown.gate.probeTree!(rootIssue)).toEqual({
+			root: rootIssue,
+			result: { kind: "unknown", reason: "ghc mergeReady exited 2: rate limited" },
 		});
 	});
 });

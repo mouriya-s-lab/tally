@@ -135,6 +135,126 @@ describe("built-in workflow presets", () => {
 			await rm(root, { recursive: true, force: true });
 		}
 	});
+
+	test("ghc-pr preset configures tree delivery, squash merge, inTree Verifying route, and ordered parent landTree states", async () => {
+		const ghcPr = await preset("ghc-pr");
+		expect(ghcPr.deliveryMode).toBe("tree");
+		expect(ghcPr.mergeStrategy).toBe("squash");
+		const verifying = ghcPr.ticket.states.Verifying;
+		expect(verifying).toMatchObject({
+			kind: "judge",
+			subject: "mergeCommit",
+			on: {
+				passed: {
+					branches: [{ when: { kind: "inTree", is: true }, to: "Done" }],
+					otherwise: "Closing",
+				},
+			},
+		});
+		expect(ghcPr.parent.initial).toBe("Reviewing");
+		expect(ghcPr.parent.states.Reviewing).toMatchObject({
+			kind: "judge",
+			on: { passed: { branches: [], otherwise: "LandingNonRoot" } },
+		});
+		expect(ghcPr.parent.states.LandingNonRoot).toMatchObject({
+			kind: "action",
+			action: { kind: "landTree", phase: "nonRoot", requires: ["Reviewing"] },
+			on: { done: { branches: [], otherwise: "LandingRoot" } },
+		});
+		expect(ghcPr.parent.states.LandingRoot).toMatchObject({
+			kind: "action",
+			action: { kind: "landTree", phase: "root", requires: ["Reviewing"] },
+			on: { done: { branches: [], otherwise: "Done" } },
+		});
+		expect(ghcPr.parent.states.Done).toMatchObject({ kind: "final" });
+		expect(parseWorkflow(encodeWorkflow(ghcPr))).toEqual({ ok: true, value: ghcPr });
+	});
+
+	test("parent machine rejects inTree condition and validates landTree requires and phase", async () => {
+		const base = encodeWorkflow(await preset("ghc-pr")) as Record<string, unknown>;
+		const withParentInTree = structuredClone(base) as {
+			parent: { states: Record<string, Record<string, unknown>> };
+		};
+		withParentInTree.parent.states.Reviewing = {
+			...withParentInTree.parent.states.Reviewing,
+			when: { inTree: true },
+			otherwise: "Done",
+		};
+		expect(parseWorkflow(withParentInTree)).toEqual({
+			ok: false,
+			error: {
+				path: "parent.states.Reviewing",
+				reason: "the parent machine has no ticket target; use visits, all, any or not",
+			},
+		});
+
+		const withBadRequires = structuredClone(base) as {
+			parent: { states: Record<string, Record<string, unknown>> };
+		};
+		withBadRequires.parent.states.LandingNonRoot = {
+			...withBadRequires.parent.states.LandingNonRoot,
+			requires: ["Done"],
+		};
+		expect(parseWorkflow(withBadRequires)).toEqual({
+			ok: false,
+			error: {
+				path: "parent.states.LandingNonRoot.requires",
+				reason: "requires Done, which is not a parent judge state",
+			},
+		});
+
+		const withBadPhase = structuredClone(base) as {
+			parent: { states: Record<string, Record<string, unknown>> };
+		};
+		withBadPhase.parent.states.LandingRoot = {
+			...withBadPhase.parent.states.LandingRoot,
+			phase: "both",
+		};
+		expect(parseWorkflow(withBadPhase)).toMatchObject({
+			ok: false,
+			error: { path: "parent.states.LandingRoot.phase" },
+		});
+
+		const withNonBooleanInTree = structuredClone(base) as {
+			ticket: { states: Record<string, Record<string, unknown>> };
+		};
+		withNonBooleanInTree.ticket.states.Verifying = {
+			...withNonBooleanInTree.ticket.states.Verifying,
+			on: {
+				passed: [{ when: { inTree: "yes" }, to: "Done" }, { to: "Closing" }],
+				rejected: "escalate",
+				escalated: "escalate",
+			},
+		};
+		expect(parseWorkflow(withNonBooleanInTree)).toEqual({
+			ok: false,
+			error: {
+				path: "ticket.states.Verifying.on.passed[0].when.inTree",
+				reason: "must be a boolean",
+			},
+		});
+
+		const customTreeParent = encodeWorkflow(await preset("role-split")) as {
+			workflowPreset?: string;
+			parent: { initial: string; states: Record<string, unknown> };
+		};
+		delete customTreeParent.workflowPreset;
+		customTreeParent.parent.states.Reviewing = {
+			...(customTreeParent.parent.states.Reviewing as Record<string, unknown>),
+			on: { passed: "Landing", rejected: "escalate", escalated: "escalate" },
+		};
+		delete customTreeParent.parent.states.Closing;
+		customTreeParent.parent.states.Landing = {
+			kind: "action",
+			action: "landTree",
+			phase: "root",
+			requires: ["Reviewing"],
+			on: { done: "Done" },
+		};
+		const parsedCustom = parseWorkflow(customTreeParent);
+		expect(parsedCustom.ok).toBe(true);
+		if (parsedCustom.ok) expect(workflowUsesGhc(parsedCustom.value)).toBe(true);
+	});
 });
 
 describe("preset state flow", () => {

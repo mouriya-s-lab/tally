@@ -4,13 +4,17 @@ import { YAML } from "bun";
 import {
 	applyOperation,
 	availableRoles,
+	awaitsLaunch,
 	closureRoles,
 	confirmEffect,
 	createAgenda,
 	effectPrecondition,
 	failEffect,
+	ghcTreeMergeReadyProbe,
+	ghcTreePrLintProbes,
 	satisfiedResult,
 } from "../src/domain/engine.ts";
+import { treeBufferBranch } from "../src/domain/identity.ts";
 import type {
 	Agenda,
 	Caller,
@@ -37,6 +41,10 @@ import { checkedReconcile as reconcile } from "./reconcile-check.ts";
 const defaultWorkflow = unwrap(
 	parseWorkflow(YAML.parse(await Bun.file(new URL("../src/default-workflow.yml", import.meta.url)).text())),
 	"default workflow",
+);
+const ghcPrWorkflow = unwrap(
+	parseWorkflow(YAML.parse(await Bun.file(new URL("../src/ghc-pr-workflow.yml", import.meta.url)).text())),
+	"ghc-pr workflow",
 );
 
 const REPO: Repo = { owner: "RiriAgent", name: "dispatch-lifecycle" };
@@ -1983,5 +1991,902 @@ describe("arbitration edges outside the seat arbitration model", () => {
 		const judge = { ticketId: TICKET, role: "review", revision: ticketOf(reviewing).revision };
 		const nudge = seatStop(reviewing, judge, false, 0);
 		expect(nudge.kind === "nudge" && nudge.text.includes("dispatch_verdict")).toBe(true);
+	});
+});
+
+describe("tree-to-main workflow and invariants", () => {
+	const ROOT_REPO: Repo = { owner: "oh-my-omp", name: "omp-config" };
+	const ASK_REPO: Repo = { owner: "oh-my-omp", name: "omp-ask-ng" };
+	const SHARED_REPO: Repo = { owner: "oh-my-omp", name: "shared" };
+	const PARENT_ISSUE: IssueRef = { repo: ROOT_REPO, number: 618 };
+	const SHARED_ISSUE: IssueRef = { repo: ROOT_REPO, number: 619 };
+	const ROOT_CHILD: IssueRef = { repo: ROOT_REPO, number: 620 };
+	const INTEGRATE_CHILD: IssueRef = { repo: ROOT_REPO, number: 621 };
+	const ASK_CHILD: IssueRef = { repo: ASK_REPO, number: 74 };
+	const BUFFER = treeBufferBranch(PARENT_ISSUE);
+	const MAIN_CALLER: Extract<Caller, { kind: "main" }> = {
+		kind: "main",
+		agentId: "Main",
+		sessionId: "tree-main",
+		sessionFile: null,
+	};
+
+	function attachMain(agenda: Agenda): Agenda {
+		agenda.run = {
+			kind: "attached",
+			id: "tree-run",
+			mainAgentId: MAIN_CALLER.agentId,
+			mainSessionId: MAIN_CALLER.sessionId,
+			pid: 101,
+			startedAt: "Sun Dec 13 00:00:00 2026",
+		};
+		return agenda;
+	}
+
+	function makeIssue(ref: IssueRef, body: string, state: "open" | "closed" = "open", children: IssueRef[] = []): IssueSnapshot {
+		return {
+			ref,
+			body,
+			bodyHash: sha256(body),
+			updatedAt: AT,
+			state,
+			lastClose: state === "closed" ? { id: `close-${ref.number}`, at: CLOSED_AT } : null,
+			lastReopen: null,
+			children,
+			meerkat: null,
+		};
+	}
+
+	function makeRepo(repo: Repo, defaultHead: string, bufferHead: string | null): RepoSnapshot {
+		const bases: RepoSnapshot["bases"] = [
+			{
+				name: "main",
+				state: { kind: "present", head: defaultHead, isDefault: true, rules: { required: [], strict: false, constraints: [] } },
+			},
+		];
+		if (bufferHead !== null) {
+			bases.push({
+				name: BUFFER,
+				state: { kind: "present", head: bufferHead, isDefault: false, rules: { required: [], strict: false, constraints: [] } },
+			});
+		}
+		return { repo, defaultBranch: "main", defaultHead, bases };
+	}
+
+	function makeMaintainable(pr: IssueRef, headRepo: Repo, headBranch: string): MaintenanceObservation {
+		return {
+			pr,
+			result: {
+				kind: "maintainable",
+				basis: {
+					headRepo,
+					headBranch,
+					viewerPermission: "ADMIN",
+					author: "RiriAgent",
+					maintainerCanModify: true,
+					authorization: { kind: "actorIsAuthor", actor: "RiriAgent" },
+				},
+			},
+		};
+	}
+
+	function seatFor(ticketId: string, role: Role, revision: number): Extract<Caller, { kind: "seat" }> {
+		return {
+			kind: "seat",
+			agentId: `${role}-agent`,
+			sessionId: `${ticketId}-${role}`,
+			sessionFile: `/tmp/dispatch/${ticketId}-${role}.json`,
+			ticketId,
+			role,
+			revision,
+		};
+	}
+
+	test("createAgenda deduplicates ensureBranch per missing buffer branch and gates awaitsLaunch and availableRoles until confirmed", () => {
+		const rootBase = "a".repeat(40);
+		const askBase = "b".repeat(40);
+		const source = buildFacts({
+			issues: [
+				makeIssue(PARENT_ISSUE, "Parent 618", "open", [ROOT_CHILD, INTEGRATE_CHILD, ASK_CHILD]),
+				makeIssue(ROOT_CHILD, "Root child 620"),
+				makeIssue(INTEGRATE_CHILD, "Integration child 621"),
+				makeIssue(ASK_CHILD, "Ask child 74"),
+			],
+			repos: [makeRepo(ROOT_REPO, rootBase, null), makeRepo(ASK_REPO, askBase, null)],
+		});
+
+		const agenda = attachMain(
+			unwrap(
+				createAgenda(
+					{
+						op: "convene",
+						parent: PARENT_ISSUE,
+						tickets: [
+							{ id: "cfg-620", issue: ROOT_CHILD, target: { repo: ROOT_REPO, base: BUFFER }, dependsOn: [], adoptPr: null },
+							{ id: "cfg-621", issue: INTEGRATE_CHILD, target: { repo: ROOT_REPO, base: BUFFER }, dependsOn: [], adoptPr: null },
+							{ id: "ask-74", issue: ASK_CHILD, target: { repo: ASK_REPO, base: BUFFER }, dependsOn: [], adoptPr: null },
+						],
+					},
+					ghcPrWorkflow,
+					source,
+					AT,
+					"tree-ensure-agenda",
+				),
+				"convene missing buffers",
+			),
+		);
+
+		const ensureEffects = agenda.effects.filter((effect) => effect.action.kind === "ensureBranch");
+		expect(ensureEffects).toHaveLength(2);
+		expect(
+			ensureEffects.map((effect) =>
+				effect.action.kind === "ensureBranch"
+					? [effect.action.repo.name, effect.action.branch, effect.action.fromBranch, effect.action.fromHead]
+					: [],
+			),
+		).toEqual([
+			["omp-config", BUFFER, "main", rootBase],
+			["omp-ask-ng", BUFFER, "main", askBase],
+		]);
+
+		for (const id of ["cfg-620", "cfg-621", "ask-74"]) {
+			expect(awaitsLaunch(agenda, ticketOf(agenda, id))).toBe(false);
+			expect(availableRoles(agenda, ticketOf(agenda, id))).toEqual([]);
+		}
+		expect(applyOperation(agenda, { op: "launch", ticketId: "cfg-620" }, MAIN_CALLER, source, AT + 1, null)).toMatchObject({
+			ok: false,
+			error: { kind: "invalidTransition" },
+		});
+
+		const rootEnsure = ensureEffects[0]!;
+		const afterRootBranch = buildFacts({
+			issues: source.issues,
+			repos: [makeRepo(ROOT_REPO, rootBase, rootBase), makeRepo(ASK_REPO, askBase, null)],
+			branches: [{ repo: ROOT_REPO, name: BUFFER, state: { kind: "present", head: rootBase } }],
+		});
+		const rootConfirmed = satisfiedResult(agenda, rootEnsure, afterRootBranch);
+		expect(rootConfirmed).toEqual({ kind: "branchEnsured", repo: ROOT_REPO, branch: BUFFER, head: rootBase });
+		confirmEffect(agenda, rootEnsure, rootConfirmed!, afterRootBranch, AT + 2);
+
+		expect(awaitsLaunch(agenda, ticketOf(agenda, "cfg-620"))).toBe(true);
+		expect(awaitsLaunch(agenda, ticketOf(agenda, "cfg-621"))).toBe(true);
+		expect(availableRoles(agenda, ticketOf(agenda, "cfg-620"))).toEqual(["owner"]);
+		expect(awaitsLaunch(agenda, ticketOf(agenda, "ask-74"))).toBe(false);
+		expect(availableRoles(agenda, ticketOf(agenda, "ask-74"))).toEqual([]);
+
+		const askEnsure = ensureEffects[1]!;
+		const afterBothBranches = buildFacts({
+			issues: source.issues,
+			repos: [makeRepo(ROOT_REPO, rootBase, rootBase), makeRepo(ASK_REPO, askBase, askBase)],
+			branches: [
+				{ repo: ROOT_REPO, name: BUFFER, state: { kind: "present", head: rootBase } },
+				{ repo: ASK_REPO, name: BUFFER, state: { kind: "present", head: askBase } },
+			],
+		});
+		const askConfirmed = satisfiedResult(agenda, askEnsure, afterBothBranches);
+		expect(askConfirmed).toEqual({ kind: "branchEnsured", repo: ASK_REPO, branch: BUFFER, head: askBase });
+		confirmEffect(agenda, askEnsure, askConfirmed!, afterBothBranches, AT + 3);
+
+		expect(awaitsLaunch(agenda, ticketOf(agenda, "ask-74"))).toBe(true);
+		expect(availableRoles(agenda, ticketOf(agenda, "ask-74"))).toEqual(["owner"]);
+	});
+
+	test("non-default tree PRs accept empty pr.closes via exactClosingBody while default-branch PRs still require pr.closes match", () => {
+		const rootBase = "a".repeat(40);
+		const childHead = "c".repeat(40);
+		const childPr: IssueRef = { repo: ROOT_REPO, number: 901 };
+		const body = "Closes oh-my-omp/omp-config#620";
+
+		const treeInit = buildFacts({
+			issues: [makeIssue(PARENT_ISSUE, "Parent 618", "open", [ROOT_CHILD]), makeIssue(ROOT_CHILD, "Root child 620")],
+			repos: [makeRepo(ROOT_REPO, rootBase, rootBase)],
+			branches: [{ repo: ROOT_REPO, name: "feat/620", state: { kind: "present", head: childHead } }],
+		});
+		const treeAgenda = unwrap(
+			createAgenda(
+				{
+					op: "convene",
+					parent: PARENT_ISSUE,
+					tickets: [{ id: "cfg-620", issue: ROOT_CHILD, target: { repo: ROOT_REPO, base: BUFFER }, dependsOn: [], adoptPr: null }],
+				},
+				ghcPrWorkflow,
+				treeInit,
+				AT,
+				"tree-closes-agenda",
+			),
+			"tree convene",
+		);
+		const treeSubmitted = unwrap(
+			applyOperation(
+				treeAgenda,
+				{ op: "submit", ticketId: "cfg-620", revision: 1, branch: "feat/620", head: childHead, title: "Child 620", body },
+				seatFor("cfg-620", "owner", 1),
+				treeInit,
+				AT + 1,
+				null,
+			),
+			"tree submit",
+		);
+		const treePublish = effectOf(treeSubmitted, (item) => item.action.kind === "publishPr");
+		const treePrFacts = buildFacts({
+			issues: treeInit.issues,
+			repos: treeInit.repos,
+			branches: treeInit.branches,
+			prs: [
+				{
+					ref: childPr,
+					headRepo: ROOT_REPO,
+					headBranch: "feat/620",
+					head: childHead,
+					target: { repo: ROOT_REPO, base: BUFFER },
+					title: "Child 620",
+					body,
+					bodyHash: sha256(body),
+					updatedAt: AT + 2,
+					state: { kind: "open" },
+					closes: [],
+					mergeable: "yes",
+					checks: { kind: "passing", required: [] },
+				},
+			],
+			maintenance: [makeMaintainable(childPr, ROOT_REPO, "feat/620")],
+		});
+		treePrFacts.ghc = [{ pr: childPr, head: childHead, result: { kind: "passing" } }];
+		const published = satisfiedResult(treeSubmitted, treePublish, treePrFacts);
+		expect(published).toEqual({ kind: "published", pr: childPr });
+		confirmEffect(treeSubmitted, treePublish, published!, treePrFacts, AT + 2);
+		expect(ticketOf(treeSubmitted, "cfg-620").state).toBe("Reviewing");
+
+		const badBodyFacts = structuredClone(treePrFacts);
+		badBodyFacts.prs[0]!.body = "Refs oh-my-omp/omp-config#620";
+		badBodyFacts.prs[0]!.bodyHash = sha256(badBodyFacts.prs[0]!.body);
+		const copyForBadBody = structuredClone(treeSubmitted);
+		reconcile(copyForBadBody, badBodyFacts, AT + 3);
+		expect(ticketOf(copyForBadBody, "cfg-620").state).toBe("Escalated");
+
+		const defaultSubmitted = unwrap(
+			applyOperation(
+				conveneTicket(),
+				{ op: "submit", ticketId: TICKET, revision: 1, branch: BRANCH, head: HEAD, title: PR_TITLE, body: PR_BODY },
+				seat("owner", OWNER_SESSION, 1),
+				openSource(),
+				AT,
+				null,
+			),
+			"default submit",
+		);
+		const defaultPublish = effectOf(defaultSubmitted, (item) => item.action.kind === "publishPr");
+		const defaultEmptyCloses = scenario({ prHead: HEAD, baseHead: BASE, prState: OPEN_STATE, issueState: "open" });
+		defaultEmptyCloses.prs[0]!.closes = [];
+		expect(satisfiedResult(defaultSubmitted, defaultPublish, defaultEmptyCloses)).toBeNull();
+	});
+
+	test("tree child Done stays OPEN until tree landing, and noCode integration child resolves to Done while OPEN", () => {
+		const rootBase = "a".repeat(40);
+		const childMerge = "d".repeat(40);
+		const childPr: IssueRef = { repo: ROOT_REPO, number: 910 };
+		const body = "Closes oh-my-omp/omp-config#620";
+
+		const source = buildFacts({
+			issues: [
+				makeIssue(PARENT_ISSUE, "Parent 618", "open", [ROOT_CHILD, INTEGRATE_CHILD]),
+				makeIssue(ROOT_CHILD, "Root child 620", "open"),
+				makeIssue(INTEGRATE_CHILD, "Integration child 621", "open"),
+			],
+			repos: [makeRepo(ROOT_REPO, rootBase, childMerge)],
+			branches: [{ repo: ROOT_REPO, name: BUFFER, state: { kind: "present", head: childMerge } }],
+			prs: [
+				{
+					ref: childPr,
+					headRepo: ROOT_REPO,
+					headBranch: "feat/620",
+					head: "c".repeat(40),
+					target: { repo: ROOT_REPO, base: BUFFER },
+					title: "Child 620",
+					body,
+					bodyHash: sha256(body),
+					updatedAt: AT + 1,
+					state: { kind: "merged", sha: childMerge, at: MERGED_AT },
+					closes: [],
+					mergeable: "unknown",
+					checks: { kind: "passing", required: [] },
+				},
+			],
+		});
+
+		let agenda = attachMain(
+			unwrap(
+				createAgenda(
+					{
+						op: "convene",
+						parent: PARENT_ISSUE,
+						tickets: [
+							{ id: "cfg-620", issue: ROOT_CHILD, target: { repo: ROOT_REPO, base: BUFFER }, dependsOn: [], adoptPr: childPr },
+							{ id: "cfg-621", issue: INTEGRATE_CHILD, target: { repo: ROOT_REPO, base: BUFFER }, dependsOn: ["cfg-620"], adoptPr: null },
+						],
+					},
+					ghcPrWorkflow,
+					source,
+					AT,
+					"tree-open-done-agenda",
+				),
+				"convene tree open done",
+			),
+		);
+
+		expect(ticketOf(agenda, "cfg-620").state).toBe("Verifying");
+		const rev620 = ticketOf(agenda, "cfg-620").revision;
+		agenda = unwrap(
+			applyOperation(
+				agenda,
+				{ op: "verdict", ticketId: "cfg-620", revision: rev620, role: "postMerge", ok: true, note: "Verified on buffer." },
+				seatFor("cfg-620", "postMerge", rev620),
+				source,
+				AT + 2,
+				null,
+			),
+			"postMerge verdict",
+		);
+		expect(ticketOf(agenda, "cfg-620").state).toBe("Done");
+		expect(agenda.effects.some((item) => item.action.kind === "setIssueState")).toBe(false);
+		reconcile(agenda, source, AT + 3);
+		expect(ticketOf(agenda, "cfg-620").state).toBe("Done");
+
+		const rev621 = ticketOf(agenda, "cfg-621").revision;
+		agenda = unwrap(
+			applyOperation(
+				agenda,
+				{
+					op: "resolve",
+					kind: "normative",
+					ticketId: "cfg-621",
+					revision: rev621,
+					ruling: "Integration evidence published without code changes.",
+					to: "Done",
+					noCode: "Integration verification only.",
+				},
+				MAIN_CALLER,
+				source,
+				AT + 4,
+				null,
+			),
+			"noCode resolve to Done",
+		);
+		expect(ticketOf(agenda, "cfg-621")).toMatchObject({
+			state: "Done",
+			terminal: { kind: "noCode", reason: "Integration verification only." },
+		});
+		reconcile(agenda, source, AT + 5);
+		expect(ticketOf(agenda, "cfg-621").state).toBe("Done");
+		expect(agenda.closure?.state).toBe("Reviewing");
+	});
+
+	test("LandingNonRoot -> LandingRoot -> Done skips fast-forwarded shared repo, gates on ghc lint and treeGhc with two-hop containment, tolerates deleted buffer branches, and finishes", () => {
+		const sharedBase = "1".repeat(40);
+		const sharedChildMerge = "2".repeat(40);
+		const askBase = "3".repeat(40);
+		const askChildMerge = "4".repeat(40);
+		const askBufferHead = "5".repeat(40);
+		const askTreeSquash = "6".repeat(40);
+		const rootBase = "7".repeat(40);
+		const rootChildMerge = "8".repeat(40);
+		const rootBufferHead = "9".repeat(40);
+		const rootTreeSquash = "a".repeat(40);
+
+		const sharedPr: IssueRef = { repo: SHARED_REPO, number: 11 };
+		const askPr: IssueRef = { repo: ASK_REPO, number: 22 };
+		const rootPr: IssueRef = { repo: ROOT_REPO, number: 33 };
+		const askTreePr: IssueRef = { repo: ASK_REPO, number: 201 };
+		const rootTreePr: IssueRef = { repo: ROOT_REPO, number: 301 };
+
+		const baseFacts = (): Facts => ({
+			viewer: "RiriAgent",
+			issues: [
+				makeIssue(PARENT_ISSUE, "Parent 618", "open", [SHARED_ISSUE, ASK_CHILD, ROOT_CHILD, INTEGRATE_CHILD]),
+				makeIssue(SHARED_ISSUE, "Shared child 619", "open"),
+				makeIssue(ASK_CHILD, "Ask child 74", "open"),
+				makeIssue(ROOT_CHILD, "Root child 620", "open"),
+				makeIssue(INTEGRATE_CHILD, "Integration child 621", "open"),
+			],
+			prs: [
+				{
+					ref: sharedPr,
+					headRepo: SHARED_REPO,
+					headBranch: "feat/619",
+					head: "b".repeat(40),
+					target: { repo: SHARED_REPO, base: BUFFER },
+					title: "Child 619",
+					body: "Closes oh-my-omp/omp-config#619",
+					bodyHash: sha256("Closes oh-my-omp/omp-config#619"),
+					updatedAt: AT,
+					state: { kind: "merged", sha: sharedChildMerge, at: MERGED_AT },
+					closes: [],
+					mergeable: "unknown",
+					checks: { kind: "passing", required: [] },
+				},
+				{
+					ref: askPr,
+					headRepo: ASK_REPO,
+					headBranch: "feat/74",
+					head: "c".repeat(40),
+					target: { repo: ASK_REPO, base: BUFFER },
+					title: "Child 74",
+					body: "Closes oh-my-omp/omp-ask-ng#74",
+					bodyHash: sha256("Closes oh-my-omp/omp-ask-ng#74"),
+					updatedAt: AT,
+					state: { kind: "merged", sha: askChildMerge, at: MERGED_AT },
+					closes: [],
+					mergeable: "unknown",
+					checks: { kind: "passing", required: [] },
+				},
+				{
+					ref: rootPr,
+					headRepo: ROOT_REPO,
+					headBranch: "feat/620",
+					head: "d".repeat(40),
+					target: { repo: ROOT_REPO, base: BUFFER },
+					title: "Child 620",
+					body: "Closes oh-my-omp/omp-config#620",
+					bodyHash: sha256("Closes oh-my-omp/omp-config#620"),
+					updatedAt: AT,
+					state: { kind: "merged", sha: rootChildMerge, at: MERGED_AT },
+					closes: [],
+					mergeable: "unknown",
+					checks: { kind: "passing", required: [] },
+				},
+			],
+			links: [],
+			repos: [
+				makeRepo(SHARED_REPO, sharedBase, sharedBase),
+				makeRepo(ASK_REPO, askBase, askBufferHead),
+				makeRepo(ROOT_REPO, rootBase, rootBufferHead),
+			],
+			branches: [
+				{ repo: SHARED_REPO, name: BUFFER, state: { kind: "present", head: sharedBase } },
+				{ repo: ASK_REPO, name: BUFFER, state: { kind: "present", head: askBufferHead } },
+				{ repo: ROOT_REPO, name: BUFFER, state: { kind: "present", head: rootBufferHead } },
+			],
+			maintenance: [],
+			commits: [
+				{ repo: SHARED_REPO, ancestor: sharedChildMerge, descendant: sharedBase, result: "contains" },
+				{ repo: ASK_REPO, ancestor: askChildMerge, descendant: askBufferHead, result: "contains" },
+				{ repo: ROOT_REPO, ancestor: rootChildMerge, descendant: rootBufferHead, result: "contains" },
+			],
+			checkAttempts: [],
+			createdIssues: [],
+		});
+
+		const currentFacts = baseFacts();
+		let agenda = attachMain(
+			unwrap(
+				createAgenda(
+					{
+						op: "convene",
+						parent: PARENT_ISSUE,
+						tickets: [
+							{ id: "cfg-619", issue: SHARED_ISSUE, target: { repo: SHARED_REPO, base: BUFFER }, dependsOn: [], adoptPr: sharedPr },
+							{ id: "ask-74", issue: ASK_CHILD, target: { repo: ASK_REPO, base: BUFFER }, dependsOn: [], adoptPr: askPr },
+							{ id: "cfg-620", issue: ROOT_CHILD, target: { repo: ROOT_REPO, base: BUFFER }, dependsOn: [], adoptPr: rootPr },
+							{ id: "cfg-621", issue: INTEGRATE_CHILD, target: { repo: ROOT_REPO, base: BUFFER }, dependsOn: [], adoptPr: null },
+						],
+					},
+					ghcPrWorkflow,
+					currentFacts,
+					AT,
+					"tree-lifecycle-agenda",
+				),
+				"convene full tree",
+			),
+		);
+
+		for (const id of ["cfg-619", "ask-74", "cfg-620"]) {
+			const rev = ticketOf(agenda, id).revision;
+			agenda = unwrap(
+				applyOperation(
+					agenda,
+					{ op: "verdict", ticketId: id, revision: rev, role: "postMerge", ok: true, note: "Verified." },
+					seatFor(id, "postMerge", rev),
+					currentFacts,
+					AT + 1,
+					null,
+				),
+				`postMerge ${id}`,
+			);
+			expect(ticketOf(agenda, id).state).toBe("Done");
+		}
+		agenda = unwrap(
+			applyOperation(
+				agenda,
+				{
+					op: "resolve",
+					kind: "normative",
+					ticketId: "cfg-621",
+					revision: ticketOf(agenda, "cfg-621").revision,
+					ruling: "No code needed for integration check.",
+					to: "Done",
+					noCode: "Integration check only.",
+				},
+				MAIN_CALLER,
+				currentFacts,
+				AT + 2,
+				null,
+			),
+			"noCode 621",
+		);
+		reconcile(agenda, currentFacts, AT + 3);
+		expect(agenda.closure?.state).toBe("Reviewing");
+		expect(closureRoles(agenda)).toEqual(["closure"]);
+
+		agenda = unwrap(
+			applyOperation(
+				agenda,
+				{
+					op: "verdict",
+					ticketId: agenda.closure!.id,
+					revision: agenda.closure!.revision,
+					role: "closure",
+					ok: true,
+					note: "Ready to land tree.",
+				},
+				seatFor(agenda.closure!.id, "closure", agenda.closure!.revision),
+				currentFacts,
+				AT + 4,
+				null,
+			),
+			"closure verdict",
+		);
+		expect(agenda.closure?.state).toBe("LandingNonRoot");
+		expect(agenda.closure?.treePrs?.map((item) => [item.repo.name, item.isRoot])).toEqual([
+			["omp-ask-ng", false],
+			["omp-config", true],
+		]);
+
+		const nonRootPublish = effectOf(agenda, (item) => item.action.kind === "publishTreePr");
+		expect(nonRootPublish.action).toMatchObject({
+			kind: "publishTreePr",
+			repo: ASK_REPO,
+			headBranch: BUFFER,
+			baseBranch: "main",
+			head: askBufferHead,
+			title: "Tree oh-my-omp/omp-config#618",
+		});
+		if (nonRootPublish.action.kind !== "publishTreePr") throw new Error("Expected publishTreePr");
+		expect(nonRootPublish.action.body).toContain("Tree oh-my-omp/omp-config#618");
+		expect(nonRootPublish.action.body).toContain("Closes oh-my-omp/omp-ask-ng#74");
+		expect(agenda.effects.filter((item) => item.action.kind === "publishTreePr")).toHaveLength(1);
+
+		const askTreeOpenFacts = structuredClone(currentFacts);
+		askTreeOpenFacts.prs.push({
+			ref: askTreePr,
+			headRepo: ASK_REPO,
+			headBranch: BUFFER,
+			head: askBufferHead,
+			target: { repo: ASK_REPO, base: "main" },
+			title: nonRootPublish.action.title,
+			body: nonRootPublish.action.body,
+			bodyHash: sha256(nonRootPublish.action.body),
+			updatedAt: AT + 5,
+			state: { kind: "open" },
+			closes: [ASK_CHILD],
+			mergeable: "yes",
+			checks: { kind: "passing", required: [] },
+		});
+		askTreeOpenFacts.maintenance.push(makeMaintainable(askTreePr, ASK_REPO, BUFFER));
+		const askPublished = satisfiedResult(agenda, nonRootPublish, askTreeOpenFacts);
+		expect(askPublished).toEqual({ kind: "treePrPublished", repo: ASK_REPO, pr: askTreePr });
+		confirmEffect(agenda, nonRootPublish, askPublished!, askTreeOpenFacts, AT + 5);
+
+		expect(ghcTreePrLintProbes(agenda, askTreeOpenFacts)).toEqual([{ pr: askTreePr, head: askBufferHead }]);
+		expect(agenda.effects.some((item) => item.action.kind === "mergeTreePr")).toBe(false);
+
+		const staleTreePrHead = "e".repeat(40);
+		const missingHop1 = structuredClone(askTreeOpenFacts);
+		missingHop1.prs.find((pr) => pr.ref.number === 201)!.head = staleTreePrHead;
+		missingHop1.ghc = [{ pr: askTreePr, head: staleTreePrHead, result: { kind: "passing" } }];
+		const escalatedHop1 = structuredClone(agenda);
+		reconcile(escalatedHop1, missingHop1, AT + 6);
+		expect(escalatedHop1.closure?.state).toBe("Escalated");
+		expect(escalatedHop1.closure?.notes.at(-1)).toContain("is not contained in tree PR");
+
+		const askLintPassedFacts = structuredClone(askTreeOpenFacts);
+		askLintPassedFacts.ghc = [{ pr: askTreePr, head: askBufferHead, result: { kind: "passing" } }];
+		reconcile(agenda, askLintPassedFacts, AT + 6);
+		const askMergeEffect = effectOf(agenda, (item) => item.action.kind === "mergeTreePr");
+		expect(askMergeEffect.action).toMatchObject({ kind: "mergeTreePr", repo: ASK_REPO, pr: askTreePr, head: askBufferHead });
+		expect(effectPrecondition(agenda, askMergeEffect, askLintPassedFacts)).toBeNull();
+
+		const askLandedFacts = structuredClone(askLintPassedFacts);
+		askLandedFacts.prs.find((pr) => pr.ref.number === 201)!.state = { kind: "merged", sha: askTreeSquash, at: MERGED_AT + 100 };
+		askLandedFacts.repos = [
+			makeRepo(SHARED_REPO, sharedBase, sharedBase),
+			makeRepo(ASK_REPO, askTreeSquash, null),
+			makeRepo(ROOT_REPO, rootBase, rootBufferHead),
+		];
+		askLandedFacts.branches = askLandedFacts.branches.filter((item) => item.repo.name !== "omp-ask-ng");
+		askLandedFacts.issues.find((item) => item.ref.number === 74)!.state = "closed";
+		askLandedFacts.issues.find((item) => item.ref.number === 74)!.lastClose = { id: "close-74", at: CLOSED_AT };
+		askLandedFacts.commits.push({ repo: ASK_REPO, ancestor: askTreeSquash, descendant: askTreeSquash, result: "contains" });
+
+		const askMerged = satisfiedResult(agenda, askMergeEffect, askLandedFacts);
+		expect(askMerged).toEqual({
+			kind: "treePrMerged",
+			repo: ASK_REPO,
+			pr: askTreePr,
+			mergeSha: askTreeSquash,
+			at: MERGED_AT + 100,
+		});
+		confirmEffect(agenda, askMergeEffect, askMerged!, askLandedFacts, AT + 7);
+
+		expect(ticketOf(agenda, "ask-74").state).toBe("Done");
+		expect(agenda.closure?.state).toBe("LandingRoot");
+
+		const rootPublish = effectOf(agenda, (item) => item.action.kind === "publishTreePr" && item.action.repo.name === "omp-config");
+		if (rootPublish.action.kind !== "publishTreePr") throw new Error("Expected root publishTreePr");
+		expect(rootPublish.action.body).toContain("Tree oh-my-omp/omp-config#618");
+		expect(rootPublish.action.body).toContain("Closes oh-my-omp/omp-config#618");
+		expect(rootPublish.action.body).toContain("Closes oh-my-omp/omp-config#619");
+		expect(rootPublish.action.body).toContain("Closes oh-my-omp/omp-config#620");
+		expect(rootPublish.action.body).toContain("Closes oh-my-omp/omp-config#621");
+
+		const rootOpenFacts = structuredClone(askLandedFacts);
+		rootOpenFacts.prs.push({
+			ref: rootTreePr,
+			headRepo: ROOT_REPO,
+			headBranch: BUFFER,
+			head: rootBufferHead,
+			target: { repo: ROOT_REPO, base: "main" },
+			title: rootPublish.action.title,
+			body: rootPublish.action.body,
+			bodyHash: sha256(rootPublish.action.body),
+			updatedAt: AT + 8,
+			state: { kind: "open" },
+			closes: [PARENT_ISSUE, SHARED_ISSUE, ROOT_CHILD, INTEGRATE_CHILD],
+			mergeable: "yes",
+			checks: { kind: "passing", required: [] },
+		});
+		rootOpenFacts.maintenance.push(makeMaintainable(rootTreePr, ROOT_REPO, BUFFER));
+		const rootPublished = satisfiedResult(agenda, rootPublish, rootOpenFacts);
+		expect(rootPublished).toEqual({ kind: "treePrPublished", repo: ROOT_REPO, pr: rootTreePr });
+		confirmEffect(agenda, rootPublish, rootPublished!, rootOpenFacts, AT + 8);
+
+		expect(ghcTreeMergeReadyProbe(agenda, rootOpenFacts)).toEqual(PARENT_ISSUE);
+		expect(agenda.effects.some((item) => item.action.kind === "mergeTreePr" && item.action.repo.name === "omp-config")).toBe(false);
+
+		const rootReadyFacts = structuredClone(rootOpenFacts);
+		rootReadyFacts.treeGhc = { root: PARENT_ISSUE, result: { kind: "passing" } };
+		reconcile(agenda, rootReadyFacts, AT + 9);
+		const rootMergeEffect = effectOf(agenda, (item) => item.action.kind === "mergeTreePr" && item.action.repo.name === "omp-config");
+		expect(effectPrecondition(agenda, rootMergeEffect, rootReadyFacts)).toBeNull();
+
+		const allLandedFacts = structuredClone(rootReadyFacts);
+		allLandedFacts.prs.find((pr) => pr.ref.number === 301)!.state = { kind: "merged", sha: rootTreeSquash, at: MERGED_AT + 200 };
+		allLandedFacts.repos = [
+			makeRepo(SHARED_REPO, sharedBase, sharedBase),
+			makeRepo(ASK_REPO, askTreeSquash, null),
+			makeRepo(ROOT_REPO, rootTreeSquash, null),
+		];
+		allLandedFacts.branches = [{ repo: SHARED_REPO, name: BUFFER, state: { kind: "present", head: sharedBase } }];
+		for (const item of allLandedFacts.issues) {
+			item.state = "closed";
+			item.lastClose = { id: `close-${item.ref.number}`, at: CLOSED_AT };
+		}
+		allLandedFacts.commits.push({ repo: ROOT_REPO, ancestor: rootTreeSquash, descendant: rootTreeSquash, result: "contains" });
+
+		const rootMerged = satisfiedResult(agenda, rootMergeEffect, allLandedFacts);
+		expect(rootMerged).toEqual({
+			kind: "treePrMerged",
+			repo: ROOT_REPO,
+			pr: rootTreePr,
+			mergeSha: rootTreeSquash,
+			at: MERGED_AT + 200,
+		});
+		confirmEffect(agenda, rootMergeEffect, rootMerged!, allLandedFacts, AT + 10);
+
+		expect(agenda.closure?.state).toBe("Done");
+		const settledSnapshot = structuredClone(agenda);
+		reconcile(agenda, allLandedFacts, AT + 11);
+		expect(agenda).toEqual(settledSnapshot);
+
+		const finished = unwrap(
+			applyOperation(agenda, { op: "finish", summary: "Tree landed cleanly." }, MAIN_CALLER, allLandedFacts, AT + 12, null),
+			"finish tree agenda",
+		);
+		expect(finished.lifecycle).toBe("completed");
+	});
+
+	test("hard invariants: parentFinalProblem, closeParentProblem, and LandingRoot reject unlanded non-default child merges", () => {
+		const rootBase = "1".repeat(40);
+		const askBase = "2".repeat(40);
+		const rootChildMerge = "3".repeat(40);
+		const askChildMerge = "4".repeat(40);
+		const rootPr: IssueRef = { repo: ROOT_REPO, number: 51 };
+		const askPr: IssueRef = { repo: ASK_REPO, number: 52 };
+
+		const unlandedFacts = buildFacts({
+			issues: [
+				makeIssue(PARENT_ISSUE, "Parent 618", "open", [ROOT_CHILD, ASK_CHILD]),
+				makeIssue(ROOT_CHILD, "Root child 620", "closed"),
+				makeIssue(ASK_CHILD, "Ask child 74", "closed"),
+			],
+			repos: [makeRepo(ROOT_REPO, rootBase, rootChildMerge), makeRepo(ASK_REPO, askBase, askChildMerge)],
+			branches: [
+				{ repo: ROOT_REPO, name: BUFFER, state: { kind: "present", head: rootChildMerge } },
+				{ repo: ASK_REPO, name: BUFFER, state: { kind: "present", head: askChildMerge } },
+			],
+			prs: [
+				{
+					ref: rootPr,
+					headRepo: ROOT_REPO,
+					headBranch: "feat/620",
+					head: "c".repeat(40),
+					target: { repo: ROOT_REPO, base: BUFFER },
+					title: "Child 620",
+					body: "Closes oh-my-omp/omp-config#620",
+					bodyHash: sha256("Closes oh-my-omp/omp-config#620"),
+					updatedAt: AT,
+					state: { kind: "merged", sha: rootChildMerge, at: MERGED_AT },
+					closes: [],
+					mergeable: "unknown",
+					checks: { kind: "passing", required: [] },
+				},
+				{
+					ref: askPr,
+					headRepo: ASK_REPO,
+					headBranch: "feat/74",
+					head: "d".repeat(40),
+					target: { repo: ASK_REPO, base: BUFFER },
+					title: "Child 74",
+					body: "Closes oh-my-omp/omp-ask-ng#74",
+					bodyHash: sha256("Closes oh-my-omp/omp-ask-ng#74"),
+					updatedAt: AT,
+					state: { kind: "merged", sha: askChildMerge, at: MERGED_AT },
+					closes: [],
+					mergeable: "unknown",
+					checks: { kind: "passing", required: [] },
+				},
+			],
+		});
+
+		let closeParentAgenda = attachMain(
+			unwrap(
+				createAgenda(
+					{
+						op: "convene",
+						parent: PARENT_ISSUE,
+						tickets: [
+							{ id: "cfg-620", issue: ROOT_CHILD, target: { repo: ROOT_REPO, base: BUFFER }, dependsOn: [], adoptPr: rootPr },
+							{ id: "ask-74", issue: ASK_CHILD, target: { repo: ASK_REPO, base: BUFFER }, dependsOn: [], adoptPr: askPr },
+						],
+					},
+					defaultWorkflow,
+					unlandedFacts,
+					AT,
+					"close-parent-invariant",
+				),
+				"convene closeParent invariant",
+			),
+		);
+		for (const id of ["cfg-620", "ask-74"]) {
+			const rev = ticketOf(closeParentAgenda, id).revision;
+			closeParentAgenda = unwrap(
+				applyOperation(
+					closeParentAgenda,
+					{ op: "verdict", ticketId: id, revision: rev, role: "postMerge", ok: true, note: "Verified." },
+					seatFor(id, "postMerge", rev),
+					unlandedFacts,
+					AT + 1,
+					null,
+				),
+				`postMerge ${id}`,
+			);
+			const closeEff = effectOf(closeParentAgenda, (item) => item.ticketId === id && item.action.kind === "setIssueState");
+			confirmEffect(closeParentAgenda, closeEff, satisfiedResult(closeParentAgenda, closeEff, unlandedFacts)!, unlandedFacts, AT + 2);
+		}
+		expect(closeParentAgenda.closure?.state).toBe("Reviewing");
+
+		const passedCloseParent = unwrap(
+			applyOperation(
+				closeParentAgenda,
+				{
+					op: "verdict",
+					ticketId: closeParentAgenda.closure!.id,
+					revision: closeParentAgenda.closure!.revision,
+					role: "closure",
+					ok: true,
+					note: "Approve parent.",
+				},
+				seatFor(closeParentAgenda.closure!.id, "closure", closeParentAgenda.closure!.revision),
+				unlandedFacts,
+				AT + 3,
+				null,
+			),
+			"closeParent verdict",
+		);
+		expect(passedCloseParent.closure?.state).toBe("Escalated");
+		expect(passedCloseParent.closure?.notes.at(-1)).toContain("has not landed on main");
+		expect(
+			passedCloseParent.effects.some((item) => item.ticketId === passedCloseParent.closure!.id && item.action.kind === "setIssueState"),
+		).toBe(false);
+
+		const allClosedUnlanded = structuredClone(unlandedFacts);
+		allClosedUnlanded.issues[0]!.state = "closed";
+		allClosedUnlanded.issues[0]!.lastClose = { id: "close-618", at: CLOSED_AT };
+		const directFinalAttempt = applyOperation(
+			passedCloseParent,
+			{
+				op: "resolve",
+				kind: "operational",
+				ticketId: passedCloseParent.closure!.id,
+				revision: passedCloseParent.closure!.revision,
+				ruling: "Attempt to mark parent Done despite unlanded buffer.",
+				to: "Done",
+			},
+			MAIN_CALLER,
+			allClosedUnlanded,
+			AT + 4,
+			null,
+		);
+		expect(directFinalAttempt).toMatchObject({ ok: false, error: { kind: "invalidTransition" } });
+		if (!directFinalAttempt.ok) expect(directFinalAttempt.error.message).toContain("has not landed on main");
+
+		let treeAgenda = attachMain(
+			unwrap(
+				createAgenda(
+					{
+						op: "convene",
+						parent: PARENT_ISSUE,
+						tickets: [
+							{ id: "cfg-620", issue: ROOT_CHILD, target: { repo: ROOT_REPO, base: BUFFER }, dependsOn: [], adoptPr: rootPr },
+							{ id: "ask-74", issue: ASK_CHILD, target: { repo: ASK_REPO, base: BUFFER }, dependsOn: [], adoptPr: askPr },
+						],
+					},
+					ghcPrWorkflow,
+					unlandedFacts,
+					AT,
+					"landing-root-invariant",
+				),
+				"convene LandingRoot invariant",
+			),
+		);
+		for (const id of ["cfg-620", "ask-74"]) {
+			const rev = ticketOf(treeAgenda, id).revision;
+			treeAgenda = unwrap(
+				applyOperation(
+					treeAgenda,
+					{ op: "verdict", ticketId: id, revision: rev, role: "postMerge", ok: true, note: "Verified." },
+					seatFor(id, "postMerge", rev),
+					unlandedFacts,
+					AT + 1,
+					null,
+				),
+				`tree postMerge ${id}`,
+			);
+		}
+		expect(treeAgenda.closure?.state).toBe("Reviewing");
+		treeAgenda = unwrap(
+			applyOperation(
+				treeAgenda,
+				{
+					op: "verdict",
+					ticketId: treeAgenda.closure!.id,
+					revision: treeAgenda.closure!.revision,
+					role: "closure",
+					ok: true,
+					note: "Approve tree closure.",
+				},
+				seatFor(treeAgenda.closure!.id, "closure", treeAgenda.closure!.revision),
+				unlandedFacts,
+				AT + 2,
+				null,
+			),
+			"tree closure verdict",
+		);
+		expect(treeAgenda.closure?.state).toBe("LandingNonRoot");
+		treeAgenda.closure!.state = "LandingRoot";
+		treeAgenda.closure!.revision++;
+		reconcile(treeAgenda, unlandedFacts, AT + 3);
+		expect(treeAgenda.closure?.state).toBe("Escalated");
+		expect(treeAgenda.closure?.notes.at(-1)).toContain("cannot land root repo");
+		expect(treeAgenda.closure?.notes.at(-1)).toContain("has not landed on main");
 	});
 });

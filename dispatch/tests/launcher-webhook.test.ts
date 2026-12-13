@@ -182,7 +182,7 @@ describe("webhook listener", () => {
 			expect(signed.status).toBe(202);
 			expect(await signed.json()).toEqual({ outcome: "launching", detail: "Acme/dispatch#7" });
 			await launched.promise;
-			expect(commands).toContain("tern new tab --cwd /tmp -- omp --dispatch Acme/dispatch#7");
+			expect(commands).toContain("tern new tab --cwd /tmp -- omp --profile ti --dispatch Acme/dispatch#7");
 			const ping = await fetch(url, {
 				method: "POST",
 				body: "{}",

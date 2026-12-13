@@ -191,7 +191,7 @@ describe("in-process seat sessions per profile", () => {
 
 describe("omp argv per seat profile", () => {
 	test("minimal isolates the seat to its role tools, the handoff tools, no discovered skills and explicit extensions only", () => {
-		expect(profileArgs({ profile: { kind: "minimal" }, seat: "work" }, [ASK], MINIMAL_ROLE_TOOLS.work)).toEqual([
+		expect(profileArgs({ profile: { kind: "minimal" }, seat: "work" }, [ASK], MINIMAL_ROLE_TOOLS.work, undefined)).toEqual([
 			"--no-extensions",
 			"--extension",
 			ASK,
@@ -203,6 +203,7 @@ describe("omp argv per seat profile", () => {
 				{ profile: { kind: "minimal", tools: ["read", "bash"], skills: ["review-*"], extensions: ["~/ext/a.ts"] }, seat: "judge" },
 				[ASK],
 				MINIMAL_ROLE_TOOLS.judge,
+				undefined,
 			),
 		).toEqual([
 			"--no-extensions",
@@ -224,6 +225,7 @@ describe("omp argv per seat profile", () => {
 				},
 				[ASK],
 				[],
+				undefined,
 			),
 		).toEqual([
 			"--profile=work",
@@ -233,12 +235,30 @@ describe("omp argv per seat profile", () => {
 			"--tools=read,dispatch_submit,dispatch_seat,dispatch_escalate",
 			"--no-skills",
 		]);
-		expect(profileArgs({ profile: { kind: "named", name: "work" }, seat: "judge" }, [ASK], [])).toEqual([
+		expect(profileArgs({ profile: { kind: "named", name: "work" }, seat: "judge" }, [ASK], [], undefined)).toEqual([
 			"--profile=work",
 			"--extension",
 			ASK,
 		]);
-		expect(profileArgs({ profile: { kind: "default" }, seat: "work" }, [ASK], [])).toEqual([]);
+		expect(profileArgs({ profile: { kind: "default" }, seat: "work" }, [ASK], [], undefined)).toEqual([]);
+	});
+
+	test("default and minimal seats run under the coordinator's omp profile, a named profile replaces it", () => {
+		expect(profileArgs({ profile: { kind: "default" }, seat: "work" }, [ASK], [], "ti")).toEqual(["--profile=ti"]);
+		expect(profileArgs(undefined, [ASK], [], "ti")).toEqual(["--profile=ti"]);
+		expect(profileArgs({ profile: { kind: "minimal" }, seat: "judge" }, [ASK], MINIMAL_ROLE_TOOLS.judge, "ti")).toEqual([
+			"--profile=ti",
+			"--no-extensions",
+			"--extension",
+			ASK,
+			"--no-skills",
+			"--tools=read,bash,grep,glob,find,lsp,todo,wait,ask,dispatch_seat,dispatch_verdict,dispatch_escalate",
+		]);
+		expect(profileArgs({ profile: { kind: "named", name: "work" }, seat: "judge" }, [ASK], [], "ti")).toEqual([
+			"--profile=work",
+			"--extension",
+			ASK,
+		]);
 	});
 
 	test("minimal role tools that the seat settings turn off never reach --tools, which omp would reject", async () => {

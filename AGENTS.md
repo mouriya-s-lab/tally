@@ -8,7 +8,7 @@
 
 1. 运行 README「安装」一节的 `npx skills update … --global --yes`。`~/.agents/skills/<name>` 与 `~/.gemini/config/skills/<name>` 是安装副本，不在里面改文件。
 2. 核对：两处副本的内容都是新版本；`~/.local/bin/ghc` 指向 `~/.agents/skills/gh-contract/bin/ghc`，`ghc help` 能运行。
-3. dispatch：`ti` profile 链接的是本机检出的 `dispatch/`（`omp --profile ti plugin list` 中 `omp-dispatch` 的路径），该检出回到 `main` 即部署了新代码，此后启动的协调会话与 seat 使用它。改了 `dispatch/src/launcher/` 或 `dispatch/src/profile/` 时，在该检出的 `dispatch/` 下运行 `bun src/launcher/cli.ts install`，重建 profile 并重启启动器。
+3. dispatch：`ti` profile 链接的是本机检出的 `dispatch/`（`omp --profile ti plugin list` 中 `omp-dispatch` 的路径），该检出回到 `main` 即部署了新代码，此后启动的协调会话与 seat 使用它。改了 `dispatch/src/launcher/`（启动器与 `ti-profile.ts`）时，在该检出的 `dispatch/` 下运行 `bun src/launcher/cli.ts install`，重建 profile 并重启启动器。
 
 ## 跨仓库引用
 

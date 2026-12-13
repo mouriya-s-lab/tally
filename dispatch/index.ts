@@ -5,7 +5,7 @@ import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { InternalUrlRouter } from "@oh-my-pi/pi-coding-agent/internal-urls";
 import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { isLocalAgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session-handle";
-import { logger } from "@oh-my-pi/pi-utils";
+import { getActiveProfile, logger } from "@oh-my-pi/pi-utils";
 import { applyActiveTools } from "./omomp-shared/active-tools.ts";
 import { tr } from "./omomp-shared/i18n.ts";
 import { registerInternalScheme } from "./omomp-shared/internal-url.ts";
@@ -184,7 +184,7 @@ class ProcessRuntime {
 			dataDir: directory,
 			routing: { seat: coordinator.value.seat ?? DEFAULT_HARNESS },
 			inproc: createHostPort({ dataDir: directory, ...seatCallbacks }),
-			tern: createTernOmpHost(),
+			tern: createTernOmpHost({ ompProfile: getActiveProfile() }),
 			mcp: () => {
 				this.mcp ??= serveDispatchMcp({ name: "dispatch" });
 				return this.mcp;

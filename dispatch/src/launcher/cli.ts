@@ -5,8 +5,10 @@ import { serveConfigCheck } from "./config-check.ts";
 import { readAppCredentials } from "./github-app.ts";
 import { serveLauncher } from "./server.ts";
 import { readConfigCheckSettings, readLauncherSettings } from "./settings.ts";
+import { activateTiProfile } from "./ti-profile.ts";
 import { serveWebhook } from "./webhook.ts";
 
+activateTiProfile();
 const args = process.argv.slice(2);
 if (args[0] === "serve") {
 	const log = (entry: Readonly<Record<string, unknown>>): void => {

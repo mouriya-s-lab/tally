@@ -113,6 +113,7 @@ export type TernOmpHostOptions = {
 	readonly settleMs?: number;
 	readonly askSolverExtensions?: ExtensionResolver;
 	readonly allowedTools?: ToolGate;
+	readonly ompProfile?: string | undefined;
 };
 export type TernOmpHost = {
 	start(launch: SeatLaunch): Promise<Result<TernOmpSeat, TernOmpError>>;
@@ -183,13 +184,21 @@ function extensionFlags(paths: readonly string[]): string[] {
 	return paths.flatMap((path) => ["--extension", path]);
 }
 
-export function profileArgs(launch: SeatProfileLaunch, askSolver: readonly string[], roleTools: readonly string[]): string[] {
+export function profileArgs(
+	launch: SeatProfileLaunch | undefined,
+	askSolver: readonly string[],
+	roleTools: readonly string[],
+	ompProfile: string | undefined,
+): string[] {
+	const coordinator = ompProfile === undefined ? [] : [`--profile=${ompProfile}`];
+	if (launch === undefined) return coordinator;
 	const { profile, seat } = launch;
 	switch (profile.kind) {
 		case "default":
-			return [];
+			return coordinator;
 		case "minimal":
 			return [
+				...coordinator,
 				"--no-extensions",
 				...extensionFlags([...askSolver, ...(profile.extensions ?? []).map((path) => resolve(expandTilde(path)))]),
 				skillsFlag(profile.skills ?? []),
@@ -340,7 +349,7 @@ export function createTernOmpHost(options: TernOmpHostOptions = {}): TernOmpHost
 			...(launch.mcpServerUrl === undefined ? [] : [`${MCP_URL_ENV}=${launch.mcpServerUrl}`]),
 			omp,
 			"--no-title",
-			...(profile === undefined ? [] : profileArgs(profile, askSolver.value, roleTools.value)),
+			...profileArgs(profile, askSolver.value, roleTools.value, options.ompProfile),
 			"--afk-solver",
 			broker.url,
 			...(launch.extensions ?? []).flatMap((path) => ["--extension", resolve(path)]),

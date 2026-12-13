@@ -804,4 +804,75 @@ describe("createSourceReader parent-children expansion, merge observation, and c
 			error: { kind: "unavailable", message: "landing query failed" },
 		});
 	});
+
+	test("skips redundant mergedPrsByHead polling while intermediate base still contains merge and siblings remain in work state", async () => {
+		const STAGING = "integration/epic";
+		const STAGING_HEAD = "8".repeat(40);
+		const agenda = makeAgenda();
+		agenda.tickets = [
+			{
+				...agenda.tickets[0]!,
+				id: "T1",
+				state: "Done",
+				issue: issueRef(2, REPO_A),
+				target: { repo: REPO_A, base: STAGING },
+				terminal: { kind: "merged", pr: prRef(10, REPO_A), mergeSha: MERGE_SHA_1, at: 2_000 },
+			},
+			{
+				...agenda.tickets[0]!,
+				id: "T2",
+				state: "Coding",
+				issue: issueRef(3, REPO_A),
+				target: { repo: REPO_A, base: STAGING },
+				terminal: null,
+			},
+		];
+
+		const stagingFacts = makeFacts({
+			repos: [
+				{
+					repo: REPO_A,
+					defaultBranch: "main",
+					defaultHead: BASE_A,
+					bases: [
+						{
+							name: "main",
+							state: { kind: "present", head: BASE_A, isDefault: true, rules: { required: [], strict: false, constraints: [] } },
+						},
+						{
+							name: STAGING,
+							state: { kind: "present", head: STAGING_HEAD, isDefault: false, rules: { required: [], strict: false, constraints: [] } },
+						},
+					],
+				},
+			],
+		});
+
+		const mergedHeadCalls: string[] = [];
+		const reader = createSourceReader(
+			stubGitHub({
+				facts: async () => ({ ok: true, value: structuredClone(stagingFacts) }),
+				mergedPrsByHead: async (headRepo, branch, target) => {
+					mergedHeadCalls.push(`${headRepo.owner}/${headRepo.name}:${branch}->${target.base}`);
+					return { ok: true, value: [] };
+				},
+				contains: async (_repo, _ancestor, descendant) => ({
+					ok: true,
+					value: descendant === STAGING_HEAD ? "contains" : "notContained",
+				}),
+			}),
+		);
+
+		const midRun = await reader.read(agenda, null, "mid-run");
+		expect(midRun.ok).toBe(true);
+		expect(mergedHeadCalls).toEqual([]);
+
+		const resolvingLast = await reader.read(
+			agenda,
+			{ op: "resolve", ticketId: "T2", revision: 1, kind: "operational", ruling: "done", to: "Done", noCode: "verified" },
+			"resolve-last",
+		);
+		expect(resolvingLast.ok).toBe(true);
+		expect(mergedHeadCalls).toEqual([`acme/app:${STAGING}->main`]);
+	});
 });

@@ -204,12 +204,28 @@ export function createSourceReader(github: GitHubPort) {
 				}
 				return { ok: true, value: null };
 			}
+			const mayEvaluateParentLanding =
+				parent !== null &&
+				(state === null ||
+					state.closure !== null ||
+					operation?.op === "convene" ||
+					state.tickets.every((ticket) => {
+						if (ticket.state === "Unimplemented" || ticket.state === "Replaced") return true;
+						if (state.workflow.ticket.states[ticket.state]?.kind === "final") return true;
+						if (operation && "ticketId" in operation && operation.ticketId === ticket.id) return true;
+						if (operation?.op === "resolve" && operation.remove?.includes(ticket.id)) return true;
+						if (ticket.state === "Escalated") return false;
+						return state.workflow.ticket.states[ticket.state]?.kind !== "work";
+					}));
 			const queriedLanding = new Set<string>();
 			async function observeMerge(target: Target, merge: string | null): Promise<Result<null, PortError>> {
-				const compared = await observeCommit(target.repo, merge, targetHead(facts, target));
+				const head = targetHead(facts, target);
+				const compared = await observeCommit(target.repo, merge, head);
 				if (!compared.ok || !merge) return compared;
 				const repoSnap = facts.repos.find((item) => sameRepo(item.repo, target.repo));
 				if (!repoSnap || target.base === repoSnap.defaultBranch) return { ok: true, value: null };
+				const inTarget = head !== null && contains(facts, target.repo, merge, head);
+				if (inTarget && !mayEvaluateParentLanding) return { ok: true, value: null };
 				const direct = await observeCommit(target.repo, merge, repoSnap.defaultHead);
 				if (!direct.ok) return direct;
 				if (!contains(facts, target.repo, merge, repoSnap.defaultHead)) {

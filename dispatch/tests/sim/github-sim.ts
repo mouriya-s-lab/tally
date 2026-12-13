@@ -379,11 +379,24 @@ export function ciStateOf(dir: string, state: SimState, repo: string, sha: strin
 	return repoConfig?.ciDefault ?? state.ciDefault;
 }
 
-function syncPullRefs(dir: string, state: SimState): void {
+type BranchHeadReader = (repo: string, branch: string) => string | null;
+
+function createBranchHeadCache(dir: string): BranchHeadReader {
+	const cache = new Map<string, string | null>();
+	return (repo, branch) => {
+		const cacheKey = `${repo.toLowerCase()}\0${branch}`;
+		if (cache.has(cacheKey)) return cache.get(cacheKey)!;
+		const head = branchHead(dir, repo, branch);
+		cache.set(cacheKey, head);
+		return head;
+	};
+}
+
+function syncPullRefs(dir: string, state: SimState, readHead: BranchHeadReader = (repo, branch) => branchHead(dir, repo, branch)): void {
 	for (const pr of state.prs) {
 		if (pr.state !== "OPEN") continue;
 		const headRepo = pr.headRepo ?? pr.repo;
-		const head = branchHead(dir, headRepo, pr.headBranch);
+		const head = readHead(headRepo, pr.headBranch);
 		if (head && head !== pr.lastHead) {
 			pr.lastHead = head;
 			pr.updatedAt = now();
@@ -439,7 +452,7 @@ const PROJECT_ID = "PVT_sim",
 const STATUS_OPTIONS = ["Todo", "In Progress", "Done", "Superseded"];
 const optionId = (name: string) => `opt_${name.replaceAll(" ", "_")}`;
 
-function buildRoot(dir: string, state: SimState): Node {
+function buildRoot(dir: string, state: SimState, readHead: BranchHeadReader = createBranchHeadCache(dir)): Node {
 	const repoNode = (key: string): Node => {
 		const repo = state.repos[key]!;
 		return node(
@@ -526,7 +539,7 @@ function buildRoot(dir: string, state: SimState): Node {
 		];
 	};
 	const refNode = (key: string, branch: string): Node | null => {
-		const head = branchHead(dir, key, branch);
+		const head = readHead(key, branch);
 		return head === null
 			? null
 			: node(
@@ -659,8 +672,8 @@ function buildRoot(dir: string, state: SimState): Node {
 		if (!pr) return null;
 		const repo = state.repos[key]!;
 		const headRepoKey = pr.headRepo ?? key;
-		const base = branchHead(dir, key, pr.base);
-		const branch = branchHead(dir, headRepoKey, pr.headBranch);
+		const base = readHead(key, pr.base);
+		const branch = readHead(headRepoKey, pr.headBranch);
 		let cachedMergeability: { mergeable: string; mergeState: string } | null = null;
 		const computeMergeability = () => {
 			if (cachedMergeability) return cachedMergeability;
@@ -1145,10 +1158,13 @@ async function main(): Promise<number> {
 			return 1;
 		}
 		const answer = withState(dir, (state) => {
-			syncPullRefs(dir, state);
+			const readHead = createBranchHeadCache(dir);
+			syncPullRefs(dir, state, readHead);
 			if (endpoint === "graphql") {
 				try {
-					return reply(200, { data: evaluate(String(payload.query), { query: buildRoot(dir, state), mutation: buildMutation(state) }) });
+					return reply(200, {
+						data: evaluate(String(payload.query), { query: buildRoot(dir, state, readHead), mutation: buildMutation(state) }),
+					});
 				} catch (error) {
 					if (error instanceof QueryError)
 						return reply(500, { message: `Simulated GitHub cannot answer: ${error.message}`, unhandled: true });

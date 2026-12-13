@@ -12,6 +12,7 @@ import {
 	startScriptedProvider,
 } from "../../omomp-shared/omp-trace.ts";
 import { belongsTo } from "../../src/domain/engine.ts";
+import { treeBufferBranch } from "../../src/domain/identity.ts";
 import type { Agenda } from "../../src/domain/model.ts";
 import { createAgendaFiles } from "../../src/ports/state.ts";
 import { readGhcRequests, writeGhcShim } from "../sim/ghc-sim.ts";
@@ -21,6 +22,8 @@ const ROOT = resolve(import.meta.dir, "../..");
 const ROOT_REPO = { owner: "oh-my-omp", name: "omp-config" };
 const ROOT_ISSUE = 618;
 const ROOT_REF = `${ROOT_REPO.owner}/${ROOT_REPO.name}#${ROOT_ISSUE}`;
+const BUFFER_BRANCH = treeBufferBranch({ repo: ROOT_REPO, number: ROOT_ISSUE });
+const EVIDENCE_MARKER = "<!-- evidence:ok -->";
 const GHC_FAIL_MARKER = ".ghc-fail";
 const MODEL_ID = "sim";
 const MODEL_SPEC = `scripted/${MODEL_ID}`;
@@ -37,6 +40,7 @@ const ASK_ROUND1 = "export const ASK_READY = true;\n";
 const ASK_DELIVERED = "export const ASK_READY = true;\nexport const ASK_FIXED = true;\n";
 const DISPATCH_DELIVERED = "export const DISPATCH_READY = true;\n";
 const CONFIG_BASELINE = "omp-config baseline\n";
+const CONFIG_DELIVERED = '{"version":2}\n';
 
 const wireContentSchema = z.union([
 	z.string(),
@@ -244,26 +248,32 @@ function* mainStartPlan(): MainPlan {
 					{
 						id: "T619",
 						issue: { owner: "oh-my-omp", repo: "omp-config", number: 619 },
-						target: { owner: "oh-my-omp", repo: "shared", branch: "main" },
+						target: { owner: "oh-my-omp", repo: "shared", branch: BUFFER_BRANCH },
 						independent: true,
 					},
 					{
 						id: "T74",
 						issue: { owner: "oh-my-omp", repo: "omp-ask-ng", number: 74 },
-						target: { owner: "oh-my-omp", repo: "omp-ask-ng", branch: "main" },
+						target: { owner: "oh-my-omp", repo: "omp-ask-ng", branch: BUFFER_BRANCH },
 						dependsOn: ["T619"],
 					},
 					{
 						id: "T284",
 						issue: { owner: "oh-my-omp", repo: "omp-dispatch", number: 284 },
-						target: { owner: "oh-my-omp", repo: "omp-dispatch", branch: "main" },
+						target: { owner: "oh-my-omp", repo: "omp-dispatch", branch: BUFFER_BRANCH },
+						dependsOn: ["T619"],
+					},
+					{
+						id: "T620",
+						issue: { owner: "oh-my-omp", repo: "omp-config", number: 620 },
+						target: { owner: "oh-my-omp", repo: "omp-config", branch: BUFFER_BRANCH },
 						dependsOn: ["T619"],
 					},
 					{
 						id: "T621",
 						issue: { owner: "oh-my-omp", repo: "omp-config", number: 621 },
-						target: { owner: "oh-my-omp", repo: "omp-config", branch: "main" },
-						dependsOn: ["T619", "T74", "T284"],
+						target: { owner: "oh-my-omp", repo: "omp-config", branch: BUFFER_BRANCH },
+						dependsOn: ["T619", "T74", "T284", "T620"],
 					},
 				],
 			},
@@ -290,8 +300,8 @@ function* mainAttentionPlan(trigger: string): MainPlan {
 							revision: ticket.revision,
 							kind: "operational",
 							ruling:
-								"Acceptance verified across oh-my-omp/shared, oh-my-omp/omp-ask-ng, and oh-my-omp/omp-dispatch; no code change required.",
-							to: "Closing",
+								"Acceptance verified across oh-my-omp/shared, oh-my-omp/omp-ask-ng, oh-my-omp/omp-dispatch, and oh-my-omp/omp-config; evidence posted on #621; resolve to Done so the root tree PR closes it.",
+							to: "Done",
 							noCode: "Acceptance ticket #621 verified without repository code edits.",
 						},
 					},
@@ -302,7 +312,8 @@ function* mainAttentionPlan(trigger: string): MainPlan {
 				name: "dispatch_ticket",
 				args: {
 					finish: {
-						summary: "Delivered #618 across shared (#619), omp-ask-ng (#74), omp-dispatch (#284), and acceptance (#621).",
+						summary:
+							"Delivered #618 across shared (#619), omp-ask-ng (#74), omp-dispatch (#284), omp-config (#620), and acceptance (#621).",
 					},
 				},
 			};
@@ -389,6 +400,12 @@ const OWNER_SPECS: Readonly<Record<string, OwnerSpec>> = {
 		closingRef: "oh-my-omp/omp-dispatch#284",
 		rounds: [{ write: { "src/dispatch.ts": DISPATCH_DELIVERED }, commitMessage: "T284 adopt shared contract" }],
 	},
+	T620: {
+		branch: "e2e-T620",
+		title: "T620: Adopt shared contract in omp-config",
+		closingRef: "oh-my-omp/omp-config#620",
+		rounds: [{ write: { "config.json": CONFIG_DELIVERED }, commitMessage: "T620 adopt shared contract in omp-config" }],
+	},
 };
 
 function decideOwner(
@@ -410,20 +427,35 @@ function decideOwner(
 	const step = messages.slice(latest + 1).filter((message) => message.role === "assistant").length;
 	if (ticketId === "T621") {
 		if (step === 0) {
+			const payload = JSON.stringify({
+				body: `## 证据包\n\nVerified all deliveries on ${BUFFER_BRANCH}.\n\n${EVIDENCE_MARKER}\n`,
+			});
+			return {
+				turn: {
+					calls: [
+						withIntent(request, "bash", {
+							command: `printf '%s' ${quoteShell(payload)} | gh api --include --method POST repos/oh-my-omp/omp-config/issues/621/comments --input -`,
+						}),
+					],
+				},
+				summary: `owner:T621:r${round}:comment-evidence`,
+			};
+		}
+		if (step === 1) {
 			return {
 				turn: {
 					calls: [
 						withIntent(request, "dispatch_escalate", {
 							revision,
 							kind: "noCode",
-							reason: "All Wave 1 and Wave 2 deliverables landed cleanly; #621 is acceptance-only with no code changes.",
+							reason: `All Wave 1 and Wave 2 deliverables landed cleanly on ${BUFFER_BRANCH} and evidence is posted on #621; #621 is acceptance-only with no code changes.`,
 						}),
 					],
 				},
 				summary: `owner:T621:r${round}:escalate(noCode)`,
 			};
 		}
-		return { turn: { text: "Escalated T621 as noCode." }, summary: `owner:T621:r${round}:done` };
+		return { turn: { text: "Escalated T621 as noCode after posting evidence." }, summary: `owner:T621:r${round}:done` };
 	}
 	const spec = OWNER_SPECS[ticketId];
 	if (!spec) return { turn: { text: `Unknown owner ticket ${ticketId}` }, summary: `owner:${ticketId}:unknown` };
@@ -472,7 +504,8 @@ const JUDGE_EXPECTATIONS: Readonly<Record<string, FileExpectation>> = {
 	T619: { present: { "src/shared.ts": SHARED_DELIVERED } },
 	T74: { present: { "src/ask.ts": ASK_DELIVERED }, absent: [GHC_FAIL_MARKER] },
 	T284: { present: { "src/dispatch.ts": DISPATCH_DELIVERED } },
-	closure: { present: { "README.md": CONFIG_BASELINE } },
+	T620: { present: { "config.json": CONFIG_DELIVERED } },
+	closure: { present: { "README.md": CONFIG_BASELINE, "config.json": CONFIG_DELIVERED } },
 };
 
 function inspectCommand(expectation: FileExpectation): string {
@@ -622,7 +655,7 @@ function isolatedEnv(paths: {
 		OMP_AUTH_ENCRYPT: "0",
 		OMP_DISPATCH_WORKFLOW_PRESET: "ghc-pr",
 		OMP_DISPATCH_DIR: paths.dataDir,
-		OMP_DISPATCH_RECOMPUTE_SECONDS: "10",
+		OMP_DISPATCH_RECOMPUTE_SECONDS: "2",
 		OMP_DISPATCH_MEERKAT_CONFIG: "",
 		SIM_GITHUB_DIR: paths.githubDir,
 		SIM_GHC_DIR: paths.githubDir,
@@ -730,12 +763,13 @@ export async function runRealOmp618E2e(options?: {
 			{
 				repo: REPO_CONFIG,
 				number: 618,
-				title: "Delivery train #618: shared contract + ask-ng & dispatch adoption + acceptance",
-				body: "Coordinate Wave 1 (#619 in oh-my-omp/shared), Wave 2 (#74 in oh-my-omp/omp-ask-ng, #284 in oh-my-omp/omp-dispatch), and Wave 3 (#621 acceptance).",
+				title: "Delivery train #618: shared contract + ask-ng, dispatch & config adoption + acceptance",
+				body: "Coordinate Wave 1 (#619 in oh-my-omp/shared), Wave 2 (#74 in oh-my-omp/omp-ask-ng, #284 in oh-my-omp/omp-dispatch, #620 in oh-my-omp/omp-config), and Wave 3 (#621 acceptance).",
 				children: [
 					{ owner: "oh-my-omp", name: "omp-config", number: 619 },
 					{ owner: "oh-my-omp", name: "omp-ask-ng", number: 74 },
 					{ owner: "oh-my-omp", name: "omp-dispatch", number: 284 },
+					{ owner: "oh-my-omp", name: "omp-config", number: 620 },
 					{ owner: "oh-my-omp", name: "omp-config", number: 621 },
 				],
 			},
@@ -759,9 +793,15 @@ export async function runRealOmp618E2e(options?: {
 			},
 			{
 				repo: REPO_CONFIG,
+				number: 620,
+				title: "Adopt shared contract in omp-config",
+				body: "- **Repo**: `oh-my-omp/omp-config`\n- Depends on: oh-my-omp/omp-config#619：requires shared contract v2\n\nDeliver updated `config.json` in `oh-my-omp/omp-config`.",
+			},
+			{
+				repo: REPO_CONFIG,
 				number: 621,
-				title: "End-to-end acceptance verification",
-				body: "- **Repo**: `oh-my-omp/omp-config`\n- Depends on: oh-my-omp/omp-config#619 oh-my-omp/omp-ask-ng#74 oh-my-omp/omp-dispatch#284\n\nAcceptance verification; no repository code change required.",
+				title: "End-to-end integration acceptance verification",
+				body: "类型：总体验收\n- **Repo**: `oh-my-omp/omp-config`\n- Depends on: oh-my-omp/omp-config#619 oh-my-omp/omp-ask-ng#74 oh-my-omp/omp-dispatch#284 oh-my-omp/omp-config#620\n\nIntegration acceptance verification; no repository code change required.",
 			},
 		],
 	});
@@ -952,12 +992,12 @@ export async function runRealOmp618E2e(options?: {
 			}
 		}
 
-		for (const ticketId of ["T619", "T74", "T284", "T621"]) {
+		for (const ticketId of ["T619", "T74", "T284", "T620", "T621"]) {
 			if (!ownerTurns.some((turn) => turn.caller.kind === "owner" && turn.caller.ticketId === ticketId)) {
 				failures.push(`missing Owner wire turn for ${ticketId}`);
 			}
 		}
-		for (const ticketId of ["T619", "T74", "T284"]) {
+		for (const ticketId of ["T619", "T74", "T284", "T620"]) {
 			for (const role of ["review", "accept", "postMerge"]) {
 				if (!judgeTurns.some((turn) => turn.caller.kind === "judge" && turn.caller.ticketId === ticketId && turn.caller.role === role)) {
 					failures.push(`missing ${role} judge wire turn for ${ticketId}`);
@@ -969,6 +1009,17 @@ export async function runRealOmp618E2e(options?: {
 		}
 
 		const ghcLog = readGhcRequests(githubDir);
+		if (
+			!ghcLog.some(
+				(entry) =>
+					entry.subcommand === "merge-ready --tree" &&
+					entry.issue?.toLowerCase() === ROOT_REF.toLowerCase() &&
+					entry.exitCode === 0 &&
+					entry.result === "pass",
+			)
+		) {
+			failures.push(`ghc-requests.jsonl missing passing merge-ready --tree check for ${ROOT_REF}`);
+		}
 		if (!failedHeadT74 || !fixedHeadT74 || failedHeadT74 === fixedHeadT74) {
 			failures.push(`T74 did not submit two distinct heads (round1=${failedHeadT74}, round2=${fixedHeadT74})`);
 		} else {
@@ -1006,11 +1057,59 @@ export async function runRealOmp618E2e(options?: {
 		}
 
 		const ghState = readState(githubDir);
+		const touchedRepos = [REPO_SHARED, REPO_ASK, REPO_DISPATCH, REPO_CONFIG] as const;
+		const childPrs = ghState.prs.filter((pr) => pr.headBranch !== BUFFER_BRANCH && !pr.body.startsWith(`Tree ${ROOT_REF}`));
+		if (childPrs.length !== 4) {
+			failures.push(`expected 4 child PRs, found ${childPrs.length}`);
+		}
+		for (const pr of childPrs) {
+			if (pr.base !== BUFFER_BRANCH) {
+				failures.push(`child PR ${pr.repo}#${pr.number} targeted ${pr.base}, expected ${BUFFER_BRANCH}`);
+			}
+			if (pr.state !== "MERGED") {
+				failures.push(`child PR ${pr.repo}#${pr.number} is ${pr.state}, expected MERGED`);
+			}
+		}
+
+		const treePrByRepo = new Map<string, (typeof ghState.prs)[number]>();
+		for (const repo of touchedRepos) {
+			const treePr = ghState.prs.find(
+				(pr) =>
+					pr.repo === repo &&
+					pr.headBranch === BUFFER_BRANCH &&
+					pr.base === "main" &&
+					pr.state === "MERGED" &&
+					pr.body.startsWith(`Tree ${ROOT_REF}`),
+			);
+			if (!treePr?.mergedAt) {
+				failures.push(`missing merged Tree ${ROOT_REF} PR from ${BUFFER_BRANCH} to main in ${repo}`);
+			} else {
+				treePrByRepo.set(repo, treePr);
+			}
+			const remainingBuffer = branchHead(githubDir, repo, BUFFER_BRANCH);
+			if (remainingBuffer !== null) {
+				failures.push(`${repo} still retains buffer branch ${BUFFER_BRANCH} (${remainingBuffer})`);
+			}
+		}
+		const rootTreePr = treePrByRepo.get(REPO_CONFIG);
+		if (rootTreePr?.mergedAt) {
+			const rootMergedMs = Date.parse(rootTreePr.mergedAt);
+			for (const repo of [REPO_SHARED, REPO_ASK, REPO_DISPATCH] as const) {
+				const nonRoot = treePrByRepo.get(repo);
+				if (nonRoot?.mergedAt && Date.parse(nonRoot.mergedAt) > rootMergedMs) {
+					failures.push(
+						`non-root tree PR ${nonRoot.repo}#${nonRoot.number} merged (${nonRoot.mergedAt}) after root tree PR (${rootTreePr.mergedAt})`,
+					);
+				}
+			}
+		}
+
 		const expectedClosed: readonly [string, number][] = [
 			[REPO_CONFIG, 618],
 			[REPO_CONFIG, 619],
 			[REPO_ASK, 74],
 			[REPO_DISPATCH, 284],
+			[REPO_CONFIG, 620],
 			[REPO_CONFIG, 621],
 		];
 		for (const [repo, number] of expectedClosed) {
@@ -1036,6 +1135,10 @@ export async function runRealOmp618E2e(options?: {
 			failures.push(
 				`${REPO_DISPATCH}@main:src/dispatch.ts is ${JSON.stringify(dispatchActual)}, expected ${JSON.stringify(DISPATCH_DELIVERED)}`,
 			);
+		}
+		const configActual = showFileOnMain(githubDir, REPO_CONFIG, "config.json");
+		if (configActual !== CONFIG_DELIVERED) {
+			failures.push(`${REPO_CONFIG}@main:config.json is ${JSON.stringify(configActual)}, expected ${JSON.stringify(CONFIG_DELIVERED)}`);
 		}
 
 		const gitHeads: Record<string, string | null> = {
@@ -1087,7 +1190,7 @@ if (import.meta.main) {
 	console.log(`=== Real-omp #618 ghc-pr E2E (${result.ok ? "PASS" : "FAIL"} in ${seconds}s) ===`);
 	console.log(`HTTP SSE requests: ${result.requestCount} | omp exit code: ${result.exitCode ?? "null"}`);
 	console.log(
-		"Waves completed: Wave 1 (T619 -> oh-my-omp/shared) -> Wave 2 (T74 ghc fail-then-fix + T284 parallel) -> Wave 3 (T621 noCode) -> Closure (#618)",
+		`Waves completed: ensureBranch(${BUFFER_BRANCH}) -> Wave 1 (T619 -> shared) -> Wave 2 (T74 ghc fail-then-fix + T284 + T620 parallel) -> Wave 3 (T621 evidence + noCode) -> Closure -> LandingNonRoot -> LandingRoot (#618)`,
 	);
 	console.log("Git main heads:");
 	for (const [repo, head] of Object.entries(result.gitHeads)) {

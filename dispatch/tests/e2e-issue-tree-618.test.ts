@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type GhcRequestLog, readGhcRequests, writeGhcShim } from "./sim/ghc-sim.ts";
-import { git, readState, remotePath, type SimState, seedGitHub } from "./sim/github-sim.ts";
+import { branchHead, git, readState, remotePath, type SimState, seedGitHub } from "./sim/github-sim.ts";
 import {
 	bundleSimShims,
 	type CollisionScenarioReport,
@@ -12,6 +12,7 @@ import {
 	type Full618ScenarioReport,
 	HERMETIC_GIT_ENV,
 	ISSUE_TREE_618_ACCEPTANCE,
+	ISSUE_TREE_618_BUFFER_BRANCH,
 	ISSUE_TREE_618_CODE_SPECS,
 	ISSUE_TREE_618_EVIDENCE_MARKER,
 	ISSUE_TREE_618_FIXTURE_SCRIPT,
@@ -87,8 +88,8 @@ function buildBaselineValidTrace(): IssueTree618Trace {
 			state: "CLOSED",
 			author: "sim",
 			createdAt: ts(0),
-			updatedAt: ts(90_000),
-			events: [{ kind: "closed", id: "CE_618", createdAt: ts(90_000) }],
+			updatedAt: ts(90_010),
+			events: [{ kind: "closed", id: "CE_618", createdAt: ts(90_010) }],
 			children: [
 				619,
 				{ owner: "oh-my-omp", name: "omp-ask-ng", number: 74 },
@@ -127,7 +128,7 @@ function buildBaselineValidTrace(): IssueTree618Trace {
 				'query { repository(owner:"oh-my-omp",name:"omp-config") { issue(number:618) { subIssues(first:10,after:"cursor:9") { nodes { number } } } } }',
 		},
 	];
-	const repoMains: Record<string, { head: string; files: string[] }> = {};
+	const repoMains: Record<string, { head: string; files: string[]; bufferHead: string | null }> = {};
 
 	const pushPassingGhc = (prRef: string, issueRef: string, head: string, atMs: number) => {
 		for (const subcommand of ["lint", "ev check", "merge-ready"] as const) {
@@ -288,12 +289,17 @@ function buildBaselineValidTrace(): IssueTree618Trace {
 		pushPassingGhc(prRef, spec.issueRef, finalHead, baseMs + 650);
 
 		const mergedAt = ts(baseMs + 950);
-		const closedAt = ts(baseMs + 1_300);
+		const isRootIssueRepo = spec.issueRepo === "oh-my-omp/omp-config";
+		const treeMergedMs = spec.targetRepo === "oh-my-omp/omp-config" ? 90_000 : 85_000 + index * 100;
+		const treeMergedAt = ts(treeMergedMs);
+		const treeMergeCommit = sha(`c${index + 1}t`);
+		const closedAt = ts(isRootIssueRepo ? 90_010 : treeMergedMs + 10);
+
 		prs.push({
 			repo: spec.targetRepo,
 			number: prNumber,
 			headBranch: `feat/${spec.ticketId}`,
-			base: "main",
+			base: ISSUE_TREE_618_BUFFER_BRANCH,
 			title: spec.title,
 			body: `Delivered ${spec.ticketId}\n\n${ISSUE_TREE_618_EVIDENCE_MARKER}\n\nCloses ${spec.issueRef}\n`,
 			author: "sim",
@@ -305,7 +311,50 @@ function buildBaselineValidTrace(): IssueTree618Trace {
 		});
 		githubRequests.push({
 			at: mergedAt,
-			argv: ["pr", "merge", String(prNumber), "--repo", spec.targetRepo, "--merge", "--match-head-commit", finalHead],
+			argv: ["pr", "merge", String(prNumber), "--repo", spec.targetRepo, "--squash", "--delete-branch", "--match-head-commit", finalHead],
+			status: 0,
+			problem: null,
+		});
+
+		const treePrNumber = 2;
+		const treeCloses =
+			spec.targetRepo === "oh-my-omp/omp-config"
+				? [
+						"Closes oh-my-omp/omp-config#618",
+						"Closes oh-my-omp/omp-config#619",
+						"Closes oh-my-omp/omp-config#620",
+						"Closes oh-my-omp/omp-config#621",
+					]
+				: spec.targetRepo === "oh-my-omp/shared"
+					? []
+					: [`Closes ${spec.issueRef}`];
+		prs.push({
+			repo: spec.targetRepo,
+			number: treePrNumber,
+			headBranch: ISSUE_TREE_618_BUFFER_BRANCH,
+			base: "main",
+			title: `Tree ${ISSUE_TREE_618_ROOT_REF}`,
+			body: [`Tree ${ISSUE_TREE_618_ROOT_REF}`, "", "## 摘要", "", `- ${spec.issueRef} (${spec.ticketId})`, ...treeCloses].join("\n"),
+			author: "sim",
+			state: "MERGED",
+			lastHead: mergeCommit,
+			mergeCommit: treeMergeCommit,
+			mergedAt: treeMergedAt,
+			updatedAt: treeMergedAt,
+		});
+		githubRequests.push({
+			at: treeMergedAt,
+			argv: [
+				"pr",
+				"merge",
+				String(treePrNumber),
+				"--repo",
+				spec.targetRepo,
+				"--squash",
+				"--delete-branch",
+				"--match-head-commit",
+				mergeCommit,
+			],
 			status: 0,
 			problem: null,
 		});
@@ -323,7 +372,11 @@ function buildBaselineValidTrace(): IssueTree618Trace {
 			children: [],
 			comments: [],
 		});
-		repoMains[spec.targetRepo] = { head: mergeCommit, files: ["README.md", "src/index.ts", spec.deliveredFile] };
+		repoMains[spec.targetRepo] = {
+			head: treeMergeCommit,
+			files: ["README.md", "src/index.ts", spec.deliveredFile],
+			bufferHead: null,
+		};
 	});
 
 	issues.push({
@@ -335,10 +388,22 @@ function buildBaselineValidTrace(): IssueTree618Trace {
 		state: "CLOSED",
 		author: "sim",
 		createdAt: ts(0),
-		updatedAt: ts(70_000),
-		events: [{ kind: "closed", id: "CE_621", createdAt: ts(70_000) }],
+		updatedAt: ts(90_010),
+		events: [{ kind: "closed", id: "CE_621", createdAt: ts(90_010) }],
 		children: [],
-		comments: [],
+		comments: [{ id: 1, body: `## 证据包\n\n${ISSUE_TREE_618_EVIDENCE_MARKER}\n`, author: "sim", createdAt: ts(60_200) }],
+	});
+	ghcRequests.push({
+		at: ts(89_500),
+		argv: ["merge-ready", ISSUE_TREE_618_ROOT_REF, "--tree", "--json"],
+		subcommand: "merge-ready --tree",
+		pr: null,
+		issue: ISSUE_TREE_618_ROOT_REF,
+		head: null,
+		exitCode: 0,
+		result: "pass",
+		summary: `READY ${ISSUE_TREE_618_ROOT_REF} (tree)`,
+		diagnostics: [],
 	});
 	seats.push(
 		{
@@ -415,6 +480,9 @@ describe("Tier 1 #618-level LLM-API-free E2E suite", () => {
 
 		try {
 			const binDir = seedGitHub(simDir, createIssueTree618Seed());
+			for (const repo of ISSUE_TREE_618_REPOS) {
+				expect(branchHead(simDir, repo, ISSUE_TREE_618_BUFFER_BRANCH)).toBeNull();
+			}
 			writeGhcShim(binDir, simDir, {
 				ghcFailMarker: ISSUE_TREE_618_GHC_FAIL_MARKER,
 				requireEvidenceMarker: ISSUE_TREE_618_EVIDENCE_MARKER,
@@ -472,6 +540,26 @@ describe("Tier 1 #618-level LLM-API-free E2E suite", () => {
 			expect(verifyIssueTree618Trace(trace)).toEqual([]);
 			expect(DRIFT_BLIND_SPOTS.length).toBeGreaterThanOrEqual(4);
 
+			for (const repo of ISSUE_TREE_618_REPOS) {
+				const createdRef = trace.githubRequests.some(
+					(entry) =>
+						entry.method === "POST" && entry.endpoint?.toLowerCase() === `repos/${repo.toLowerCase()}/git/refs` && entry.status === 201,
+				);
+				expect(createdRef).toBe(true);
+				expect(branchHead(simDir, repo, ISSUE_TREE_618_BUFFER_BRANCH)).toBeNull();
+			}
+			expect(
+				trace.ghcRequests.some(
+					(entry) =>
+						entry.subcommand === "merge-ready --tree" &&
+						entry.issue?.toLowerCase() === ISSUE_TREE_618_ROOT_REF.toLowerCase() &&
+						entry.exitCode === 0 &&
+						entry.result === "pass",
+				),
+			).toBe(true);
+			expect(trace.githubState.issues).toHaveLength(12);
+			expect(trace.githubState.issues.every((issue) => issue.state === "CLOSED")).toBe(true);
+
 			for (const spec of ISSUE_TREE_618_CODE_SPECS) {
 				const remote = remotePath(simDir, spec.targetRepo);
 				const delivered = git(remote, ["show", `refs/heads/main:${spec.deliveredFile}`]);
@@ -512,6 +600,8 @@ describe("Tier 1 #618-level LLM-API-free E2E suite", () => {
 					},
 				},
 			});
+			const collisionBuffer = "tree/oh-my-omp-omp-config-1";
+			expect(branchHead(simDir, "oh-my-omp/omp-config", collisionBuffer)).toBeNull();
 			writeGhcShim(binDir, simDir, {
 				requireEvidenceMarker: ISSUE_TREE_618_EVIDENCE_MARKER,
 				requireExactClosing: true,
@@ -541,7 +631,19 @@ describe("Tier 1 #618-level LLM-API-free E2E suite", () => {
 			expect(finalShared).toContain("line 10 from follower");
 			const finalOverlayFile = git(remote, ["show", "refs/heads/main:follower-only.txt"]).stdout;
 			expect(finalOverlayFile).toBe("from follower overlay");
-			expect(readState(simDir).issues.every((issue) => issue.state === "CLOSED")).toBe(true);
+			expect(branchHead(simDir, "oh-my-omp/omp-config", collisionBuffer)).toBeNull();
+			const collisionState = readState(simDir);
+			expect(collisionState.issues.every((issue) => issue.state === "CLOSED")).toBe(true);
+			expect(
+				collisionState.prs.some(
+					(pr) =>
+						pr.repo === "oh-my-omp/omp-config" &&
+						pr.headBranch === collisionBuffer &&
+						pr.base === "main" &&
+						pr.state === "MERGED" &&
+						pr.body.startsWith("Tree oh-my-omp/omp-config#1"),
+				),
+			).toBe(true);
 		} finally {
 			rmSync(root, { recursive: true, force: true });
 		}
@@ -604,7 +706,8 @@ describe("Tier 1 #618-level LLM-API-free E2E suite", () => {
 		);
 
 		const prMerge89 = valid.githubRequests.find(
-			(entry) => entry.argv[0] === "pr" && entry.argv[1] === "merge" && entry.argv.includes("oh-my-omp/omp-playbooks"),
+			(entry) =>
+				entry.argv[0] === "pr" && entry.argv[1] === "merge" && entry.argv[2] === "1" && entry.argv.includes("oh-my-omp/omp-playbooks"),
 		)!;
 		const duplicateMerge: IssueTree618Trace = {
 			...valid,
@@ -612,5 +715,69 @@ describe("Tier 1 #618-level LLM-API-free E2E suite", () => {
 		};
 		const mergeViolations = verifyIssueTree618Trace(duplicateMerge);
 		expect(mergeViolations.some((item) => item.code === "at_most_once_merge" && item.subject === "oh-my-omp/omp-playbooks#1")).toBe(true);
+
+		const childTargetsMain: IssueTree618Trace = {
+			...valid,
+			githubState: {
+				...valid.githubState,
+				prs: valid.githubState.prs.map((pr) => (pr.repo === "oh-my-omp/omp-playbooks" && pr.number === 1 ? { ...pr, base: "main" } : pr)),
+			},
+		};
+		const childTargetsMainViolations = verifyIssueTree618Trace(childTargetsMain);
+		expect(
+			childTargetsMainViolations.some(
+				(item) => item.code === "child_targets_buffer_branch" && item.subject === "oh-my-omp/omp-playbooks#1",
+			),
+		).toBe(true);
+
+		const unlandedBufferBranch: IssueTree618Trace = {
+			...valid,
+			githubState: {
+				...valid.githubState,
+				prs: valid.githubState.prs.filter((pr) => pr.headBranch !== ISSUE_TREE_618_BUFFER_BRANCH),
+			},
+			repoMains: Object.fromEntries(
+				Object.entries(valid.repoMains).map(([repo, snap]) => [
+					repo,
+					{ head: "0000000000000000000000000000000000000001", files: ["README.md", "src/index.ts"], bufferHead: snap.head },
+				]),
+			),
+		};
+		const unlandedBufferViolations = verifyIssueTree618Trace(unlandedBufferBranch);
+		expect(unlandedBufferViolations.some((item) => item.code === "tree_pr_per_touched_repo")).toBe(true);
+		expect(unlandedBufferViolations.some((item) => item.code === "bare_repo_delivery")).toBe(true);
+
+		const rootBeforeNonRoot: IssueTree618Trace = {
+			...valid,
+			githubState: {
+				...valid.githubState,
+				prs: valid.githubState.prs.map((pr) =>
+					pr.repo === "oh-my-omp/omp-config" && pr.headBranch === ISSUE_TREE_618_BUFFER_BRANCH
+						? { ...pr, mergedAt: new Date(Date.UTC(2026, 11, 12, 6, 1, 24)).toISOString() }
+						: pr,
+				),
+			},
+		};
+		const rootOrderViolations = verifyIssueTree618Trace(rootBeforeNonRoot);
+		expect(rootOrderViolations.some((item) => item.code === "tree_pr_landing_order")).toBe(true);
+
+		const prematureChildClose: IssueTree618Trace = {
+			...valid,
+			githubState: {
+				...valid.githubState,
+				issues: valid.githubState.issues.map((issue) =>
+					issue.repo === "oh-my-omp/omp-playbooks" && issue.number === 89
+						? {
+								...issue,
+								events: [{ kind: "closed", id: "CE_89_EARLY", createdAt: new Date(Date.UTC(2026, 11, 12, 6, 0, 30)).toISOString() }],
+							}
+						: issue,
+				),
+			},
+		};
+		const prematureCloseViolations = verifyIssueTree618Trace(prematureChildClose);
+		expect(
+			prematureCloseViolations.some((item) => item.code === "child_open_until_tree_land" && item.subject === "oh-my-omp/omp-playbooks#89"),
+		).toBe(true);
 	});
 });

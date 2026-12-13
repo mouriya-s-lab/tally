@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import { createRuntimeRegistry, type TurnOutcome } from "@botiverse/oar";
 import { z } from "@oh-my-pi/omptype/zod";
 import { SUSPENDED_MANIFEST, SUSPENDED_OVERLAY_PATCH } from "../../src/domain/collision.ts";
-import { exactClosingBody, parseIssueReference, refKey } from "../../src/domain/identity.ts";
+import { exactClosingBody, parseIssueReference, refKey, treeBufferBranch } from "../../src/domain/identity.ts";
 import type { Ticket } from "../../src/domain/model.ts";
 import { type AskBroker, startAskBroker } from "../../src/ports/ask-broker.ts";
 import { createGitHubPort } from "../../src/ports/github.ts";
@@ -59,6 +59,7 @@ export async function bundleSimShims(binDir: string, simDir: string, distDir: st
 export const ISSUE_TREE_618_OWNER = "oh-my-omp";
 export const ISSUE_TREE_618_ROOT = { repo: { owner: ISSUE_TREE_618_OWNER, name: "omp-config" }, number: 618 } as const;
 export const ISSUE_TREE_618_ROOT_REF = "oh-my-omp/omp-config#618";
+export const ISSUE_TREE_618_BUFFER_BRANCH = treeBufferBranch(ISSUE_TREE_618_ROOT);
 export const ISSUE_TREE_618_GHC_FAIL_MARKER = "LINT_BROKEN";
 export const ISSUE_TREE_618_EVIDENCE_MARKER = "<!-- evidence:ok -->";
 
@@ -239,6 +240,7 @@ export type GitHubRequestLog = z.infer<typeof githubRequestLogSchema>;
 export type RepoMainSnapshot = {
 	readonly head: string | null;
 	readonly files: readonly string[];
+	readonly bufferHead: string | null;
 };
 
 export type IssueTree618Trace = {
@@ -254,6 +256,10 @@ export type TraceViolationCode =
 	| "unhandled_github_request"
 	| "wave_ordering"
 	| "cross_repo_delivery"
+	| "child_targets_buffer_branch"
+	| "child_open_until_tree_land"
+	| "tree_pr_per_touched_repo"
+	| "tree_pr_landing_order"
 	| "ghc_gate_before_review"
 	| "reject_then_rework"
 	| "dual_approval"
@@ -549,19 +555,36 @@ export function readGitHubRequests(simDir: string): GitHubRequestLog[] {
 		.map((line) => githubRequestLogSchema.parse(JSON.parse(line)));
 }
 
-export function inspectRepoMains(simDir: string, repos: readonly string[] = ISSUE_TREE_618_REPOS): Record<string, RepoMainSnapshot> {
+export function inspectRepoMains(
+	simDir: string,
+	repos: readonly string[] = ISSUE_TREE_618_REPOS,
+	bufferBranch: string = ISSUE_TREE_618_BUFFER_BRANCH,
+): Record<string, RepoMainSnapshot> {
 	const snapshots: Record<string, RepoMainSnapshot> = {};
 	for (const repo of repos) {
 		const head = branchHead(simDir, repo, "main");
+		const bufferHead = branchHead(simDir, repo, bufferBranch);
 		if (head === null) {
-			snapshots[repo] = { head: null, files: [] };
+			snapshots[repo] = { head: null, files: [], bufferHead };
 			continue;
 		}
 		const tree = git(remotePath(simDir, repo), ["ls-tree", "-r", "--name-only", head], true);
 		const files = tree.code === 0 ? tree.stdout.split("\n").filter(Boolean) : [];
-		snapshots[repo] = { head, files };
+		snapshots[repo] = { head, files, bufferHead };
 	}
 	return snapshots;
+}
+
+function hasTreeHeader(pr: SimPr, rootRef: string = ISSUE_TREE_618_ROOT_REF): boolean {
+	const firstLine = pr.body
+		.split(/\r?\n/)
+		.map((line) => line.trim())
+		.find((line) => line.length > 0);
+	return firstLine !== undefined && firstLine.toLowerCase() === `tree ${rootRef}`.toLowerCase();
+}
+
+function isTreePrFor618(pr: SimPr): boolean {
+	return hasTreeHeader(pr) || pr.headBranch === ISSUE_TREE_618_BUFFER_BRANCH;
 }
 
 function prClosesIssue(pr: SimPr, issueRef: string): boolean {
@@ -624,7 +647,65 @@ export function verifyIssueTree618Trace(trace: IssueTree618Trace): TraceViolatio
 		});
 	}
 
-	const prsFor619 = trace.githubState.prs.filter((pr) => prClosesIssue(pr, ISSUE_TREE_618_WAVE1.issueRef));
+	const childPrs = trace.githubState.prs.filter((pr) => !isTreePrFor618(pr));
+	for (const pr of childPrs) {
+		if (pr.base !== ISSUE_TREE_618_BUFFER_BRANCH) {
+			violations.push({
+				code: "child_targets_buffer_branch",
+				subject: `${pr.repo}#${pr.number}`,
+				message: `Child PR ${pr.repo}#${pr.number} targets ${pr.base} instead of buffer branch ${ISSUE_TREE_618_BUFFER_BRANCH}`,
+			});
+		}
+	}
+
+	const treePrByRepo = new Map<string, SimPr>();
+	for (const repo of ISSUE_TREE_618_REPOS) {
+		const matchingTreePrs = trace.githubState.prs.filter(
+			(pr) =>
+				pr.repo.toLowerCase() === repo.toLowerCase() &&
+				pr.headBranch === ISSUE_TREE_618_BUFFER_BRANCH &&
+				pr.base === "main" &&
+				hasTreeHeader(pr) &&
+				pr.state === "MERGED" &&
+				pr.mergedAt !== null,
+		);
+		if (matchingTreePrs.length !== 1) {
+			violations.push({
+				code: "tree_pr_per_touched_repo",
+				subject: repo,
+				message: `Expected exactly 1 merged Tree ${ISSUE_TREE_618_ROOT_REF} PR from ${ISSUE_TREE_618_BUFFER_BRANCH} to main in ${repo}, found ${matchingTreePrs.length}`,
+			});
+			continue;
+		}
+		const treePr = matchingTreePrs[0]!;
+		treePrByRepo.set(repo.toLowerCase(), treePr);
+		const treeMerges = mergeCallsForPr(trace.githubRequests, treePr.repo, treePr.number).filter((entry) => entry.status === 0);
+		if (treeMerges.length !== 1) {
+			violations.push({
+				code: "at_most_once_merge",
+				subject: `${treePr.repo}#${treePr.number}`,
+				message: `Expected exactly 1 successful merge for tree PR ${treePr.repo}#${treePr.number}, observed ${treeMerges.length}`,
+			});
+		}
+	}
+
+	const rootTreePr = treePrByRepo.get("oh-my-omp/omp-config");
+	if (rootTreePr?.mergedAt) {
+		const rootMergedMs = Date.parse(rootTreePr.mergedAt);
+		for (const repo of ISSUE_TREE_618_REPOS) {
+			if (repo.toLowerCase() === "oh-my-omp/omp-config") continue;
+			const nonRootPr = treePrByRepo.get(repo.toLowerCase());
+			if (nonRootPr?.mergedAt && Date.parse(nonRootPr.mergedAt) > rootMergedMs) {
+				violations.push({
+					code: "tree_pr_landing_order",
+					subject: `${nonRootPr.repo}#${nonRootPr.number}`,
+					message: `Non-root tree PR ${nonRootPr.repo}#${nonRootPr.number} merged (${nonRootPr.mergedAt}) after root tree PR ${rootTreePr.repo}#${rootTreePr.number} (${rootTreePr.mergedAt})`,
+				});
+			}
+		}
+	}
+
+	const prsFor619 = childPrs.filter((pr) => prClosesIssue(pr, ISSUE_TREE_618_WAVE1.issueRef));
 	const mergedPr619InShared = prsFor619.find((pr) => pr.repo.toLowerCase() === "oh-my-omp/shared" && pr.state === "MERGED");
 	const pr619InConfig = prsFor619.find((pr) => pr.repo.toLowerCase() === "oh-my-omp/omp-config");
 	const closedAt619 = issueClosedAt(trace.githubState, ISSUE_TREE_618_WAVE1.issueRepo, ISSUE_TREE_618_WAVE1.issueNumber);
@@ -638,23 +719,22 @@ export function verifyIssueTree618Trace(trace: IssueTree618Trace): TraceViolatio
 	}
 
 	const wave2TicketIds = new Set(ISSUE_TREE_618_WAVE2.map((spec) => spec.ticketId));
-	if (closedAt619 !== null && mergedPr619InShared?.mergedAt) {
-		const wave1ClosedMs = Date.parse(closedAt619);
+	if (mergedPr619InShared?.mergedAt) {
 		const wave1MergedMs = Date.parse(mergedPr619InShared.mergedAt);
 		for (const seat of trace.seats) {
 			if (!wave2TicketIds.has(seat.ticketId)) continue;
 			const startMs = Date.parse(seat.startedAt);
-			if (startMs < wave1ClosedMs || startMs < wave1MergedMs) {
+			if (startMs < wave1MergedMs) {
 				violations.push({
 					code: "wave_ordering",
 					subject: seat.ticketId,
-					message: `Wave 2 seat ${seat.ticketId}/${seat.role} started at ${seat.startedAt} before #619 merged (${mergedPr619InShared.mergedAt}) and closed (${closedAt619})`,
+					message: `Wave 2 seat ${seat.ticketId}/${seat.role} started at ${seat.startedAt} before #619 merged (${mergedPr619InShared.mergedAt})`,
 				});
 			}
 		}
 	}
 
-	const implClosedTimestamps: number[] = [];
+	const implMergedTimestamps: number[] = [];
 	for (const spec of ISSUE_TREE_618_CODE_SPECS) {
 		const closedAt = issueClosedAt(trace.githubState, spec.issueRepo, spec.issueNumber);
 		if (closedAt === null) {
@@ -663,8 +743,45 @@ export function verifyIssueTree618Trace(trace: IssueTree618Trace): TraceViolatio
 				subject: spec.issueRef,
 				message: `Implementation issue ${spec.issueRef} is not closed`,
 			});
-		} else {
-			implClosedTimestamps.push(Date.parse(closedAt));
+		}
+		const mergedChild = childPrs.find(
+			(pr) =>
+				pr.repo.toLowerCase() === spec.targetRepo.toLowerCase() &&
+				prClosesIssue(pr, spec.issueRef) &&
+				pr.state === "MERGED" &&
+				pr.mergedAt !== null,
+		);
+		if (mergedChild?.mergedAt) {
+			implMergedTimestamps.push(Date.parse(mergedChild.mergedAt));
+		}
+	}
+
+	const allChildren: readonly {
+		readonly issueRepo: string;
+		readonly issueNumber: number;
+		readonly issueRef: string;
+		readonly targetRepo: string;
+	}[] = [...ISSUE_TREE_618_CODE_SPECS, ISSUE_TREE_618_ACCEPTANCE];
+	for (const child of allChildren) {
+		const closedAt = issueClosedAt(trace.githubState, child.issueRepo, child.issueNumber);
+		if (closedAt === null) continue;
+		const closedMs = Date.parse(closedAt);
+		const issueRepoTreePr = treePrByRepo.get(child.issueRepo.toLowerCase());
+		if (!issueRepoTreePr?.mergedAt || closedMs < Date.parse(issueRepoTreePr.mergedAt)) {
+			violations.push({
+				code: "child_open_until_tree_land",
+				subject: child.issueRef,
+				message: `Child issue ${child.issueRef} closed (${closedAt}) before ${child.issueRepo} tree PR merged (${issueRepoTreePr?.mergedAt ?? "missing"})`,
+			});
+		} else if (child.targetRepo.toLowerCase() !== child.issueRepo.toLowerCase()) {
+			const targetRepoTreePr = treePrByRepo.get(child.targetRepo.toLowerCase());
+			if (!targetRepoTreePr?.mergedAt || closedMs < Date.parse(targetRepoTreePr.mergedAt)) {
+				violations.push({
+					code: "child_open_until_tree_land",
+					subject: child.issueRef,
+					message: `Child issue ${child.issueRef} closed (${closedAt}) before target repo ${child.targetRepo} tree PR merged (${targetRepoTreePr?.mergedAt ?? "missing"})`,
+				});
+			}
 		}
 	}
 
@@ -678,14 +795,14 @@ export function verifyIssueTree618Trace(trace: IssueTree618Trace): TraceViolatio
 			message: "Wave 3 acceptance issue #621 never launched any seat",
 		});
 	}
-	if (implClosedTimestamps.length === ISSUE_TREE_618_CODE_SPECS.length) {
-		const maxImplClosedMs = Math.max(...implClosedTimestamps);
+	if (implMergedTimestamps.length === ISSUE_TREE_618_CODE_SPECS.length) {
+		const maxImplMergedMs = Math.max(...implMergedTimestamps);
 		for (const seat of wave3Seats) {
-			if (Date.parse(seat.startedAt) < maxImplClosedMs) {
+			if (Date.parse(seat.startedAt) < maxImplMergedMs) {
 				violations.push({
 					code: "wave_ordering",
 					subject: ISSUE_TREE_618_ACCEPTANCE.issueRef,
-					message: `Wave 3 seat ${seat.ticketId}/${seat.role} started at ${seat.startedAt} before all 10 implementation issues closed`,
+					message: `Wave 3 seat ${seat.ticketId}/${seat.role} started at ${seat.startedAt} before all 10 implementation PRs merged into ${ISSUE_TREE_618_BUFFER_BRANCH}`,
 				});
 			}
 		}
@@ -703,17 +820,28 @@ export function verifyIssueTree618Trace(trace: IssueTree618Trace): TraceViolatio
 			subject: ISSUE_TREE_618_ROOT_REF,
 			message: "Parent issue #618 is not closed",
 		});
-	} else if (closedAt621 !== null && Date.parse(closedAt618) < Date.parse(closedAt621)) {
-		violations.push({
-			code: "wave_ordering",
-			subject: ISSUE_TREE_618_ROOT_REF,
-			message: `Parent issue #618 closed (${closedAt618}) before Wave 3 #621 closed (${closedAt621})`,
-		});
+	} else {
+		const closed618Ms = Date.parse(closedAt618);
+		if (rootTreePr?.mergedAt && closed618Ms < Date.parse(rootTreePr.mergedAt)) {
+			violations.push({
+				code: "wave_ordering",
+				subject: ISSUE_TREE_618_ROOT_REF,
+				message: `Parent issue #618 closed (${closedAt618}) before root tree PR merged (${rootTreePr.mergedAt})`,
+			});
+		}
+		if (wave3Seats.length > 0) {
+			const maxWave3FinishedMs = Math.max(...wave3Seats.map((seat) => Date.parse(seat.finishedAt)));
+			if (closed618Ms < maxWave3FinishedMs) {
+				violations.push({
+					code: "wave_ordering",
+					subject: ISSUE_TREE_618_ROOT_REF,
+					message: `Parent issue #618 closed (${closedAt618}) before Wave 3 #621 seat finished`,
+				});
+			}
+		}
 	}
 
-	const pr74 = trace.githubState.prs.find(
-		(pr) => pr.repo.toLowerCase() === "oh-my-omp/omp-ask-ng" && prClosesIssue(pr, "oh-my-omp/omp-ask-ng#74"),
-	);
+	const pr74 = childPrs.find((pr) => pr.repo.toLowerCase() === "oh-my-omp/omp-ask-ng" && prClosesIssue(pr, "oh-my-omp/omp-ask-ng#74"));
 	if (!pr74) {
 		violations.push({
 			code: "ghc_gate_before_review",
@@ -762,9 +890,7 @@ export function verifyIssueTree618Trace(trace: IssueTree618Trace): TraceViolatio
 		}
 	}
 
-	const pr162 = trace.githubState.prs.find(
-		(pr) => pr.repo.toLowerCase() === "oh-my-omp/omp-todo-ng" && prClosesIssue(pr, "oh-my-omp/omp-todo-ng#162"),
-	);
+	const pr162 = childPrs.find((pr) => pr.repo.toLowerCase() === "oh-my-omp/omp-todo-ng" && prClosesIssue(pr, "oh-my-omp/omp-todo-ng#162"));
 	if (!pr162) {
 		violations.push({
 			code: "reject_then_rework",
@@ -816,7 +942,7 @@ export function verifyIssueTree618Trace(trace: IssueTree618Trace): TraceViolatio
 	}
 
 	for (const spec of ISSUE_TREE_618_CODE_SPECS) {
-		const matchingPrs = trace.githubState.prs.filter(
+		const matchingPrs = childPrs.filter(
 			(pr) => pr.repo.toLowerCase() === spec.targetRepo.toLowerCase() && prClosesIssue(pr, spec.issueRef),
 		);
 		const mergedPrs = matchingPrs.filter((pr) => pr.state === "MERGED");
@@ -878,6 +1004,13 @@ export function verifyIssueTree618Trace(trace: IssueTree618Trace): TraceViolatio
 				message: `Bare repository ${spec.targetRepo} main branch is missing delivered file ${spec.deliveredFile}`,
 			});
 		}
+		if (main && main.bufferHead !== null) {
+			violations.push({
+				code: "bare_repo_delivery",
+				subject: spec.targetRepo,
+				message: `Bare repository ${spec.targetRepo} still retains uncleaned buffer branch ${ISSUE_TREE_618_BUFFER_BRANCH} (${main.bufferHead})`,
+			});
+		}
 	}
 
 	const closurePass = trace.seats.find(
@@ -888,6 +1021,21 @@ export function verifyIssueTree618Trace(trace: IssueTree618Trace): TraceViolatio
 			code: "parent_closure",
 			subject: ISSUE_TREE_618_ROOT_REF,
 			message: "Missing approved closure judge seat checked out against oh-my-omp/omp-config",
+		});
+	}
+
+	const treeMergeReadyPass = trace.ghcRequests.some(
+		(entry) =>
+			entry.subcommand === "merge-ready --tree" &&
+			entry.issue?.toLowerCase() === ISSUE_TREE_618_ROOT_REF.toLowerCase() &&
+			entry.exitCode === 0 &&
+			entry.result === "pass",
+	);
+	if (!treeMergeReadyPass) {
+		violations.push({
+			code: "parent_closure",
+			subject: ISSUE_TREE_618_ROOT_REF,
+			message: `Missing passing ghc merge-ready --tree check for ${ISSUE_TREE_618_ROOT_REF}`,
 		});
 	}
 
@@ -997,6 +1145,23 @@ async function askOverSse(url: string, token: string, askId: string, prompt: str
 	}
 }
 
+async function postIssueComment(repo: string, issueNumber: number, body: string): Promise<void> {
+	const child = Bun.spawn(["gh", "api", "--include", "--method", "POST", `repos/${repo}/issues/${issueNumber}/comments`, "--input", "-"], {
+		stdin: new Response(JSON.stringify({ body })),
+		stdout: "pipe",
+		stderr: "pipe",
+		env: { ...process.env, ...HERMETIC_GIT_ENV },
+	});
+	const [stdout, stderr, exitCode] = await Promise.all([
+		new Response(child.stdout).text(),
+		new Response(child.stderr).text(),
+		child.exited,
+	]);
+	if (exitCode !== 0 || !stdout.includes("HTTP/2.0 201")) {
+		throw new Error(`gh comment failed on ${repo}#${issueNumber} (exit ${exitCode}): ${stderr || stdout}`);
+	}
+}
+
 async function writeFilesAndPush(
 	cwd: string,
 	branch: string,
@@ -1064,9 +1229,15 @@ export async function runFullIssueTree618Scenario(paths: {
 
 		if (seat === "work") {
 			if (ticketId === ISSUE_TREE_618_ACCEPTANCE.ticketId) {
+				await postIssueComment(
+					ISSUE_TREE_618_ACCEPTANCE.issueRepo,
+					ISSUE_TREE_618_ACCEPTANCE.issueNumber,
+					`## 证据包\n\nAll 10 deliveries verified on ${ISSUE_TREE_618_BUFFER_BRANCH}.\n\n${ISSUE_TREE_618_EVIDENCE_MARKER}\n`,
+				);
+				if (turn.signal.aborted) return { kind: "aborted" };
 				const reply = await callMcpTool(turn, "dispatch_escalate", {
 					kind: "noCode",
-					reason: "All 10 implementation deliveries are merged and verified; #621 is acceptance-only.",
+					reason: `All 10 implementation deliveries are merged on ${ISSUE_TREE_618_BUFFER_BRANCH} and verified; #621 is acceptance-only.`,
 				});
 				seatTrace.push({
 					ticketId,
@@ -1306,8 +1477,8 @@ export async function runFullIssueTree618Scenario(paths: {
 					resolve: {
 						revision: currentTicket.revision,
 						kind: "operational",
-						ruling: "All 10 implementation tickets are merged; close #621 with noCode.",
-						to: "Closing",
+						ruling: `All 10 implementation tickets are merged to ${ISSUE_TREE_618_BUFFER_BRANCH} and integration evidence is published on #621; mark #621 Done with noCode so the root tree PR closes it.`,
+						to: "Done",
 						noCode: "Acceptance ticket verified all 10 deliveries with no code changes required.",
 					},
 				});
@@ -1353,7 +1524,11 @@ export async function runFullIssueTree618Scenario(paths: {
 						restartReady.resolve();
 					}
 				}
-				if (!probingGhc && currentDaemon === daemon && agenda?.tickets.some((ticket) => ticket.state === "GhcChecks")) {
+				const needsFastRun =
+					agenda?.tickets.some((ticket) => ticket.state === "GhcChecks") ||
+					agenda?.closure?.state === "LandingNonRoot" ||
+					agenda?.closure?.state === "LandingRoot";
+				if (!probingGhc && currentDaemon === daemon && needsFastRun) {
 					probingGhc = true;
 					setTimeout(() => {
 						void daemon.controller.run().finally(() => {
@@ -1551,7 +1726,12 @@ export async function runCollisionScenario(paths: { readonly root: string; reado
 		extension: join(import.meta.dir, "../../index.ts"),
 		meerkat: null,
 		render: () => {
-			if (!probingCollisionGhc && daemon.controller.snapshot()?.tickets.some((ticket) => ticket.state === "GhcChecks")) {
+			const snapshot = daemon.controller.snapshot();
+			const needsFastRun =
+				snapshot?.tickets.some((ticket) => ticket.state === "GhcChecks") ||
+				snapshot?.closure?.state === "LandingNonRoot" ||
+				snapshot?.closure?.state === "LandingRoot";
+			if (!probingCollisionGhc && needsFastRun) {
 				probingCollisionGhc = true;
 				setTimeout(() => {
 					void daemon.controller.run().finally(() => {

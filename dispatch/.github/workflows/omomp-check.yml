@@ -1,0 +1,82 @@
+name: omomp-check
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      upgrade_host:
+        description: Upgrade every @oh-my-pi package to its newest release before checking.
+        type: boolean
+        default: false
+      report_issue:
+        description: Maintain this repository's tracking issue with the result.
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: omomp-check-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@main
+        with:
+          path: repository
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Pick the oh-my-omp/shared branch
+        id: shared
+        env:
+          BRANCH: ${{ github.base_ref }}
+        run: |
+          ref=main
+          if [ -n "$BRANCH" ]; then
+            found=0
+            git ls-remote --exit-code --heads https://github.com/oh-my-omp/shared "refs/heads/$BRANCH" >/dev/null || found=$?
+            case "$found" in
+              0) ref="$BRANCH" ;;
+              2) ;;
+              *) echo "git ls-remote oh-my-omp/shared failed with exit $found" >&2; exit "$found" ;;
+            esac
+          fi
+          echo "oh-my-omp/shared@$ref"
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@main
+        with:
+          repository: oh-my-omp/shared
+          ref: ${{ steps.shared.outputs.ref }}
+          path: omomp-shared
+          persist-credentials: false
+
+      - uses: oven-sh/setup-bun@main
+        with:
+          bun-version: latest
+
+      - name: Install the checker (frozen bun.lock)
+        working-directory: omomp-shared
+        run: bun install --frozen-lockfile
+
+      - name: Check
+        env:
+          GH_TOKEN: ${{ github.event_name == 'workflow_dispatch' && inputs.report_issue && github.token || '' }}
+          UPGRADE_HOST: ${{ github.event_name == 'workflow_dispatch' && inputs.upgrade_host }}
+          REPORT_ISSUE: ${{ github.event_name == 'workflow_dispatch' && inputs.report_issue }}
+        run: |
+          args=(--root repository --logs "$RUNNER_TEMP/omomp-check" --scope repo)
+          if [ "$UPGRADE_HOST" = "true" ]; then args+=(--upgrade-host); fi
+          if [ "$REPORT_ISSUE" = "true" ]; then args+=(--report-issue --issue-repo ${{ github.repository }}); fi
+          bun omomp-shared/check.ts "${args[@]}"

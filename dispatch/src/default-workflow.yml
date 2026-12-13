@@ -1,0 +1,97 @@
+workflowPreset: role-split
+seatProfile: minimal
+ticket:
+  initial: Coding
+  adopted: {pullRequest: AwaitingChecks, mergeCommit: Verifying}
+  states:
+    Coding:
+      kind: work
+      role: owner
+      agent: dispatch-owner
+      brief: Implement the issue contract and current Main rulings.
+      on: {submitted: Publishing, escalated: escalate}
+    Publishing:
+      kind: action
+      action: publishPr
+      on: {done: AwaitingChecks}
+    AwaitingChecks:
+      kind: decision
+      branches:
+        - when: {all: [{checks: passing}, {mergeable: 'yes'}, {tier: fast}]}
+          to: ContractVerifying
+        - when: {all: [{checks: passing}, {mergeable: 'yes'}]}
+          to: Reviewing
+      observe: {checksFailed: Coding, conflict: Coding, behind: Coding, drift: AwaitingChecks}
+    Reviewing:
+      kind: judge
+      subject: pullRequest
+      judges:
+        - role: review
+          agent: dispatch-reviewer
+          stance: whiteBox
+          brief: Review the pull request head against the complete current issue contract and Main's rulings. Report every defect as a finding that names the file, the line, and the contract clause or convention it breaks.
+        - role: accept
+          agent: dispatch-reviewer
+          stance: blackBox
+          brief: Accept the pull request head against the complete current issue contract and Main's rulings. Report every unmet acceptance criterion with the command you ran and the output that shows the failure.
+      observe: {checksFailed: Coding, conflict: Coding, behind: Coding, drift: AwaitingChecks}
+      on: {passed: Merging, rejected: Coding, escalated: escalate}
+    ContractVerifying:
+      kind: judge
+      subject: pullRequest
+      judges:
+        - role: verify
+          agent: dispatch-reviewer
+          stance: contractVerifier
+          brief: Verify the pull request head delivers exactly the narrow issue contract and Main's rulings. Report every unmet criterion or out-of-scope change with the command or file that shows it.
+      observe: {checksFailed: Coding, conflict: Coding, behind: Coding, drift: AwaitingChecks}
+      on: {passed: FastMerging, rejected: Coding, escalated: escalate}
+    Merging:
+      kind: action
+      action: merge
+      requires: [Reviewing]
+      observe: {checksFailed: Coding, conflict: Coding, behind: Coding, drift: escalate}
+      on: {done: Verifying}
+    FastMerging:
+      kind: action
+      action: merge
+      requires: [ContractVerifying]
+      observe: {checksFailed: Coding, conflict: Coding, behind: Coding, drift: escalate}
+      on: {done: [{when: {tier: fast}, to: FastClosing}, {to: Verifying}]}
+    Verifying:
+      kind: judge
+      subject: mergeCommit
+      judges:
+        - role: postMerge
+          agent: dispatch-reviewer
+          stance: postMerge
+          brief: Verify the merge commit still delivers the complete current issue contract and Main's rulings on the target branch. Report every failed criterion or regression with the command you ran and its output.
+      on: {passed: Closing, rejected: escalate, escalated: escalate}
+    Closing:
+      kind: action
+      action: closeIssue
+      requires: [Verifying]
+      on: {done: Done}
+    FastClosing:
+      kind: action
+      action: closeIssue
+      on: {done: Done}
+    Done:
+      kind: final
+parent:
+  initial: Reviewing
+  states:
+    Reviewing:
+      kind: judge
+      judges:
+        - role: closure
+          agent: dispatch-reviewer
+          brief: Verify the target branch delivers the complete parent issue across every child ticket.
+      on: {passed: Closing, rejected: escalate, escalated: escalate}
+    Closing:
+      kind: action
+      action: closeParent
+      requires: [Reviewing]
+      on: {done: Done}
+    Done:
+      kind: final

@@ -1,0 +1,38 @@
+workflowPreset: single-node
+seatProfile: default
+ticket:
+  initial: Deliver
+  adopted: {pullRequest: Landing, mergeCommit: Closing}
+  states:
+    Deliver:
+      kind: work
+      role: lead
+      agent: dispatch-owner
+      harness: omp-tern
+      profile: default
+      brief: Deliver the complete issue contract and current Main rulings as the only seat of this ticket. You run with the full local omp profile, so plan, delegate to your own subagents and background jobs, verify through real entry points, and push the finished branch yourself. Dispatch then publishes the pull request, merges it once its required checks pass, and closes the issue; a checks failure or conflict comes back to this session as a note to fix.
+      on: {submitted: Publishing, escalated: escalate}
+    Publishing:
+      kind: action
+      action: publishPr
+      on: {done: Landing}
+    Landing:
+      kind: action
+      action: merge
+      observe: {checksFailed: Deliver, conflict: Deliver, behind: Deliver, drift: escalate}
+      on: {done: Closing}
+    Closing:
+      kind: action
+      action: closeIssue
+      on: {done: Done}
+    Done:
+      kind: final
+parent:
+  initial: Closing
+  states:
+    Closing:
+      kind: action
+      action: closeParent
+      on: {done: Done}
+    Done:
+      kind: final

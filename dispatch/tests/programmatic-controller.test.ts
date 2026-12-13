@@ -370,6 +370,7 @@ describe("three-tier asks", () => {
 		started: true,
 		pr: null,
 		gates: {},
+		checkGates: {},
 		rulings: [{ at: 1, summary: "Keep the flag lowercase." }],
 		notes: [],
 		terminal: null,

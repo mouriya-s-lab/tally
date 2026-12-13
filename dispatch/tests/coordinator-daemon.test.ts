@@ -33,6 +33,7 @@ function ticket(id: string, state: string, dependsOn: string[] = []): Ticket {
 		started: true,
 		pr: null,
 		gates: {},
+		checkGates: {},
 		rulings: [],
 		notes: [],
 		terminal: null,

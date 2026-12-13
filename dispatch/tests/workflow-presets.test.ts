@@ -2,8 +2,10 @@ import { describe, expect, test } from "bun:test";
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { z } from "@oh-my-pi/omptype/zod";
 import { availableRoles, currentSeat } from "../src/domain/engine.ts";
 import { WORKFLOW_PRESETS } from "../src/domain/profile.ts";
+import { buildPublicGrammar } from "../src/domain/public-grammar.ts";
 import { encodeWorkflow, parseWorkflow } from "../src/domain/workflow.ts";
 import { parseWorkflowSelection } from "../src/ports/runtime-settings.ts";
 import { loadWorkflow } from "../src/ports/workflow.ts";
@@ -265,5 +267,359 @@ describe("preset state flow", () => {
 		confirm(published, "setIssueState", facts({ pr: { kind: "merged", sha: MERGE, at: 3_000 }, baseHead: MERGE, issue: "closed" }));
 		expect(ticketOf(published).state).toBe("Done");
 		expect(ticketOf(published).pr?.head).toBe(HEAD);
+	});
+});
+
+describe("workflow check and command extension primitives", () => {
+	function customExtensionWorkflow(): Record<string, unknown> {
+		return {
+			ticket: {
+				initial: "Coding",
+				adopted: { pullRequest: "PrCheckCoord", mergeCommit: "MergeCheck" },
+				states: {
+					Coding: {
+						kind: "work",
+						role: "owner",
+						agent: "dispatch-owner",
+						brief: "Implement the issue.",
+						on: { submitted: "TicketHook", escalated: "escalate" },
+					},
+					TicketHook: {
+						kind: "action",
+						action: "command",
+						confirm: "exitZero",
+						subject: "ticket",
+						workspace: "base",
+						timeoutSeconds: 30,
+						command: ["tool", "prepare", "{{agenda.id}}", "{{ticket.id}}", "{{issue.ref}}", "{{target.base}}"],
+						on: { done: "Publishing" },
+					},
+					Publishing: {
+						kind: "action",
+						action: "publishPr",
+						on: { done: "PrCheckCoord" },
+					},
+					PrCheckCoord: {
+						kind: "check",
+						subject: "pullRequest",
+						workspace: "coordinator",
+						timeoutSeconds: 45,
+						command: ["gate", "lint", "{{pr.ref}}", "{{pr.head}}", "{{pr.branch}}", "{{pr.headRepo}}"],
+						observe: { checksFailed: "Coding", conflict: "Coding", behind: "Coding", drift: "PrCheckCoord" },
+						on: {
+							passed: "PrCheckCommit",
+							failed: [{ when: { visits: { state: "PrCheckCoord", atLeast: 3 } }, to: "escalate" }, { to: "Coding" }],
+							error: "escalate",
+						},
+					},
+					PrCheckCommit: {
+						kind: "check",
+						subject: "pullRequest",
+						workspace: "commit",
+						timeoutSeconds: 90,
+						command: ["gate", "verify-tree", "{{pr.owner}}", "{{pr.repo}}", "{{pr.number}}"],
+						observe: { checksFailed: "Coding", conflict: "Coding", behind: "Coding", drift: "PrCheckCoord" },
+						on: { passed: "Reviewing", failed: "Coding", error: "escalate" },
+					},
+					Reviewing: {
+						kind: "judge",
+						subject: "pullRequest",
+						judges: [{ role: "review", agent: "dispatch-reviewer", brief: "Review PR." }],
+						observe: { checksFailed: "Coding", conflict: "Coding", behind: "Coding", drift: "PrCheckCoord" },
+						on: { passed: "PrNotify", rejected: "Coding", escalated: "escalate" },
+					},
+					PrNotify: {
+						kind: "action",
+						action: "command",
+						confirm: "exitZero",
+						subject: "pullRequest",
+						workspace: "commit",
+						timeoutSeconds: 25,
+						requires: ["Reviewing", "PrCheckCoord", "PrCheckCommit"],
+						command: ["tool", "stamp", "{{pr.ref}}", "{{pr.head}}"],
+						observe: { checksFailed: "Coding", conflict: "Coding", behind: "Coding", drift: "PrCheckCoord" },
+						on: { done: "Merging" },
+					},
+					Merging: {
+						kind: "action",
+						action: "command",
+						confirm: "merged",
+						subject: "pullRequest",
+						workspace: "coordinator",
+						timeoutSeconds: 180,
+						requires: ["Reviewing", "PrCheckCoord"],
+						command: ["tool", "land", "{{pr.ref}}", "{{issue.ref}}"],
+						observe: { checksFailed: "Coding", conflict: "Coding", behind: "Coding", drift: "PrCheckCoord" },
+						on: { done: "MergeCheck" },
+					},
+					MergeCheck: {
+						kind: "check",
+						subject: "mergeCommit",
+						workspace: "commit",
+						timeoutSeconds: 75,
+						command: ["gate", "post-merge", "{{merge.sha}}", "{{pr.ref}}", "{{issue.ref}}"],
+						on: { passed: "Verifying", failed: "escalate", error: "escalate" },
+					},
+					Verifying: {
+						kind: "judge",
+						subject: "mergeCommit",
+						judges: [{ role: "postMerge", agent: "dispatch-verifier", brief: "Verify merge." }],
+						on: { passed: "MergeNotify", rejected: "escalate", escalated: "escalate" },
+					},
+					MergeNotify: {
+						kind: "action",
+						action: "command",
+						confirm: "exitZero",
+						subject: "mergeCommit",
+						workspace: "coordinator",
+						timeoutSeconds: 40,
+						requires: ["Verifying", "MergeCheck"],
+						command: ["tool", "record-merge", "{{merge.sha}}"],
+						on: { done: "Closing" },
+					},
+					Closing: {
+						kind: "action",
+						action: "command",
+						confirm: "issueClosed",
+						subject: "mergeCommit",
+						workspace: "coordinator",
+						timeoutSeconds: 50,
+						requires: ["Verifying", "MergeCheck"],
+						command: ["tool", "close-issue", "{{issue.ref}}", "{{merge.sha}}"],
+						on: { done: "Done" },
+					},
+					Done: { kind: "final" },
+				},
+			},
+			parent: {
+				initial: "ParentCheckCoord",
+				states: {
+					ParentCheckCoord: {
+						kind: "check",
+						workspace: "coordinator",
+						timeoutSeconds: 60,
+						command: ["gate", "parent", "{{agenda.id}}", "{{closure.id}}", "{{parent.ref}}"],
+						on: { passed: "ParentCheckBase", failed: "escalate", error: "escalate" },
+					},
+					ParentCheckBase: {
+						kind: "check",
+						workspace: "base",
+						timeoutSeconds: 90,
+						command: ["gate", "parent-base", "{{parent.owner}}", "{{parent.repo}}", "{{parent.number}}"],
+						on: { passed: "ParentReview", failed: "escalate", error: "escalate" },
+					},
+					ParentReview: {
+						kind: "judge",
+						judges: [{ role: "parentReview", agent: "dispatch-reviewer", brief: "Review parent." }],
+						on: { passed: "ParentNotify", rejected: "escalate", escalated: "escalate" },
+					},
+					ParentNotify: {
+						kind: "action",
+						action: "command",
+						confirm: "exitZero",
+						workspace: "base",
+						timeoutSeconds: 30,
+						requires: ["ParentReview", "ParentCheckCoord", "ParentCheckBase"],
+						command: ["tool", "parent-hook", "{{parent.ref}}"],
+						on: { done: "ParentClose" },
+					},
+					ParentClose: {
+						kind: "action",
+						action: "command",
+						confirm: "parentClosed",
+						workspace: "coordinator",
+						timeoutSeconds: 60,
+						requires: ["ParentReview", "ParentCheckBase"],
+						command: ["tool", "close-parent", "{{parent.ref}}"],
+						on: { done: "Done" },
+					},
+					Done: { kind: "final" },
+				},
+			},
+		};
+	}
+
+	test("parses and round-trips custom workflows with ticket/parent check gates, command actions, and mixed requires", () => {
+		const raw = customExtensionWorkflow();
+		const parsed = parseWorkflow(raw);
+		expect(parsed.ok).toBe(true);
+		if (!parsed.ok) return;
+		expect(parseWorkflow(encodeWorkflow(parsed.value))).toEqual(parsed);
+
+		const withBuiltins = structuredClone(raw) as {
+			ticket: { states: Record<string, Record<string, unknown>> };
+			parent: { states: Record<string, Record<string, unknown>> };
+		};
+		withBuiltins.ticket.states.Merging = {
+			kind: "action",
+			action: "merge",
+			requires: ["Reviewing", "PrCheckCoord", "PrCheckCommit"],
+			observe: { checksFailed: "Coding", conflict: "Coding", behind: "Coding", drift: "PrCheckCoord" },
+			on: { done: "MergeCheck" },
+		};
+		withBuiltins.ticket.states.Closing = {
+			kind: "action",
+			action: "closeIssue",
+			requires: ["Verifying", "MergeCheck"],
+			on: { done: "Done" },
+		};
+		withBuiltins.parent.states.ParentClose = {
+			kind: "action",
+			action: "closeParent",
+			requires: ["ParentReview", "ParentCheckCoord", "ParentCheckBase"],
+			on: { done: "Done" },
+		};
+		const parsedBuiltins = parseWorkflow(withBuiltins);
+		expect(parsedBuiltins.ok).toBe(true);
+		if (!parsedBuiltins.ok) return;
+		expect(parseWorkflow(encodeWorkflow(parsedBuiltins.value))).toEqual(parsedBuiltins);
+	});
+
+	test("strictly rejects invalid check and command definitions with exact error paths", () => {
+		const clone = () =>
+			structuredClone(customExtensionWorkflow()) as {
+				ticket: { states: Record<string, Record<string, unknown>> };
+				parent: { states: Record<string, Record<string, unknown>> };
+			};
+
+		const emptyCommand = clone();
+		emptyCommand.ticket.states.PrCheckCoord!.command = [];
+		expect(parseWorkflow(emptyCommand)).toMatchObject({ ok: false, error: { path: "ticket.states.PrCheckCoord.command" } });
+
+		const shellString = clone();
+		shellString.ticket.states.Merging!.command = "sh -c 'echo hi'";
+		expect(parseWorkflow(shellString)).toMatchObject({ ok: false, error: { path: "ticket.states.Merging.command" } });
+
+		const emptyArg = clone();
+		emptyArg.ticket.states.PrCheckCoord!.command = ["gate", "   "];
+		expect(parseWorkflow(emptyArg)).toMatchObject({ ok: false, error: { path: "ticket.states.PrCheckCoord.command[1]" } });
+
+		const unknownPlaceholder = clone();
+		unknownPlaceholder.ticket.states.PrCheckCoord!.command = ["gate", "{{foo.bar}}"];
+		expect(parseWorkflow(unknownPlaceholder)).toMatchObject({ ok: false, error: { path: "ticket.states.PrCheckCoord.command[1]" } });
+
+		const unclosedPlaceholder = clone();
+		unclosedPlaceholder.ticket.states.PrCheckCoord!.command = ["gate", "{{pr.ref"];
+		expect(parseWorkflow(unclosedPlaceholder)).toMatchObject({ ok: false, error: { path: "ticket.states.PrCheckCoord.command[1]" } });
+
+		const strayClosePlaceholder = clone();
+		strayClosePlaceholder.ticket.states.PrCheckCoord!.command = ["gate", "pr.ref}}"];
+		expect(parseWorkflow(strayClosePlaceholder)).toMatchObject({ ok: false, error: { path: "ticket.states.PrCheckCoord.command[1]" } });
+
+		const parentPrPlaceholder = clone();
+		parentPrPlaceholder.parent.states.ParentCheckCoord!.command = ["gate", "{{pr.ref}}"];
+		expect(parseWorkflow(parentPrPlaceholder)).toMatchObject({ ok: false, error: { path: "parent.states.ParentCheckCoord.command[1]" } });
+
+		const ticketCmdPrPlaceholder = clone();
+		ticketCmdPrPlaceholder.ticket.states.TicketHook!.command = ["tool", "{{pr.ref}}"];
+		expect(parseWorkflow(ticketCmdPrPlaceholder)).toMatchObject({ ok: false, error: { path: "ticket.states.TicketHook.command[1]" } });
+
+		const prCheckMergePlaceholder = clone();
+		prCheckMergePlaceholder.ticket.states.PrCheckCoord!.command = ["gate", "{{merge.sha}}"];
+		expect(parseWorkflow(prCheckMergePlaceholder)).toMatchObject({
+			ok: false,
+			error: { path: "ticket.states.PrCheckCoord.command[1]" },
+		});
+
+		const parentCommitWorkspace = clone();
+		parentCommitWorkspace.parent.states.ParentCheckCoord!.workspace = "commit";
+		expect(parseWorkflow(parentCommitWorkspace)).toMatchObject({ ok: false, error: { path: "parent.states.ParentCheckCoord.workspace" } });
+
+		const ticketCommitWorkspace = clone();
+		ticketCommitWorkspace.ticket.states.TicketHook!.workspace = "commit";
+		expect(parseWorkflow(ticketCommitWorkspace)).toMatchObject({ ok: false, error: { path: "ticket.states.TicketHook.workspace" } });
+
+		const prBaseWorkspace = clone();
+		prBaseWorkspace.ticket.states.PrCheckCoord!.workspace = "base";
+		expect(parseWorkflow(prBaseWorkspace)).toMatchObject({ ok: false, error: { path: "ticket.states.PrCheckCoord.workspace" } });
+
+		for (const badTimeout of [0, -5, 1.5]) {
+			const invalidTimeout = clone();
+			invalidTimeout.ticket.states.PrCheckCoord!.timeoutSeconds = badTimeout;
+			expect(parseWorkflow(invalidTimeout)).toMatchObject({
+				ok: false,
+				error: { path: "ticket.states.PrCheckCoord.timeoutSeconds" },
+			});
+		}
+
+		const wrongSubjectRequires = clone();
+		wrongSubjectRequires.ticket.states.Merging = {
+			kind: "action",
+			action: "merge",
+			requires: ["MergeCheck"],
+			observe: { checksFailed: "Coding", conflict: "Coding", behind: "Coding", drift: "PrCheckCoord" },
+			on: { done: "MergeCheck" },
+		};
+		expect(parseWorkflow(wrongSubjectRequires)).toMatchObject({ ok: false, error: { path: "ticket.states.Merging.requires" } });
+
+		const ticketCommandRequires = clone();
+		ticketCommandRequires.ticket.states.TicketHook!.requires = ["PrCheckCoord"];
+		expect(parseWorkflow(ticketCommandRequires)).toMatchObject({ ok: false, error: { path: "ticket.states.TicketHook.requires" } });
+	});
+
+	test("public grammar resolve.actions and actionSchema reject runCheck and runCommand", () => {
+		const grammar = buildPublicGrammar(z);
+		const runCheckAction = {
+			kind: "runCheck",
+			state: "PrCheckCoord",
+			subject: "pullRequest",
+			argv: ["echo", "hi"],
+			workspace: { kind: "coordinator" },
+			timeoutSeconds: 30,
+			stampHash: "a".repeat(64),
+		};
+		const runCommandAction = {
+			kind: "runCommand",
+			state: "Merging",
+			confirm: "exitZero",
+			subject: "ticket",
+			argv: ["echo", "hi"],
+			workspace: { kind: "coordinator" },
+			timeoutSeconds: 30,
+			issue: null,
+			pr: null,
+			head: null,
+			target: null,
+			stampHash: null,
+		};
+
+		expect(grammar.actionSchema.safeParse(runCheckAction).success).toBe(false);
+		expect(grammar.actionSchema.safeParse(runCommandAction).success).toBe(false);
+		expect(
+			grammar.portInputSchema.safeParse({
+				op: "resolve",
+				ticketId: "T1",
+				revision: 2,
+				kind: "operational",
+				ruling: "Attempt check injection",
+				to: "Coding",
+				actions: [runCheckAction],
+			}).success,
+		).toBe(false);
+		expect(
+			grammar.portInputSchema.safeParse({
+				op: "resolve",
+				ticketId: "T1",
+				revision: 2,
+				kind: "operational",
+				ruling: "Attempt command injection",
+				to: "Coding",
+				actions: [runCommandAction],
+			}).success,
+		).toBe(false);
+		expect(grammar.wireGitHubActionSchema.safeParse({ runCheck: { argv: ["echo"] } }).success).toBe(false);
+		expect(grammar.wireGitHubActionSchema.safeParse({ runCommand: { argv: ["echo"] } }).success).toBe(false);
+		expect(
+			grammar.dispatchStepParametersSchema.safeParse({
+				ticketId: "T1",
+				resolve: {
+					revision: 2,
+					kind: "operational",
+					ruling: "Attempt command injection",
+					to: "Coding",
+					actions: [{ runCommand: { argv: ["echo"] } }],
+				},
+			}).success,
+		).toBe(false);
 	});
 });

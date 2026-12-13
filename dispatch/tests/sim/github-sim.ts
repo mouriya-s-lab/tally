@@ -370,7 +370,7 @@ function isAncestor(dir: string, repo: string, ancestor: string, descendant: str
 	return git(remote, ["merge-base", "--is-ancestor", ancestor, descendant], true).code === 0;
 }
 
-function ciOf(dir: string, state: SimState, repo: string, sha: string): CiState {
+export function ciStateOf(dir: string, state: SimState, repo: string, sha: string): CiState {
 	const explicit = state.ci[sha];
 	if (explicit) return explicit;
 	const repoConfig = state.repos[repo];
@@ -392,9 +392,9 @@ function syncPullRefs(dir: string, state: SimState): void {
 	}
 }
 
-type RepoIssueRef = { repo: string; number: number };
+export type RepoIssueRef = { repo: string; number: number };
 
-function closedIssues(state: SimState, pr: SimPr): RepoIssueRef[] {
+export function closedIssues(state: SimState, pr: SimPr): RepoIssueRef[] {
 	const refs: RepoIssueRef[] = [];
 	for (const match of pr.body.matchAll(
 		/\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+(?:https:\/\/github\.com\/([\w.-]+)\/([\w.-]+)\/issues\/(\d+)|(?:([\w.-]+)\/([\w.-]+))?#(\d+))/gi,
@@ -497,9 +497,7 @@ function buildRoot(dir: string, state: SimState): Node {
 									(args.headRefName === undefined || pr.headBranch === args.headRefName) &&
 									(args.baseRefName === undefined || pr.base === args.baseRefName),
 							)
-							.map((pr) =>
-								node("PullRequest", { number: pr.number, repository: nameNode(key), headRepository: nameNode(pr.headRepo ?? key) }),
-							),
+							.map((pr) => prNode(key, pr.number)!),
 						args,
 					);
 				},
@@ -585,6 +583,7 @@ function buildRoot(dir: string, state: SimState): Node {
 							.filter(
 								(pr) =>
 									(args.includeClosedPrs === true || pr.state === "OPEN") &&
+									pr.base === state.repos[pr.repo]?.defaultBranch &&
 									closedIssues(state, pr).some((target) => target.repo.toLowerCase() === key.toLowerCase() && target.number === number),
 							)
 							.map((pr) => prReference(pr.repo, pr.number)),
@@ -662,16 +661,22 @@ function buildRoot(dir: string, state: SimState): Node {
 		const headRepoKey = pr.headRepo ?? key;
 		const base = branchHead(dir, key, pr.base);
 		const branch = branchHead(dir, headRepoKey, pr.headBranch);
-		let mergeable = "MERGEABLE",
-			mergeState = "CLEAN";
-		if (pr.state !== "OPEN") mergeState = "UNKNOWN";
-		else if (state.mergeableUnknown.includes(pr.lastHead)) {
-			mergeable = "UNKNOWN";
-			mergeState = "UNKNOWN";
-		} else if (base && git(remoteOf(dir, key), ["merge-tree", "--write-tree", base, pr.lastHead], true).code === 1) {
-			mergeable = "CONFLICTING";
-			mergeState = "DIRTY";
-		}
+		let cachedMergeability: { mergeable: string; mergeState: string } | null = null;
+		const computeMergeability = () => {
+			if (cachedMergeability) return cachedMergeability;
+			let mergeable = "MERGEABLE",
+				mergeState = "CLEAN";
+			if (pr.state !== "OPEN") mergeState = "UNKNOWN";
+			else if (state.mergeableUnknown.includes(pr.lastHead)) {
+				mergeable = "UNKNOWN";
+				mergeState = "UNKNOWN";
+			} else if (base && git(remoteOf(dir, key), ["merge-tree", "--write-tree", base, pr.lastHead], true).code === 1) {
+				mergeable = "CONFLICTING";
+				mergeState = "DIRTY";
+			}
+			cachedMergeability = { mergeable, mergeState };
+			return cachedMergeability;
+		};
 		return node(
 			"PullRequest",
 			{
@@ -690,13 +695,13 @@ function buildRoot(dir: string, state: SimState): Node {
 				baseRepository: repoNode(key),
 				author: login(pr.author),
 				maintainerCanModify: false,
-				mergeable,
-				mergeStateStatus: mergeState,
+				mergeable: () => computeMergeability().mergeable,
+				mergeStateStatus: () => computeMergeability().mergeState,
 				mergedAt: pr.mergedAt,
 				mergeCommit: pr.mergeCommit ? node("Commit", { oid: pr.mergeCommit }) : null,
 				closingIssuesReferences: (args) =>
 					connection(
-						closedIssues(state, pr).map((target) => issueReference(target.repo, target.number)),
+						pr.base === repo.defaultBranch ? closedIssues(state, pr).map((target) => issueReference(target.repo, target.number)) : [],
 						args,
 					),
 				statusCheckRollup: repo.requiredChecks.length
@@ -708,7 +713,7 @@ function buildRoot(dir: string, state: SimState): Node {
 										repo.requiredChecks.map((context) =>
 											node(
 												"StatusContext",
-												{ context, state: ciOf(dir, state, key, pr.lastHead), targetUrl: null, isRequired: true },
+												{ context, state: ciStateOf(dir, state, key, pr.lastHead), targetUrl: null, isRequired: true },
 												{ isRequired: ["pullRequestNumber"] },
 											),
 										),
@@ -820,6 +825,32 @@ function rest(dir: string, state: SimState, method: string, endpoint: string, pa
 	if (!key) return reply(404, { message: "Not Found" });
 	const restPath = path[3] ?? "";
 	if (method === "GET" && restPath === "") return reply(200, { full_name: key });
+	if (method === "POST" && restPath === "git/refs") {
+		const rawRef = typeof payload.ref === "string" ? payload.ref : "";
+		const sha = typeof payload.sha === "string" ? payload.sha : "";
+		const refMatch = /^refs\/heads\/(.+)$/.exec(rawRef);
+		if (!refMatch || !sha) return reply(422, { message: "Invalid ref or sha" });
+		const branch = refMatch[1]!;
+		if (branchHead(dir, key, branch) !== null) return reply(422, { message: "Reference already exists" });
+		const remote = remoteOf(dir, key);
+		if (git(remote, ["cat-file", "-e", `${sha}^{commit}`], true).code !== 0) return reply(422, { message: "Object does not exist" });
+		git(remote, ["update-ref", `refs/heads/${branch}`, sha]);
+		return reply(201, { ref: `refs/heads/${branch}`, object: { sha, type: "commit" } });
+	}
+	const gitRefMatch = /^git\/ref\/heads\/(.+)$/.exec(restPath);
+	if (method === "GET" && gitRefMatch) {
+		const branch = decodeURIComponent(gitRefMatch[1]!);
+		const sha = branchHead(dir, key, branch);
+		if (!sha) return reply(404, { message: "Not Found" });
+		return reply(200, { ref: `refs/heads/${branch}`, object: { sha, type: "commit" } });
+	}
+	const branchMatch = /^branches\/(.+)$/.exec(restPath);
+	if (method === "GET" && branchMatch) {
+		const branch = decodeURIComponent(branchMatch[1]!);
+		const sha = branchHead(dir, key, branch);
+		if (!sha) return reply(404, { message: "Not Found" });
+		return reply(200, { name: branch, commit: { sha } });
+	}
 	const compare = /^compare\/([0-9a-f]+)\.\.\.([0-9a-f]+)$/.exec(restPath);
 	if (method === "GET" && compare) {
 		const [ancestor, descendant] = [compare[1]!, compare[2]!];
@@ -970,28 +1001,44 @@ function rest(dir: string, state: SimState, method: string, endpoint: string, pa
 	return null;
 }
 
-function merge(dir: string, state: SimState, requestedRepo: string, number: number, expectedHead: string): string | null {
+function merge(
+	dir: string,
+	state: SimState,
+	requestedRepo: string,
+	number: number,
+	expectedHead: string | null,
+	options: { squash: boolean; deleteBranch: boolean },
+): string | null {
 	const key = findRepoKey(state, requestedRepo);
 	if (!key) return `Unknown repository ${requestedRepo}`;
 	const pr = state.prs.find((item) => item.repo === key && item.number === number);
 	if (pr?.state !== "OPEN") return "Pull request is not open";
-	if (pr.lastHead !== expectedHead) return "Head branch was modified";
+	if (expectedHead !== null && pr.lastHead !== expectedHead) return "Head branch was modified";
 	const remote = remoteOf(dir, key);
 	const base = branchHead(dir, key, pr.base);
 	if (!base) return "Base branch missing";
 	const tree = git(remote, ["merge-tree", "--write-tree", base, pr.lastHead], true);
 	if (tree.code !== 0) return "Merge conflict";
-	const commit = git(remote, [
-		"commit-tree",
-		tree.stdout.split("\n")[0]!,
-		"-p",
-		base,
-		"-p",
-		pr.lastHead,
-		"-m",
-		`Merge pull request #${number} from ${key.split("/")[0]}/${pr.headBranch}`,
-	]).stdout;
+	const treeOid = tree.stdout.split("\n")[0]!;
+	const commit = options.squash
+		? git(remote, ["commit-tree", treeOid, "-p", base, "-m", `${pr.title} (#${number})`]).stdout
+		: git(remote, [
+				"commit-tree",
+				treeOid,
+				"-p",
+				base,
+				"-p",
+				pr.lastHead,
+				"-m",
+				`Merge pull request #${number} from ${key.split("/")[0]}/${pr.headBranch}`,
+			]).stdout;
 	git(remote, ["update-ref", `refs/heads/${pr.base}`, commit, base]);
+	if (options.deleteBranch) {
+		const headRepoKey = pr.headRepo ?? key;
+		if (pr.headBranch !== state.repos[headRepoKey]?.defaultBranch) {
+			git(remoteOf(dir, headRepoKey), ["update-ref", "-d", `refs/heads/${pr.headBranch}`], true);
+		}
+	}
 	const at = now();
 	Object.assign(pr, { state: "MERGED", mergeCommit: commit, mergedAt: at, updatedAt: at });
 	if (pr.base === state.repos[key]!.defaultBranch)
@@ -1000,6 +1047,26 @@ function merge(dir: string, state: SimState, requestedRepo: string, number: numb
 			if (issue) setIssueState(state, issue, false);
 		}
 	return null;
+}
+
+function flagValue(argv: readonly string[], name: string): string | null {
+	const index = argv.indexOf(name);
+	return index >= 0 && index + 1 < argv.length ? (argv[index + 1] ?? null) : null;
+}
+
+function mergePrNumber(argv: readonly string[]): number {
+	const valueFlags = new Set(["--repo", "--match-head-commit", "--subject", "--body", "--body-file", "--author-email"]);
+	for (let index = 2; index < argv.length; index++) {
+		const token = argv[index]!;
+		if (valueFlags.has(token)) {
+			index++;
+			continue;
+		}
+		if (token.startsWith("-")) continue;
+		const parsed = Number(token);
+		if (Number.isInteger(parsed) && parsed > 0) return parsed;
+	}
+	return Number(argv[2]);
 }
 
 function envelope(status: number, body: unknown): string {
@@ -1025,16 +1092,21 @@ async function main(): Promise<number> {
 		return 0;
 	}
 	if (argv[0] === "pr" && argv[1] === "merge") {
-		const repo = argv[argv.indexOf("--repo") + 1]!,
-			head = argv[argv.indexOf("--match-head-commit") + 1]!;
-		const problem = withState(dir, (state) => {
-			syncPullRefs(dir, state);
-			if (state.mergeFailures > 0) {
-				state.mergeFailures--;
-				return "GraphQL: Base branch was modified. Review and try the merge again. (mergePullRequest)";
-			}
-			return merge(dir, state, repo, Number(argv[2]), head);
-		});
+		const repo = flagValue(argv, "--repo");
+		const head = flagValue(argv, "--match-head-commit");
+		const squash = argv.includes("--squash");
+		const deleteBranch = argv.includes("--delete-branch");
+		const prNumber = mergePrNumber(argv);
+		const problem = !repo
+			? "Missing --repo"
+			: withState(dir, (state) => {
+					syncPullRefs(dir, state);
+					if (state.mergeFailures > 0) {
+						state.mergeFailures--;
+						return "GraphQL: Base branch was modified. Review and try the merge again. (mergePullRequest)";
+					}
+					return merge(dir, state, repo, prNumber, head, { squash, deleteBranch });
+				});
 		log({ status: problem ? 1 : 0, problem });
 		if (problem) {
 			process.stderr.write(`${problem}\n`);
@@ -1043,10 +1115,12 @@ async function main(): Promise<number> {
 		return 0;
 	}
 	if (argv[0] === "api") {
-		const method = argv[argv.indexOf("--method") + 1]!;
-		const endpoint = argv.find(
-			(arg, index) => index > 0 && !arg.startsWith("-") && argv[index - 1] !== "--method" && argv[index - 1] !== "-H",
+		const method = (flagValue(argv, "--method") ?? (argv.includes("--input") ? "POST" : "GET")).toUpperCase();
+		const rawEndpoint = argv.find(
+			(arg, index) =>
+				index > 0 && !arg.startsWith("-") && argv[index - 1] !== "--method" && argv[index - 1] !== "-H" && argv[index - 1] !== "--input",
 		)!;
+		const endpoint = rawEndpoint.replace(/^\/+/, "");
 		const raw = argv.includes("--input") ? await Bun.stdin.text() : "";
 		const payload = raw.trim() ? payloadSchema.parse(JSON.parse(raw)) : {};
 		const commentPost = method === "POST" && /\/issues\/\d+\/comments$/.test(endpoint);

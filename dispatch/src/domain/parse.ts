@@ -473,6 +473,11 @@ export function parseAgenda(value: unknown): Result<Agenda, ParseError> {
 			if (state?.kind !== "judge" || state.subject !== gate.stamp.kind || !verdictsMatch(state.judges, gate.verdicts))
 				return fail(`holds a ${name} gate that does not match the agenda workflow`);
 		}
+		for (const [name, gate] of Object.entries(ticket.checkGates)) {
+			const state = ticketStates[name];
+			if (state?.kind !== "check" || state.subject !== gate.stamp.kind)
+				return fail(`holds a ${name} check gate that does not match the agenda workflow`);
+		}
 		for (const role of Object.keys(ticket.sessions))
 			if (!Object.values(ticketStates).some((state) => state.kind === "work" && state.role === role))
 				return fail(`holds a session for ${role}, which is not a work role`);
@@ -491,6 +496,10 @@ export function parseAgenda(value: unknown): Result<Agenda, ParseError> {
 			const state = parentStates[name];
 			if (state?.kind !== "judge" || !verdictsMatch(state.judges, gate.verdicts))
 				return fail(`holds a ${name} gate that does not match the agenda workflow`);
+		}
+		for (const name of Object.keys(closure.checkGates)) {
+			const state = parentStates[name];
+			if (state?.kind !== "check") return fail(`holds a ${name} check gate that does not match the agenda workflow`);
 		}
 	}
 	return { ok: true, value: agenda };

@@ -3,11 +3,14 @@ export { compileAgendaDAG, conveneOutcome, describeGraphDiagnostic, issueKey, pr
 export {
 	applyOperation,
 	availableRoles,
+	buildCommandContextJson,
+	buildCommandVars,
 	createAgenda,
 	defaultBranchLanded,
 	effectPrecondition,
 	reconcile,
 	satisfiedResult,
+	settleCheck,
 } from "./engine.ts";
 export {
 	CACHE_TTLS,
@@ -68,4 +71,13 @@ export {
 	openBrokerAsk,
 	triageAsk,
 } from "./triage.ts";
-export { JUDGE_STANCES, SUSPENDED_ON_GRAPH } from "./workflow.ts";
+export {
+	COMMAND_WORKSPACES,
+	DEFAULT_CHECK_TIMEOUT_SECONDS,
+	DEFAULT_COMMAND_TIMEOUT_SECONDS,
+	interpolateCommand,
+	JUDGE_STANCES,
+	PARENT_COMMAND_CONFIRMS,
+	SUSPENDED_ON_GRAPH,
+	TICKET_COMMAND_CONFIRMS,
+} from "./workflow.ts";

@@ -23,6 +23,8 @@ const actionKind = z.enum([
 	"comment",
 	"setProjectField",
 	"requestAnswer",
+	"runCheck",
+	"runCommand",
 ]);
 
 const attentionSchema = z.object({

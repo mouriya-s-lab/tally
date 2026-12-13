@@ -133,10 +133,7 @@ describe("workflow extension runtime tests", () => {
 				].join("\n"),
 			);
 
-			const slowScript = await writeScript(
-				join(root, "slow.ts"),
-				[`#!${process.execPath}`, "await Bun.sleep(10_000);", 'console.log("never-reached");'].join("\n"),
-			);
+			const slowScript = await writeScript(join(root, "slow.sh"), ["#!/bin/sh", "sleep 10", 'echo "never-reached"'].join("\n"));
 
 			const readCommitScript = await writeScript(
 				join(root, "read-commit.ts"),
@@ -179,6 +176,7 @@ describe("workflow extension runtime tests", () => {
 			expect(parsedOut.contextJson).toBe(contextJson);
 			expect((await readdir(root)).includes("pwned")).toBe(false);
 
+			const timeoutStartedAt = Date.now();
 			const timedOut = await port.run({
 				agendaId: "agenda-123",
 				argv: [slowScript],
@@ -186,6 +184,8 @@ describe("workflow extension runtime tests", () => {
 				timeoutSeconds: 1,
 				env: {},
 			});
+			const timeoutElapsedMs = Date.now() - timeoutStartedAt;
+			expect(timeoutElapsedMs).toBeLessThan(3500);
 			expect(timedOut.ok).toBe(false);
 			if (!timedOut.ok) {
 				expect(timedOut.error.kind).toBe("unavailable");

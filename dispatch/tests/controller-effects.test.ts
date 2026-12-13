@@ -4,13 +4,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { YAML } from "bun";
 import { belongsTo, createAgenda } from "../src/domain/engine.ts";
-import { bodyHash, sameRepo, treeBufferBranch } from "../src/domain/identity.ts";
-import type { Agenda, Caller, Facts, IssueRef, PortError, PrRef, Repo, Result } from "../src/domain/model.ts";
+import { bodyHash, sameRepo } from "../src/domain/identity.ts";
+import type { Agenda, Caller, Facts, IssueRef, PortError, PrSnapshot, Repo, Result } from "../src/domain/model.ts";
 import { parseWorkflow } from "../src/domain/workflow.ts";
-import type { GitHubPort, HostPort, MergeOptions, PrWrite } from "../src/ports/contracts.ts";
-import type { GhcGatePort } from "../src/ports/ghc-gate.ts";
+import type { GitHubPort, HostPort } from "../src/ports/contracts.ts";
 import { createAgendaFiles } from "../src/ports/state.ts";
-import { loadWorkflow } from "../src/ports/workflow.ts";
 import { DispatchController } from "../src/runtime/controller.ts";
 import { coordinatorBriefing } from "../src/runtime/coordinator.ts";
 import { ProcessTable } from "./process-fixture.ts";
@@ -682,273 +680,20 @@ test("the startup message asks for resume only when the launch issue has a saved
 	expect(saved).toContain('{"resume":');
 });
 
-test("controller executes ensureBranch via createBranch and fails cleanly when createBranch is unsupported", async () => {
-	const loaded = await loadWorkflow({ kind: "preset", preset: "ghc-pr" });
-	if (!loaded.ok) throw new Error(loaded.error.reason);
-	const ghcPrWorkflow = loaded.value;
-	const parent: IssueRef = { repo: repository, number: 60 };
-	const child: IssueRef = { repo: repository, number: 61 };
-	const buffer = treeBufferBranch(parent);
-
-	const makeTreeSource = (): Facts => ({
-		viewer: "test",
-		issues: [
-			{
-				ref: parent,
-				body: "Parent tree",
-				bodyHash: bodyHash("Parent tree"),
-				updatedAt: 1,
-				state: "open",
-				lastClose: null,
-				lastReopen: null,
-				children: [child],
-				meerkat: null,
-			},
-			{
-				ref: child,
-				body: "Child delivery",
-				bodyHash: bodyHash("Child delivery"),
-				updatedAt: 1,
-				state: "open",
-				lastClose: null,
-				lastReopen: null,
-				children: [],
-				meerkat: null,
-			},
-		],
-		prs: [],
-		links: [],
-		repos: [
-			{
-				repo: repository,
-				defaultBranch: "main",
-				defaultHead: base,
-				bases: [
-					{
-						name: "main",
-						state: { kind: "present", head: base, isDefault: true, rules: { required: [], strict: false, constraints: [] } },
-					},
-				],
-			},
-		],
-		branches: [],
-		maintenance: [],
-		commits: [],
-		checkAttempts: [],
-		createdIssues: [],
-	});
-
-	const root = await mkdtemp(join(tmpdir(), "dispatch-ensure-branch-"));
-	const source = makeTreeSource();
-	const createdBranches: Array<{ repo: Repo; branch: string; sha: string }> = [];
-	const github: GitHubPort = {
-		...quietGithub,
-		facts: async () => success(structuredClone(source)),
-		createBranch: async (repo, branch, sha) => {
-			createdBranches.push({ repo, branch, sha });
-			source.repos[0]!.bases.push({
-				name: branch,
-				state: { kind: "present", head: sha, isDefault: false, rules: { required: [], strict: false, constraints: [] } },
-			});
-			source.branches.push({ repo, name: branch, state: { kind: "present", head: sha } });
-			return success(null);
-		},
-	};
-	const controller = new DispatchController({
-		issue: parent,
-		files: createAgendaFiles(root),
-		github,
-		host,
-		process: new ProcessTable().spawn(501, ORIGINAL_START),
-		cwd: root,
-		workflow: async () => ({ ok: true, value: ghcPrWorkflow }),
-		intervalSeconds: 3600,
-		meerkat: null,
-		onChange: () => {},
-		onError: unexpected,
-	});
-	const main: Caller = { kind: "main", agentId: "Main", sessionId: "ensure-main", sessionFile: null };
-	controller.setMain(main);
-
-	const unsupportedRoot = await mkdtemp(join(tmpdir(), "dispatch-no-create-branch-"));
-	const unsupportedSource = makeTreeSource();
-	const unsupportedController = new DispatchController({
-		issue: parent,
-		files: createAgendaFiles(unsupportedRoot),
-		github: { ...quietGithub, facts: async () => success(structuredClone(unsupportedSource)) },
-		host,
-		process: new ProcessTable().spawn(502, ORIGINAL_START),
-		cwd: unsupportedRoot,
-		workflow: async () => ({ ok: true, value: ghcPrWorkflow }),
-		intervalSeconds: 3600,
-		meerkat: null,
-		onChange: () => {},
-		onError: unexpected,
-	});
-	unsupportedController.setMain(main);
-
-	try {
-		const convened = await controller.execute(main, {
-			op: "convene",
-			parent,
-			tickets: [{ id: "T61", issue: child, target: { repo: repository, base: buffer }, dependsOn: [], adoptPr: null }],
-		});
-		expect(convened.ok).toBe(true);
-		if (convened.ok && "launchable" in convened.value) expect(convened.value.launchable).toEqual([]);
-		await controller.run();
-		expect(createdBranches).toEqual([{ repo: repository, branch: buffer, sha: base }]);
-		expect(controller.snapshot()?.effects[0]?.state).toEqual({
-			kind: "confirmed",
-			result: { kind: "branchEnsured", repo: repository, branch: buffer, head: base },
-		});
-		const status = await controller.execute(main, { op: "status" });
-		expect(status.ok).toBe(true);
-		if (status.ok && "launchable" in status.value) expect(status.value.launchable).toEqual(["T61"]);
-
-		const convenedUnsupported = await unsupportedController.execute(main, {
-			op: "convene",
-			parent,
-			tickets: [{ id: "T61", issue: child, target: { repo: repository, base: buffer }, dependsOn: [], adoptPr: null }],
-		});
-		expect(convenedUnsupported.ok).toBe(true);
-		await unsupportedController.run();
-		expect(unsupportedController.snapshot()?.effects[0]?.state).toMatchObject({
-			kind: "failed",
-			error: { kind: "precondition", message: "GitHub port does not support branch creation" },
-		});
-		expect(unsupportedController.snapshot()?.tickets[0]?.state).toBe("Escalated");
-	} finally {
-		await controller.shutdown();
-		await unsupportedController.shutdown();
-		await rm(root, { recursive: true, force: true });
-		await rm(unsupportedRoot, { recursive: true, force: true });
-	}
-});
-
-test("controller passes squash and deleteBranch on merge when workflow.mergeStrategy is squash, and omits them for default merge", async () => {
-	const loaded = await loadWorkflow({ kind: "preset", preset: "ghc-pr" });
-	if (!loaded.ok) throw new Error(loaded.error.reason);
-	const ghcPrWorkflow = loaded.value;
-
-	const runMergeWith = async (selectedWorkflow: typeof defaultWorkflow, pid: number) => {
-		const root = await mkdtemp(join(tmpdir(), "dispatch-merge-strategy-"));
-		const prRef: PrRef = { repo: repository, number: 12 };
-		const mergeSha = "8".repeat(40);
-		const source = structuredClone(facts);
-		source.prs.push({
-			ref: prRef,
-			headRepo: repository,
-			headBranch: "feature",
-			head,
-			target: { repo: repository, base: "main" },
-			title: "Deliver",
-			body: "Closes test/dispatch#1",
-			bodyHash: bodyHash("Closes test/dispatch#1"),
-			updatedAt: 1,
-			state: { kind: "open" },
-			closes: [issue],
-			mergeable: "yes",
-			checks: { kind: "passing", required: [] },
-		});
-		const mergeCalls: Array<{ pr: PrRef; head: string; options: MergeOptions | undefined }> = [];
-		const github: GitHubPort = {
-			...quietGithub,
-			facts: async () => success(structuredClone(source)),
-			contains: async () => success("contains"),
-			mergePr: async (pr, sha, options) => {
-				mergeCalls.push({ pr, head: sha, options });
-				source.prs[0]!.state = { kind: "merged", sha: mergeSha, at: 5_000 };
-				source.repos[0]!.defaultHead = mergeSha;
-				source.repos[0]!.bases[0]!.state = {
-					kind: "present",
-					head: mergeSha,
-					isDefault: true,
-					rules: { required: [], strict: false, constraints: [] },
-				};
-				return success(null);
-			},
-		};
-		const ghc: GhcGatePort = {
-			probe: async (probe) => ({ pr: probe.pr, head: probe.head, result: { kind: "passing" } }),
-		};
-		const controller = new DispatchController({
-			issue,
-			files: createAgendaFiles(root),
-			github,
-			host,
-			process: new ProcessTable().spawn(pid, ORIGINAL_START),
-			cwd: root,
-			workflow: async () => ({ ok: true, value: selectedWorkflow }),
-			intervalSeconds: 3600,
-			meerkat: null,
-			ghc,
-			onChange: () => {},
-			onError: unexpected,
-		});
-		const main: Caller = { kind: "main", agentId: "Main", sessionId: `merge-main-${pid}`, sessionFile: null };
-		controller.setMain(main);
-		try {
-			const convened = await controller.execute(main, {
-				op: "convene",
-				parent: null,
-				tickets: [{ id: "one", issue, target: { repo: repository, base: "main" }, dependsOn: [], adoptPr: prRef }],
-			});
-			expect(convened.ok).toBe(true);
-			if (selectedWorkflow.workflowPreset === "ghc-pr") await controller.run();
-			for (const role of ["review", "accept"] as const) {
-				const revision = controller.snapshot()!.tickets[0]!.revision;
-				const judge: Caller = {
-					kind: "seat",
-					agentId: role,
-					sessionId: role,
-					sessionFile: join(root, `${role}.jsonl`),
-					ticketId: "one",
-					revision,
-					role,
-				};
-				const voted = await controller.execute(judge, {
-					op: "verdict",
-					ticketId: "one",
-					revision,
-					role,
-					ok: true,
-					note: "Approved.",
-				});
-				expect(voted.ok).toBe(true);
-			}
-			await controller.run();
-			return mergeCalls;
-		} finally {
-			await controller.shutdown();
-			await rm(root, { recursive: true, force: true });
-		}
-	};
-
-	const squashCalls = await runMergeWith(ghcPrWorkflow, 511);
-	expect(squashCalls).toEqual([{ pr: { repo: repository, number: 12 }, head, options: { method: "squash", deleteBranch: true } }]);
-
-	const defaultCalls = await runMergeWith(defaultWorkflow, 512);
-	expect(defaultCalls).toEqual([{ pr: { repo: repository, number: 12 }, head, options: undefined }]);
-});
-
-test("controller executes publishTreePr, tree ghc probes, and mergeTreePr across non-root then root repos", async () => {
-	const loaded = await loadWorkflow({ kind: "preset", preset: "ghc-pr" });
-	if (!loaded.ok) throw new Error(loaded.error.reason);
-	const ghcPrWorkflow = loaded.value;
-
+test("controller reconciles non-default closure refusal through AI squash-PR landing to Done and finish", async () => {
 	const rootRepo: Repo = { owner: "oh-my-omp", name: "omp-config" };
 	const nonRootRepo: Repo = { owner: "oh-my-omp", name: "omp-ask-ng" };
 	const parent: IssueRef = { repo: rootRepo, number: 618 };
 	const rootChild: IssueRef = { repo: rootRepo, number: 620 };
 	const nonRootChild: IssueRef = { repo: nonRootRepo, number: 74 };
-	const buffer = treeBufferBranch(parent);
+	const staging = "integration/epic-618";
 
 	const rootBase = "1".repeat(40);
 	const nonRootBase = "2".repeat(40);
 	const rootChildMerge = "3".repeat(40);
 	const nonRootChildMerge = "4".repeat(40);
-	const nonRootTreeMerge = "5".repeat(40);
-	const rootTreeMerge = "6".repeat(40);
+	const nonRootLandingSquash = "5".repeat(40);
+	const rootLandingSquash = "6".repeat(40);
 
 	const source: Facts = {
 		viewer: "test",
@@ -993,7 +738,7 @@ test("controller executes publishTreePr, tree ghc probes, and mergeTreePr across
 				headRepo: nonRootRepo,
 				headBranch: "feat/74",
 				head: "a".repeat(40),
-				target: { repo: nonRootRepo, base: buffer },
+				target: { repo: nonRootRepo, base: staging },
 				title: "Child 74",
 				body: "Closes oh-my-omp/omp-ask-ng#74",
 				bodyHash: bodyHash("Closes oh-my-omp/omp-ask-ng#74"),
@@ -1008,7 +753,7 @@ test("controller executes publishTreePr, tree ghc probes, and mergeTreePr across
 				headRepo: rootRepo,
 				headBranch: "feat/620",
 				head: "b".repeat(40),
-				target: { repo: rootRepo, base: buffer },
+				target: { repo: rootRepo, base: staging },
 				title: "Child 620",
 				body: "Closes oh-my-omp/omp-config#620",
 				bodyHash: bodyHash("Closes oh-my-omp/omp-config#620"),
@@ -1031,7 +776,7 @@ test("controller executes publishTreePr, tree ghc probes, and mergeTreePr across
 						state: { kind: "present", head: nonRootBase, isDefault: true, rules: { required: [], strict: false, constraints: [] } },
 					},
 					{
-						name: buffer,
+						name: staging,
 						state: { kind: "present", head: nonRootChildMerge, isDefault: false, rules: { required: [], strict: false, constraints: [] } },
 					},
 				],
@@ -1046,15 +791,15 @@ test("controller executes publishTreePr, tree ghc probes, and mergeTreePr across
 						state: { kind: "present", head: rootBase, isDefault: true, rules: { required: [], strict: false, constraints: [] } },
 					},
 					{
-						name: buffer,
+						name: staging,
 						state: { kind: "present", head: rootChildMerge, isDefault: false, rules: { required: [], strict: false, constraints: [] } },
 					},
 				],
 			},
 		],
 		branches: [
-			{ repo: nonRootRepo, name: buffer, state: { kind: "present", head: nonRootChildMerge } },
-			{ repo: rootRepo, name: buffer, state: { kind: "present", head: rootChildMerge } },
+			{ repo: nonRootRepo, name: staging, state: { kind: "present", head: nonRootChildMerge } },
+			{ repo: rootRepo, name: staging, state: { kind: "present", head: rootChildMerge } },
 		],
 		maintenance: [],
 		commits: [],
@@ -1062,96 +807,30 @@ test("controller executes publishTreePr, tree ghc probes, and mergeTreePr across
 		createdIssues: [],
 	};
 
-	const createdPrs: Array<{ ref: PrRef; input: PrWrite }> = [];
-	const mergedPrs: Array<{ pr: PrRef; head: string; options: MergeOptions | undefined }> = [];
-	const lintProbes: Array<{ pr: PrRef; head: string }> = [];
-	const treeProbes: IssueRef[] = [];
-	const containedPairs = new Set<string>([
-		`oh-my-omp/omp-ask-ng:${nonRootChildMerge}:${nonRootChildMerge}`,
-		`oh-my-omp/omp-config:${rootChildMerge}:${rootChildMerge}`,
-	]);
-	let nextPr = 100;
-
+	const mergedLandingPrs: PrSnapshot[] = [];
+	const mergedByHeadQueries: string[] = [];
 	const github: GitHubPort = {
 		...quietGithub,
 		facts: async () => success(structuredClone(source)),
-		contains: async (repo, ancestor, descendant) =>
-			success(
-				ancestor === descendant || containedPairs.has(`${repo.owner}/${repo.name}:${ancestor}:${descendant}`) ? "contains" : "notContained",
-			),
-		createPr: async (input) => {
-			const ref: PrRef = { repo: input.target.repo, number: ++nextPr };
-			createdPrs.push({ ref, input });
-			source.prs.push({
-				ref,
-				headRepo: input.headRepo,
-				headBranch: input.branch,
-				head: input.head,
-				target: input.target,
-				title: input.title,
-				body: input.body,
-				bodyHash: bodyHash(input.body),
-				updatedAt: 3_000,
-				state: { kind: "open" },
-				closes: [],
-				mergeable: "yes",
-				checks: { kind: "passing", required: [] },
-			});
-			source.maintenance.push({
-				pr: ref,
-				result: {
-					kind: "maintainable",
-					basis: {
-						headRepo: input.headRepo,
-						headBranch: input.branch,
-						viewerPermission: "ADMIN",
-						author: "test",
-						maintainerCanModify: true,
-						authorization: { kind: "actorIsAuthor", actor: "test" },
-					},
-				},
-			});
-			return success(ref);
+		mergedPrsByHead: async (headRepo, branch, target) => {
+			mergedByHeadQueries.push(`${headRepo.owner}/${headRepo.name}:${branch}->${target.base}`);
+			return success(
+				mergedLandingPrs
+					.filter(
+						(pr) =>
+							sameRepo(pr.headRepo, headRepo) &&
+							pr.headBranch === branch &&
+							sameRepo(pr.target.repo, target.repo) &&
+							pr.target.base === target.base,
+					)
+					.map((pr) => structuredClone(pr)),
+			);
 		},
-		mergePr: async (pr, sha, options) => {
-			mergedPrs.push({ pr, head: sha, options });
-			const isRoot = sameRepo(pr.repo, rootRepo);
-			const mergeSha = isRoot ? rootTreeMerge : nonRootTreeMerge;
-			const targetPr = source.prs.find((item) => sameRepo(item.ref.repo, pr.repo) && item.ref.number === pr.number)!;
-			targetPr.state = { kind: "merged", sha: mergeSha, at: isRoot ? 6_000 : 5_000 };
-			const repoSnap = source.repos.find((item) => sameRepo(item.repo, pr.repo))!;
-			repoSnap.defaultHead = mergeSha;
-			repoSnap.bases = [
-				{
-					name: "main",
-					state: { kind: "present", head: mergeSha, isDefault: true, rules: { required: [], strict: false, constraints: [] } },
-				},
-			];
-			source.branches = source.branches.filter((item) => !(sameRepo(item.repo, pr.repo) && item.name === buffer));
-			containedPairs.add(`${pr.repo.owner}/${pr.repo.name}:${mergeSha}:${mergeSha}`);
-			if (!isRoot) {
-				source.issues.find((item) => item.ref.number === 74)!.state = "closed";
-			} else {
-				source.issues.find((item) => item.ref.number === 620)!.state = "closed";
-				source.issues.find((item) => item.ref.number === 618)!.state = "closed";
-			}
-			return success(null);
-		},
-	};
-	const ghc: GhcGatePort = {
-		probe: async (probe) => ({ pr: probe.pr, head: probe.head, result: { kind: "passing" } }),
-		probeTreePrLint: async (pr, sha) => {
-			lintProbes.push({ pr, head: sha });
-			return { pr, head: sha, result: { kind: "passing" } };
-		},
-		probeTree: async (rootIssue) => {
-			treeProbes.push(rootIssue);
-			return { root: rootIssue, result: { kind: "passing" } };
-		},
+		contains: async (_repo, ancestor, descendant) => success(ancestor === descendant ? "contains" : "notContained"),
 	};
 
-	const root = await mkdtemp(join(tmpdir(), "dispatch-tree-land-"));
-	const treeHost: HostPort = {
+	const root = await mkdtemp(join(tmpdir(), "dispatch-ai-landing-"));
+	const landingHost: HostPort = {
 		...host,
 		launch: async (input) => success({ agentId: input.agent, sessionId: `s-${input.ticketId}`, sessionFile: "/tmp/s.jsonl", jobId: "j1" }),
 	};
@@ -1159,17 +838,16 @@ test("controller executes publishTreePr, tree ghc probes, and mergeTreePr across
 		issue: parent,
 		files: createAgendaFiles(root),
 		github,
-		host: treeHost,
+		host: landingHost,
 		process: new ProcessTable().spawn(521, ORIGINAL_START),
 		cwd: root,
-		workflow: async () => ({ ok: true, value: ghcPrWorkflow }),
+		workflow,
 		intervalSeconds: 3600,
 		meerkat: null,
-		ghc,
 		onChange: () => {},
 		onError: unexpected,
 	});
-	const main: Caller = { kind: "main", agentId: "Main", sessionId: "tree-land-main", sessionFile: null };
+	const main: Caller = { kind: "main", agentId: "Main", sessionId: "ai-landing-main", sessionFile: null };
 	controller.setMain(main);
 
 	try {
@@ -1180,20 +858,21 @@ test("controller executes publishTreePr, tree ghc probes, and mergeTreePr across
 				{
 					id: "ask-74",
 					issue: nonRootChild,
-					target: { repo: nonRootRepo, base: buffer },
+					target: { repo: nonRootRepo, base: staging },
 					dependsOn: [],
 					adoptPr: { repo: nonRootRepo, number: 10 },
 				},
 				{
 					id: "cfg-620",
 					issue: rootChild,
-					target: { repo: rootRepo, base: buffer },
+					target: { repo: rootRepo, base: staging },
 					dependsOn: [],
 					adoptPr: { repo: rootRepo, number: 11 },
 				},
 			],
 		});
 		expect(convened.ok).toBe(true);
+
 		for (const ticketId of ["ask-74", "cfg-620"]) {
 			const revision = controller.snapshot()!.tickets.find((ticket) => ticket.id === ticketId)!.revision;
 			const verifier: Caller = {
@@ -1213,11 +892,14 @@ test("controller executes publishTreePr, tree ghc probes, and mergeTreePr across
 						revision,
 						role: "postMerge",
 						ok: true,
-						note: "Verified on tree buffer.",
+						note: "Verified on integration branch.",
 					})
 				).ok,
 			).toBe(true);
 		}
+		expect(controller.snapshot()?.tickets.every((ticket) => ticket.state === "Done")).toBe(true);
+		expect(controller.snapshot()?.effects).toEqual([]);
+
 		const closure = controller.snapshot()!.closure;
 		if (!closure) throw new Error("Expected closure gate");
 		const closureJudge: Caller = {
@@ -1237,28 +919,106 @@ test("controller executes publishTreePr, tree ghc probes, and mergeTreePr across
 					revision: closure.revision,
 					role: "closure",
 					ok: true,
-					note: "Ready to land.",
+					note: "Children verified; ready to land.",
 				})
 			).ok,
 		).toBe(true);
-		expect(controller.snapshot()?.closure?.state).toBe("LandingNonRoot");
 
-		for (let step = 0; step < 6; step++) {
-			await controller.run();
-			if (controller.snapshot()?.closure?.state === "Done") break;
+		expect(controller.snapshot()?.closure?.state).toBe("Escalated");
+		expect(controller.snapshot()?.closure?.notes.at(-1)).toContain("has not landed on default branch main");
+		expect(controller.snapshot()?.effects).toEqual([]);
+		await controller.run();
+		expect(controller.snapshot()?.closure?.state).toBe("Escalated");
+
+		mergedLandingPrs.push(
+			{
+				ref: { repo: nonRootRepo, number: 101 },
+				headRepo: nonRootRepo,
+				headBranch: staging,
+				head: nonRootChildMerge,
+				target: { repo: nonRootRepo, base: "main" },
+				title: "Land integration/epic-618 in omp-ask-ng",
+				body: "Closes oh-my-omp/omp-ask-ng#74",
+				bodyHash: bodyHash("Closes oh-my-omp/omp-ask-ng#74"),
+				updatedAt: 5_000,
+				state: { kind: "merged", sha: nonRootLandingSquash, at: 5_000 },
+				closes: [nonRootChild],
+				mergeable: "unknown",
+				checks: { kind: "passing", required: [] },
+			},
+			{
+				ref: { repo: rootRepo, number: 102 },
+				headRepo: rootRepo,
+				headBranch: staging,
+				head: rootChildMerge,
+				target: { repo: rootRepo, base: "main" },
+				title: "Land integration/epic-618 in omp-config",
+				body: "Closes oh-my-omp/omp-config#618\nCloses oh-my-omp/omp-config#620",
+				bodyHash: bodyHash("Closes oh-my-omp/omp-config#618\nCloses oh-my-omp/omp-config#620"),
+				updatedAt: 6_000,
+				state: { kind: "merged", sha: rootLandingSquash, at: 6_000 },
+				closes: [parent, rootChild],
+				mergeable: "unknown",
+				checks: { kind: "passing", required: [] },
+			},
+		);
+		source.repos = [
+			{
+				repo: nonRootRepo,
+				defaultBranch: "main",
+				defaultHead: nonRootLandingSquash,
+				bases: [
+					{
+						name: "main",
+						state: {
+							kind: "present",
+							head: nonRootLandingSquash,
+							isDefault: true,
+							rules: { required: [], strict: false, constraints: [] },
+						},
+					},
+					{ name: staging, state: { kind: "missing" } },
+				],
+			},
+			{
+				repo: rootRepo,
+				defaultBranch: "main",
+				defaultHead: rootLandingSquash,
+				bases: [
+					{
+						name: "main",
+						state: { kind: "present", head: rootLandingSquash, isDefault: true, rules: { required: [], strict: false, constraints: [] } },
+					},
+					{ name: staging, state: { kind: "missing" } },
+				],
+			},
+		];
+		source.branches = [];
+		for (const item of source.issues) {
+			item.state = "closed";
+			item.lastClose = { id: `close-${item.ref.number}`, at: 6_000 };
 		}
 
+		mergedByHeadQueries.length = 0;
+		const resolved = await controller.execute(main, {
+			op: "resolve",
+			kind: "operational",
+			ticketId: closure.id,
+			revision: controller.snapshot()!.closure!.revision,
+			ruling: "Landed integration/epic-618 via squash PRs into main and closed all issues.",
+			to: "Done",
+		});
+		expect(resolved.ok).toBe(true);
+		expect(mergedByHeadQueries).toEqual([
+			"oh-my-omp/omp-ask-ng:integration/epic-618->main",
+			"oh-my-omp/omp-config:integration/epic-618->main",
+		]);
 		expect(controller.snapshot()?.closure?.state).toBe("Done");
-		expect(createdPrs.map((entry) => [entry.input.target.repo.name, entry.input.branch, entry.input.target.base])).toEqual([
-			["omp-ask-ng", buffer, "main"],
-			["omp-config", buffer, "main"],
-		]);
-		expect(lintProbes).toEqual([{ pr: { repo: nonRootRepo, number: 101 }, head: nonRootChildMerge }]);
-		expect(treeProbes).toEqual([parent]);
-		expect(mergedPrs).toEqual([
-			{ pr: { repo: nonRootRepo, number: 101 }, head: nonRootChildMerge, options: { method: "squash", deleteBranch: true } },
-			{ pr: { repo: rootRepo, number: 102 }, head: rootChildMerge, options: { method: "squash", deleteBranch: true } },
-		]);
+		expect(controller.snapshot()?.tickets.every((ticket) => ticket.state === "Done")).toBe(true);
+
+		const finished = await controller.execute(main, { op: "finish", summary: "All repos landed on main." });
+		expect(finished.ok).toBe(true);
+		expect(controller.snapshot()?.lifecycle).toBe("completed");
 	} finally {
 		await controller.shutdown();
 		await rm(root, { recursive: true, force: true });

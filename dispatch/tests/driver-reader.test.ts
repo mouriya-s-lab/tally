@@ -188,11 +188,11 @@ describe("githubAgendaReader", () => {
 	});
 });
 
-describe("ProgrammaticDriver tree deliveryMode", () => {
-	test("convenes ghc-pr issue trees onto tree/<owner>-<repo>-<number> while preserving meta.target overrides and standalone defaults", async () => {
-		const loaded = await loadWorkflow({ kind: "preset", preset: "ghc-pr" });
+describe("ProgrammaticDriver agenda convene", () => {
+	test("convenes multi-repo issue trees using defaultBranches fallback and explicit meta.target overrides, as well as standalone defaults", async () => {
+		const loaded = await loadWorkflow({ kind: "preset", preset: "role-split" });
 		if (!loaded.ok) throw new Error(loaded.error.reason);
-		const ghcPrWorkflow = loaded.value;
+		const roleSplitWorkflow = loaded.value;
 		const parent: IssueRef = { repo: CONFIG_REPO, number: 618 };
 		const child619: IssueRef = { repo: CONFIG_REPO, number: 619 };
 		const child74: IssueRef = { repo: ASK_REPO, number: 74 };
@@ -251,8 +251,8 @@ describe("ProgrammaticDriver tree deliveryMode", () => {
 				},
 				{
 					ref: child620,
-					body: `<!-- dispatch:meta ${JSON.stringify({ target: "oh-my-omp/omp-meta-target@release" })} -->`,
-					bodyHash: bodyHash(`<!-- dispatch:meta ${JSON.stringify({ target: "oh-my-omp/omp-meta-target@release" })} -->`),
+					body: `<!-- dispatch:meta ${JSON.stringify({ target: "oh-my-omp/omp-meta-target@integration/epic-618" })} -->`,
+					bodyHash: bodyHash(`<!-- dispatch:meta ${JSON.stringify({ target: "oh-my-omp/omp-meta-target@integration/epic-618" })} -->`),
 					updatedAt: 1,
 					state: "open",
 					lastClose: null,
@@ -299,12 +299,16 @@ describe("ProgrammaticDriver tree deliveryMode", () => {
 				},
 				{
 					repo: META_REPO,
-					defaultBranch: "release",
+					defaultBranch: "main",
 					defaultHead: MAIN_OID,
 					bases: [
 						{
-							name: "release",
+							name: "main",
 							state: { kind: "present", head: MAIN_OID, isDefault: true, rules: { required: [], strict: false, constraints: [] } },
+						},
+						{
+							name: "integration/epic-618",
+							state: { kind: "present", head: MAIN_OID, isDefault: false, rules: { required: [], strict: false, constraints: [] } },
 						},
 					],
 				},
@@ -345,7 +349,7 @@ describe("ProgrammaticDriver tree deliveryMode", () => {
 			host,
 			process: new ProcessTable().spawn(401, "Sun Dec 13 00:00:00 2026"),
 			cwd: root,
-			workflow: async () => ({ ok: true, value: ghcPrWorkflow }),
+			workflow: async () => ({ ok: true, value: roleSplitWorkflow }),
 			intervalSeconds: 3600,
 			meerkat: null,
 			onChange: () => {},
@@ -368,7 +372,7 @@ describe("ProgrammaticDriver tree deliveryMode", () => {
 						["oh-my-omp/omp-config", "main"],
 						["oh-my-omp/shared", "trunk"],
 						["oh-my-omp/omp-ask-ng", "develop"],
-						["oh-my-omp/omp-meta-target", "release"],
+						["oh-my-omp/omp-meta-target", "main"],
 					]),
 				},
 			}),
@@ -403,7 +407,7 @@ describe("ProgrammaticDriver tree deliveryMode", () => {
 			host: standaloneHost,
 			process: new ProcessTable().spawn(402, "Sun Dec 13 00:00:00 2026"),
 			cwd: standaloneRoot,
-			workflow: async () => ({ ok: true, value: ghcPrWorkflow }),
+			workflow: async () => ({ ok: true, value: roleSplitWorkflow }),
 			intervalSeconds: 3600,
 			meerkat: null,
 			onChange: () => {},
@@ -435,19 +439,13 @@ describe("ProgrammaticDriver tree deliveryMode", () => {
 			const snapshot = controller.snapshot();
 			if (!snapshot) throw new Error("Expected convened agenda");
 			expect(snapshot.tickets.map((ticket) => [ticket.id, ticket.target])).toEqual([
-				["omp-config-619", { repo: SHARED_REPO, base: "tree/oh-my-omp-omp-config-618" }],
-				["omp-ask-ng-74", { repo: ASK_REPO, base: "tree/oh-my-omp-omp-config-618" }],
-				["omp-config-620", { repo: META_REPO, base: "release" }],
+				["omp-config-619", { repo: SHARED_REPO, base: "trunk" }],
+				["omp-ask-ng-74", { repo: ASK_REPO, base: "develop" }],
+				["omp-config-620", { repo: META_REPO, base: "integration/epic-618" }],
 			]);
-			expect(
-				snapshot.effects
-					.filter((effect) => effect.action.kind === "ensureBranch")
-					.map((effect) => (effect.action.kind === "ensureBranch" ? [effect.action.repo.name, effect.action.branch] : [])),
-			).toEqual([
-				["shared", "tree/oh-my-omp-omp-config-618"],
-				["omp-ask-ng", "tree/oh-my-omp-omp-config-618"],
-			]);
-			expect(snapshot.tickets.find((ticket) => ticket.id === "omp-config-619")?.started).toBe(false);
+			expect(snapshot.effects).toEqual([]);
+			expect(snapshot.tickets.find((ticket) => ticket.id === "omp-config-619")?.started).toBe(true);
+			expect(snapshot.tickets.find((ticket) => ticket.id === "omp-ask-ng-74")?.started).toBe(false);
 			expect(snapshot.tickets.find((ticket) => ticket.id === "omp-config-620")?.started).toBe(true);
 			expect(transitions.some((text) => text.includes("convened agenda"))).toBe(true);
 

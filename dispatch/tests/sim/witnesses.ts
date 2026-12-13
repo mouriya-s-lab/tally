@@ -158,12 +158,6 @@ export const REGISTER: readonly RegisterEntry[] = [
 	{
 		kind: "unit",
 		concern: gateRedRework,
-		file: "tests/ghc-gate.test.ts",
-		tests: ["a failing ghc gate sends the PR back to the Owner's own session with its diagnostics before any reviewer seat opens"],
-	},
-	{
-		kind: "unit",
-		concern: gateRedRework,
 		file: STATE_MACHINE,
 		tests: ["review and accept open only once the PR is mergeable with passing required checks"],
 	},

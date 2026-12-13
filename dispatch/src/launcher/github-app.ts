@@ -107,8 +107,8 @@ export async function registerApp(options: RegisterOptions): Promise<Result<AppC
 			const port = (server.address() as AddressInfo).port;
 			const manifest = {
 				name: options.name,
-				url: "https://github.com/oh-my-omp/omp-dispatch",
-				description: "omp-dispatch: start a Dispatch coordinator from GitHub issue events",
+				url: "https://github.com/mouriya-s-lab/trusted-iteration",
+				description: "trusted-iteration dispatch: start a Dispatch coordinator from GitHub issue events",
 				hook_attributes: { url: options.webhookUrl, active: true },
 				redirect_url: `http://127.0.0.1:${port}/callback`,
 				public: false,

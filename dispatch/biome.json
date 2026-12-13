@@ -11,8 +11,7 @@
 			"omomp-shared/**/*.json",
 			"biome.json",
 			"package.json",
-			"tsconfig.json",
-			"omomp-shared.json"
+			"tsconfig.json"
 		]
 	}
 }

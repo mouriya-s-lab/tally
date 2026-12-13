@@ -23,6 +23,9 @@ const actionKind = z.enum([
 	"comment",
 	"setProjectField",
 	"requestAnswer",
+	"ensureBranch",
+	"publishTreePr",
+	"mergeTreePr",
 ]);
 
 const attentionSchema = z.object({

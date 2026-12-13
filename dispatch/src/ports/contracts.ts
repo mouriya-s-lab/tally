@@ -32,6 +32,7 @@ import type { SeatOptions } from "../domain/workflow.ts";
 
 export type PrWrite = { headRepo: Repo; branch: string; head: Sha; target: Target; title: string; body: string };
 export type IssueWrite = { repo: Repo; title: string; body: string };
+export type MergeOptions = { readonly method?: "merge" | "squash"; readonly deleteBranch?: boolean };
 export type MeerkatProjectSource = { owner: string; number: number; statusField: string };
 export interface GitHubPort {
 	facts(scope: SourceScope, cause: string): Promise<Result<Facts, PortError>>;
@@ -48,7 +49,8 @@ export interface GitHubPort {
 	setIssueOpen(issue: IssueRef, open: boolean): Promise<Result<null, PortError>>;
 	createPr(input: PrWrite): Promise<Result<PrRef, PortError>>;
 	editPr(pr: PrRef, input: PrWrite): Promise<Result<null, PortError>>;
-	mergePr(pr: PrRef, head: Sha): Promise<Result<null, PortError>>;
+	mergePr(pr: PrRef, head: Sha, options?: MergeOptions): Promise<Result<null, PortError>>;
+	createBranch?(repo: Repo, branch: string, sha: Sha): Promise<Result<null, PortError>>;
 	rerunCheck(repo: Repo, workflowRunId: number): Promise<Result<null, PortError>>;
 	comment(issue: IssueRef, body: string): Promise<Result<number, PortError>>;
 	setProjectField(issue: IssueRef, field: "status", option: string): Promise<Result<null, PortError>>;

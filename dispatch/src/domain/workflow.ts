@@ -10,12 +10,20 @@ export const REPLACED = "Replaced";
 export const UNIMPLEMENTED = "Unimplemented";
 export const SUSPENDED_ON_GRAPH = "SuspendedOnGraph";
 
+export const DELIVERY_MODES = ["direct", "tree"] as const;
+export type DeliveryMode = (typeof DELIVERY_MODES)[number];
+export const MERGE_STRATEGIES = ["merge", "squash"] as const;
+export type MergeStrategy = (typeof MERGE_STRATEGIES)[number];
+export const TREE_LANDING_PHASES = ["nonRoot", "root"] as const;
+export type TreeLandingPhase = (typeof TREE_LANDING_PHASES)[number];
+
 export type Condition =
 	| { kind: "checks"; is: ChecksSnapshot["kind"] }
 	| { kind: "mergeable"; is: PrSnapshot["mergeable"] }
 	| { kind: "visits"; state: string; atLeast: number }
 	| { kind: "tier"; is: RiskTier }
 	| { kind: "ghc"; is: GhcGateFacts["result"]["kind"] }
+	| { kind: "inTree"; is: boolean }
 	| { kind: "all"; of: Condition[] }
 	| { kind: "any"; of: Condition[] }
 	| { kind: "not"; of: Condition };
@@ -61,14 +69,17 @@ export type TicketState =
 	| { kind: "action"; action: TicketAction; guard: Guard | null; on: { done: Route } }
 	| { kind: "decision"; guard: Guard | null; observe: Observe; branches: Branch[]; otherwise: string | null }
 	| { kind: "final"; guard: Guard | null };
+export type ParentAction = { kind: "closeParent"; requires: string[] } | { kind: "landTree"; phase: TreeLandingPhase; requires: string[] };
 export type ParentState =
 	| ({ kind: "judge"; judges: Judge[]; guard: Guard | null; on: { passed: Route; rejected: Route; escalated: Route } } & StateProfile)
-	| { kind: "action"; action: { kind: "closeParent"; requires: string[] }; guard: Guard | null; on: { done: Route } }
+	| { kind: "action"; action: ParentAction; guard: Guard | null; on: { done: Route } }
 	| { kind: "decision"; guard: Guard | null; branches: Branch[]; otherwise: string | null }
 	| { kind: "final"; guard: Guard | null };
 export type Workflow = {
 	workflowPreset?: WorkflowPreset;
 	seatProfile?: SeatProfile;
+	deliveryMode?: DeliveryMode;
+	mergeStrategy?: MergeStrategy;
 	ticket: { initial: string; adopted: { pullRequest: string; mergeCommit: string }; states: Record<string, TicketState> };
 	parent: { initial: string; states: Record<string, ParentState> };
 };
@@ -127,9 +138,10 @@ function stateProfile(raw: Raw, path: string): StateProfile {
 	return raw.profile === undefined ? {} : { profile: profile(raw.profile, `${path}.profile`) };
 }
 function condition(value: unknown, path: string): Condition {
-	const raw = record(value, path, ["checks", "mergeable", "visits", "tier", "ghc", "all", "any", "not"]);
+	const raw = record(value, path, ["checks", "mergeable", "visits", "tier", "ghc", "inTree", "all", "any", "not"]);
 	const keys = Object.keys(raw);
-	if (keys.length !== 1) throw new Invalid(path, "a condition has exactly one of checks, mergeable, visits, tier, ghc, all, any, not");
+	if (keys.length !== 1)
+		throw new Invalid(path, "a condition has exactly one of checks, mergeable, visits, tier, ghc, inTree, all, any, not");
 	const key = keys[0]!;
 	switch (key) {
 		case "checks":
@@ -147,6 +159,10 @@ function condition(value: unknown, path: string): Condition {
 			return { kind: "tier", is: oneOf(raw.tier, `${path}.tier`, RISK_TIERS) };
 		case "ghc":
 			return { kind: "ghc", is: oneOf(raw.ghc, `${path}.ghc`, GHC) };
+		case "inTree": {
+			if (typeof raw.inTree !== "boolean") throw new Invalid(`${path}.inTree`, "must be a boolean");
+			return { kind: "inTree", is: raw.inTree };
+		}
 		case "all":
 		case "any": {
 			const of = list(raw[key], `${path}.${key}`).map((item, index) => condition(item, `${path}.${key}[${index}]`));
@@ -340,7 +356,7 @@ function ticketState(value: unknown, path: string): TicketState {
 }
 function parentState(value: unknown, path: string): ParentState {
 	const kind = oneOf(
-		record(value, path, ["kind", "when", "otherwise", "judges", "profile", "action", "requires", "branches", "on"]).kind,
+		record(value, path, ["kind", "when", "otherwise", "judges", "profile", "action", "phase", "requires", "branches", "on"]).kind,
 		`${path}.kind`,
 		["judge", "action", "decision", "final"],
 	);
@@ -356,11 +372,26 @@ function parentState(value: unknown, path: string): ParentState {
 			};
 		}
 		case "action": {
-			const raw = record(value, path, ["kind", ...GUARD, "action", "requires", "on"]);
-			oneOf(raw.action, `${path}.action`, ["closeParent"]);
+			const action = oneOf(record(value, path, ["kind", ...GUARD, "action", "phase", "requires", "on"]).action, `${path}.action`, [
+				"closeParent",
+				"landTree",
+			]);
+			const raw = record(
+				value,
+				path,
+				action === "landTree" ? ["kind", ...GUARD, "action", "phase", "requires", "on"] : ["kind", ...GUARD, "action", "requires", "on"],
+			);
+			const parsed: ParentAction =
+				action === "landTree"
+					? {
+							kind: "landTree",
+							phase: oneOf(raw.phase, `${path}.phase`, TREE_LANDING_PHASES),
+							requires: requires(raw.requires, `${path}.requires`),
+						}
+					: { kind: "closeParent", requires: requires(raw.requires, `${path}.requires`) };
 			return {
 				kind,
-				action: { kind: "closeParent", requires: requires(raw.requires, `${path}.requires`) },
+				action: parsed,
 				guard: guard(raw, path),
 				on: outcomes(raw.on, `${path}.on`, ["done"]),
 			};
@@ -411,6 +442,7 @@ function flatten(condition: DeepReadonly<Condition>): DeepReadonly<Condition>[] 
 		case "visits":
 		case "tier":
 		case "ghc":
+		case "inTree":
 			return [condition];
 	}
 }
@@ -425,7 +457,11 @@ export function ticketStateUsesGhc(state: DeepReadonly<TicketState>): boolean {
 	);
 }
 export function workflowUsesGhc(workflow: DeepReadonly<Workflow>): boolean {
-	return Object.values(workflow.ticket.states).some(ticketStateUsesGhc);
+	return (
+		workflow.workflowPreset === "ghc-pr" ||
+		Object.values(workflow.ticket.states).some(ticketStateUsesGhc) ||
+		Object.values(workflow.parent.states).some((state) => state.kind === "action" && state.action.kind === "landTree")
+	);
 }
 function targets(state: AnyState): string[] {
 	const routes = "on" in state ? Object.values(state.on) : [];
@@ -457,6 +493,8 @@ function validateMachine(machine: Record<string, AnyState>, entries: string[], p
 				throw new Invalid(`${path}.states.${key}`, "the parent machine has no ticket tier; use visits, all, any or not");
 			if (parent && item.kind === "ghc")
 				throw new Invalid(`${path}.states.${key}`, "the parent machine has no pull request to gate with ghc; use visits, all, any or not");
+			if (parent && item.kind === "inTree")
+				throw new Invalid(`${path}.states.${key}`, "the parent machine has no ticket target; use visits, all, any or not");
 		}
 		const seen = new Set<string>([key]);
 		for (let next = state.guard?.otherwise; next && next !== ESCALATE; next = machine[next]?.guard?.otherwise) {
@@ -560,13 +598,15 @@ function validate(workflow: Workflow): void {
 
 export function parseWorkflow(value: unknown): Result<Workflow, ParseError> {
 	try {
-		const raw = record(value, "workflow", ["workflowPreset", "seatProfile", "ticket", "parent"]);
+		const raw = record(value, "workflow", ["workflowPreset", "seatProfile", "deliveryMode", "mergeStrategy", "ticket", "parent"]);
 		const ticketRaw = record(raw.ticket, "ticket", ["initial", "adopted", "states"]);
 		const adopted = record(ticketRaw.adopted, "ticket.adopted", ["pullRequest", "mergeCommit"]);
 		const parentRaw = record(raw.parent, "parent", ["initial", "states"]);
 		const workflow: Workflow = {
 			...(raw.workflowPreset === undefined ? {} : { workflowPreset: oneOf(raw.workflowPreset, "workflowPreset", WORKFLOW_PRESETS) }),
 			...(raw.seatProfile === undefined ? {} : { seatProfile: profile(raw.seatProfile, "seatProfile") }),
+			...(raw.deliveryMode === undefined ? {} : { deliveryMode: oneOf(raw.deliveryMode, "deliveryMode", DELIVERY_MODES) }),
+			...(raw.mergeStrategy === undefined ? {} : { mergeStrategy: oneOf(raw.mergeStrategy, "mergeStrategy", MERGE_STRATEGIES) }),
 			ticket: {
 				initial: name(ticketRaw.initial, "ticket.initial"),
 				adopted: {
@@ -637,6 +677,8 @@ export function encodeWorkflow(workflow: Workflow): unknown {
 				return { tier: item.is };
 			case "ghc":
 				return { ghc: item.is };
+			case "inTree":
+				return { inTree: item.is };
 			case "all":
 			case "any":
 				return { [item.kind]: item.of.map(condition) };
@@ -714,7 +756,14 @@ export function encodeWorkflow(workflow: Workflow): unknown {
 			case "judge":
 				return { kind: state.kind, ...guard(state.guard), judges: judges(state.judges), ...stateProfile(state), on: on(state.on) };
 			case "action":
-				return { kind: state.kind, ...guard(state.guard), action: state.action.kind, requires: state.action.requires, on: on(state.on) };
+				return {
+					kind: state.kind,
+					...guard(state.guard),
+					action: state.action.kind,
+					...(state.action.kind === "landTree" ? { phase: state.action.phase } : {}),
+					requires: state.action.requires,
+					on: on(state.on),
+				};
 			case "decision":
 				return { kind: state.kind, ...guard(state.guard), branches: branches(state) };
 			case "final":
@@ -724,6 +773,8 @@ export function encodeWorkflow(workflow: Workflow): unknown {
 	return {
 		...(workflow.workflowPreset === undefined ? {} : { workflowPreset: workflow.workflowPreset }),
 		...(workflow.seatProfile === undefined ? {} : { seatProfile: encodeSeatProfile(workflow.seatProfile) }),
+		...(workflow.deliveryMode === undefined ? {} : { deliveryMode: workflow.deliveryMode }),
+		...(workflow.mergeStrategy === undefined ? {} : { mergeStrategy: workflow.mergeStrategy }),
 		ticket: {
 			initial: workflow.ticket.initial,
 			adopted: workflow.ticket.adopted,

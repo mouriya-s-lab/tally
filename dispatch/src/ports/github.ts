@@ -6,8 +6,6 @@ import * as m from "../domain/model.ts";
 import { parseMarker } from "../meerkat/markers.ts";
 import type { GitHubPort, MeerkatProjectSource, PrWrite } from "./contracts.ts";
 
-// Null/incomplete source data
-// must be rejected before it can become an apparently complete Facts read.
 const positive = z.number().int().positive().max(Number.MAX_SAFE_INTEGER);
 const isoDateSource = `(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))`;
 const isoDateTime = new RegExp(`^${isoDateSource}T(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z|[+-](?:[01]\\d|2[0-3]):[0-5]\\d)$`);
@@ -289,7 +287,6 @@ function checks(value: SourcePr, rules: m.MergeRequirements): m.ChecksSnapshot {
 			failures.push({ kind: "status", identity, context: item.name, sha: value.headRefOid });
 			continue;
 		}
-		// A check run ID is NOT a job ID.
 		const job = item.detailsUrl?.match(/^https:\/\/github\.com\/([^/]+)\/([^/]+)\/actions\/runs\/(\d+)\/job\/(\d+)(?:\?.*)?$/);
 		if (!job || Number(job[3]) !== run.databaseId || `${job[1]}/${job[2]}`.toLowerCase() !== repoKey(repo(value.repository)))
 			return { kind: "unknown", reason: `Required Actions check ${item.name} has no corroborated workflow/job URL` };
@@ -701,8 +698,7 @@ export function createGitHubPort(options: { actor?: string; meerkat: MeerkatProj
 				fail("invalidResponse", `Branch changed within facts read: ${repoKey(repository)} ${name}`);
 			if (!existing) branches.push(observation);
 			const targetRepo = repos.find((item) => repoKey(item.repo) === repoKey(repository));
-			// biome-ignore lint/correctness/noVoidTypeReturn: fail() throws; returning it narrows targetRepo
-			if (!targetRepo) return fail("invalidResponse", "Branch repository was not read");
+			if (!targetRepo) throw new SourceFailure({ kind: "invalidResponse", message: sanitize("Branch repository was not read") });
 			const base: m.BaseSnapshot = {
 				name,
 				state: source === null ? { kind: "missing" } : { kind: "present", head: source.target.oid, isDefault, rules: requirements(source) },
@@ -959,7 +955,6 @@ export function createGitHubPort(options: { actor?: string; meerkat: MeerkatProj
 			true,
 		);
 		if (response.status === 404) {
-			// A masked/inaccessible repository must not become a missing-commit fact.
 			await api(pathRepo(repository), "GET", undefined, cause);
 			return "missing";
 		}
@@ -1189,6 +1184,47 @@ export function createGitHubPort(options: { actor?: string; meerkat: MeerkatProj
 		);
 		return null;
 	}
+	async function prsByHead(
+		headRepository: m.Repo,
+		name: string,
+		target: m.Target,
+		prState: "OPEN" | "MERGED",
+		cause: string,
+	): Promise<readonly m.PrSnapshot[]> {
+		const references: m.PrRef[] = [];
+		let cursor: string | null = null;
+		const seen = new Set<string>();
+		do {
+			const data = await graph(
+				`query { ${selection(target.repo, `pullRequests(first:50,states:[${prState}],headRefName:${quote(name)},baseRefName:${quote(target.base)}${cursor ? `,after:${quote(cursor)}` : ""}) { pageInfo { hasNextPage endCursor } nodes { ${referenceFields} headRepository { nameWithOwner } } }`)} }`,
+				cause,
+			);
+			const source = decode(z.object({ repository: z.object({ pullRequests: connection(sourceHeadPrRef) }) }), data, "head PR candidates")
+				.repository.pullRequests;
+			for (const item of source.nodes)
+				if (item.headRepository && repoKey(repo(item.headRepository)) === repoKey(headRepository)) references.push(ref(item));
+			if (!source.pageInfo.hasNextPage) break;
+			const nextCursor = source.pageInfo.endCursor;
+			if (!nextCursor || seen.has(nextCursor)) return fail("invalidResponse", "PR candidate pagination did not advance");
+			cursor = nextCursor;
+			seen.add(nextCursor);
+		} while (cursor);
+		if (!references.length) return [];
+		return (
+			await collect(
+				{
+					issues: [],
+					prs: references,
+					repos: [{ repo: target.repo, bases: [target.base] }],
+					branches: [],
+					commits: [],
+					checkRuns: [],
+					creations: [],
+				},
+				cause,
+			)
+		).prs;
+	}
 	return {
 		facts: (scope, cause) => result(() => collect(scope, cause)),
 		contains: (repository, ancestor, descendant) => result(() => containment(repository, ancestor, descendant, "contains")),
@@ -1197,45 +1233,8 @@ export function createGitHubPort(options: { actor?: string; meerkat: MeerkatProj
 		pr: (reference) => result(() => singlePr(reference, "pr")),
 		checkAttempt: (repository, runId) => result(() => attempt(repository, runId, "checkAttempt")),
 		issuesCreatedSince: (repository, since) => result(() => createdSince(repository, since, "creationRecovery")),
-		openPrsByHead: (headRepository, name, target) =>
-			result(async () => {
-				const references: m.PrRef[] = [];
-				let cursor: string | null = null;
-				const seen = new Set<string>();
-				do {
-					const data = await graph(
-						`query { ${selection(target.repo, `pullRequests(first:50,states:[OPEN],headRefName:${quote(name)},baseRefName:${quote(target.base)}${cursor ? `,after:${quote(cursor)}` : ""}) { pageInfo { hasNextPage endCursor } nodes { ${referenceFields} headRepository { nameWithOwner } } }`)} }`,
-						"openPrsByHead",
-					);
-					const source = decode(
-						z.object({ repository: z.object({ pullRequests: connection(sourceHeadPrRef) }) }),
-						data,
-						"head PR candidates",
-					).repository.pullRequests;
-					for (const item of source.nodes)
-						if (item.headRepository && repoKey(repo(item.headRepository)) === repoKey(headRepository)) references.push(ref(item));
-					if (!source.pageInfo.hasNextPage) break;
-					const nextCursor = source.pageInfo.endCursor;
-					if (!nextCursor || seen.has(nextCursor)) return fail("invalidResponse", "PR candidate pagination did not advance");
-					cursor = nextCursor;
-					seen.add(nextCursor);
-				} while (cursor);
-				if (!references.length) return [];
-				return (
-					await collect(
-						{
-							issues: [],
-							prs: references,
-							repos: [{ repo: target.repo, bases: [target.base] }],
-							branches: [],
-							commits: [],
-							checkRuns: [],
-							creations: [],
-						},
-						"openPrsByHead",
-					)
-				).prs;
-			}),
+		openPrsByHead: (headRepository, name, target) => result(() => prsByHead(headRepository, name, target, "OPEN", "openPrsByHead")),
+		mergedPrsByHead: (headRepository, name, target) => result(() => prsByHead(headRepository, name, target, "MERGED", "mergedPrsByHead")),
 		createIssue: (input) =>
 			result(async () => {
 				const response = await api(`${pathRepo(input.repo)}/issues`, "POST", { title: input.title, body: input.body }, "createIssue");
@@ -1294,11 +1293,10 @@ export function createGitHubPort(options: { actor?: string; meerkat: MeerkatProj
 				await api(`${pathRepo(reference.repo)}/pulls/${reference.number}`, "PATCH", { title: input.title, body: input.body }, "publishPr");
 				return null;
 			}),
-		mergePr: (reference, head, options) =>
+		mergePr: (reference, head) =>
 			result(async () => {
 				if (Date.now() < blockedUntil)
 					throw new SourceFailure({ kind: "rateLimited", message: "Source rate limit reset has not been reached", resetAt: blockedUntil });
-				const method = options?.method === "squash" ? "--squash" : "--merge";
 				const output = await command(
 					[
 						"pr",
@@ -1306,8 +1304,7 @@ export function createGitHubPort(options: { actor?: string; meerkat: MeerkatProj
 						String(reference.number),
 						"--repo",
 						`${reference.repo.owner}/${reference.repo.name}`,
-						method,
-						...(options?.deleteBranch ? ["--delete-branch"] : []),
+						"--merge",
 						"--match-head-commit",
 						head,
 					],
@@ -1318,11 +1315,6 @@ export function createGitHubPort(options: { actor?: string; meerkat: MeerkatProj
 				if (output.code !== 0) {
 					fail("uncertainOutcome", sanitize(output.stderr || "gh merge failed; source confirmation required"));
 				}
-				return null;
-			}),
-		createBranch: (repository, branch, sha) =>
-			result(async () => {
-				await api(`${pathRepo(repository)}/git/refs`, "POST", { ref: `refs/heads/${branch}`, sha }, "ensureBranch");
 				return null;
 			}),
 		rerunCheck: (repository, workflowRunId) =>

@@ -12,7 +12,6 @@ export type WorkflowSource =
 	| { kind: "preset"; preset: WorkflowPreset };
 export const PRESET_WORKFLOW_FILES: { readonly [Preset in WorkflowPreset]: string } = {
 	"role-split": fileURLToPath(new URL("../default-workflow.yml", import.meta.url)),
-	"ghc-pr": fileURLToPath(new URL("../ghc-pr-workflow.yml", import.meta.url)),
 	"single-node": fileURLToPath(new URL("../single-node-workflow.yml", import.meta.url)),
 };
 

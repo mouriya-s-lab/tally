@@ -72,28 +72,6 @@ export function buildPublicGrammar(z: PublicZ) {
 		object({ kind: z.literal("comment"), issue: issueRefSchema, body: text, marker: object({ kind: z.enum(["impl", "ask"]), key: text }) }),
 		object({ kind: z.literal("setProjectField"), issue: issueRefSchema, field: z.literal("status"), option: text }),
 		object({ kind: z.literal("requestAnswer"), issue: issueRefSchema, comment: revision, question: text, tier: tierSchema }),
-		object({ kind: z.literal("ensureBranch"), repo: repoSchema, branch: text, fromBranch: text, fromHead: shaSchema }),
-		object({
-			kind: z.literal("publishTreePr"),
-			parent: issueRefSchema,
-			repo: repoSchema,
-			headBranch: text,
-			head: shaSchema,
-			baseBranch: text,
-			pr: prRefSchema.nullable(),
-			expectedBodyHash: hashSchema.nullable(),
-			title: text,
-			body: text,
-		}),
-		object({
-			kind: z.literal("mergeTreePr"),
-			parent: issueRefSchema,
-			repo: repoSchema,
-			pr: prRefSchema,
-			head: shaSchema,
-			baseBranch: text,
-			stampHash: hashSchema,
-		}),
 	]);
 	const effectResolutionSchema = object({ effectId: idSchema, disposition: z.enum(["retry", "adopt", "cancel"]) });
 	const resolveSchema = object({

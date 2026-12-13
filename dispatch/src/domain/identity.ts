@@ -57,12 +57,6 @@ export function sameRepo(a: Repo, b: Repo): boolean {
 export function sameTarget(a: Target, b: Target): boolean {
 	return sameRepo(a.repo, b.repo) && a.base === b.base;
 }
-export function treeBufferBranch(parent: IssueRef): string {
-	return `tree/${parent.repo.owner}-${parent.repo.name}-${parent.number}`;
-}
-export function isTreeTarget(parent: IssueRef | null, target: Target): boolean {
-	return parent !== null && target.base === treeBufferBranch(parent);
-}
 const CLOSING_KEYWORD =
 	/\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+(?:https:\/\/github\.com\/([\w.-]+)\/([\w.-]+)\/issues\/(\d+)|(?:([\w.-]+)\/([\w.-]+))?#(\d+))/gi;
 function closingIssueRefs(body: string, defaultRepo: Repo): IssueRef[] {
@@ -77,20 +71,6 @@ function closingIssueRefs(body: string, defaultRepo: Repo): IssueRef[] {
 export function exactClosingBody(body: string, issue: IssueRef, defaultRepo: Repo): boolean {
 	const refs = closingIssueRefs(body, defaultRepo);
 	return refs.length === 1 && sameRef(refs[0]!, issue);
-}
-export function exactTreeClosingBody(body: string, root: IssueRef, expectedIssues: readonly IssueRef[], prRepo: Repo): boolean {
-	const firstLine = body
-		.split(/\r?\n/)
-		.map((line) => line.trim())
-		.find((line) => line.length > 0);
-	if (!firstLine) return false;
-	const header = /^Tree\s+([\w.-]+)\/([\w.-]+)#([1-9]\d*)$/i.exec(firstLine);
-	if (!header) return false;
-	const headerRef: IssueRef = { repo: { owner: header[1]!, name: header[2]! }, number: Number(header[3]) };
-	if (!sameRef(headerRef, root)) return false;
-	const found = new Set(closingIssueRefs(body, prRepo).map((ref) => refKey(ref).toLowerCase()));
-	const expected = new Set(expectedIssues.map((ref) => refKey(ref).toLowerCase()));
-	return found.size === expected.size && [...expected].every((key) => found.has(key));
 }
 export function nextId(state: Agenda, kind: string): string {
 	return `${state.id}/${kind}/${state.nextId++}`;

@@ -83,7 +83,6 @@ const GITHUB_MUTATORS: ReadonlySet<string> = new Set([
 	"createPr",
 	"editPr",
 	"mergePr",
-	"createBranch",
 	"rerunCheck",
 	"comment",
 	"setProjectField",

@@ -1,0 +1,22 @@
+name: test
+
+on:
+  pull_request:
+    branches: [main, 'tree/**']
+  merge_group:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: test
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@main
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@main
+      - run: bun test

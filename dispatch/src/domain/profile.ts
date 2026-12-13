@@ -18,12 +18,11 @@ export type SeatProfile =
 			readonly skills?: readonly string[];
 	  };
 
-export const WORKFLOW_PRESETS = ["role-split", "ghc-pr", "single-node"] as const;
+export const WORKFLOW_PRESETS = ["role-split", "single-node"] as const;
 export type WorkflowPreset = (typeof WORKFLOW_PRESETS)[number];
 export const DEFAULT_WORKFLOW_PRESET: WorkflowPreset = "role-split";
 export const PRESET_SEAT_PROFILES: { readonly [Preset in WorkflowPreset]: SeatProfile } = {
 	"role-split": { kind: "minimal" },
-	"ghc-pr": { kind: "minimal" },
 	"single-node": { kind: "default" },
 };
 

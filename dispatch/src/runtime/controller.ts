@@ -12,9 +12,6 @@ import {
 	currentSeat,
 	effectPrecondition,
 	failEffect,
-	ghcProbes,
-	ghcTreeMergeReadyProbe,
-	ghcTreePrLintProbes,
 	REPLAYABLE,
 	reconciled,
 	type SuspendRequest,
@@ -29,7 +26,6 @@ import {
 	type Agenda,
 	type Caller,
 	type DeepReadonly,
-	type DeliveryMode,
 	type DomainError,
 	draftAgenda,
 	type Effect,
@@ -48,7 +44,7 @@ import {
 } from "../domain/model.ts";
 import { defaultSeatProfile } from "../domain/profile.ts";
 import { type SeatStop, seatStop } from "../domain/seat-stop.ts";
-import { parentSeatRoles, type SeatOptions, ticketSeatRoles, workflowAgents, workflowUsesGhc } from "../domain/workflow.ts";
+import { parentSeatRoles, type SeatOptions, ticketSeatRoles, workflowAgents } from "../domain/workflow.ts";
 import type {
 	AgendaFiles,
 	GitHubPort,
@@ -62,7 +58,6 @@ import type {
 	StateError,
 	WorkflowError,
 } from "../ports/contracts.ts";
-import { createGhcGate, type GhcGatePort } from "../ports/ghc-gate.ts";
 import { createSourceReader, type SourceReceipt } from "./source.ts";
 
 export type RuntimeError =
@@ -90,7 +85,6 @@ export type ControllerOptions = {
 	workflow: () => Promise<Result<Workflow, WorkflowError>>;
 	intervalSeconds: number;
 	meerkat: { context: MeerkatContext; guardians: GuardiansPort } | null;
-	readonly ghc?: GhcGatePort;
 	onChange: () => void;
 	onError: (error: RuntimeError) => void;
 };
@@ -101,7 +95,6 @@ function domain(kind: DomainError["kind"], message: string): { ok: false; error:
 export class DispatchController {
 	readonly runId = randomUUID();
 	private readonly source;
-	private readonly ghc: GhcGatePort;
 	private state: ReadonlyAgenda | null = null;
 	private main: Extract<Caller, { kind: "main" }> | null = null;
 	private tail: Promise<void> = Promise.resolve();
@@ -111,18 +104,10 @@ export class DispatchController {
 	private closed = false;
 	constructor(private readonly options: ControllerOptions) {
 		this.source = createSourceReader(options.github);
-		this.ghc = options.ghc ?? createGhcGate();
 	}
 	setMain(caller: Extract<Caller, { kind: "main" }>): void {
 		if (this.main && this.main.sessionId !== caller.sessionId) throw new Error("The coordinator session cannot change within a run");
 		this.main = caller;
-	}
-	async workflowDeliveryMode(): Promise<Result<DeliveryMode, RuntimeError>> {
-		if (this.state) return { ok: true, value: this.state.workflow.deliveryMode ?? "direct" };
-		const loaded = await this.options.workflow();
-		return loaded.ok
-			? { ok: true, value: loaded.value.deliveryMode ?? "direct" }
-			: { ok: false, error: { kind: "workflow", error: loaded.error } };
 	}
 	ticketRevision(ticketId: string): number | null {
 		if (this.state?.lifecycle !== "active") return null;
@@ -516,26 +501,11 @@ export class DispatchController {
 				return;
 			}
 			if (this.closed || !this.state || this.state.lifecycle !== "active") return;
-			const read = await this.source.read(this.state, null, "refresh");
-			if (!read.ok) {
-				this.options.onError({ kind: "source", error: read.error });
+			const observed = await this.source.read(this.state, null, "refresh");
+			if (!observed.ok) {
+				this.options.onError({ kind: "source", error: observed.error });
 				return;
 			}
-			let observedFacts = read.value;
-			if (workflowUsesGhc(this.state.workflow)) {
-				const ticketGhc = await Promise.all(ghcProbes(this.state, read.value).map((probe) => this.ghc.probe(probe)));
-				const treeLint = this.ghc.probeTreePrLint
-					? await Promise.all(ghcTreePrLintProbes(this.state, read.value).map((probe) => this.ghc.probeTreePrLint!(probe.pr, probe.head)))
-					: [];
-				const treeRoot = ghcTreeMergeReadyProbe(this.state, read.value);
-				const treeGhc = treeRoot && this.ghc.probeTree ? await this.ghc.probeTree(treeRoot) : undefined;
-				observedFacts = {
-					...read.value,
-					ghc: [...ticketGhc, ...treeLint],
-					...(treeGhc ? { treeGhc } : {}),
-				};
-			}
-			const observed = { ...read, value: observedFacts };
 			const settled = await this.settle(observed.value);
 			if (!settled.ok) {
 				this.options.onError(settled.error);
@@ -548,7 +518,7 @@ export class DispatchController {
 			}
 			const runnable = (effect: Effect): boolean => {
 				if (effect.state.kind !== "ready") return false;
-				if (effect.action.kind !== "merge" && effect.action.kind !== "mergeTreePr") return true;
+				if (effect.action.kind !== "merge") return true;
 				const reference = effect.action.pr;
 				const pr = observed.value.prs.find((pr) => sameRef(pr.ref, reference));
 				return pr?.mergeable === "yes" && pr.checks.kind === "passing";
@@ -672,11 +642,7 @@ export class DispatchController {
 				return result.ok ? { ok: true, value: { kind: "published", pr: result.value } } : result;
 			}
 			case "merge": {
-				const strategy = this.state?.workflow.mergeStrategy ?? "merge";
-				const result =
-					strategy === "squash"
-						? await github.mergePr(action.pr, action.head, { method: "squash", deleteBranch: true })
-						: await github.mergePr(action.pr, action.head);
+				const result = await github.mergePr(action.pr, action.head);
 				return result.ok ? { ok: true, value: null } : result;
 			}
 			case "setIssueState": {
@@ -723,34 +689,6 @@ export class DispatchController {
 				return result.ok
 					? { ok: true, value: { kind: "answerRequested", issue: action.issue, comment: action.comment, status: result.value } }
 					: result;
-			}
-			case "ensureBranch": {
-				if (!github.createBranch)
-					return { ok: false, error: { kind: "precondition", message: "GitHub port does not support branch creation" } };
-				const result = await github.createBranch(action.repo, action.branch, action.fromHead);
-				return result.ok
-					? { ok: true, value: { kind: "branchEnsured", repo: action.repo, branch: action.branch, head: action.fromHead } }
-					: result;
-			}
-			case "publishTreePr": {
-				const input = {
-					headRepo: action.repo,
-					branch: action.headBranch,
-					head: action.head,
-					target: { repo: action.repo, base: action.baseBranch },
-					title: action.title,
-					body: action.body,
-				};
-				if (action.pr) {
-					const result = await github.editPr(action.pr, input);
-					return result.ok ? { ok: true, value: { kind: "treePrPublished", repo: action.repo, pr: action.pr } } : result;
-				}
-				const result = await github.createPr(input);
-				return result.ok ? { ok: true, value: { kind: "treePrPublished", repo: action.repo, pr: result.value } } : result;
-			}
-			case "mergeTreePr": {
-				const result = await github.mergePr(action.pr, action.head, { method: "squash", deleteBranch: true });
-				return result.ok ? { ok: true, value: null } : result;
 			}
 		}
 	}

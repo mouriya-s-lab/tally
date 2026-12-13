@@ -100,7 +100,7 @@ export type {
 	BrokerAskRecord,
 	BrokerAskState,
 } from "./triage.ts";
-export type { DeliveryMode, JudgeStance, JudgeSubject, MergeStrategy, ParentAction, SeatOptions, TreeLandingPhase } from "./workflow.ts";
+export type { JudgeStance, JudgeSubject, ParentAction, SeatOptions } from "./workflow.ts";
 export type { Workflow };
 export type Action = z.infer<typeof actionSchema>;
 export const lifecycleEventSchema = object({ id: text, at: millisSchema });
@@ -237,27 +237,6 @@ export const createdIssueObservationSchema = object({
 	createdAt: millisSchema,
 });
 export type CreatedIssueObservation = z.infer<typeof createdIssueObservationSchema>;
-export const ghcCheckSchema = z.enum(["lint", "evidence", "mergeReady"]);
-export type GhcCheck = z.infer<typeof ghcCheckSchema>;
-export const ghcDiagnosticSchema = object({ check: ghcCheckSchema, where: text, message: text });
-export type GhcDiagnostic = z.infer<typeof ghcDiagnosticSchema>;
-export const ghcResultSchema = z.union([
-	object({ kind: z.literal("passing") }),
-	object({ kind: z.literal("failing"), diagnostics: z.array(ghcDiagnosticSchema).min(1) }),
-	object({ kind: z.literal("unknown"), reason: text }),
-]);
-export const ghcGateSchema = object({
-	pr: prRefSchema,
-	head: shaSchema,
-	result: ghcResultSchema,
-});
-export type GhcGateFacts = z.infer<typeof ghcGateSchema>;
-export type GhcProbe = { readonly pr: PrRef; readonly issue: IssueRef; readonly head: Sha };
-export const treeGhcGateSchema = object({
-	root: issueRefSchema,
-	result: ghcResultSchema,
-});
-export type TreeGhcGateFacts = z.infer<typeof treeGhcGateSchema>;
 export const factsSchema = object({
 	viewer: text,
 	issues: z.array(issueSnapshotSchema),
@@ -269,8 +248,6 @@ export const factsSchema = object({
 	commits: z.array(commitObservationSchema),
 	checkAttempts: z.array(checkAttemptSchema),
 	createdIssues: z.array(createdIssueObservationSchema),
-	ghc: z.array(ghcGateSchema).optional(),
-	treeGhc: treeGhcGateSchema.optional(),
 });
 export type Facts = z.infer<typeof factsSchema>;
 export const maintenanceIntentSchema = z.union([
@@ -339,7 +316,6 @@ export const parentStampSchema = object({
 	bodyHash: hashSchema,
 	children: z.array(object({ id: idSchema, issue: issueRefSchema, terminal: terminalSchema })),
 	targets: z.array(targetSchema),
-	heads: z.array(object({ repo: repoSchema, base: text, head: shaSchema })).optional(),
 	rulingsHash: hashSchema,
 });
 export type ParentStamp = z.infer<typeof parentStampSchema>;
@@ -385,7 +361,7 @@ export const ticketSchema = object({
 		object({
 			at: millisSchema,
 			author: noteAuthorSchema,
-			kind: z.enum(["finding", "checks", "ghc", "conflict", "escalation", "sourceChange", "ruling"]),
+			kind: z.enum(["finding", "checks", "conflict", "escalation", "sourceChange", "ruling"]),
 			text,
 		}),
 	),
@@ -429,9 +405,6 @@ export const effectResultSchema = z.union([
 		comment: revision,
 		status: z.union([z.literal(200), z.literal(202)]),
 	}),
-	object({ kind: z.literal("branchEnsured"), repo: repoSchema, branch: text, head: shaSchema }),
-	object({ kind: z.literal("treePrPublished"), repo: repoSchema, pr: prRefSchema }),
-	object({ kind: z.literal("treePrMerged"), repo: repoSchema, pr: prRefSchema, mergeSha: shaSchema, at: millisSchema }),
 ]);
 export type EffectResult = z.infer<typeof effectResultSchema>;
 export const effectSchema = object({
@@ -449,17 +422,6 @@ export const effectSchema = object({
 	]),
 });
 export type Effect = z.infer<typeof effectSchema>;
-export const treePrRecordSchema = object({
-	repo: repoSchema,
-	isRoot: z.boolean(),
-	headBranch: text,
-	baseBranch: text,
-	pr: prRefSchema.nullable(),
-	head: shaSchema.nullable(),
-	mergeSha: shaSchema.nullable(),
-	mergedAt: millisSchema.nullable(),
-});
-export type TreePrRecord = z.infer<typeof treePrRecordSchema>;
 export const closureSchema = object({
 	id: idSchema,
 	revision,
@@ -469,9 +431,8 @@ export const closureSchema = object({
 	gates: z.record(z.string(), parentGateSchema),
 	rulings: z.array(object({ at: millisSchema, summary: text })),
 	notes: z.array(text),
-	treePrs: z.array(treePrRecordSchema).default(() => []),
 });
-export type ClosureGate = Omit<z.infer<typeof closureSchema>, "treePrs"> & { treePrs?: TreePrRecord[] };
+export type ClosureGate = z.infer<typeof closureSchema>;
 export const agendaSchema = object({
 	id: agendaIdSchema,
 	version: revision,

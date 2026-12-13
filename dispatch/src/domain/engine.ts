@@ -6,8 +6,6 @@ import {
 	contains,
 	digest,
 	exactClosingBody,
-	exactTreeClosingBody,
-	isTreeTarget,
 	nextId,
 	refKey,
 	repoKey,
@@ -15,7 +13,6 @@ import {
 	sameRepo,
 	sameTarget,
 	targetHead,
-	treeBufferBranch,
 } from "./identity.ts";
 import { contractRiskTier } from "./meta.ts";
 import {
@@ -32,8 +29,6 @@ import {
 	type Entry,
 	type EscalationCause,
 	type Facts,
-	type GhcGateFacts,
-	type GhcProbe,
 	type IssueRef,
 	type MeerkatAsk,
 	type MeerkatContext,
@@ -42,7 +37,6 @@ import {
 	type ParentStamp,
 	type PortError,
 	type PortInput,
-	type PrRef,
 	type PrSnapshot,
 	type PullRequestStamp,
 	type ReadonlyAgenda,
@@ -50,12 +44,10 @@ import {
 	type Result,
 	type Role,
 	type RulingKind,
-	type Sha,
 	type Suspension,
 	type Target,
 	type Ticket,
 	type Tier,
-	type TreePrRecord,
 	type WorkerStarted,
 	type Workflow,
 } from "./model.ts";
@@ -69,7 +61,6 @@ import {
 	type Judge,
 	type Observe,
 	openVerdicts,
-	type ParentAction,
 	type ParentState,
 	pendingRoles,
 	REPLACED,
@@ -78,9 +69,7 @@ import {
 	SUSPENDED_ON_GRAPH,
 	stagePassed,
 	type TicketState,
-	ticketStateUsesGhc,
 	UNIMPLEMENTED,
-	workflowUsesGhc,
 } from "./workflow.ts";
 
 const SYSTEM: NoteAuthor = { kind: "system" },
@@ -144,125 +133,54 @@ function repoSnapshot(facts: Facts, repo: Repo) {
 function targetIsDefault(facts: Facts, target: Target): boolean {
 	const repo = repoSnapshot(facts, target.repo);
 	const base = repo?.bases.find((item) => item.name === target.base);
-	if (base?.state.kind === "present") return base.state.isDefault;
-	return repo !== undefined && repo.defaultBranch === target.base;
+	return base?.state.kind === "present" ? base.state.isDefault : repo?.defaultBranch === target.base;
 }
 function matchesIssueClosing(pr: PrSnapshot, issue: IssueRef, target: Target, facts: Facts): boolean {
 	if (!exactClosingBody(pr.body, issue, pr.ref.repo)) return false;
 	if (!targetIsDefault(facts, target)) return true;
 	return pr.closes.length === 1 && sameRef(pr.closes[0]!, issue);
 }
-function isTreeMode(state: ReadonlyAgenda): boolean {
-	return state.workflow.deliveryMode === "tree" && state.parent !== null;
+function hasNonDefaultTreeTarget(state: ReadonlyAgenda, facts: Facts): boolean {
+	return state.parent !== null && state.tickets.some((ticket) => !targetIsDefault(facts, ticket.target));
 }
-function isTreeTicket(state: ReadonlyAgenda, ticket: ReadonlyTicket): boolean {
-	return state.parent !== null && (isTreeTarget(state.parent, ticket.target) || state.workflow.deliveryMode === "tree");
-}
-function targetBranchPending(state: ReadonlyAgenda, target: DeepReadonly<Target>): boolean {
-	return state.effects.some(
-		(effect) =>
-			effect.action.kind === "ensureBranch" &&
-			sameRepo(effect.action.repo, target.repo) &&
-			effect.action.branch === target.base &&
-			effect.state.kind !== "confirmed" &&
-			effect.state.kind !== "cancelled",
+export function defaultBranchLanded(facts: Facts, target: Target, mergeSha: string): boolean {
+	const repoSnap = repoSnapshot(facts, target.repo);
+	if (!repoSnap) return false;
+	if (target.base === repoSnap.defaultBranch) return contains(facts, target.repo, mergeSha, repoSnap.defaultHead);
+	if (contains(facts, target.repo, mergeSha, repoSnap.defaultHead)) return true;
+	return facts.prs.some(
+		(landingPr) =>
+			sameRepo(landingPr.headRepo, target.repo) &&
+			landingPr.headBranch === target.base &&
+			sameRepo(landingPr.target.repo, target.repo) &&
+			landingPr.target.base === repoSnap.defaultBranch &&
+			landingPr.state.kind === "merged" &&
+			contains(facts, target.repo, mergeSha, landingPr.head) &&
+			contains(facts, target.repo, landingPr.state.sha, repoSnap.defaultHead),
 	);
 }
-function repoLandedViaTreePr(closure: DeepReadonly<ClosureGate> | null, repo: Repo, facts: Facts): boolean {
-	const snap = repoSnapshot(facts, repo);
-	if (!snap || !closure) return false;
-	const record = (closure.treePrs ?? []).find((item) => sameRepo(item.repo, repo));
-	if (!record?.pr || !record.mergeSha || record.baseBranch !== snap.defaultBranch) return false;
-	return contains(facts, repo, record.mergeSha, snap.defaultHead);
-}
-function repoLandedDirectly(state: ReadonlyAgenda, repo: Repo, facts: Facts): boolean {
-	const snap = repoSnapshot(facts, repo);
-	if (!snap) return false;
-	for (const ticket of state.tickets) {
-		if (ticket.terminal?.kind !== "merged" || !sameRepo(ticket.target.repo, repo)) continue;
-		if (!contains(facts, repo, ticket.terminal.mergeSha, snap.defaultHead)) return false;
-	}
-	return true;
-}
-function unlandedNonDefaultProblem(state: ReadonlyAgenda, closure: DeepReadonly<ClosureGate> | null, facts: Facts): string | null {
-	for (const ticket of state.tickets) {
-		if (ticket.terminal?.kind !== "merged") continue;
-		const snap = repoSnapshot(facts, ticket.target.repo);
-		if (!snap) return `repository ${repoKey(ticket.target.repo)} is unavailable to verify landing on default branch`;
-		if (ticket.target.base === snap.defaultBranch) continue;
-		const landedViaTreePr = repoLandedViaTreePr(closure, ticket.target.repo, facts);
-		const landedDirectly = contains(facts, ticket.target.repo, ticket.terminal.mergeSha, snap.defaultHead);
-		if (!landedViaTreePr && !landedDirectly)
-			return `ticket ${ticket.id} merged to non-default branch ${ticket.target.base} in ${repoKey(ticket.target.repo)} has not landed on ${snap.defaultBranch}`;
-	}
-	return null;
-}
-function expectedTreeCloses(state: ReadonlyAgenda, repo: Repo, isRoot: boolean, facts: Facts): IssueRef[] {
-	const refs: IssueRef[] = [];
+function unlandedChildrenProblem(state: ReadonlyAgenda, facts: Facts): string | null {
 	for (const ticket of state.tickets) {
 		if (ticket.state === UNIMPLEMENTED || ticket.state === REPLACED) continue;
-		if (!sameRepo(ticket.issue.repo, repo)) continue;
-		const issue = facts.issues.find((item) => sameRef(item.ref, ticket.issue));
-		if (issue?.state === "open") refs.push(ticket.issue);
-	}
-	if (isRoot && state.parent) {
-		const parent = facts.issues.find((item) => sameRef(item.ref, state.parent!));
-		if (parent?.state === "open") refs.push(state.parent);
-	}
-	refs.sort((a, b) => refKey(a).toLowerCase().localeCompare(refKey(b).toLowerCase()));
-	return refs;
-}
-function formatTreePrBody(root: IssueRef, closes: readonly IssueRef[], ticketsInRepo: readonly ReadonlyTicket[]): string {
-	const lines = [`Tree ${refKey(root)}`, "", "## 摘要", ""];
-	if (ticketsInRepo.length) {
-		for (const ticket of ticketsInRepo) lines.push(`- ${refKey(ticket.issue)} (${ticket.id})`);
-	} else {
-		lines.push(`- Land ${treeBufferBranch(root)} for ${refKey(root)}`);
-	}
-	if (closes.length) {
-		lines.push("", "## 关闭", "");
-		for (const issue of closes) lines.push(`Closes ${refKey(issue)}`);
-	}
-	return lines.join("\n");
-}
-function touchedTreeRepos(state: ReadonlyAgenda, facts: Facts): Repo[] {
-	if (!state.parent) return [];
-	const buffer = treeBufferBranch(state.parent);
-	const list: Repo[] = [];
-	const add = (repo: Repo) => {
-		if (!list.some((item) => sameRepo(item, repo))) list.push(repo);
-	};
-	for (const ticket of state.tickets) {
-		if (ticket.terminal?.kind === "merged" || isTreeTarget(state.parent, ticket.target)) add(ticket.target.repo);
-		if (ticket.state !== UNIMPLEMENTED && ticket.state !== REPLACED) {
-			const issue = facts.issues.find((item) => sameRef(item.ref, ticket.issue));
-			if (issue?.state === "open") add(ticket.issue.repo);
+		if (ticket.terminal?.kind === "merged") {
+			const snap = repoSnapshot(facts, ticket.target.repo);
+			if (!snap)
+				return `ticket ${ticket.id} in ${repoKey(ticket.target.repo)} cannot be verified on default branch because the repository is unavailable`;
+			if (!defaultBranchLanded(facts, ticket.target, ticket.terminal.mergeSha))
+				return `ticket ${ticket.id} merged to ${ticket.target.base} in ${repoKey(ticket.target.repo)} has not landed on default branch ${snap.defaultBranch}`;
 		}
 	}
-	for (const record of state.closure?.treePrs ?? []) add(record.repo);
-	const parentBuffer = targetHead(facts, { repo: state.parent.repo, base: buffer });
-	const hasRootOpenChild = state.tickets.some(
-		(ticket) =>
-			ticket.state !== UNIMPLEMENTED &&
-			ticket.state !== REPLACED &&
-			sameRepo(ticket.issue.repo, state.parent!.repo) &&
-			facts.issues.find((item) => sameRef(item.ref, ticket.issue))?.state === "open",
-	);
-	if (parentBuffer !== null || hasRootOpenChild) add(state.parent.repo);
-	const nonRoot = list
-		.filter((repo) => !sameRepo(repo, state.parent!.repo))
-		.sort((a, b) => repoKey(a).toLowerCase().localeCompare(repoKey(b).toLowerCase()));
-	const root = list.find((repo) => sameRepo(repo, state.parent!.repo));
-	return root ? [...nonRoot, root] : nonRoot;
+	for (const ticket of state.tickets) {
+		if (ticket.state === UNIMPLEMENTED || ticket.state === REPLACED) continue;
+		const issue = facts.issues.find((item) => sameRef(item.ref, ticket.issue));
+		if (issue?.state !== "closed") return `child issue ${refKey(ticket.issue)} is still open`;
+	}
+	return null;
 }
 function sourcePr(ticket: ReadonlyTicket, facts: Facts): PrSnapshot | undefined {
 	return ticket.pr?.ref ? facts.prs.find((pr) => sameRef(pr.ref, ticket.pr!.ref!)) : undefined;
 }
-function sourceGhc(ticket: ReadonlyTicket, facts: Facts): GhcGateFacts["result"] | undefined {
-	const pr = sourcePr(ticket, facts);
-	return pr ? facts.ghc?.find((gate) => sameRef(gate.pr, pr.ref) && gate.head === pr.head)?.result : undefined;
-}
-function ticketHolds(state: ReadonlyAgenda, ticket: ReadonlyTicket, facts: Facts): Holds {
+function ticketHolds(ticket: ReadonlyTicket, facts: Facts): Holds {
 	const holds: Holds = (condition) => {
 		switch (condition.kind) {
 			case "checks":
@@ -273,10 +191,6 @@ function ticketHolds(state: ReadonlyAgenda, ticket: ReadonlyTicket, facts: Facts
 				return (ticket.visits[condition.state] ?? 0) >= condition.atLeast;
 			case "tier":
 				return contractRiskTier(ticket.contract.body) === condition.is;
-			case "ghc":
-				return sourceGhc(ticket, facts)?.kind === condition.is;
-			case "inTree":
-				return (state.parent !== null && isTreeTarget(state.parent, ticket.target)) === condition.is;
 			case "all":
 				return condition.of.every(holds);
 			case "any":
@@ -293,8 +207,6 @@ function parentHolds(closure: DeepReadonly<ClosureGate>): Holds {
 			case "checks":
 			case "mergeable":
 			case "tier":
-			case "ghc":
-			case "inTree":
 				return false;
 			case "visits":
 				return (closure.visits[condition.state] ?? 0) >= condition.atLeast;
@@ -361,57 +273,23 @@ function parentStamp(state: ReadonlyAgenda, facts: Facts): ParentStamp | null {
 	if (!state.parent || state.tickets.some((ticket) => !delivered(state, ticket) || !ticket.terminal)) return null;
 	const parent = facts.issues.find((issue) => sameRef(issue.ref, state.parent!));
 	if (!parent || parent.children.some((child) => !state.tickets.some((ticket) => sameRef(ticket.issue, child)))) return null;
-	const tree = isTreeMode(state);
+	const allowOpen = hasNonDefaultTreeTarget(state, facts);
 	const targets: Ticket["target"][] = [];
 	const children: { id: string; issue: Ticket["issue"]; terminal: NonNullable<Ticket["terminal"]> }[] = [];
 	for (const ticket of state.tickets) {
 		const issue = facts.issues.find((issue) => sameRef(issue.ref, ticket.issue));
 		if (!issue || issue.bodyHash !== ticket.contract.bodyHash || !ticket.terminal) return null;
-		if (!tree && issue.state !== "closed") return null;
+		if (!allowOpen && issue.state !== "closed") return null;
 		const head = targetHead(facts, ticket.target);
-		if (!tree) {
-			if (!head) return null;
-			if (ticket.terminal.kind === "merged" && !contains(facts, ticket.target.repo, ticket.terminal.mergeSha, head)) return null;
-		} else {
-			const snap = repoSnapshot(facts, ticket.target.repo);
-			if (!snap) return null;
-			if (ticket.terminal.kind === "merged") {
-				const inTarget = head !== null && contains(facts, ticket.target.repo, ticket.terminal.mergeSha, head);
-				const inDefault = contains(facts, ticket.target.repo, ticket.terminal.mergeSha, snap.defaultHead);
-				const inTreePr = repoLandedViaTreePr(state.closure, ticket.target.repo, facts);
-				if (!inTarget && !inDefault && !inTreePr) return null;
-			}
+		if (ticket.terminal.kind === "merged") {
+			const inTarget = head !== null && contains(facts, ticket.target.repo, ticket.terminal.mergeSha, head);
+			const landed = !targetIsDefault(facts, ticket.target) && defaultBranchLanded(facts, ticket.target, ticket.terminal.mergeSha);
+			if (!inTarget && !landed) return null;
+		} else if (head === null && targetIsDefault(facts, ticket.target)) {
+			return null;
 		}
 		if (!targets.some((item) => sameTarget(item, ticket.target))) targets.push(ticket.target);
 		children.push({ id: ticket.id, issue: ticket.issue, terminal: ticket.terminal });
-	}
-	if (!tree) {
-		return {
-			kind: "parent",
-			parent: state.parent,
-			bodyHash: parent.bodyHash,
-			children,
-			targets,
-			rulingsHash: digest(state.closure?.rulings ?? []),
-		};
-	}
-	const buffer = treeBufferBranch(state.parent);
-	const heads: { repo: Repo; base: string; head: Sha }[] = [];
-	for (const repo of touchedTreeRepos(state, facts)) {
-		const snap = repoSnapshot(facts, repo);
-		if (!snap) return null;
-		const bufferHead = targetHead(facts, { repo, base: buffer });
-		const landedRecord = (state.closure?.treePrs ?? []).find(
-			(item) => sameRepo(item.repo, repo) && item.mergeSha !== null && item.head !== null,
-		);
-		const landedInDefault = landedRecord !== undefined && contains(facts, repo, landedRecord.mergeSha!, snap.defaultHead);
-		if (landedInDefault && (bufferHead === null || bufferHead === landedRecord.head)) {
-			heads.push({ repo, base: buffer, head: landedRecord.head! });
-		} else if (bufferHead !== null) {
-			heads.push({ repo, base: buffer, head: bufferHead });
-		} else {
-			heads.push({ repo, base: snap.defaultBranch, head: snap.defaultHead });
-		}
 	}
 	return {
 		kind: "parent",
@@ -419,7 +297,6 @@ function parentStamp(state: ReadonlyAgenda, facts: Facts): ParentStamp | null {
 		bodyHash: parent.bodyHash,
 		children,
 		targets,
-		heads,
 		rulingsHash: digest(state.closure?.rulings ?? []),
 	};
 }
@@ -487,21 +364,18 @@ function closeParentProblem(
 	facts: Facts,
 	requires: readonly string[],
 ): string | null {
-	const unlanded = unlandedNonDefaultProblem(state, closure, facts);
+	const unlanded = unlandedChildrenProblem(state, facts);
 	if (unlanded) return unlanded;
-	for (const ticket of state.tickets) {
-		if (ticket.state === UNIMPLEMENTED || ticket.state === REPLACED) continue;
-		const issue = facts.issues.find((item) => sameRef(item.ref, ticket.issue));
-		if (issue?.state !== "closed") return `child issue ${refKey(ticket.issue)} is not closed`;
-	}
 	return parentApprovalProblem(state, closure, facts, requires);
 }
 function finalProblem(state: ReadonlyAgenda, ticket: ReadonlyTicket, facts: Facts): string | null {
 	const issue = facts.issues.find((issue) => sameRef(issue.ref, ticket.issue)),
-		terminal = ticket.terminal,
-		tree = isTreeTicket(state, ticket);
+		terminal = ticket.terminal;
 	if (!issue) return "the issue is unavailable";
-	if (!tree && issue.state !== "closed") return "the issue is not closed";
+	const allowOpen =
+		state.parent !== null &&
+		(!targetIsDefault(facts, ticket.target) || (terminal?.kind === "noCode" && hasNonDefaultTreeTarget(state, facts)));
+	if (!allowOpen && issue.state !== "closed") return "the issue is not closed";
 	if (!terminal) return "the ticket has neither a merged PR nor a noCode ruling";
 	switch (terminal.kind) {
 		case "noCode":
@@ -512,12 +386,9 @@ function finalProblem(state: ReadonlyAgenda, ticket: ReadonlyTicket, facts: Fact
 			return `Main declared the ticket unimplemented (${terminal.cause}), not delivered through this workflow`;
 		case "merged": {
 			const head = targetHead(facts, ticket.target);
-			if (head && contains(facts, ticket.target.repo, terminal.mergeSha, head)) return null;
-			if (tree) {
-				const snap = repoSnapshot(facts, ticket.target.repo);
-				if (repoLandedViaTreePr(state.closure, ticket.target.repo, facts)) return null;
-				if (snap && contains(facts, ticket.target.repo, terminal.mergeSha, snap.defaultHead)) return null;
-			}
+			if (head !== null && contains(facts, ticket.target.repo, terminal.mergeSha, head)) return null;
+			if (state.parent !== null && !targetIsDefault(facts, ticket.target) && defaultBranchLanded(facts, ticket.target, terminal.mergeSha))
+				return null;
 			return "the merge is no longer in the target";
 		}
 	}
@@ -538,7 +409,7 @@ function liveFromEntry(state: ReadonlyAgenda, ticketId: string, origin: { state:
 }
 
 function enterTicket(state: Agenda, ticket: Ticket, target: string, facts: Facts, at: number): void {
-	const holds = ticketHolds(state, ticket, facts);
+	const holds = ticketHolds(ticket, facts);
 	let next = target;
 	for (let hop = 0; hop < HOPS; hop++) {
 		if (next === ESCALATE) {
@@ -635,6 +506,8 @@ function arriveTicket(
 						escalateTicket(ticket, `${name} cannot close the issue: ${problem ?? "the issue is unavailable"}.`, at, "escalation");
 						return null;
 					}
+					if (state.parent !== null && ticket.terminal?.kind === "merged" && !targetIsDefault(facts, ticket.target))
+						return routeTarget(definition.on.done, holds);
 					enqueue(
 						state,
 						ticket.id,
@@ -755,28 +628,17 @@ function observePullRequest(pass: Pass, index: number, observe: Observe, facts: 
 		);
 		return true;
 	}
-	const ghc = observe.ghcFailed === undefined ? undefined : sourceGhc(ticket, facts);
-	if (ghc?.kind === "unknown") {
-		escalateTicket(pass.ticket(index).ticket, `The ghc gate cannot be verified: ${ghc.reason}`, at, "ghc");
-		return true;
-	}
-	const ghcFailed = ghc?.kind === "failing" && observe.ghcFailed !== undefined ? { route: observe.ghcFailed, gate: ghc } : null;
 	const drifted = pr.head !== ticket.pr.head || pr.body !== ticket.pr.body || pr.title !== ticket.pr.title;
-	if (!drifted && pr.checks.kind !== "failing" && !ghcFailed && pr.mergeable !== "no" && pr.mergeable !== "behind") return false;
+	if (!drifted && pr.checks.kind !== "failing" && pr.mergeable !== "no" && pr.mergeable !== "behind") return false;
 	const { state, ticket: writable } = pass.ticket(index);
 	if (drifted) {
 		writable.pr = { ...writable.pr!, head: pr.head, title: pr.title, body: pr.body };
 		for (const [name, gate] of Object.entries(writable.gates)) if (gate.stamp.kind === "pullRequest") delete writable.gates[name];
 		note(writable, SYSTEM, "sourceChange", `Open PR changed to head ${pr.head}; gates restart on the new fingerprint.`, at);
 	}
-	if (ghcFailed) note(writable, SYSTEM, "ghc", JSON.stringify(ghcFailed.gate), at);
 	if (pr.checks.kind === "failing") {
 		note(writable, SYSTEM, "checks", JSON.stringify(pr.checks), at);
 		enterTicket(state, writable, observe.checksFailed, facts, at);
-		return true;
-	}
-	if (ghcFailed) {
-		enterTicket(state, writable, ghcFailed.route, facts, at);
 		return true;
 	}
 	if (pr.mergeable === "no") {
@@ -808,7 +670,7 @@ function reconcileTicket(pass: Pass, index: number, facts: Facts, at: number): v
 		);
 		return;
 	}
-	const holds = ticketHolds(state, ticket, facts);
+	const holds = ticketHolds(ticket, facts);
 	switch (definition.kind) {
 		case "work":
 			return;
@@ -896,361 +758,10 @@ function enterParent(state: Agenda, closure: ClosureGate, target: string, facts:
 function parentFinalProblem(state: ReadonlyAgenda, closure: DeepReadonly<ClosureGate>, facts: Facts): string | null {
 	const parent = state.parent ? facts.issues.find((issue) => sameRef(issue.ref, state.parent!)) : undefined;
 	if (parent?.state !== "closed") return "the parent issue is not closed";
-	for (const ticket of state.tickets) {
-		if (ticket.state === UNIMPLEMENTED || ticket.state === REPLACED) continue;
-		const issue = facts.issues.find((item) => sameRef(item.ref, ticket.issue));
-		if (issue?.state !== "closed") return `child issue ${refKey(ticket.issue)} is not closed`;
-	}
-	const unlanded = unlandedNonDefaultProblem(state, closure, facts);
+	const unlanded = unlandedChildrenProblem(state, facts);
 	if (unlanded) return unlanded;
 	const stamp = parentStamp(state, facts);
 	return stamp && canonical(stamp) === canonical(closure.stamp) ? null : "the children, their terminals or targets changed";
-}
-function hasLiveTreeEffect(
-	state: ReadonlyAgenda,
-	closureId: string,
-	origin: { state: string; revision: number },
-	kind: "publishTreePr" | "mergeTreePr",
-	repo: Repo,
-): boolean {
-	return liveFromEntry(state, closureId, origin).some(
-		(effect) => effect.action.kind === kind && sameRepo(effect.action.repo, repo) && effect.state.kind !== "confirmed",
-	);
-}
-function hasLiveCloseIssueEffect(
-	state: ReadonlyAgenda,
-	closureId: string,
-	origin: { state: string; revision: number },
-	issue: IssueRef,
-): boolean {
-	return liveFromEntry(state, closureId, origin).some(
-		(effect) =>
-			effect.action.kind === "setIssueState" &&
-			!effect.action.open &&
-			sameRef(effect.action.issue, issue) &&
-			effect.state.kind !== "confirmed",
-	);
-}
-function syncTreePrPlan(state: Agenda, closure: ClosureGate, facts: Facts): string | null {
-	if (!state.parent) return "agenda has no parent issue";
-	const buffer = treeBufferBranch(state.parent);
-	const repos = touchedTreeRepos(state, facts);
-	const next: TreePrRecord[] = [];
-	for (const repo of repos) {
-		const isRoot = sameRepo(repo, state.parent.repo);
-		const snap = repoSnapshot(facts, repo);
-		if (!snap) return `repository ${repoKey(repo)} is unavailable`;
-		const bufferHead = targetHead(facts, { repo, base: buffer });
-		const existing = (closure.treePrs ?? []).find((item) => sameRepo(item.repo, repo));
-		if (existing?.mergeSha !== null && existing !== undefined) {
-			if (!contains(facts, repo, existing.mergeSha, snap.defaultHead))
-				return `merged tree PR for ${repoKey(repo)} is no longer in ${snap.defaultBranch}`;
-			next.push(existing);
-			continue;
-		}
-		if (bufferHead !== null && bufferHead !== snap.defaultHead) {
-			if (existing) {
-				existing.baseBranch = snap.defaultBranch;
-				existing.head = bufferHead;
-				next.push(existing);
-			} else {
-				const openExisting = facts.prs.find(
-					(pr) =>
-						pr.state.kind === "open" &&
-						sameRepo(pr.headRepo, repo) &&
-						pr.headBranch === buffer &&
-						sameTarget(pr.target, { repo, base: snap.defaultBranch }),
-				);
-				next.push({
-					repo,
-					isRoot,
-					headBranch: buffer,
-					baseBranch: snap.defaultBranch,
-					pr: openExisting?.ref ?? null,
-					head: bufferHead,
-					mergeSha: null,
-					mergedAt: null,
-				});
-			}
-			continue;
-		}
-		if (!repoLandedDirectly(state, repo, facts))
-			return `buffer branch ${buffer} in ${repoKey(repo)} has no unlanded diff, yet merged child commits are not in ${snap.defaultBranch}`;
-		if (existing) next.push(existing);
-	}
-	closure.treePrs = next;
-	return null;
-}
-function nonRootLandedProblem(state: ReadonlyAgenda, closure: DeepReadonly<ClosureGate>, facts: Facts): string | null {
-	if (!state.parent) return "agenda has no parent issue";
-	for (const record of closure.treePrs ?? []) {
-		if (record.isRoot) continue;
-		const snap = repoSnapshot(facts, record.repo);
-		if (!snap) return `non-root repository ${repoKey(record.repo)} is unavailable`;
-		if (!record.mergeSha || !contains(facts, record.repo, record.mergeSha, snap.defaultHead))
-			return `non-root repository ${repoKey(record.repo)} has not landed on ${snap.defaultBranch}`;
-	}
-	for (const ticket of state.tickets) {
-		if (ticket.terminal?.kind === "merged" && !sameRepo(ticket.target.repo, state.parent.repo)) {
-			const snap = repoSnapshot(facts, ticket.target.repo);
-			if (!snap) return `non-root repository ${repoKey(ticket.target.repo)} is unavailable`;
-			if (
-				!repoLandedViaTreePr(closure, ticket.target.repo, facts) &&
-				!contains(facts, ticket.target.repo, ticket.terminal.mergeSha, snap.defaultHead)
-			)
-				return `non-root ticket ${ticket.id} in ${repoKey(ticket.target.repo)} has not landed on ${snap.defaultBranch}`;
-		}
-		if (ticket.state !== UNIMPLEMENTED && ticket.state !== REPLACED && !sameRepo(ticket.issue.repo, state.parent.repo)) {
-			const issue = facts.issues.find((item) => sameRef(item.ref, ticket.issue));
-			if (issue?.state !== "closed") return `non-root child issue ${refKey(ticket.issue)} is not closed`;
-		}
-	}
-	return null;
-}
-function observeAndDriveTreePr(
-	state: Agenda,
-	closure: ClosureGate,
-	name: string,
-	record: TreePrRecord,
-	facts: Facts,
-): "landed" | "waiting" | "escalated" {
-	const parent = state.parent!;
-	const snap = repoSnapshot(facts, record.repo);
-	if (!snap) {
-		escalateClosure(closure, `${name}: repository ${repoKey(record.repo)} is unavailable.`);
-		return "escalated";
-	}
-	const origin = { state: name, revision: closure.revision };
-	if (record.mergeSha !== null) {
-		if (!contains(facts, record.repo, record.mergeSha, snap.defaultHead)) {
-			escalateClosure(closure, `${name}: merged tree PR for ${repoKey(record.repo)} is no longer contained in ${snap.defaultBranch}.`);
-			return "escalated";
-		}
-		return expectedTreeCloses(state, record.repo, record.isRoot, facts).length === 0 ? "landed" : "waiting";
-	}
-	const expectedCloses = expectedTreeCloses(state, record.repo, record.isRoot, facts);
-	const ticketsInRepo = state.tickets.filter((ticket) => sameRepo(ticket.target.repo, record.repo) && ticket.terminal?.kind === "merged");
-	if (record.pr === null) {
-		if (!record.head) {
-			escalateClosure(closure, `${name}: missing buffer head for ${repoKey(record.repo)}.`);
-			return "escalated";
-		}
-		if (!hasLiveTreeEffect(state, closure.id, origin, "publishTreePr", record.repo)) {
-			enqueue(
-				state,
-				closure.id,
-				{
-					kind: "publishTreePr",
-					parent,
-					repo: record.repo,
-					headBranch: record.headBranch,
-					head: record.head,
-					baseBranch: record.baseBranch,
-					pr: null,
-					expectedBodyHash: null,
-					title: `Tree ${refKey(parent)}`,
-					body: formatTreePrBody(parent, expectedCloses, ticketsInRepo),
-				},
-				origin,
-			);
-		}
-		return "waiting";
-	}
-	const pr = facts.prs.find((item) => sameRef(item.ref, record.pr!));
-	if (!pr) {
-		escalateClosure(closure, `${name}: tree PR ${refKey(record.pr)} is missing from GitHub.`);
-		return "escalated";
-	}
-	if (pr.state.kind === "merged") {
-		if (
-			sameTarget(pr.target, { repo: record.repo, base: record.baseBranch }) &&
-			contains(facts, record.repo, pr.state.sha, snap.defaultHead)
-		) {
-			record.mergeSha = pr.state.sha;
-			record.mergedAt = pr.state.at;
-			return expectedTreeCloses(state, record.repo, record.isRoot, facts).length === 0 ? "landed" : "waiting";
-		}
-		escalateClosure(closure, `${name}: tree PR ${refKey(pr.ref)} merged to an unexpected target or is not in ${record.baseBranch}.`);
-		return "escalated";
-	}
-	if (pr.state.kind !== "open") {
-		escalateClosure(closure, `${name}: tree PR ${refKey(pr.ref)} was closed without merging.`);
-		return "escalated";
-	}
-	if (!sameTarget(pr.target, { repo: record.repo, base: record.baseBranch }) || pr.headBranch !== record.headBranch) {
-		escalateClosure(closure, `${name}: tree PR ${refKey(pr.ref)} branch or base target changed.`);
-		return "escalated";
-	}
-	if (!exactTreeClosingBody(pr.body, parent, expectedCloses, record.repo)) {
-		escalateClosure(closure, `${name}: tree PR ${refKey(pr.ref)} body does not match required Tree header and Closes set.`);
-		return "escalated";
-	}
-	if (pr.checks.kind === "failing") {
-		escalateClosure(closure, `${name}: tree PR ${refKey(pr.ref)} checks failed: ${JSON.stringify(pr.checks)}`);
-		return "escalated";
-	}
-	if (pr.checks.kind === "unknown") {
-		escalateClosure(closure, `${name}: tree PR ${refKey(pr.ref)} checks cannot be verified: ${pr.checks.reason}`);
-		return "escalated";
-	}
-	if (pr.mergeable === "no") {
-		escalateClosure(closure, `${name}: tree PR ${refKey(pr.ref)} conflicts with ${record.baseBranch}.`);
-		return "escalated";
-	}
-	if (pr.mergeable === "behind") {
-		escalateClosure(closure, `${name}: tree PR ${refKey(pr.ref)} is behind ${record.baseBranch}.`);
-		return "escalated";
-	}
-	if (pr.mergeable === "draft") {
-		escalateClosure(closure, `${name}: tree PR ${refKey(pr.ref)} is a draft.`);
-		return "escalated";
-	}
-	if (workflowUsesGhc(state.workflow)) {
-		const lint = facts.ghc?.find((gate) => sameRef(gate.pr, pr.ref) && gate.head === pr.head)?.result;
-		if (lint?.kind === "failing") {
-			escalateClosure(closure, `${name}: tree PR ${refKey(pr.ref)} failed ghc lint: ${JSON.stringify(lint)}`);
-			return "escalated";
-		}
-		if (lint?.kind === "unknown") {
-			escalateClosure(closure, `${name}: tree PR ${refKey(pr.ref)} ghc lint could not be verified: ${lint.reason}`);
-			return "escalated";
-		}
-		if (!record.isRoot) {
-			if (lint?.kind !== "passing") return "waiting";
-		} else {
-			const treeGhc = facts.treeGhc && sameRef(facts.treeGhc.root, parent) ? facts.treeGhc.result : undefined;
-			if (treeGhc?.kind === "failing") {
-				escalateClosure(closure, `${name}: tree ${refKey(parent)} failed ghc merge-ready --tree: ${JSON.stringify(treeGhc)}`);
-				return "escalated";
-			}
-			if (treeGhc?.kind === "unknown") {
-				escalateClosure(closure, `${name}: tree ${refKey(parent)} ghc merge-ready --tree could not be verified: ${treeGhc.reason}`);
-				return "escalated";
-			}
-			if (treeGhc?.kind !== "passing") return "waiting";
-		}
-	}
-	if (pr.checks.kind !== "passing" || pr.mergeable !== "yes") return "waiting";
-	for (const ticket of ticketsInRepo) {
-		if (ticket.terminal?.kind === "merged" && !contains(facts, record.repo, ticket.terminal.mergeSha, pr.head)) {
-			escalateClosure(
-				closure,
-				`${name}: merged child ${ticket.id} (${ticket.terminal.mergeSha}) is not contained in tree PR ${refKey(pr.ref)} head ${pr.head}.`,
-			);
-			return "escalated";
-		}
-	}
-	if (!hasLiveTreeEffect(state, closure.id, origin, "mergeTreePr", record.repo)) {
-		enqueue(
-			state,
-			closure.id,
-			{
-				kind: "mergeTreePr",
-				parent,
-				repo: record.repo,
-				pr: pr.ref,
-				head: pr.head,
-				baseBranch: record.baseBranch,
-				stampHash: digest(closure.stamp),
-			},
-			origin,
-		);
-	}
-	return "waiting";
-}
-function stepLandTree(
-	state: Agenda,
-	closure: ClosureGate,
-	name: string,
-	action: DeepReadonly<Extract<ParentAction, { kind: "landTree" }>>,
-	definition: DeepReadonly<Extract<ParentState, { kind: "action" }>>,
-	facts: Facts,
-	holds: Holds,
-): string | null {
-	const approval = parentApprovalProblem(state, closure, facts, action.requires);
-	const parent = state.parent ? facts.issues.find((issue) => sameRef(issue.ref, state.parent!)) : undefined;
-	if (approval || !parent) {
-		escalateClosure(closure, `${name} cannot land tree: ${approval ?? "the parent issue is unavailable"}.`);
-		return null;
-	}
-	const planned = syncTreePrPlan(state, closure, facts);
-	if (planned) {
-		escalateClosure(closure, `${name} cannot land tree: ${planned}.`);
-		return null;
-	}
-	const origin = { state: name, revision: closure.revision };
-	if (action.phase === "nonRoot") {
-		let allLanded = true;
-		const treePrs = closure.treePrs ?? [];
-		for (const record of treePrs) {
-			if (record.isRoot) continue;
-			const status = observeAndDriveTreePr(state, closure, name, record, facts);
-			if (status === "escalated") return null;
-			if (status !== "landed") allLanded = false;
-		}
-		for (const ticket of state.tickets) {
-			if (ticket.state === UNIMPLEMENTED || ticket.state === REPLACED) continue;
-			if (sameRepo(ticket.issue.repo, parent.ref.repo)) continue;
-			if (treePrs.some((record) => sameRepo(record.repo, ticket.issue.repo))) continue;
-			const issue = facts.issues.find((item) => sameRef(item.ref, ticket.issue));
-			if (issue?.state === "open") {
-				allLanded = false;
-				if (!hasLiveCloseIssueEffect(state, closure.id, origin, issue.ref))
-					enqueue(
-						state,
-						closure.id,
-						{ kind: "setIssueState", issue: issue.ref, open: false, bodyHash: issue.bodyHash, afterEvent: issue.lastReopen?.id ?? null },
-						origin,
-					);
-			}
-		}
-		return allLanded ? routeTarget(definition.on.done, holds) : null;
-	}
-	const nonRootProblem = nonRootLandedProblem(state, closure, facts);
-	if (nonRootProblem) {
-		escalateClosure(closure, `${name} cannot land root repo: ${nonRootProblem}.`);
-		return null;
-	}
-	const rootRecord = (closure.treePrs ?? []).find((record) => record.isRoot);
-	if (rootRecord) {
-		const status = observeAndDriveTreePr(state, closure, name, rootRecord, facts);
-		if (status === "escalated") return null;
-		if (status !== "landed") return null;
-		const stillOpen = state.tickets.some(
-			(ticket) =>
-				ticket.state !== UNIMPLEMENTED &&
-				ticket.state !== REPLACED &&
-				facts.issues.find((item) => sameRef(item.ref, ticket.issue))?.state !== "closed",
-		);
-		if (stillOpen || parent.state !== "closed") return null;
-		return routeTarget(definition.on.done, holds);
-	}
-	let pendingClose = false;
-	for (const ticket of state.tickets) {
-		if (ticket.state === UNIMPLEMENTED || ticket.state === REPLACED) continue;
-		const issue = facts.issues.find((item) => sameRef(item.ref, ticket.issue));
-		if (issue?.state === "open") {
-			pendingClose = true;
-			if (!hasLiveCloseIssueEffect(state, closure.id, origin, issue.ref))
-				enqueue(
-					state,
-					closure.id,
-					{ kind: "setIssueState", issue: issue.ref, open: false, bodyHash: issue.bodyHash, afterEvent: issue.lastReopen?.id ?? null },
-					origin,
-				);
-		}
-	}
-	if (parent.state === "open") {
-		pendingClose = true;
-		if (!hasLiveCloseIssueEffect(state, closure.id, origin, parent.ref))
-			enqueue(
-				state,
-				closure.id,
-				{ kind: "setIssueState", issue: parent.ref, open: false, bodyHash: parent.bodyHash, afterEvent: parent.lastReopen?.id ?? null },
-				origin,
-			);
-	}
-	return pendingClose ? null : routeTarget(definition.on.done, holds);
 }
 function arriveParent(
 	state: Agenda,
@@ -1265,7 +776,6 @@ function arriveParent(
 			closure.gates[name] = { stamp: closure.stamp, verdicts: openVerdicts(definition.judges) };
 			return definition.judges.length ? null : routeTarget(definition.on.passed, holds);
 		case "action": {
-			if (definition.action.kind === "landTree") return stepLandTree(state, closure, name, definition.action, definition, facts, holds);
 			const problem = closeParentProblem(state, closure, facts, definition.action.requires);
 			const parent = state.parent ? facts.issues.find((issue) => sameRef(issue.ref, state.parent!)) : undefined;
 			if (problem || !parent) {
@@ -1305,7 +815,6 @@ function reconcileParent(pass: Pass, facts: Facts, at: number): void {
 			gates: {},
 			rulings: [],
 			notes: [],
-			treePrs: [],
 		};
 		enterParent(writable, writable.closure, writable.workflow.parent.initial, facts, at);
 		return;
@@ -1325,29 +834,6 @@ function reconcileParent(pass: Pass, facts: Facts, at: number): void {
 		return;
 	}
 	const definition = parentDefinition(state.workflow, closure);
-	if (definition?.kind === "action" && definition.action.kind === "landTree") {
-		const candidate = draftAgenda(state);
-		const candidateDef = parentDefinition(candidate.workflow, candidate.closure!);
-		if (candidateDef?.kind === "action" && candidateDef.action.kind === "landTree") {
-			const next = stepLandTree(
-				candidate,
-				candidate.closure!,
-				candidate.closure!.state,
-				candidateDef.action,
-				candidateDef,
-				facts,
-				parentHolds(candidate.closure!),
-			);
-			if (next) enterParent(candidate, candidate.closure!, next, facts, at);
-			if (canonical(candidate) !== canonical(state)) {
-				const writable = pass.write();
-				writable.nextId = candidate.nextId;
-				writable.closure = candidate.closure;
-				writable.effects = candidate.effects;
-			}
-		}
-		return;
-	}
 	if (definition?.kind === "decision") {
 		const next = decide(definition, parentHolds(closure));
 		if (next) {
@@ -1363,7 +849,7 @@ function reconcileParent(pass: Pass, facts: Facts, at: number): void {
 
 export function availableRoles(state: ReadonlyAgenda, ticket: ReadonlyTicket): Role[] {
 	const definition = ticketDefinition(state.workflow, ticket);
-	if (!definition || !dependenciesDone(state, ticket) || targetBranchPending(state, ticket.target)) return [];
+	if (!definition || !dependenciesDone(state, ticket)) return [];
 	switch (definition.kind) {
 		case "work":
 			return [definition.role];
@@ -1386,13 +872,7 @@ export function closureRoles(state: ReadonlyAgenda): Role[] {
 }
 export function awaitsLaunch(state: ReadonlyAgenda, ticket: ReadonlyTicket): boolean {
 	const definition = ticketDefinition(state.workflow, ticket);
-	return (
-		!ticket.started &&
-		definition !== null &&
-		definition.kind !== "final" &&
-		dependenciesDone(state, ticket) &&
-		!targetBranchPending(state, ticket.target)
-	);
+	return !ticket.started && definition !== null && definition.kind !== "final" && dependenciesDone(state, ticket);
 }
 export type SeatSpec =
 	| ({ kind: "work"; state: string; role: Role; agent: string; brief: string } & SeatOptions)
@@ -1429,67 +909,10 @@ export function currentSeat(state: ReadonlyAgenda, ticketId: string, role: Role)
 			}
 		: null;
 }
-export function ghcProbes(state: ReadonlyAgenda, facts: Facts): GhcProbe[] {
-	return state.tickets.flatMap((ticket) => {
-		const definition = ticketDefinition(state.workflow, ticket),
-			pr = sourcePr(ticket, facts);
-		return definition && ticketStateUsesGhc(definition) && !ticket.terminal && pr?.state.kind === "open"
-			? [{ pr: pr.ref, issue: ticket.issue, head: pr.head }]
-			: [];
-	});
-}
-export type GhcTreePrLintProbe = { readonly pr: PrRef; readonly head: Sha };
-export function ghcTreePrLintProbes(state: ReadonlyAgenda, facts: Facts): GhcTreePrLintProbe[] {
-	const closure = state.closure;
-	if (!closure || !state.parent) return [];
-	const definition = parentDefinition(state.workflow, closure);
-	if (definition?.kind !== "action" || definition.action.kind !== "landTree" || definition.action.phase !== "nonRoot") return [];
-	const probes: GhcTreePrLintProbe[] = [];
-	for (const record of closure.treePrs ?? []) {
-		if (record.isRoot || !record.pr || record.mergeSha !== null) continue;
-		const pr = facts.prs.find((item) => sameRef(item.ref, record.pr!));
-		if (pr?.state.kind === "open") probes.push({ pr: pr.ref, head: pr.head });
-	}
-	return probes;
-}
-export function ghcTreeMergeReadyProbe(state: ReadonlyAgenda, facts: Facts): IssueRef | null {
-	const closure = state.closure;
-	if (!closure || !state.parent) return null;
-	const definition = parentDefinition(state.workflow, closure);
-	if (definition?.kind !== "action" || definition.action.kind !== "landTree" || definition.action.phase !== "root") return null;
-	const rootRecord = (closure.treePrs ?? []).find((item) => item.isRoot);
-	if (!rootRecord?.pr || rootRecord.mergeSha !== null) return null;
-	const pr = facts.prs.find((item) => sameRef(item.ref, rootRecord.pr!));
-	return pr?.state.kind === "open" ? state.parent : null;
-}
-
-function enqueueEnsureBranchIfMissing(state: Agenda, ownerId: string, target: Target, facts: Facts): boolean {
-	const repo = repoSnapshot(facts, target.repo);
-	if (!isTreeMode(state) || !isTreeTarget(state.parent, target) || !repo) return false;
-	const alreadyQueued = state.effects.some(
-		(effect) =>
-			effect.action.kind === "ensureBranch" &&
-			sameRepo(effect.action.repo, target.repo) &&
-			effect.action.branch === target.base &&
-			effect.state.kind !== "cancelled",
-	);
-	if (!alreadyQueued)
-		enqueue(
-			state,
-			ownerId,
-			{ kind: "ensureBranch", repo: target.repo, branch: target.base, fromBranch: repo.defaultBranch, fromHead: repo.defaultHead },
-			null,
-		);
-	return true;
-}
-
 function ticketFrom(state: Agenda, entry: Entry, facts: Facts, at: number): Result<Ticket, DomainError> {
 	const source = facts.issues.find((issue) => sameRef(issue.ref, entry.issue));
 	if (!source) return reject("sourceUnavailable", `Issue ${entry.id} was not returned by GitHub`);
-	if (!targetHead(facts, entry.target)) {
-		if (entry.adoptPr || !enqueueEnsureBranchIfMissing(state, entry.id, entry.target, facts))
-			return reject("sourceUnavailable", `Target for ${entry.id} does not exist`);
-	}
+	if (!targetHead(facts, entry.target)) return reject("sourceUnavailable", `Target for ${entry.id} does not exist`);
 	const initial = state.workflow.ticket.initial;
 	const ticket: Ticket = {
 		id: entry.id,
@@ -1639,9 +1062,6 @@ export const ESCALATES_ON_FAILURE: Readonly<Record<Action["kind"], boolean>> = {
 	comment: false,
 	setProjectField: false,
 	requestAnswer: false,
-	ensureBranch: true,
-	publishTreePr: true,
-	mergeTreePr: true,
 };
 export const REPLAYABLE: Readonly<Record<Action["kind"], boolean>> = {
 	publishPr: false,
@@ -1654,9 +1074,6 @@ export const REPLAYABLE: Readonly<Record<Action["kind"], boolean>> = {
 	comment: false,
 	setProjectField: false,
 	requestAnswer: true,
-	ensureBranch: false,
-	publishTreePr: false,
-	mergeTreePr: false,
 };
 
 export const ADMISSIBLE_CAUSE: Readonly<Record<EscalationCause, boolean>> = { infrastructure: false, contract: true, external: true };
@@ -1676,9 +1093,6 @@ const RETRY_RESENDS: Readonly<Record<Action["kind"], boolean>> = {
 	comment: true,
 	setProjectField: true,
 	requestAnswer: true,
-	ensureBranch: false,
-	publishTreePr: false,
-	mergeTreePr: false,
 };
 
 export function effectPrecondition(state: ReadonlyAgenda, effect: DeepReadonly<Effect>, facts: Facts): string | null {
@@ -1733,14 +1147,9 @@ export function effectPrecondition(state: ReadonlyAgenda, effect: DeepReadonly<E
 					: "Ticket has no accepted closure";
 			const closure = state.closure,
 				parent = closure ? parentDefinition(state.workflow, closure) : null;
-			if (closure?.id !== effect.ticketId || parent?.kind !== "action") return "Parent closure gate changed";
-			if (parent.action.kind === "closeParent") return closeParentProblem(state, closure, facts, parent.action.requires);
-			const approval = parentApprovalProblem(state, closure, facts, parent.action.requires);
-			if (approval) return approval;
-			if (state.parent && sameRef(action.issue, state.parent)) return unlandedNonDefaultProblem(state, closure, facts);
-			return repoLandedDirectly(state, action.issue.repo, facts)
-				? null
-				: `merged children in ${repoKey(action.issue.repo)} have not landed on default branch`;
+			return closure?.id === effect.ticketId && parent?.kind === "action"
+				? closeParentProblem(state, closure, facts, parent.action.requires)
+				: "Parent closure gate changed";
 		}
 		case "replaceBody":
 			return facts.issues.find((issue) => sameRef(issue.ref, action.issue))?.bodyHash === action.expectedHash
@@ -1763,75 +1172,6 @@ export function effectPrecondition(state: ReadonlyAgenda, effect: DeepReadonly<E
 			return null;
 		case "requestAnswer":
 			return null;
-		case "ensureBranch":
-			return repoSnapshot(facts, action.repo) ? null : `Repository ${repoKey(action.repo)} is unavailable`;
-		case "publishTreePr": {
-			const closure = state.closure;
-			if (!closure || closure.id !== effect.ticketId || !state.parent || !sameRef(state.parent, action.parent))
-				return "Parent closure no longer owns tree PR publication";
-			const branchSnap = facts.branches.find((item) => sameRepo(item.repo, action.repo) && item.name === action.headBranch);
-			const branchHead =
-				targetHead(facts, { repo: action.repo, base: action.headBranch }) ??
-				(branchSnap?.state.kind === "present" ? branchSnap.state.head : null);
-			if (branchHead !== action.head) return "Tree buffer branch head changed";
-			const expectedCloses = expectedTreeCloses(state, action.repo, sameRepo(action.repo, action.parent.repo), facts);
-			if (!exactTreeClosingBody(action.body, action.parent, expectedCloses, action.repo))
-				return "Tree PR body does not match required Tree header and Closes set";
-			if (action.pr) {
-				const pr = facts.prs.find((item) => sameRef(item.ref, action.pr!));
-				if (pr?.state.kind !== "open" || pr.bodyHash !== action.expectedBodyHash) return "Tree PR edit baseline changed";
-				if (!facts.maintenance.some((item) => sameRef(item.pr, action.pr!) && item.result.kind === "maintainable"))
-					return "The authenticated actor does not own an authorized editable tree PR";
-			}
-			return null;
-		}
-		case "mergeTreePr": {
-			const closure = state.closure,
-				parent = closure ? parentDefinition(state.workflow, closure) : null;
-			if (
-				!closure ||
-				closure.id !== effect.ticketId ||
-				!state.parent ||
-				!sameRef(state.parent, action.parent) ||
-				parent?.kind !== "action" ||
-				parent.action.kind !== "landTree"
-			)
-				return "Parent closure no longer authorizes tree PR merge";
-			const approval = parentApprovalProblem(state, closure, facts, parent.action.requires);
-			if (approval || digest(closure.stamp) !== action.stampHash) return approval ?? "Parent closure stamp changed";
-			const isRoot = sameRepo(action.repo, action.parent.repo);
-			if (isRoot) {
-				const nonRoot = nonRootLandedProblem(state, closure, facts);
-				if (nonRoot) return nonRoot;
-			}
-			const pr = facts.prs.find((item) => sameRef(item.ref, action.pr));
-			const expectedCloses = expectedTreeCloses(state, action.repo, isRoot, facts);
-			if (
-				pr?.state.kind !== "open" ||
-				pr.head !== action.head ||
-				!sameTarget(pr.target, { repo: action.repo, base: action.baseBranch }) ||
-				pr.checks.kind !== "passing" ||
-				pr.mergeable !== "yes" ||
-				!exactTreeClosingBody(pr.body, action.parent, expectedCloses, action.repo)
-			)
-				return "Tree PR head, target, body, checks, or mergeability no longer permit merging";
-			for (const item of state.tickets) {
-				if (item.terminal?.kind === "merged" && sameRepo(item.target.repo, action.repo)) {
-					if (!contains(facts, action.repo, item.terminal.mergeSha, pr.head))
-						return `Merged child ${item.id} is not contained in tree PR head ${pr.head}`;
-				}
-			}
-			if (workflowUsesGhc(state.workflow)) {
-				if (!isRoot) {
-					const lint = facts.ghc?.find((gate) => sameRef(gate.pr, pr.ref) && gate.head === pr.head)?.result;
-					if (lint?.kind !== "passing") return "Tree PR ghc lint gate has not passed";
-				} else {
-					const treeGhc = facts.treeGhc && sameRef(facts.treeGhc.root, action.parent) ? facts.treeGhc.result : undefined;
-					if (treeGhc?.kind !== "passing") return "Tree ghc merge-ready --tree gate has not passed";
-				}
-			}
-			return null;
-		}
 	}
 }
 export function satisfiedResult(state: ReadonlyAgenda, effect: DeepReadonly<Effect>, facts: Facts): EffectResult | null {
@@ -1913,41 +1253,6 @@ export function satisfiedResult(state: ReadonlyAgenda, effect: DeepReadonly<Effe
 				: null;
 		case "requestAnswer":
 			return null;
-		case "ensureBranch": {
-			const branchSnap = facts.branches.find((item) => sameRepo(item.repo, action.repo) && item.name === action.branch);
-			const head =
-				targetHead(facts, { repo: action.repo, base: action.branch }) ??
-				(branchSnap?.state.kind === "present" ? branchSnap.state.head : null);
-			return head ? { kind: "branchEnsured", repo: action.repo, branch: action.branch, head } : null;
-		}
-		case "publishTreePr": {
-			const target = { repo: action.repo, base: action.baseBranch };
-			const candidates = facts.prs.filter(
-				(pr) =>
-					(!action.pr || sameRef(pr.ref, action.pr)) &&
-					pr.state.kind === "open" &&
-					sameRepo(pr.headRepo, action.repo) &&
-					pr.headBranch === action.headBranch &&
-					pr.head === action.head &&
-					sameTarget(pr.target, target) &&
-					pr.title === action.title &&
-					pr.body === action.body,
-			);
-			const pr = candidates.length === 1 ? candidates[0] : undefined;
-			const maintained = pr && facts.maintenance.some((item) => sameRef(item.pr, pr.ref) && item.result.kind === "maintainable");
-			return pr && maintained ? { kind: "treePrPublished", repo: action.repo, pr: pr.ref } : null;
-		}
-		case "mergeTreePr": {
-			const snap = repoSnapshot(facts, action.repo);
-			const pr = facts.prs.find((item) => sameRef(item.ref, action.pr));
-			return snap &&
-				pr?.state.kind === "merged" &&
-				pr.head === action.head &&
-				sameTarget(pr.target, { repo: action.repo, base: action.baseBranch }) &&
-				contains(facts, action.repo, pr.state.sha, snap.defaultHead)
-				? { kind: "treePrMerged", repo: action.repo, pr: pr.ref, mergeSha: pr.state.sha, at: pr.state.at }
-				: null;
-		}
 	}
 }
 export function confirmEffect(state: Agenda, effect: Effect, result: EffectResult, facts: Facts, at: number): void {
@@ -1956,20 +1261,6 @@ export function confirmEffect(state: Agenda, effect: Effect, result: EffectResul
 	if (ticket) {
 		if (result.kind === "published" && ticket.pr) ticket.pr.ref = result.pr;
 		if (result.kind === "merged") ticket.terminal = { kind: "merged", pr: result.pr, mergeSha: result.mergeSha, at: result.at };
-	} else if (state.closure?.id === effect.ticketId) {
-		const treePrs = state.closure.treePrs ?? [];
-		if (result.kind === "treePrPublished") {
-			const record = treePrs.find((item) => sameRepo(item.repo, result.repo));
-			if (record) record.pr = result.pr;
-		}
-		if (result.kind === "treePrMerged") {
-			const record = treePrs.find((item) => sameRepo(item.repo, result.repo));
-			if (record) {
-				record.pr = result.pr;
-				record.mergeSha = result.mergeSha;
-				record.mergedAt = result.at;
-			}
-		}
 	}
 	const origin = effect.origin;
 	if (
@@ -1979,13 +1270,11 @@ export function confirmEffect(state: Agenda, effect: Effect, result: EffectResul
 	) {
 		if (ticket) {
 			const definition = ticketDefinition(state.workflow, ticket);
-			if (definition?.kind === "action")
-				enterTicket(state, ticket, routeTarget(definition.on.done, ticketHolds(state, ticket, facts)), facts, at);
+			if (definition?.kind === "action") enterTicket(state, ticket, routeTarget(definition.on.done, ticketHolds(ticket, facts)), facts, at);
 		} else if (state.closure?.id === effect.ticketId) {
 			const closure = state.closure,
 				definition = parentDefinition(state.workflow, closure);
-			if (definition?.kind === "action" && definition.action.kind === "closeParent")
-				enterParent(state, closure, routeTarget(definition.on.done, parentHolds(closure)), facts, at);
+			if (definition?.kind === "action") enterParent(state, closure, routeTarget(definition.on.done, parentHolds(closure)), facts, at);
 		}
 	}
 	reconcile(state, facts, at);
@@ -2234,10 +1523,13 @@ function resolveClosure(
 		);
 	if (!(operation.to in next.workflow.parent.states))
 		return reject("invalidTransition", `${operation.to} is not a state of the parent workflow`);
+	const parent = next.parent ? facts.issues.find((issue) => sameRef(issue.ref, next.parent!)) : undefined;
+	if (!parent) return reject("sourceUnavailable", "Parent issue contract is unavailable");
 	if (RENEWS_CONTRACT[operation.kind]) {
 		closure.rulings.push({ at, summary: operation.ruling });
 		closure.gates = {};
-	}
+	} else if (parent.bodyHash !== closure.stamp.bodyHash)
+		return reject("sourceChanged", "The parent issue body differs from the closure contract; only a normative ruling adopts it");
 	closure.notes.push(`${operation.kind} ruling: ${operation.ruling}`);
 	const stamp = parentStamp(next, facts);
 	if (!stamp) return reject("sourceChanged", "Children are not complete at source");
@@ -2304,7 +1596,6 @@ function resolveTicket(
 	if (operation.target) {
 		if (!sameTarget(operation.target, ticket.target)) ticket.sessions = {};
 		ticket.target = operation.target;
-		if (!targetHead(facts, operation.target)) enqueueEnsureBranchIfMissing(next, ticket.id, operation.target, facts);
 	}
 	if (operation.adoptPr === null) {
 		ticket.pr = null;
@@ -2381,8 +1672,6 @@ export function applyOperation(
 			return reject("invalidTransition", "Resolve an Escalated ticket before launching it; a delivered ticket needs no seat");
 		if (!dependenciesDone(next, ticket))
 			return reject("invalidTransition", "Every dependency must be delivered before this ticket is launched");
-		if (targetBranchPending(next, ticket.target))
-			return reject("invalidTransition", "The target buffer branch is being created; wait before launching");
 		if (operation.role && !availableRoles(next, ticket).includes(operation.role))
 			return reject("invalidTransition", `This ticket's current state does not offer a ${operation.role} seat`);
 		ticket.started = true;
@@ -2448,7 +1737,7 @@ export function applyOperation(
 		ticket.sessions[caller.role] = caller.sessionFile;
 		ticket.attempts++;
 		ticket.suspension = null;
-		enterTicket(next, ticket, routeTarget(definition.on.submitted, ticketHolds(next, ticket, facts)), facts, at);
+		enterTicket(next, ticket, routeTarget(definition.on.submitted, ticketHolds(ticket, facts)), facts, at);
 	} else if (operation.op === "escalate") {
 		if (!seat || caller.kind !== "seat") return reject("unauthorized", "Only the active ticket seat may escalate");
 		if (operation.kind === "blocked" && !ADMISSIBLE_CAUSE[operation.cause]) return reject("infrastructureFault", INFRASTRUCTURE_ESCALATION);
@@ -2468,10 +1757,10 @@ export function applyOperation(
 						session: caller.sessionId,
 						file: caller.sessionFile,
 					});
-				else enterTicket(next, ticket, routeTarget(definition.on.escalated, ticketHolds(next, ticket, facts)), facts, at);
+				else enterTicket(next, ticket, routeTarget(definition.on.escalated, ticketHolds(ticket, facts)), facts, at);
 			} else if (definition.kind === "judge") {
 				delete ticket.gates[ticket.state];
-				enterTicket(next, ticket, routeTarget(definition.on.escalated, ticketHolds(next, ticket, facts)), facts, at);
+				enterTicket(next, ticket, routeTarget(definition.on.escalated, ticketHolds(ticket, facts)), facts, at);
 			}
 		} else if (closure && closureRoles(next).includes(caller.role)) {
 			const definition = parentDefinition(next.workflow, closure);
@@ -2523,9 +1812,9 @@ export function applyOperation(
 			note(ticket, { kind: "seat", role: operation.role }, "finding", operation.note, at);
 			if (!operation.ok) {
 				delete ticket.gates[ticket.state];
-				enterTicket(next, ticket, routeTarget(definition.on.rejected, ticketHolds(next, ticket, facts)), facts, at);
+				enterTicket(next, ticket, routeTarget(definition.on.rejected, ticketHolds(ticket, facts)), facts, at);
 			} else if (stagePassed(definition.judges, gate.verdicts))
-				enterTicket(next, ticket, routeTarget(definition.on.passed, ticketHolds(next, ticket, facts)), facts, at);
+				enterTicket(next, ticket, routeTarget(definition.on.passed, ticketHolds(ticket, facts)), facts, at);
 		}
 	} else return reject("invalidTransition", "Operation does not change a ticket");
 	reconcile(next, facts, at);

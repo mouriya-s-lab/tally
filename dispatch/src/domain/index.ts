@@ -1,6 +1,14 @@
 export { detectTouchSetCollisions, normalizeTouchPath, SUSPENDED_MANIFEST, SUSPENDED_OVERLAY_PATCH } from "./collision.ts";
 export { compileAgendaDAG, conveneOutcome, describeGraphDiagnostic, issueKey, proseDependencies } from "./dag.ts";
-export { applyOperation, availableRoles, createAgenda, effectPrecondition, ghcProbes, reconcile, satisfiedResult } from "./engine.ts";
+export {
+	applyOperation,
+	availableRoles,
+	createAgenda,
+	defaultBranchLanded,
+	effectPrecondition,
+	reconcile,
+	satisfiedResult,
+} from "./engine.ts";
 export {
 	CACHE_TTLS,
 	cachePolicy,
@@ -60,4 +68,4 @@ export {
 	openBrokerAsk,
 	triageAsk,
 } from "./triage.ts";
-export { JUDGE_STANCES, SUSPENDED_ON_GRAPH, ticketStateUsesGhc, workflowUsesGhc } from "./workflow.ts";
+export { JUDGE_STANCES, SUSPENDED_ON_GRAPH } from "./workflow.ts";

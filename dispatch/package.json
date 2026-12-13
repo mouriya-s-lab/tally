@@ -36,7 +36,7 @@
 			"workflowPreset": {
 				"type": "string",
 				"default": "",
-				"description": "Built-in workflow preset: role-split (multi-seat rotation, minimal seat profile), ghc-pr (ghc deterministic gate before blank reviewers, minimal seat profile) or single-node (one Deliver seat with the default local omp profile); unset means <dataDir>/workflow.yml, then role-split",
+				"description": "Built-in workflow preset: role-split (multi-seat rotation, minimal seat profile) or single-node (one Deliver seat with the default local omp profile); unset means <dataDir>/workflow.yml, then role-split",
 				"env": "OMP_DISPATCH_WORKFLOW_PRESET"
 			},
 			"dataDir": {

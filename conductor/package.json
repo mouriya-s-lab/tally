@@ -1,0 +1,25 @@
+{
+	"name": "tally-conductor",
+	"version": "1.0.0",
+	"description": "Dedicated standalone daemon issue processor for tally workflows, directly bound to gh-contract.",
+	"type": "module",
+	"license": "MIT",
+	"bin": {
+		"tally-conductor": "./src/runtime/cli.ts",
+		"tally-launcher": "./src/launcher/cli.ts"
+	},
+	"scripts": {
+		"typecheck": "tsc --noEmit",
+		"lint": "biome check .",
+		"check": "bun run lint && bun run typecheck",
+		"test": "bun test"
+	},
+	"dependencies": {
+		"@botiverse/oar": "latest"
+	},
+	"devDependencies": {
+		"@biomejs/biome": "latest",
+		"@types/bun": "latest",
+		"typescript": "latest"
+	}
+}

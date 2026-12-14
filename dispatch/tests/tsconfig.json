@@ -1,8 +1,0 @@
-{
-	"extends": "../tsconfig.json",
-	"compilerOptions": {
-		"exactOptionalPropertyTypes": false
-	},
-	"include": ["**/*.ts", "../omomp-shared/host-stub.ts", "../omomp-shared/omp-trace.ts"],
-	"exclude": []
-}

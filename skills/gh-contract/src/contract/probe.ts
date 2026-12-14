@@ -268,7 +268,8 @@ export async function loadTallyGraph(rootRef: Ref): Promise<TallyGraph> {
     if (d.severity === "error") lintErrors.push(`${refKey(rootIssue.ref)} ${d.where}: ${d.message}`);
   }
   const children = await Promise.all(rootIssue.subIssues.map((s) => getIssue(s.ref)));
-  const treeChecked = checkTree(rootIssue, children);
+  const toTreeNode = (issue: IssueData) => ({ ref: issue.ref, repo: issue.ref.repo, label: refKey(issue.ref), text: issue.body });
+  const treeChecked = checkTree(toTreeNode(rootIssue), children.map(toTreeNode), refKey);
   for (const d of treeChecked.diagnostics) {
     if (d.severity === "error") lintErrors.push(`${d.where}: ${d.message}`);
   }

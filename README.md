@@ -10,7 +10,7 @@
 
 - **路由与场景 Skill（`skills/`）**：5 个顶层薄路由 skill（`writing-issue`、`writing-complex-issues`、`delivering-issues`、`writing-pr`、`review-pr`）按任务规模、模板路由与证明分层把会话精确导向对应的下层隐藏场景 skill（`tally-*`，标 `disable-model-invocation: true`）及其 1:1 模板细则（5 种 `--scene`、4 种 `--shape`、4 类外部证明面），避免无关场景规则污染上下文；另配 `gh-contract` 与 `gh-attachment` 两个工具 skill。
 - **确定性核验 CLI（`ghc`）**：把模板解析、结构与依赖检查、现场包与漂移对比、证据采集与校验、review 结论补丁绑定、合并前提与 `ghc land` 落盘等所有有确定答案的环节收进程序化检查，不靠人工或模型重复核对。
-- **专属状态机处理器（[`dispatch/`](dispatch/README.md)）**：面向 `tally` 工作流定制的 omp profile `tally` 与状态机派工引擎，把 issue 树编成持久工单，按状态轮换隔离 seat 驱动收敛，每次效果都回读 GitHub 确认后推进。
+- **专属状态机处理器（[`conductor/`](conductor/README.md)）**：面向 `tally` 工作流的独立 daemon issue 处理器，直接 import `ghc` 契约层，无 pane 依赖、无凭据托管，支持全默认 `omp --profile`（经 RPC）与原生 `agy acp`（经 `@botiverse/oar`）双 harness。
 
 ### 顶层入口与工具 Skill
 
@@ -39,21 +39,27 @@ Codex、Claude Code 与 omp 读 `~/.agents/skills/` 的安装副本，Antigravit
 npx skills update --source mouriya-s-lab/tally --discover --global --yes
 ```
 
-### `tally` profile 与 dispatch
+### `conductor` 独立 daemon 与启动器
 
-装好上面的 skill 后，在本仓库的检出目录运行一次（另需 `omp` 与 Tern，启动器只支持 macOS）：
+装好上面的 skill 后，在本仓库的检出目录运行一次（启动器 LaunchAgent 仅支持 macOS）：
 
 ```bash
-cd dispatch && bun install && bun src/launcher/cli.ts install
+cd conductor && bun install && bun src/launcher/cli.ts install
 ```
 
-它创建 omp profile `tally`（`~/.omp/profiles/tally`）：以 `omp plugin link` 接入这个检出的 `dispatch/`，安装提供 `--afk-solver` 的 omp-ask-ng，把 `skills.includeSkills` 设为 `skills/` 下的全部 skill（含顶层路由与下层隐藏场景 skill）；然后安装启动器 LaunchAgent（`127.0.0.1:47591`）。issue 里的启动链接经启动器在 Tern 新标签页运行 `omp --profile tally --dispatch <owner>/<repo>#<number>`。`tally` profile 有自己的凭据与模型配置，第一次点启动链接前先运行一次 `omp --profile tally`，走完 omp 的首次设置（登录模型提供方、选模型）；没走完时，协调者标签页会先停在这个设置上。工作流、seat 与设置见 [dispatch/README.md](dispatch/README.md)。
+`conductor` 自身作为独立 daemon 运行（不在终端 pane 中启动），配置位于 `~/.config/tally/conductor.yml`：
+
+- 使用 `omp` harness 时调用独立的 `omp --profile tally`（保持全默认原生 `omp` 形态，不装重插件、不接管凭据，便于后期自行在 profile 内定制）。
+- 使用 `agy` harness 时经 `@botiverse/oar` 连接本机 `agy acp`，不改动本机默认设置与凭据。
+- 启动器 LaunchAgent 监听 `127.0.0.1:47591` 与可选 GitHub App webhook，直接以 detached daemon 拉起 `tally-conductor`。
+
+详细配置、语义 DSL 与命令见 [conductor/README.md](conductor/README.md)。
 
 ## 开发
 
 ```bash
 bun test
-cd dispatch && bun run check && bun run test
+cd conductor && bun run check && bun run test
 ```
 
-根目录的 `bunfig.toml` 把根目录的 `bun test` 限定在 `skills/`；`dispatch/` 是独立的 bun 包，有自己的 `bun.lock`。`.github/workflows/test.yml` 在 PR（`main` 与 `tree/**`）、合并队列和推送 `main` 时依次运行这两组命令，检查名为 `test`。
+根目录的 `bunfig.toml` 把根目录的 `bun test` 限定在 `skills/`；`conductor/` 是独立的 bun 包，有自己的 `bun.lock`。`.github/workflows/test.yml` 在 PR（`main` 与 `tree/**`）、合并队列和推送 `main` 时依次运行这两组命令，检查名为 `test`。

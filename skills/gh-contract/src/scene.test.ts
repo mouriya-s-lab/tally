@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { checkoutAt } from "./git.ts";
 import { runOk } from "./proc.ts";
-import { type PublishDeps, classifyDrift, commitPaths, createScene, driftOf, loadManifest, publishScene, type RepoEntry } from "./scene.ts";
+import { type PublishDeps, classifyDrift, commitPaths, createScene, driftOf, loadManifest, publishScene, type RepoEntry, sessionFromEnv } from "./scene.ts";
 import { roleArnFor } from "./silo.ts";
 
 let root: string;
@@ -157,5 +157,14 @@ describe("publish", () => {
       expect(result.lines).toEqual([`现场包：${result.url}`, "Session：omp 01a242e9-e7ca-7293-ad65-c68e4c62173e"]);
       expect((await loadManifest("clean")).published?.sha256).toBe(result.sha256);
     }
+  });
+
+  test("records and detects multi-harness sessions from environment variables", async () => {
+    const id = "7964c7d5-0f7e-4c83-b6cd-961b6d18f5b0";
+    expect(sessionFromEnv({ AGY_CONVERSATION_ID: id })).toEqual({ harness: "agy", id });
+    expect(sessionFromEnv({ CLAUDE_SESSION_ID: id })).toEqual({ harness: "claude", id });
+    expect(sessionFromEnv({ CODEX_SESSION_ID: id })).toEqual({ harness: "codex", id });
+    await createScene("agy-scene", acme, { harness: "agy", id });
+    expect((await loadManifest("agy-scene")).sessions).toEqual([{ harness: "agy", id }]);
   });
 });

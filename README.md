@@ -8,18 +8,20 @@
 
 本仓库统一维护这套工作流的三个部分：
 
-- **流程与工具 Skill（`skills/`）**：五个流程 skill 定义 issue、issue 树、交付、PR 证明与审查的工程判断与边界；`gh-contract` 与 `gh-attachment` 提供配套工具入口。
+- **路由与场景 Skill（`skills/`）**：5 个顶层薄路由 skill（`writing-issue`、`writing-complex-issues`、`delivering-issues`、`writing-pr`、`review-pr`）按任务规模、模板路由与证明分层把会话精确导向对应的下层隐藏场景 skill（`tally-*`，标 `disable-model-invocation: true`）及其 1:1 模板细则（5 种 `--scene`、4 种 `--shape`、4 类外部证明面），避免无关场景规则污染上下文；另配 `gh-contract` 与 `gh-attachment` 两个工具 skill。
 - **确定性核验 CLI（`ghc`）**：把模板解析、结构与依赖检查、现场包与漂移对比、证据采集与校验、review 结论补丁绑定、合并前提与 `ghc land` 落盘等所有有确定答案的环节收进程序化检查，不靠人工或模型重复核对。
 - **专属状态机处理器（[`dispatch/`](dispatch/README.md)）**：面向 `tally` 工作流定制的 omp profile `tally` 与状态机派工引擎，把 issue 树编成持久工单，按状态轮换隔离 seat 驱动收敛，每次效果都回读 GitHub 确认后推进。
 
-| Skill | 职责 |
+### 顶层入口与工具 Skill
+
+| Skill | 职责与路由下层 |
 |---|---|
-| [`writing-issue`](skills/writing-issue/SKILL.md) | 起草或修订单个 issue：场景模板、现场包、原始意图、带类型的预期结果 |
-| [`writing-complex-issues`](skills/writing-complex-issues/SKILL.md) | 把相关任务或多个发现组织成 issue 树，写作期收口决策 |
-| [`delivering-issues`](skills/delivering-issues/SKILL.md) | 实现单个、多个 issue 或一棵 issue 树 |
-| [`writing-pr`](skills/writing-pr/SKILL.md) | PR 正文、closing link、按证明分层交证据 |
-| [`review-pr`](skills/review-pr/SKILL.md) | 每个 PR 一次只读审查，结论绑定补丁，裁决 issue 关闭资格 |
-| [`gh-contract`](skills/gh-contract/SKILL.md) | `ghc` CLI：抓取、模板、lint、证据、review 结论首行、合并前提与落盘 |
+| [`writing-issue`](skills/writing-issue/SKILL.md) | 单 issue 立项路由 → `tally-issue-single`（5 种 `--scene` 细则）、`tally-issue-nocode`、`tally-issue-amend` |
+| [`writing-complex-issues`](skills/writing-complex-issues/SKILL.md) | 复杂立项与 Issue 树路由 → `tally-issue-portfolio`（多专题解耦）、`tally-issue-tree`（4 种 `--shape` 细则 + 草稿期单轮阻塞自审）、`tally-issue-amend` |
+| [`delivering-issues`](skills/delivering-issues/SKILL.md) | 交付路由 → `tally-deliver-triage`（核查与无代码关闭）、`tally-deliver-single`、`tally-deliver-tree`（缓冲分支/总体验收/Tree PR）、`tally-contract-gap` |
+| [`writing-pr`](skills/writing-pr/SKILL.md) | PR 与证明分层路由 → `tally-pr-testable`（纯可测试面免 `ghc ev`）、`tally-pr-evidence`（`gui`/`iac`/`agent-config`/回退细则）、`tally-pr-nocode` |
+| [`review-pr`](skills/review-pr/SKILL.md) | 独立只读审查与落盘路由 → `tally-review-code`、`tally-review-nocode`、`tally-review-delta`（增量复核与止损、`ghc land`、关闭资格） |
+| [`gh-contract`](skills/gh-contract/SKILL.md) | 隐藏工具 skill：`ghc` CLI 抓取、模板、lint、证据、review 结论首行、合并前提与落盘 |
 | [`gh-attachment`](skills/gh-attachment/SKILL.md) | 上传图片与视频为 GitHub 附件，`ghc ev` 经它上传证据截图 |
 
 ## 安装
@@ -27,14 +29,14 @@
 需要 `bun`、`git` 与已登录的 `gh`。
 
 ```bash
-npx skills add mouriya-s-lab/tally --skill writing-issue writing-complex-issues delivering-issues writing-pr review-pr gh-contract gh-attachment --global --agent codex claude-code antigravity antigravity-cli --yes
+npx skills add mouriya-s-lab/tally --skill '*' --global --agent codex claude-code antigravity antigravity-cli --yes
 ln -sfn ~/.agents/skills/gh-contract/bin/ghc ~/.local/bin/ghc
 ```
 
-Codex、Claude Code 与 omp 读 `~/.agents/skills/` 的安装副本，Antigravity 与 Antigravity CLI 读 `~/.gemini/config/skills/` 的副本。`~/.local/bin` 需在 `PATH` 上。`ghc` 软链指向安装副本，之后更新 skill 不必重建软链：
+Codex、Claude Code 与 omp 读 `~/.agents/skills/` 的安装副本，Antigravity 与 Antigravity CLI 读 `~/.gemini/config/skills/` 的副本（`tally-*` 与 `gh-contract` 均标 `disable-model-invocation: true`，不占用全局可见 skill 列表，由 5 个顶层路由按相对路径按需加载）。`~/.local/bin` 需在 `PATH` 上。`ghc` 软链指向安装副本，之后更新 skill（含同步新增的下层场景 skill）不必重建软链：
 
 ```bash
-npx skills update writing-issue writing-complex-issues delivering-issues writing-pr review-pr gh-contract gh-attachment --global --yes
+npx skills update --source mouriya-s-lab/tally --discover --global --yes
 ```
 
 ### `tally` profile 与 dispatch
@@ -45,7 +47,7 @@ npx skills update writing-issue writing-complex-issues delivering-issues writing
 cd dispatch && bun install && bun src/launcher/cli.ts install
 ```
 
-它创建 omp profile `tally`（`~/.omp/profiles/tally`）：以 `omp plugin link` 接入这个检出的 `dispatch/`，安装提供 `--afk-solver` 的 omp-ask-ng，把 skill 限定为 `skills/` 下的七个；然后安装启动器 LaunchAgent（`127.0.0.1:47591`）。issue 里的启动链接经启动器在 Tern 新标签页运行 `omp --profile tally --dispatch <owner>/<repo>#<number>`。`tally` profile 有自己的凭据与模型配置，第一次点启动链接前先运行一次 `omp --profile tally`，走完 omp 的首次设置（登录模型提供方、选模型）；没走完时，协调者标签页会先停在这个设置上。工作流、seat 与设置见 [dispatch/README.md](dispatch/README.md)。
+它创建 omp profile `tally`（`~/.omp/profiles/tally`）：以 `omp plugin link` 接入这个检出的 `dispatch/`，安装提供 `--afk-solver` 的 omp-ask-ng，把 `skills.includeSkills` 设为 `skills/` 下的全部 skill（含顶层路由与下层隐藏场景 skill）；然后安装启动器 LaunchAgent（`127.0.0.1:47591`）。issue 里的启动链接经启动器在 Tern 新标签页运行 `omp --profile tally --dispatch <owner>/<repo>#<number>`。`tally` profile 有自己的凭据与模型配置，第一次点启动链接前先运行一次 `omp --profile tally`，走完 omp 的首次设置（登录模型提供方、选模型）；没走完时，协调者标签页会先停在这个设置上。工作流、seat 与设置见 [dispatch/README.md](dispatch/README.md)。
 
 ## 开发
 

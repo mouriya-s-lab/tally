@@ -21,7 +21,7 @@ const SEEN = "原样记录：引用块、行内代码，或下一行缩进的代
 const FACE_LIST = FACES.join("|");
 
 function headLines(spec: TemplateSpec, session: string): string[] {
-  const s = `Session：omp ${session}`;
+  const s = session.includes(" ") ? `Session：${session}` : `Session：omp ${session}`;
   const bundle = "现场包：<ghc scene publish 输出的链接；目标 repo 私有时删去这一行>";
   switch (spec.kind) {
     case "standalone":

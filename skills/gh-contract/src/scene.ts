@@ -3,7 +3,7 @@ import { homedir } from "node:os";
 import { basename, dirname, join, relative } from "node:path";
 import { scanSecrets } from "./evidence/secrets.ts";
 import type { Checkout } from "./git.ts";
-import type { SessionRef } from "./issue.ts";
+import { isHarness, type Harness, type SessionRef } from "./issue.ts";
 import { arr, field, num, obj, str } from "./json.ts";
 import { type CommandStatus, type JsonEnvelope, writeJson } from "./output.ts";
 import { EnvError, run, UsageError } from "./proc.ts";
@@ -85,7 +85,7 @@ export function parseManifest(raw: unknown): Manifest {
     sessions: arr(field(o, "sessions"), "manifest.sessions").map((s) => {
       const so = obj(s, "session");
       const harness = str(field(so, "harness"), "session.harness");
-      if (harness !== "omp") throw new EnvError(`session.harness「${harness}」未知`);
+      if (!isHarness(harness)) throw new EnvError(`session.harness「${harness}」未知`);
       return { harness, id: str(field(so, "id"), "session.id") } as const;
     }),
     entries: arr(field(o, "entries"), "manifest.entries").map(parseEntry),
@@ -119,13 +119,23 @@ async function saveManifest(m: Manifest): Promise<void> {
   await Bun.write(join(sceneDir(m.name), "manifest.json"), `${JSON.stringify(m, null, 2)}\n`);
 }
 
+const ENV_SESSION_KEYS: readonly (readonly [Harness, string])[] = [
+  ["omp", "PI_SESSION_ID"],
+  ["agy", "AGY_CONVERSATION_ID"],
+  ["claude", "CLAUDE_SESSION_ID"],
+  ["codex", "CODEX_SESSION_ID"],
+];
+
 export function sessionFromEnv(env: Record<string, string | undefined> = process.env): SessionRef | null {
-  const id = env.PI_SESSION_ID?.trim();
-  return id !== undefined && UUID.test(id) ? { harness: "omp", id } : null;
+  for (const [harness, key] of ENV_SESSION_KEYS) {
+    const id = env[key]?.trim();
+    if (id !== undefined && UUID.test(id)) return { harness, id };
+  }
+  return null;
 }
 
 const withSession = (sessions: readonly SessionRef[], s: SessionRef | null): SessionRef[] =>
-  s === null || sessions.some((x) => x.id === s.id) ? [...sessions] : [...sessions, s];
+  s === null || sessions.some((x) => x.harness === s.harness && x.id === s.id) ? [...sessions] : [...sessions, s];
 
 export async function createScene(
   name: string,
@@ -407,7 +417,7 @@ export async function createCommand(name: string, repoText: string, json: boolea
   if (repo === null) throw new UsageError(`--repo「${repoText}」应写成 owner/repo`);
   const session = sessionFromEnv();
   const { dir, manifest } = await createScene(name, repo, session);
-  const warnings = session === null ? ["没有找到会话 id（环境变量 PI_SESSION_ID），现场包不会记录 Session"] : [];
+  const warnings = session === null ? ["没有找到会话 id（PI_SESSION_ID / AGY_CONVERSATION_ID / CLAUDE_SESSION_ID / CODEX_SESSION_ID），现场包不会记录 Session"] : [];
   emit({
     json,
     command: "scene create",

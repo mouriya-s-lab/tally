@@ -17,7 +17,7 @@ import { checkIdentity } from "./pr.ts";
 import { EnvError, UsageError } from "./proc.ts";
 import { parseRefArg, refKey } from "./ref.ts";
 import { ROLES, type Role, SCENES, type Scene, SHAPES, type Shape } from "./model.ts";
-import { commitCommand, createCommand, publishCommand } from "./scene.ts";
+import { commitCommand, createCommand, publishCommand, sessionFromEnv } from "./scene.ts";
 import { renderTemplate, type TemplateSpec } from "./template.ts";
 
 const HELP = `ghc — GitHub issue/PR 内容契约
@@ -136,7 +136,84 @@ function templateSpec(f: Flags): TemplateSpec {
   return role === null ? { kind: "standalone", scene } : { kind: "child", role, scene };
 }
 
+const SUBCOMMAND_HELP: Readonly<Record<string, string>> = {
+  fetch: `用法：ghc fetch <ref> [--out DIR] [--checkout PATH]... [--json]
+完整抓取 issue/PR 到本地（默认 /tmp/ghc/<owner>-<repo>-<N>）；issue 还写出原始意图 intent.md、展开现场包与 drift、列出 Session 日志。`,
+  scene: `用法：
+  ghc scene create <name> --repo owner/repo [--json]
+  ghc scene commit <name> <path>... [--json]
+  ghc scene publish <name> [--json]`,
+  "scene create": `用法：ghc scene create <name> --repo owner/repo [--json]
+新建现场包暂存区（调研一开始运行）。`,
+  "scene commit": `用法：ghc scene commit <name> <path>... [--json]
+把调研用到的文件/目录存入暂存区（同仓库同路径后者覆盖）。`,
+  "scene publish": `用法：ghc scene publish <name> [--json]
+上传暂存区到公开 Silo bucket，输出写入 issue 头部的 现场包/Session 行。`,
+  template: `用法：
+  ghc template --scene <界面|工具行为|契约与状态|规则与配置|基础设施> [--json]
+  ghc template --role <owner|跟随|迁移|发现> --scene <场景> [--json]
+  ghc template --shape <根因扩散|外部变更|新能力|发现成组|追溯> [--json]
+  ghc template --no-code [--child] [--json]
+  ghc template --integration [--json]`,
+  lint: `用法：
+  ghc lint <ref> [--tree] [--json]
+  ghc lint --file <草稿.md> [--child] [--repo owner/repo] [--json]
+  ghc lint --dir <草稿目录> [--repo owner/repo] [--json]`,
+  ev: `用法：
+  ghc ev plan <issue> [--json]
+  ghc ev run <issue> --result N[,M] --shows "<看点>" --quote "<输出原文>"... [--face F] [--kind 改|新|删|保持] [--step S] [--artifacts DIR] [--checkout PATH]... [--timeout SEC] [--json] -- <command>
+  ghc ev attach <issue> --result N[,M] --shows "<看点>" [--face F] [--kind 改|新|删|保持] [--step S] [--checkout PATH]... [--json] <image|dir>...
+  ghc ev check <issue|PR> [--checkout PATH] [--json]
+  ghc ev publish <PR|总体验收 issue> [--json]`,
+  "ev plan": `用法：ghc ev plan <issue> [--json]
+列出每条预期结果的类型、证明面、模板与步骤。`,
+  "ev run": `用法：ghc ev run <issue> --result N[,M] --shows "<看点>" --quote "<输出原文>"... [--face F] [--kind 改|新|删|保持] [--step S] [--artifacts DIR] [--checkout PATH]... [--timeout SEC] [--json] -- <command>
+执行命令并保存证据记录；--quote 必须原样出现在输出里，多结果类型不同时分开采集或显式 --kind。`,
+  "ev attach": `用法：ghc ev attach <issue> --result N[,M] --shows "<看点>" [--face F] [--kind 改|新|删|保持] [--step S] [--checkout PATH]... [--json] <image|dir>...
+把截图或媒体目录作为证据记录保存（gui 面常用 --step after）。`,
+  "ev check": `用法：ghc ev check <issue|PR> [--checkout PATH] [--json]
+检查证据是否齐全（issue 对当前检出 HEAD；PR 对 PR HEAD），逐条报告 linked / stale / invalid / missing。`,
+  "ev publish": `用法：ghc ev publish <PR|总体验收 issue> [--json]
+发布证据包 comment（或无代码 PR 检查结果）。`,
+  gate: `用法：
+  ghc gate header <PR> --result PASS|FAIL|FAIL@Gate1..6 [--design REF] [--json]
+  ghc gate list <PR> [--json]`,
+  "gate header": `用法：ghc gate header <PR> --result PASS|FAIL|FAIL@Gate1..6 [--design REF] [--json]
+生成 review 结论 comment 的第一行（含当前 patch、HEAD、base、issue rev）。`,
+  "gate list": `用法：ghc gate list <PR> [--json]
+列出 PR 上全部 review 结论的有效性与当前 patch。`,
+  "merge-ready": `用法：
+  ghc merge-ready <PR> --issue <ref> [--head <sha>] [--json]
+  ghc merge-ready <树根> --tree [--json]`,
+  land: `用法：
+  ghc land <PR> --issue <ref> [--checkout PATH] [--timeout SEC] [--json]
+  ghc land <树根> --tree [--timeout SEC] [--json]`,
+};
+
+function helpTextFor(argv: readonly string[]): string | null {
+  const sep = argv.indexOf("--");
+  const head = sep === -1 ? argv : argv.slice(0, sep);
+  if (head.length === 0) return HELP;
+  const [first, second, third] = head;
+  if (first === "--help" || first === "-h") return HELP;
+  if (first === "help") {
+    if (second === undefined) return HELP;
+    const pair = third !== undefined ? `${second} ${third}` : null;
+    if (pair !== null && SUBCOMMAND_HELP[pair] !== undefined) return SUBCOMMAND_HELP[pair];
+    return SUBCOMMAND_HELP[second] ?? HELP;
+  }
+  const hasHelpFlag = head.some((a) => a === "--help" || a === "-h");
+  const isGroupHelp = (first === "ev" || first === "gate" || first === "scene") && second === "help";
+  if (!hasHelpFlag && !isGroupHelp) return null;
+  const words = head.filter((a) => a !== "--help" && a !== "-h" && a !== "help" && !a.startsWith("-"));
+  const pair = words.length >= 2 ? `${words[0]} ${words[1]}` : null;
+  if (pair !== null && SUBCOMMAND_HELP[pair] !== undefined) return SUBCOMMAND_HELP[pair];
+  if (words[0] !== undefined && SUBCOMMAND_HELP[words[0]] !== undefined) return SUBCOMMAND_HELP[words[0]];
+  return HELP;
+}
+
 function commandName(argv: readonly string[]): string {
+  if (helpTextFor(argv) !== null) return "help";
   const [cmd, sub] = argv;
   if (cmd === undefined || cmd === "help" || cmd === "--help" || cmd === "-h") return "help";
   if (cmd === "ev" || cmd === "gate" || cmd === "scene") return sub === undefined ? cmd : `${cmd} ${sub}`;
@@ -144,27 +221,26 @@ function commandName(argv: readonly string[]): string {
 }
 
 async function main(argv: readonly string[], json: boolean): Promise<number> {
+  const help = helpTextFor(argv);
+  if (help !== null) {
+    if (json) {
+      writeJson({
+        ok: true,
+        command: "help",
+        status: "pass",
+        summary: "ghc CLI usage",
+        reasons: [],
+        warnings: [],
+        nextSteps: [],
+        data: { help },
+      });
+    } else {
+      process.stdout.write(`${help}\n`);
+    }
+    return 0;
+  }
   const [cmd, sub, ...rest] = argv;
   switch (cmd) {
-    case undefined:
-    case "help":
-    case "--help":
-    case "-h":
-      if (json) {
-        writeJson({
-          ok: true,
-          command: "help",
-          status: "pass",
-          summary: "ghc CLI usage",
-          reasons: [],
-          warnings: [],
-          nextSteps: [],
-          data: { help: HELP },
-        });
-      } else {
-        process.stdout.write(`${HELP}\n`);
-      }
-      return 0;
     case "fetch": {
       const f = parseFlags(tailArgs(sub, rest), ["--out", "--checkout"], []);
       ensureMaxPositional(f, 1, "fetch");
@@ -240,7 +316,9 @@ async function main(argv: readonly string[], json: boolean): Promise<number> {
     case "template": {
       const f = parseFlags(tailArgs(sub, rest), ["--scene", "--role", "--shape"], ["--no-code", "--child", "--integration"]);
       ensureMaxPositional(f, 0, "template");
-      const text = renderTemplate(templateSpec(f), process.env.PI_SESSION_ID || "<会话 id>");
+      const detected = sessionFromEnv();
+      const session = detected === null ? "<omp|agy|claude|codex> <会话 id>" : `${detected.harness} ${detected.id}`;
+      const text = renderTemplate(templateSpec(f), session);
       if (json) {
         writeJson({ ok: true, command: "template", status: "pass", summary: "issue 模板", reasons: [], warnings: [], nextSteps: [], data: { text } });
       } else {

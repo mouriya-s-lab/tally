@@ -2,7 +2,7 @@
 
 `tally` 是一个可信的 GitHub issue–PR 工作流程，把从立项、实现、证明、独立审查到落盘默认分支的完整交付链路做成可核验、可恢复、有界收敛的工程闭环。本仓库维护这套工作流的三个部分：
 
-1. **流程与工具 Skill（`skills/`）**：`writing-issue`、`writing-complex-issues`、`delivering-issues`、`writing-pr`、`review-pr`、`gh-contract`、`gh-attachment`。
+1. **路由与场景 Skill（`skills/`）**：5 个顶层薄路由（`writing-issue`、`writing-complex-issues`、`delivering-issues`、`writing-pr`、`review-pr`）、15 个按场景拆分的下层隐藏 skill（`tally-*`，标 `disable-model-invocation: true`）及其 1:1 模板细则，以及 `gh-contract`、`gh-attachment` 两个工具 skill。
 2. **确定性核验 CLI（`ghc`）**：位于 `skills/gh-contract/`，负责模板、结构检查、现场包、证据、补丁绑定与落盘读回。
 3. **专属状态机处理器（`dispatch/`）**：面向 `tally` 工作流的 omp profile `tally` 与状态机派工引擎（详见 [dispatch/README.md](dispatch/README.md)）。
 
@@ -23,9 +23,9 @@
 
 改动进入 `main` 后，由 agent 在同一任务内部署，不留给用户执行：
 
-1. 运行 README「安装」一节的 `npx skills update … --global --yes`。`~/.agents/skills/<name>` 与 `~/.gemini/config/skills/<name>` 是安装副本，不在里面改文件。
-2. 核对：两处副本的内容都是新版本；`~/.local/bin/ghc` 指向 `~/.agents/skills/gh-contract/bin/ghc`，`ghc help` 能运行。
-3. dispatch：`tally` profile 链接的是本机检出的 `dispatch/`（`omp --profile tally plugin list` 中 `omp-dispatch` 的路径），该检出回到 `main` 即部署了新代码，此后启动的协调会话与 seat 使用它。改了 `dispatch/src/launcher/`（启动器与 `tally-profile.ts`）时，在该检出的 `dispatch/` 下运行 `bun src/launcher/cli.ts install`，重建 profile 并重启启动器。
+1. 运行 README「安装」一节的 `npx skills update --source mouriya-s-lab/tally --discover --global --yes`（或新增 skill 时运行 `npx skills add mouriya-s-lab/tally --skill '*' --global --agent codex claude-code antigravity antigravity-cli --yes`）。`~/.agents/skills/<name>` 与 `~/.gemini/config/skills/<name>` 是安装副本，不在里面改文件。
+2. 核对：两处副本都含最新全部 skill；`~/.local/bin/ghc` 指向 `~/.agents/skills/gh-contract/bin/ghc`，`ghc help` 与子命令 `--help` 都能运行。
+3. dispatch：`tally` profile 链接的是本机检出的 `dispatch/`（`omp --profile tally plugin list` 中 `omp-dispatch` 的路径），该检出回到 `main` 即部署了新代码，此后启动的协调会话与 seat 使用它。改了 `dispatch/src/launcher/`（启动器与 `tally-profile.ts`）或**增删了 `skills/` 下的 skill 目录**时，在该检出的 `dispatch/` 下运行 `bun src/launcher/cli.ts install`，重建 profile（更新 `skills.includeSkills`）并重启启动器。
 
 ## 跨仓库引用
 

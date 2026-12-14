@@ -1,172 +1,205 @@
 import {
 	type IntegrationAssessment,
 	type ItemAssessment,
-	type LandOutcome,
-	type PublishEvidenceResult,
 	refKey,
-	repoKey,
 	type TallyGraph,
+	type TallyNodeSpec,
 	type TreeClosureAssessment,
-	type TreeLandOutcome,
 } from "../../../skills/gh-contract/src/contract/index.ts";
 import type {
 	AgendaState,
 	AgendaStatus,
+	ClosureRecord,
+	ClosureStage,
 	ConductorEffect,
 	ConductorPolicy,
+	EffectResult,
 	IntegrationRecord,
 	IntegrationStage,
 	ItemRecord,
 	ItemStage,
 	Millis,
-	TreeClosureStage,
+	RunMark,
 } from "./types.ts";
 
-export function initAgenda(agendaId: string, graph: TallyGraph, now: Millis): AgendaState {
-	const items: Record<string, ItemRecord> = {};
-	for (const node of graph.nodes) {
-		if (node.kind === "integration") continue;
-		items[node.key] = {
-			spec: node,
-			stage: { kind: "pending_deps", waitingOn: node.dependsOn.map(refKey) },
-			prRef: null,
-			prUrl: null,
-			revision: 1,
-			reviewCycles: 0,
-			ciFixCycles: 0,
-			replayAttempts: 0,
-			lastError: null,
-			lastSessionId: null,
-			updatedAt: now,
-		};
-	}
-	const integration: IntegrationRecord | null =
-		graph.integrationNode === null
-			? null
-			: {
-					spec: graph.integrationNode,
-					stage: { kind: "waiting_children", unmergedChildren: graph.integrationNode.composed.map(refKey) },
-					revision: 1,
-					replayAttempts: 0,
-					lastError: null,
-					lastSessionId: null,
-					updatedAt: now,
-				};
+export type InflightEffects = ReadonlyMap<string, ConductorEffect["kind"]>;
+
+export function stageMark(stage: ItemStage | IntegrationStage | ClosureStage, head: string | null): string {
+	return `${head ?? "-"}|${JSON.stringify(stage)}`;
+}
+
+function runsAt(runs: RunMark | null, mark: string): number {
+	return runs !== null && runs.mark === mark ? runs.count : 0;
+}
+
+function bumpRuns(runs: RunMark | null, mark: string): RunMark {
+	return { mark, count: runsAt(runs, mark) + 1 };
+}
+
+function sameJson(a: unknown, b: unknown): boolean {
+	return JSON.stringify(a) === JSON.stringify(b);
+}
+
+export function newItem(key: string, now: Millis): ItemRecord {
 	return {
-		version: 1,
-		agendaId,
-		root: graph.root,
-		rootKey: graph.rootKey,
-		rootTitle: graph.rootTitle,
-		isTree: graph.isTree,
-		bufferBranch: graph.bufferBranch,
-		status: "running",
-		items,
-		integration,
-		closure: graph.isTree ? { kind: "waiting_integration" } : null,
-		activeSeats: {},
-		createdAt: now,
+		key,
+		stage: { kind: "pending_deps", waitingOn: [] },
+		prRef: null,
+		prUrl: null,
+		prHead: null,
+		prBranch: null,
+		revision: 1,
+		reviewCycles: 0,
+		lastFailVerdict: null,
+		ciFixCycles: 0,
+		lastFailedHead: null,
+		runs: null,
+		lastError: null,
+		lastSessionId: null,
 		updatedAt: now,
 	};
 }
 
-export function unsatisfiedDependencies(item: ItemRecord, items: Readonly<Record<string, ItemRecord>>): readonly string[] {
+function newIntegration(key: string, now: Millis): IntegrationRecord {
+	return {
+		key,
+		stage: { kind: "waiting_children", unmergedChildren: [] },
+		revision: 1,
+		runs: null,
+		lastError: null,
+		lastSessionId: null,
+		updatedAt: now,
+	};
+}
+
+export function itemNodes(graph: TallyGraph): readonly TallyNodeSpec[] {
+	return graph.nodes.filter((n) => n.kind !== "integration");
+}
+
+export function initAgenda(agendaId: string, graph: TallyGraph, now: Millis): AgendaState {
+	return syncGraph(
+		{
+			version: 2,
+			agendaId,
+			rootKey: graph.rootKey,
+			status: "running",
+			graphErrors: [],
+			items: {},
+			integration: null,
+			closure: null,
+			activeSeats: {},
+			createdAt: now,
+			updatedAt: now,
+		},
+		graph,
+		now,
+	);
+}
+
+export function syncGraph(state: AgendaState, graph: TallyGraph, now: Millis): AgendaState {
+	const items: Record<string, ItemRecord> = {};
+	for (const node of itemNodes(graph)) items[node.key] = state.items[node.key] ?? newItem(node.key, now);
+	const integration =
+		graph.integrationNode === null
+			? null
+			: state.integration !== null && state.integration.key === graph.integrationNode.key
+				? state.integration
+				: newIntegration(graph.integrationNode.key, now);
+	return {
+		...state,
+		rootKey: graph.rootKey,
+		graphErrors: graph.lintErrors,
+		items,
+		integration,
+		closure: graph.isTree ? (state.closure ?? { stage: { kind: "waiting_items" }, runs: null, lastError: null, updatedAt: now }) : null,
+	};
+}
+
+export function unsatisfiedDependencies(spec: TallyNodeSpec, items: Readonly<Record<string, ItemRecord>>): readonly string[] {
 	const waiting: string[] = [];
-	for (const dep of item.spec.dependsOn) {
+	for (const dep of spec.dependsOn) {
 		const key = refKey(dep);
 		const target = items[key];
 		if (target === undefined) continue;
-		if (target.stage.kind !== "done" && target.stage.kind !== "merged_to_buffer") {
-			waiting.push(key);
-		}
+		if (target.stage.kind !== "done" && target.stage.kind !== "merged_to_buffer") waiting.push(key);
 	}
 	return waiting;
 }
 
-function stageChanged(a: ItemStage, b: ItemStage): boolean {
-	return JSON.stringify(a) !== JSON.stringify(b);
+function isItemAction(stage: ItemStage): boolean {
+	switch (stage.kind) {
+		case "implementing":
+		case "publishing":
+		case "replaying_evidence":
+		case "collecting_evidence":
+		case "publishing_evidence":
+		case "reviewing":
+		case "landing":
+			return true;
+		case "pending_deps":
+		case "waiting_ci":
+		case "merged_to_buffer":
+		case "done":
+		case "awaiting_human":
+		case "blocked":
+			return false;
+	}
 }
 
-export function reconcileItem(
-	item: ItemRecord,
-	assessment: ItemAssessment,
-	waitingOn: readonly string[],
-	policy: ConductorPolicy,
-	now: Millis,
-): ItemRecord {
-	if (item.stage.kind === "blocked" && !item.stage.recoverable) {
-		if (assessment.kind === "closed") {
-			return { ...item, stage: { kind: "done" }, revision: item.revision + 1, updatedAt: now };
-		}
-		return item;
+function noProgressReason(kind: string, runs: number, head: string | null, lastError: string | null): string {
+	return `${kind} 已执行 ${runs} 次仍无进展（PR head ${head === null ? "无" : head.slice(0, 7)}）${lastError === null ? "" : `：${lastError}`}`;
+}
+
+function withItemStage(item: ItemRecord, stage: ItemStage, now: Millis): ItemRecord {
+	return sameJson(item.stage, stage) ? item : { ...item, stage, revision: item.revision + 1, updatedAt: now };
+}
+
+export type ItemInput =
+	{ readonly kind: "waiting"; readonly waitingOn: readonly string[] } | { readonly kind: "assessed"; readonly assessment: ItemAssessment };
+
+export function reconcileItem(item: ItemRecord, input: ItemInput, policy: ConductorPolicy, now: Millis): ItemRecord {
+	if (input.kind === "waiting") {
+		return item.stage.kind === "blocked" ? item : withItemStage(item, { kind: "pending_deps", waitingOn: input.waitingOn }, now);
 	}
-	if (assessment.kind === "closed") {
-		return item.stage.kind === "done" ? item : { ...item, stage: { kind: "done" }, revision: item.revision + 1, updatedAt: now };
-	}
+	const assessment = input.assessment;
+	if (assessment.kind === "closed") return withItemStage(item, { kind: "done" }, now);
 	if (assessment.kind === "merged_to_buffer") {
-		const next: ItemStage = {
-			kind: "merged_to_buffer",
-			mergeCommit: assessment.mergeCommit,
-			prNumber: assessment.prNumber,
-		};
-		return stageChanged(item.stage, next) ? { ...item, stage: next, revision: item.revision + 1, updatedAt: now } : item;
+		return withItemStage(item, { kind: "merged_to_buffer", mergeCommit: assessment.mergeCommit, prNumber: assessment.prNumber }, now);
 	}
-	if (waitingOn.length > 0) {
-		const next: ItemStage = { kind: "pending_deps", waitingOn };
-		return stageChanged(item.stage, next) ? { ...item, stage: next, updatedAt: now } : item;
-	}
+	if (item.stage.kind === "blocked") return item;
 
+	const pr = assessment.pr;
+	const head = pr?.headRefOid ?? null;
+	let { reviewCycles, lastFailVerdict, ciFixCycles, lastFailedHead } = item;
 	let next: ItemStage;
-	let prRef = item.prRef;
-	let prUrl = item.prUrl;
-	let reviewCycles = item.reviewCycles;
-	let ciFixCycles = item.ciFixCycles;
-
 	switch (assessment.kind) {
 		case "needs_implementation":
-			prRef = assessment.pr?.ref ?? item.prRef;
-			prUrl = assessment.pr?.url ?? item.prUrl;
-			next = {
-				kind: "implementing",
-				prKey: assessment.pr?.key ?? null,
-				reason: assessment.reason,
-				attempt: item.stage.kind === "implementing" ? item.stage.attempt : 1,
-			};
+			next = { kind: "implementing", prKey: pr?.key ?? null, reason: assessment.reason };
 			break;
 		case "needs_publish":
-			prRef = assessment.pr.ref;
-			prUrl = assessment.pr.url;
 			next = { kind: "publishing", prKey: assessment.pr.key, reasons: assessment.reasons };
 			break;
 		case "waiting_ci":
-			prRef = assessment.pr.ref;
-			prUrl = assessment.pr.url;
 			next = { kind: "waiting_ci", prKey: assessment.pr.key, pendingChecks: assessment.pendingChecks };
 			break;
 		case "ci_failed":
-			prRef = assessment.pr.ref;
-			prUrl = assessment.pr.url;
-			if (item.stage.kind !== "implementing") ciFixCycles += 1;
+			if (head !== lastFailedHead) {
+				ciFixCycles += 1;
+				lastFailedHead = head;
+			}
 			next =
 				ciFixCycles > policy.maxCiFixCycles
 					? {
 							kind: "blocked",
-							reason: `CI 连续失败超过上限（${policy.maxCiFixCycles} 次）：${assessment.failedChecks.join(", ")}`,
-							recoverable: false,
+							reason: `CI 在 ${ciFixCycles} 个不同提交上失败，超过上限 ${policy.maxCiFixCycles}：${assessment.failedChecks.join(", ")}`,
 						}
-					: {
-							kind: "implementing",
-							prKey: assessment.pr.key,
-							reason: `CI 检查失败：${assessment.failedChecks.join(", ")}`,
-							attempt: ciFixCycles,
-						};
+					: { kind: "implementing", prKey: assessment.pr.key, reason: `CI 检查失败：${assessment.failedChecks.join(", ")}` };
 			break;
-		case "evidence_replayable":
-			prRef = assessment.pr.ref;
-			prUrl = assessment.pr.url;
+		case "evidence_replayable": {
+			const replay: ItemStage = { kind: "replaying_evidence", prKey: assessment.pr.key, runnableCount: assessment.runnableCount };
 			next =
-				policy.autoReplayEvidence && item.replayAttempts < policy.maxReplayAttempts
-					? { kind: "replaying_evidence", prKey: assessment.pr.key, runnableCount: assessment.runnableCount }
+				policy.autoReplayEvidence && runsAt(item.runs, stageMark(replay, head)) < policy.maxReplayAttempts
+					? replay
 					: {
 							kind: "collecting_evidence",
 							prKey: assessment.pr.key,
@@ -174,428 +207,367 @@ export function reconcileItem(
 							nextActions: assessment.check.nextActions,
 						};
 			break;
-		case "needs_evidence":
-			prRef = assessment.pr.ref;
-			prUrl = assessment.pr.url;
+		}
+		case "needs_evidence": {
+			const ev = assessment.assessment;
 			next =
-				assessment.assessment.kind === "incomplete"
-					? {
-							kind: "collecting_evidence",
-							prKey: assessment.pr.key,
-							reasons: assessment.assessment.reasons,
-							nextActions: assessment.assessment.nextActions,
-						}
-					: {
-							kind: "collecting_evidence",
-							prKey: assessment.pr.key,
-							reasons: assessment.assessment.check.reasons,
-							nextActions: assessment.assessment.check.nextActions,
-						};
+				ev.kind === "incomplete"
+					? { kind: "collecting_evidence", prKey: assessment.pr.key, reasons: ev.reasons, nextActions: ev.nextActions }
+					: { kind: "collecting_evidence", prKey: assessment.pr.key, reasons: ev.check.reasons, nextActions: ev.check.nextActions };
+			break;
+		}
+		case "needs_evidence_publish":
+			next = policy.autoPublishEvidence
+				? { kind: "publishing_evidence", prKey: assessment.pr.key, reason: assessment.reason }
+				: {
+						kind: "awaiting_human",
+						reason: `PR ${assessment.pr.key} 证据齐全，等待人工发布证据包（autoPublishEvidence=false）：${assessment.reason}`,
+					};
 			break;
 		case "needs_review":
-			prRef = assessment.pr.ref;
-			prUrl = assessment.pr.url;
-			next = {
-				kind: "reviewing",
-				prKey: assessment.pr.key,
-				mode: assessment.mode,
-				cycle: Math.max(1, reviewCycles + (item.stage.kind === "reviewing" ? 0 : 1)),
-			};
+			next = { kind: "reviewing", prKey: assessment.pr.key, mode: assessment.mode, cycle: reviewCycles + 1 };
 			break;
 		case "review_failed":
-			prRef = assessment.pr.ref;
-			prUrl = assessment.pr.url;
-			if (item.stage.kind !== "implementing") reviewCycles += 1;
+			if (assessment.review.verdictUrl !== lastFailVerdict) {
+				reviewCycles += 1;
+				lastFailVerdict = assessment.review.verdictUrl;
+			}
 			next =
 				reviewCycles > policy.maxReviewCycles
 					? {
 							kind: "blocked",
-							reason: `Review 连续 FAIL 超过上限（${policy.maxReviewCycles} 轮）：${assessment.review.verdictText} (${assessment.review.verdictUrl})`,
-							recoverable: false,
+							reason: `Review FAIL ${reviewCycles} 轮，超过上限 ${policy.maxReviewCycles}：${assessment.review.verdictText} (${assessment.review.verdictUrl})`,
 						}
 					: {
 							kind: "implementing",
 							prKey: assessment.pr.key,
 							reason: `按 review 结论 ${assessment.review.verdictText} 修复问题：${assessment.review.verdictUrl}`,
-							attempt: reviewCycles + 1,
 						};
 			break;
 		case "ready_to_land":
-			prRef = assessment.pr.ref;
-			prUrl = assessment.pr.url;
 			next = policy.autoLand
 				? { kind: "landing", prKey: assessment.pr.key }
-				: { kind: "blocked", reason: `PR ${assessment.pr.key} 已就绪（autoLand=false，等待人工落盘）`, recoverable: true };
+				: { kind: "awaiting_human", reason: `PR ${assessment.pr.key} 已就绪，等待人工落盘（autoLand=false）` };
 			break;
 	}
 
-	const changed = stageChanged(item.stage, next) || prRef?.number !== item.prRef?.number;
+	if (isItemAction(next) && next.kind !== "replaying_evidence") {
+		const runs = runsAt(item.runs, stageMark(next, head));
+		if (runs >= policy.maxRunsWithoutProgress) {
+			next = { kind: "blocked", reason: noProgressReason(next.kind, runs, head, item.lastError) };
+		}
+	}
+
+	const prRef = pr?.ref ?? item.prRef;
+	const changed = !sameJson(item.stage, next) || prRef?.number !== item.prRef?.number;
 	return {
 		...item,
 		stage: next,
 		prRef,
-		prUrl,
+		prUrl: pr?.url ?? item.prUrl,
+		prHead: head,
+		prBranch: pr?.headRefName ?? item.prBranch,
 		reviewCycles,
+		lastFailVerdict,
 		ciFixCycles,
+		lastFailedHead,
 		revision: changed ? item.revision + 1 : item.revision,
 		updatedAt: changed ? now : item.updatedAt,
 	};
 }
 
+function withIntegrationStage(rec: IntegrationRecord, stage: IntegrationStage, now: Millis): IntegrationRecord {
+	return sameJson(rec.stage, stage) ? rec : { ...rec, stage, revision: rec.revision + 1, updatedAt: now };
+}
+
 export function reconcileIntegration(
-	integration: IntegrationRecord,
+	rec: IntegrationRecord,
 	assessment: IntegrationAssessment,
 	policy: ConductorPolicy,
 	now: Millis,
 ): IntegrationRecord {
-	if (integration.stage.kind === "blocked" && assessment.kind !== "closed") return integration;
+	if (assessment.kind === "closed") return withIntegrationStage(rec, { kind: "done" }, now);
+	if (rec.stage.kind === "blocked") return rec;
 	let next: IntegrationStage;
 	switch (assessment.kind) {
-		case "closed":
-			next = { kind: "done" };
-			break;
 		case "waiting_children":
 			next = { kind: "waiting_children", unmergedChildren: assessment.unmergedChildren };
 			break;
-		case "evidence_replayable":
+		case "evidence_replayable": {
+			const replay: IntegrationStage = { kind: "replaying_evidence", runnableCount: assessment.runnableCount };
 			next =
-				policy.autoReplayEvidence && integration.replayAttempts < policy.maxReplayAttempts
-					? { kind: "replaying_evidence", runnableCount: assessment.runnableCount }
+				policy.autoReplayEvidence && runsAt(rec.runs, stageMark(replay, null)) < policy.maxReplayAttempts
+					? replay
 					: { kind: "collecting_evidence", reasons: assessment.check.reasons, nextActions: assessment.check.nextActions };
 			break;
+		}
 		case "needs_evidence":
-			next =
-				assessment.check.complete && policy.autoPublishEvidence
+			next = !assessment.check.complete
+				? { kind: "collecting_evidence", reasons: assessment.reasons, nextActions: assessment.nextActions }
+				: policy.autoPublishEvidence
 					? { kind: "publishing_evidence" }
-					: { kind: "collecting_evidence", reasons: assessment.reasons, nextActions: assessment.nextActions };
+					: { kind: "awaiting_human", reason: "总体验收证据齐全，等待人工发布证据包（autoPublishEvidence=false）" };
 			break;
 		case "published":
 			next = { kind: "published", packUrl: assessment.packUrl };
 			break;
 	}
-	const changed = JSON.stringify(integration.stage) !== JSON.stringify(next);
-	return {
-		...integration,
-		stage: next,
-		revision: changed ? integration.revision + 1 : integration.revision,
-		updatedAt: changed ? now : integration.updatedAt,
-	};
-}
-
-export function reconcileTreeClosure(
-	integration: IntegrationRecord | null,
-	assessment: TreeClosureAssessment,
-	policy: ConductorPolicy,
-): TreeClosureStage {
-	if (assessment.kind === "closed") return { kind: "done" };
-	if (integration !== null && integration.stage.kind !== "published" && integration.stage.kind !== "done") {
-		return { kind: "waiting_integration" };
-	}
-	switch (assessment.kind) {
-		case "ready_to_land":
-			return policy.autoLand
-				? { kind: "landing_tree", treePrs: assessment.treePrs.map((t) => refKey(t.pr)) }
-				: { kind: "blocked", reason: "树已满足落盘前提（autoLand=false，等待人工落盘）" };
-		case "blocked":
-			return {
-				kind: "waiting_tree_prs",
-				missingRepos: assessment.missingTreePrRepos.map(repoKey),
-				problems: assessment.problems.filter((p) => p.severity === "error").map((p) => `${p.where}: ${p.message}`),
-			};
-	}
-}
-
-export function applyReplayOutcome(
-	state: AgendaState,
-	targetKey: string,
-	isIntegration: boolean,
-	ok: boolean,
-	error: string | null,
-	now: Millis,
-): AgendaState {
-	if (isIntegration && state.integration !== null && state.integration.spec.key === targetKey) {
-		const nextStage: IntegrationStage = ok
-			? { kind: "publishing_evidence" }
-			: { kind: "collecting_evidence", reasons: [error ?? "自动回放失败，需人工重新采集"], nextActions: [] };
-		return {
-			...state,
-			integration: {
-				...state.integration,
-				stage: nextStage,
-				replayAttempts: state.integration.replayAttempts + 1,
-				lastError: error,
-				revision: state.integration.revision + 1,
-				updatedAt: now,
-			},
-			updatedAt: now,
-		};
-	}
-	const item = state.items[targetKey];
-	if (item === undefined || item.prRef === null) return state;
-	const prKey = refKey(item.prRef);
-	const nextStage: ItemStage = ok
-		? { kind: "publishing_evidence", prKey }
-		: { kind: "collecting_evidence", prKey, reasons: [error ?? "自动回放失败，需人工重新采集"], nextActions: [] };
-	return {
-		...state,
-		items: {
-			...state.items,
-			[targetKey]: {
-				...item,
-				stage: nextStage,
-				replayAttempts: item.replayAttempts + 1,
-				lastError: error,
-				revision: item.revision + 1,
-				updatedAt: now,
-			},
-		},
-		updatedAt: now,
-	};
-}
-
-export function applyPublishOutcome(
-	state: AgendaState,
-	targetKey: string,
-	isIntegration: boolean,
-	result: PublishEvidenceResult,
-	now: Millis,
-): AgendaState {
-	if (isIntegration && state.integration !== null && state.integration.spec.key === targetKey) {
-		let nextStage: IntegrationStage;
-		switch (result.kind) {
-			case "published":
-				nextStage = result.ok
-					? { kind: "published", packUrl: result.url }
-					: { kind: "collecting_evidence", reasons: result.reasons, nextActions: [] };
-				break;
-			case "skipped_test_only":
-				nextStage = { kind: "published", packUrl: "" };
-				break;
-			case "blocked_secrets":
-				nextStage = { kind: "blocked", reason: `证据含疑似凭据：${result.reasons.join("；")}` };
-				break;
+	if (next.kind === "collecting_evidence" || next.kind === "publishing_evidence") {
+		const runs = runsAt(rec.runs, stageMark(next, null));
+		if (runs >= policy.maxRunsWithoutProgress) {
+			next = { kind: "blocked", reason: noProgressReason(next.kind, runs, null, rec.lastError) };
 		}
-		return {
-			...state,
-			integration: { ...state.integration, stage: nextStage, revision: state.integration.revision + 1, updatedAt: now },
-			updatedAt: now,
-		};
 	}
+	return withIntegrationStage(rec, next, now);
+}
+
+export function closureReady(state: AgendaState): boolean {
+	const itemsDone = Object.values(state.items).every((i) => i.stage.kind === "done" || i.stage.kind === "merged_to_buffer");
+	const integrationDone =
+		state.integration === null || state.integration.stage.kind === "published" || state.integration.stage.kind === "done";
+	return itemsDone && integrationDone;
+}
+
+function withClosureStage(rec: ClosureRecord, stage: ClosureStage, now: Millis): ClosureRecord {
+	return sameJson(rec.stage, stage) ? rec : { ...rec, stage, updatedAt: now };
+}
+
+export function reconcileClosure(
+	rec: ClosureRecord,
+	assessment: TreeClosureAssessment | null,
+	policy: ConductorPolicy,
+	now: Millis,
+): ClosureRecord {
+	if (assessment?.kind === "closed") return withClosureStage(rec, { kind: "done" }, now);
+	if (rec.stage.kind === "blocked") return rec;
+	if (assessment === null) return withClosureStage(rec, { kind: "waiting_items" }, now);
+	let next: ClosureStage;
+	switch (assessment.kind) {
+		case "needs_tree_prs":
+			next = { kind: "opening_tree_prs", missingRepos: assessment.missingRepos };
+			break;
+		case "waiting":
+			next = { kind: "waiting_tree_prs", reasons: assessment.reasons };
+			break;
+		case "blocked":
+			next = { kind: "awaiting_human", reason: assessment.problems.map((p) => `${p.where}: ${p.message}`).join("；") };
+			break;
+		case "ready_to_land":
+			next = policy.autoLand
+				? { kind: "landing_tree", treePrs: assessment.treePrs.map((t) => refKey(t.pr)) }
+				: { kind: "awaiting_human", reason: "树已满足落盘前提，等待人工落盘（autoLand=false）" };
+			break;
+	}
+	if (next.kind === "opening_tree_prs" || next.kind === "landing_tree") {
+		const runs = runsAt(rec.runs, stageMark(next, null));
+		if (runs >= policy.maxRunsWithoutProgress) {
+			next = { kind: "blocked", reason: noProgressReason(next.kind, runs, null, rec.lastError) };
+		}
+	}
+	return withClosureStage(rec, next, now);
+}
+
+type TargetUpdate = {
+	readonly item: (item: ItemRecord) => ItemRecord;
+	readonly integration: (rec: IntegrationRecord) => IntegrationRecord;
+	readonly closure: (rec: ClosureRecord) => ClosureRecord;
+};
+
+function updateTarget(state: AgendaState, targetKey: string, update: TargetUpdate): AgendaState {
 	const item = state.items[targetKey];
-	if (item === undefined || item.prRef === null) return state;
-	const prKey = refKey(item.prRef);
-	let nextStage: ItemStage;
+	if (item !== undefined) return { ...state, items: { ...state.items, [targetKey]: update.item(item) } };
+	if (state.integration !== null && state.integration.key === targetKey) {
+		return { ...state, integration: update.integration(state.integration) };
+	}
+	if (state.closure !== null && targetKey === state.rootKey) return { ...state, closure: update.closure(state.closure) };
+	return state;
+}
+
+function recordRun(state: AgendaState, targetKey: string, mark: string, note: string | null, now: Millis): AgendaState {
+	return updateTarget(state, targetKey, {
+		item: (i) => ({ ...i, runs: bumpRuns(i.runs, mark), lastError: note, updatedAt: now }),
+		integration: (r) => ({ ...r, runs: bumpRuns(r.runs, mark), lastError: note, updatedAt: now }),
+		closure: (c) => ({ ...c, runs: bumpRuns(c.runs, mark), lastError: note, updatedAt: now }),
+	});
+}
+
+function blockTarget(state: AgendaState, targetKey: string, reason: string, now: Millis): AgendaState {
+	return updateTarget(state, targetKey, {
+		item: (i) => ({ ...i, stage: { kind: "blocked", reason }, lastError: reason, revision: i.revision + 1, updatedAt: now }),
+		integration: (r) => ({ ...r, stage: { kind: "blocked", reason }, lastError: reason, revision: r.revision + 1, updatedAt: now }),
+		closure: (c) => ({ ...c, stage: { kind: "blocked", reason }, lastError: reason, updatedAt: now }),
+	});
+}
+
+function applySeatResult(state: AgendaState, result: Extract<EffectResult, { readonly kind: "seat_finished" }>, now: Millis): AgendaState {
+	const base: AgendaState = { ...state, updatedAt: now };
+	const seat = result.result;
+	switch (seat.kind) {
+		case "handed_off":
+			return updateTarget(recordRun(base, result.targetKey, result.mark, null, now), result.targetKey, {
+				item: (i) => ({ ...i, prRef: seat.submittedPr ?? i.prRef, lastSessionId: seat.sessionId ?? i.lastSessionId }),
+				integration: (r) => ({ ...r, lastSessionId: seat.sessionId ?? r.lastSessionId }),
+				closure: (c) => c,
+			});
+		case "escalated":
+			return blockTarget(base, result.targetKey, `席位升级：${seat.reason}`, now);
+		case "aborted":
+			return updateTarget(base, result.targetKey, {
+				item: (i) => ({ ...i, lastError: seat.reason }),
+				integration: (r) => ({ ...r, lastError: seat.reason }),
+				closure: (c) => c,
+			});
+	}
+}
+
+export function applyResult(state: AgendaState, result: EffectResult, now: Millis): AgendaState {
 	switch (result.kind) {
-		case "published":
-			nextStage = result.ok
-				? { kind: "reviewing", prKey, mode: item.reviewCycles > 0 ? "incremental" : "full", cycle: item.reviewCycles + 1 }
-				: { kind: "collecting_evidence", prKey, reasons: result.reasons, nextActions: [] };
-			break;
-		case "skipped_test_only":
-			nextStage = { kind: "reviewing", prKey, mode: item.reviewCycles > 0 ? "incremental" : "full", cycle: item.reviewCycles + 1 };
-			break;
-		case "blocked_secrets":
-			nextStage = { kind: "blocked", reason: `证据含疑似凭据：${result.reasons.join("；")}`, recoverable: false };
-			break;
+		case "seat_finished":
+			return applySeatResult(state, result, now);
+		case "launch_failed":
+			return { ...recordRun(state, result.targetKey, result.mark, `席位启动失败：${result.error}`, now), updatedAt: now };
+		case "action_finished":
+			return { ...recordRun(state, result.targetKey, result.mark, result.note, now), updatedAt: now };
+		case "action_blocked":
+			return { ...blockTarget(state, result.targetKey, result.reason, now), updatedAt: now };
 	}
-	return {
-		...state,
-		items: {
-			...state.items,
-			[targetKey]: { ...item, stage: nextStage, revision: item.revision + 1, updatedAt: now },
-		},
-		updatedAt: now,
-	};
 }
 
-export function applyLandPrOutcome(state: AgendaState, targetKey: string, outcome: LandOutcome, now: Millis): AgendaState {
-	const item = state.items[targetKey];
-	if (item === undefined || item.prRef === null) return state;
-	const prKey = refKey(item.prRef);
-	let nextStage: ItemStage;
-	let lastError: string | null = null;
-	switch (outcome.kind) {
-		case "merged":
-			nextStage =
-				item.spec.parent !== null ? { kind: "merged_to_buffer", mergeCommit: outcome.head, prNumber: item.prRef.number } : { kind: "done" };
-			break;
-		case "conflict":
-			lastError = `rebase 冲突：${outcome.files.join(", ")}`;
-			nextStage = { kind: "implementing", prKey, reason: lastError, attempt: item.revision + 1 };
-			break;
-		case "patch_changed":
-			lastError = `rebase 后补丁变化（${outcome.oldPatch.slice(0, 7)} -> ${outcome.newPatch.slice(0, 7)}），需增量复核`;
-			nextStage = { kind: "reviewing", prKey, mode: "incremental", cycle: item.reviewCycles + 1 };
-			break;
-		case "checks_failed":
-			lastError = outcome.detail;
-			nextStage = { kind: "implementing", prKey, reason: `落盘前检查失败：${outcome.detail}`, attempt: item.revision + 1 };
-			break;
-		case "not_merge_ready":
-			lastError = outcome.diagnostics.map((d) => `${d.where}: ${d.message}`).join("；");
-			nextStage = { kind: "implementing", prKey, reason: `不满足合并前提：${lastError}`, attempt: item.revision + 1 };
-			break;
-		case "merge_refused":
-		case "readback_failed":
-			lastError = outcome.detail;
-			nextStage = { kind: "blocked", reason: `落盘失败：${outcome.detail}`, recoverable: true };
-			break;
-	}
-	return {
-		...state,
-		items: {
-			...state.items,
-			[targetKey]: { ...item, stage: nextStage, lastError, revision: item.revision + 1, updatedAt: now },
-		},
-		updatedAt: now,
-	};
-}
-
-export function applyLandTreeOutcome(state: AgendaState, outcome: TreeLandOutcome, now: Millis): AgendaState {
-	let closure: TreeClosureStage;
-	switch (outcome.kind) {
-		case "merged":
-			closure = { kind: "done" };
-			break;
-		case "not_merge_ready":
-			closure = {
-				kind: "waiting_tree_prs",
-				missingRepos: [],
-				problems: outcome.diagnostics.map((d) => `${d.where}: ${d.message}`),
-			};
-			break;
-		case "pr_blocked":
-			closure = {
-				kind: "blocked",
-				reason: `tree PR ${refKey(outcome.pr)} 落盘受阻：${outcome.outcome.kind}`,
-			};
-			break;
-		case "readback_failed":
-			closure = { kind: "blocked", reason: `树落盘读回失败：${outcome.detail}` };
-			break;
-	}
-	return { ...state, closure, updatedAt: now };
-}
-
-export function applySeatEscalation(state: AgendaState, targetKey: string, reason: string, now: Millis): AgendaState {
-	if (state.integration !== null && state.integration.spec.key === targetKey) {
-		return {
-			...state,
-			integration: {
-				...state.integration,
-				stage: { kind: "blocked", reason },
-				lastError: reason,
-				revision: state.integration.revision + 1,
-				updatedAt: now,
-			},
+export function retryAgenda(state: AgendaState, now: Millis): AgendaState {
+	const items: Record<string, ItemRecord> = {};
+	for (const item of Object.values(state.items)) {
+		items[item.key] = {
+			...item,
+			stage: item.stage.kind === "blocked" ? { kind: "pending_deps", waitingOn: [] } : item.stage,
+			reviewCycles: 0,
+			lastFailVerdict: null,
+			ciFixCycles: 0,
+			lastFailedHead: null,
+			runs: null,
+			lastError: null,
 			updatedAt: now,
 		};
 	}
-	const item = state.items[targetKey];
-	if (item === undefined) return state;
-	return {
-		...state,
-		items: {
-			...state.items,
-			[targetKey]: {
-				...item,
-				stage: { kind: "blocked", reason, recoverable: false },
-				lastError: reason,
-				revision: item.revision + 1,
-				updatedAt: now,
-			},
-		},
-		updatedAt: now,
-	};
+	const integration =
+		state.integration === null
+			? null
+			: {
+					...state.integration,
+					stage:
+						state.integration.stage.kind === "blocked"
+							? ({ kind: "waiting_children", unmergedChildren: [] } as const)
+							: state.integration.stage,
+					runs: null,
+					lastError: null,
+					updatedAt: now,
+				};
+	const closure =
+		state.closure === null
+			? null
+			: {
+					...state.closure,
+					stage: state.closure.stage.kind === "blocked" ? ({ kind: "waiting_items" } as const) : state.closure.stage,
+					runs: null,
+					lastError: null,
+					updatedAt: now,
+				};
+	return { ...state, status: "running", items, integration, closure, updatedAt: now };
 }
 
-export function planEffects(state: AgendaState, policy: ConductorPolicy): readonly ConductorEffect[] {
+export function planEffects(
+	state: AgendaState,
+	graph: TallyGraph,
+	policy: ConductorPolicy,
+	inflight: InflightEffects,
+): readonly ConductorEffect[] {
+	if (state.graphErrors.length > 0) return [];
 	const effects: ConductorEffect[] = [];
-	const busyTargets = new Set(Object.values(state.activeSeats).map((s) => s.targetKey));
-	let seatSlots = Math.max(0, policy.maxConcurrentSeats - Object.keys(state.activeSeats).length);
+	const nodes = new Map(graph.nodes.map((n) => [n.key, n]));
+	const busy = new Set(inflight.keys());
+	const kinds = [...inflight.values()];
+	const seatsInUse = kinds.filter((k) => k === "launch_seat").length;
+	let landBusy = kinds.some((k) => k === "land_pr" || k === "land_tree");
+	let seatSlots = Math.max(0, policy.maxConcurrentSeats - seatsInUse);
 
 	for (const item of Object.values(state.items)) {
-		const key = item.spec.key;
-		if (busyTargets.has(key)) continue;
+		const spec = nodes.get(item.key);
+		if (spec === undefined || busy.has(item.key) || item.prRef === null) continue;
+		const mark = stageMark(item.stage, item.prHead);
 		switch (item.stage.kind) {
 			case "replaying_evidence":
-				if (item.prRef !== null) {
-					effects.push({ kind: "replay_evidence", targetKey: key, ref: item.prRef, isIntegration: false });
-				}
+				effects.push({ kind: "replay_evidence", targetKey: item.key, ref: item.prRef, isIntegration: false, mark });
 				break;
 			case "publishing_evidence":
-				if (item.prRef !== null) {
-					effects.push({ kind: "publish_evidence", targetKey: key, ref: item.prRef, isIntegration: false });
-				}
+				effects.push({ kind: "publish_evidence", targetKey: item.key, ref: item.prRef, isIntegration: false, mark });
 				break;
 			case "landing":
-				if (item.prRef !== null) {
-					effects.push({ kind: "land_pr", targetKey: key, prRef: item.prRef, issueRef: item.spec.ref });
-				}
+				if (landBusy) break;
+				landBusy = true;
+				effects.push({ kind: "land_pr", targetKey: item.key, prRef: item.prRef, issueRef: spec.ref, mark });
 				break;
 			default:
 				break;
 		}
 	}
 
-	if (state.integration !== null && !busyTargets.has(state.integration.spec.key)) {
-		if (state.integration.stage.kind === "replaying_evidence") {
-			effects.push({
-				kind: "replay_evidence",
-				targetKey: state.integration.spec.key,
-				ref: state.integration.spec.ref,
-				isIntegration: true,
-			});
-		} else if (state.integration.stage.kind === "publishing_evidence") {
-			effects.push({
-				kind: "publish_evidence",
-				targetKey: state.integration.spec.key,
-				ref: state.integration.spec.ref,
-				isIntegration: true,
-			});
+	const integration = state.integration;
+	const integrationSpec = integration === null ? undefined : nodes.get(integration.key);
+	if (integration !== null && integrationSpec !== undefined && !busy.has(integration.key)) {
+		const mark = stageMark(integration.stage, null);
+		if (integration.stage.kind === "replaying_evidence") {
+			effects.push({ kind: "replay_evidence", targetKey: integration.key, ref: integrationSpec.ref, isIntegration: true, mark });
+		} else if (integration.stage.kind === "publishing_evidence") {
+			effects.push({ kind: "publish_evidence", targetKey: integration.key, ref: integrationSpec.ref, isIntegration: true, mark });
 		}
 	}
 
-	if (state.closure !== null && state.closure.kind === "landing_tree" && Object.keys(state.activeSeats).length === 0) {
-		effects.push({ kind: "land_tree", rootRef: state.root });
+	const closure = state.closure;
+	if (closure !== null && !busy.has(state.rootKey)) {
+		const mark = stageMark(closure.stage, null);
+		if (closure.stage.kind === "opening_tree_prs") {
+			effects.push({ kind: "open_tree_prs", targetKey: state.rootKey, rootRef: graph.root, repos: closure.stage.missingRepos, mark });
+		} else if (closure.stage.kind === "landing_tree" && !landBusy && seatsInUse === 0) {
+			landBusy = true;
+			effects.push({ kind: "land_tree", targetKey: state.rootKey, rootRef: graph.root, mark });
+		}
 	}
 
 	for (const item of Object.values(state.items)) {
 		if (seatSlots <= 0) break;
-		const key = item.spec.key;
-		if (busyTargets.has(key)) continue;
+		if (busy.has(item.key) || !nodes.has(item.key)) continue;
+		const mark = stageMark(item.stage, item.prHead);
 		switch (item.stage.kind) {
 			case "implementing":
-				effects.push({ kind: "launch_seat", targetKey: key, role: "deliver", revision: item.revision, reason: item.stage.reason });
-				seatSlots -= 1;
-				break;
-			case "publishing":
 				effects.push({
 					kind: "launch_seat",
-					targetKey: key,
+					targetKey: item.key,
 					role: "deliver",
 					revision: item.revision,
-					reason: item.stage.reasons.join("；"),
+					reason: item.stage.reason,
+					mark,
 				});
 				seatSlots -= 1;
 				break;
+			case "publishing":
 			case "collecting_evidence":
 				effects.push({
 					kind: "launch_seat",
-					targetKey: key,
+					targetKey: item.key,
 					role: "deliver",
 					revision: item.revision,
 					reason: item.stage.reasons.join("；"),
+					mark,
 				});
 				seatSlots -= 1;
 				break;
 			case "reviewing":
 				effects.push({
 					kind: "launch_seat",
-					targetKey: key,
+					targetKey: item.key,
 					role: "review",
 					revision: item.revision,
 					reason: `${item.stage.mode} review (cycle ${item.stage.cycle})`,
+					mark,
 				});
 				seatSlots -= 1;
 				break;
@@ -606,32 +578,38 @@ export function planEffects(state: AgendaState, policy: ConductorPolicy): readon
 
 	if (
 		seatSlots > 0 &&
-		state.integration !== null &&
-		!busyTargets.has(state.integration.spec.key) &&
-		state.integration.stage.kind === "collecting_evidence"
+		integration !== null &&
+		integrationSpec !== undefined &&
+		!busy.has(integration.key) &&
+		integration.stage.kind === "collecting_evidence"
 	) {
 		effects.push({
 			kind: "launch_seat",
-			targetKey: state.integration.spec.key,
+			targetKey: integration.key,
 			role: "integration",
-			revision: state.integration.revision,
-			reason: state.integration.stage.reasons.join("；"),
+			revision: integration.revision,
+			reason: integration.stage.reasons.join("；"),
+			mark: stageMark(integration.stage, null),
 		});
 	}
 
 	return effects;
 }
 
-export function deriveAgendaStatus(state: AgendaState, policy: ConductorPolicy): AgendaStatus {
+export function deriveAgendaStatus(
+	state: AgendaState,
+	graph: TallyGraph,
+	policy: ConductorPolicy,
+	inflight: InflightEffects,
+): AgendaStatus {
 	if (state.status === "stopped") return "stopped";
-	const allItemsTerminal = Object.values(state.items).every((i) =>
-		state.isTree ? i.stage.kind === "done" || i.stage.kind === "merged_to_buffer" : i.stage.kind === "done",
-	);
-	const treeDone = !state.isTree || state.closure?.kind === "done";
-	if (allItemsTerminal && treeDone) return "completed";
-	const hasActive = Object.keys(state.activeSeats).length > 0;
-	const hasEffects = planEffects(state, policy).length > 0;
-	const hasWaiting = Object.values(state.items).some((i) => i.stage.kind === "waiting_ci") || state.closure?.kind === "waiting_tree_prs";
-	if (!hasActive && !hasEffects && !hasWaiting) return "blocked";
-	return "running";
+	if (state.graphErrors.length > 0) return "blocked";
+	const terminal = (i: ItemRecord): boolean => i.stage.kind === "done" || (graph.isTree && i.stage.kind === "merged_to_buffer");
+	if (Object.values(state.items).every(terminal) && (state.closure === null || state.closure.stage.kind === "done")) {
+		return "completed";
+	}
+	if (inflight.size > 0) return "running";
+	if (planEffects(state, graph, policy, inflight).length > 0) return "running";
+	const waiting = Object.values(state.items).some((i) => i.stage.kind === "waiting_ci") || state.closure?.stage.kind === "waiting_tree_prs";
+	return waiting ? "running" : "blocked";
 }

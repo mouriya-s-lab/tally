@@ -110,7 +110,9 @@ export type IntegrationAssessment =
 
 export type TreeClosureAssessment =
   | { readonly kind: "closed" }
-  | { readonly kind: "blocked"; readonly problems: readonly Diagnostic[]; readonly missingTreePrRepos: readonly Repo[]; readonly repos: readonly Repo[] }
+  | { readonly kind: "needs_tree_prs"; readonly missingRepos: readonly Repo[]; readonly problems: readonly Diagnostic[] }
+  | { readonly kind: "waiting"; readonly reasons: readonly string[] }
+  | { readonly kind: "blocked"; readonly problems: readonly Diagnostic[] }
   | { readonly kind: "ready_to_land"; readonly treePrs: readonly { readonly repo: Repo; readonly pr: Ref }[]; readonly repos: readonly Repo[] };
 
 export type PublishEvidenceResult =

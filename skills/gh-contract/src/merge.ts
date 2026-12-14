@@ -112,12 +112,25 @@ export type TreeStatus = {
   readonly repos: readonly Repo[];
   readonly treePrs: readonly { readonly repo: Repo; readonly pr: Ref }[];
   readonly problems: readonly Diagnostic[];
+  readonly missingTreePrRepos: readonly Repo[];
+  readonly waiting: readonly Diagnostic[];
+  readonly blocking: readonly Diagnostic[];
 };
 
 export async function treeStatus(rootRef: Ref): Promise<TreeStatus> {
   const root = await getIssue(rootRef);
   const d: Diagnostic[] = [];
-  if (root.subIssues.length === 0) return { root, repos: [], treePrs: [], problems: [err(refKey(rootRef), "没有 sub-issue，不是树根")] };
+  if (root.subIssues.length === 0) {
+    const notRoot = err(refKey(rootRef), "没有 sub-issue，不是树根");
+    return { root, repos: [], treePrs: [], problems: [notRoot], missingTreePrRepos: [], waiting: [], blocking: [notRoot] };
+  }
+  const missingTreePrRepos: Repo[] = [];
+  const missingTreePr: Diagnostic[] = [];
+  const waiting: Diagnostic[] = [];
+  const wait = (x: Diagnostic): void => {
+    waiting.push(x);
+    d.push(x);
+  };
   const buffer = treeBranch(root.ref);
   const cache = new Map<string, MergedPr[]>();
   const repos: Repo[] = [root.ref.repo];
@@ -177,7 +190,12 @@ export async function treeStatus(rootRef: Ref): Promise<TreeStatus> {
     const open = await prsFrom(repo, buffer, "open");
     const merged = await prsFrom(repo, buffer, "merged");
     if (open.length === 0) {
-      if (merged.length === 0) d.push(err(repoKey(repo), `没有从 ${buffer} 合入默认分支的 tree PR`));
+      if (merged.length === 0) {
+        const missing = err(repoKey(repo), `没有从 ${buffer} 合入默认分支的 tree PR`);
+        d.push(missing);
+        missingTreePr.push(missing);
+        missingTreePrRepos.push(repo);
+      }
       continue;
     }
     if (open.length > 1) d.push(err(repoKey(repo), `${buffer} 有 ${open.length} 个 open tree PR：${open.map(refKey).join(", ")}`));
@@ -188,16 +206,17 @@ export async function treeStatus(rootRef: Ref): Promise<TreeStatus> {
       if (id.target?.kind !== "tree") d.push(err(refKey(r), `第一行必须是 \`Tree ${refKey(root.ref)}\``));
       d.push(...checkTreePr(pr, root).map((x) => ({ ...x, where: `${refKey(r)} ${x.where}` })));
       if (pr.mergeable === "CONFLICTING") d.push(err(refKey(r), `mergeable = CONFLICTING（存在合并冲突，先解决冲突）`));
-      else if (pr.mergeable !== "MERGEABLE") d.push(err(refKey(r), `mergeable = ${pr.mergeable}（GitHub 正在计算可合并性，稍后重试）`));
+      else if (pr.mergeable !== "MERGEABLE") wait(err(refKey(r), `mergeable = ${pr.mergeable}（GitHub 正在计算可合并性，稍后重试）`));
       for (const c of pr.checks) {
         if (c.name.startsWith("evidence/")) continue;
-        if (c.state === "pending") d.push(err(refKey(r), `${c.name}：pending（检查仍在运行，等待完成）`));
+        if (c.state === "pending") wait(err(refKey(r), `${c.name}：pending（检查仍在运行，等待完成）`));
         else if (c.state !== "success") d.push(err(refKey(r), `${c.name}：${c.state}（先修复失败检查）`));
       }
       treePrs.push({ repo, pr: r });
     }
   }
-  return { root, repos, treePrs, problems: d };
+  const blocking = d.filter((x) => x.severity === "error" && !waiting.includes(x) && !missingTreePr.includes(x));
+  return { root, repos, treePrs, problems: d, missingTreePrRepos, waiting, blocking };
 }
 
 export async function treeMergeReady(rootRef: Ref): Promise<Diagnostic[]> {

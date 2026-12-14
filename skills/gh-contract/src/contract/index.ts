@@ -5,6 +5,7 @@ export { fetchWithReport } from "../fetch.ts";
 export { parseVerdict, type Verdict, verdictText } from "../gate.ts";
 export { getIssue, getPr, postComment, repoDefaultBranch } from "../github.ts";
 export type { LandOutcome, TreeLandOutcome } from "../land.ts";
+export { type OpenedTreePr, renderTreePrBody } from "../tree-pr.ts";
 export { parseRef, parseRepo, type Ref, type Repo, refKey, repoKey, sameRef, sameRepo, treeBranch } from "../ref.ts";
 export {
   assessIntegration,
@@ -19,6 +20,7 @@ export {
   landIssueTree,
   landItemPr,
   loadTallyGraph,
+  openMissingTreePrs,
   outcomeCountSummary,
   postReviewVerdict,
   prPackStatus,

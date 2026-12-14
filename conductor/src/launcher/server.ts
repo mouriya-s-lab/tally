@@ -79,7 +79,7 @@ export async function serveLauncher(options: LinkServerOptions): Promise<LinkSer
 			outcome = "rejected";
 			body = "<p>Direct user navigation required.</p>";
 		} else {
-			const target = await resolveTarget({ pathname: url.pathname, search: url.search });
+			const target = resolveTarget(url.pathname);
 			if (!target.ok) {
 				status = 400;
 				title = "rejected";

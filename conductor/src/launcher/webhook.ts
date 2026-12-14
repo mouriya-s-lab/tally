@@ -100,7 +100,7 @@ export async function serveWebhook(options: WebhookOptions): Promise<WebhookList
 			answer(500, "unavailable", settings.error);
 			return;
 		}
-		const decision = await decideIssuesEvent(payload, settings.value);
+		const decision = decideIssuesEvent(payload, settings.value);
 		if (decision.kind === "ignored") {
 			answer(202, "ignored", decision.reason);
 			return;

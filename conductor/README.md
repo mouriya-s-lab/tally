@@ -5,8 +5,9 @@
 ## 能力边界
 
 - **直接绑定 `ghc` 契约**：通过同仓 TypeScript 直接 import 读取 DAG、检查证据与 review 结论、执行 `ev replay` / `ev publish`、发布 `gate header` 与执行 `land`，不重复实现规则。
-- **三类状态机**：独立管理单 issue（`Item`）、树内总体验收（`Integration`）与树关闭（`TreeClosure`），确定性操作（自动回放过期 `run` 证据、发布证据包、生成 review 首行、落盘）由 daemon 直接执行，不消耗模型上下文。
-- **独立 daemon**：通过 `tally-conductor` 前台运行或后台常驻；`tally-launcher` 提供本机启动链接（`127.0.0.1:47591`）与 GitHub App webhook，直接拉起 detached daemon。
+- **三类状态机**：独立管理单 issue（`Item`）、树内总体验收（`Integration`）与树关闭（`TreeClosure`），每轮从 GitHub 读回推导阶段。确定性操作（自动回放过期 `run` 证据、在审查前发布证据包、生成 review 首行、按 `tree.md` 模板为缺少 Tree PR 的仓库开 PR、落盘）由 daemon 直接执行，不消耗模型上下文。
+- **有界收敛**：同一 PR head 上的同一步（席位、回放、发布、落盘）连续 `maxRunsWithoutProgress` 次没有推进即标记阻塞；CI 修复按不同的失败 head 计数，review 按不同的 FAIL 结论计数。席位超过 `seatIdleTimeoutSeconds` 没有任何输出时中止并从会话文件恢复。阻塞项在 issue 关闭或执行 `retry` 前保持阻塞；`autoLand`、`autoPublishEvidence` 关闭时对应步骤等人工处理。
+- **独立 daemon**：通过 `tally-conductor` 前台运行或后台常驻，每个 agenda 同时只允许一个 daemon；`tally-launcher` 提供本机启动链接（`http://127.0.0.1:47591/<owner>/<repo>/issues/<N>`）与 GitHub App webhook，直接拉起 detached daemon。
 - **双 Harness（零凭据介入）**：
   - `omp`（默认 `omp --profile tally`）：通过 `omp --profile <name> --mode rpc` 直接作为子进程驱动，使用原生全默认 profile，不安装重插件、不读写凭据，便于后期自行在 profile 内定制。
   - `agy` / `oar:antigravity`：经 `@botiverse/oar` 连接本机 `agy acp`，零改动 `~/.gemini` 与本机默认设置，仅附加无凭据 loopback MCP URL。
@@ -19,9 +20,13 @@ dataDir: ~/.local/state/tally-conductor
 policy:
   maxConcurrentSeats: 3
   recomputeIntervalSeconds: 60
+  ciPollSeconds: 20
+  landTimeoutSeconds: 1800
+  seatIdleTimeoutSeconds: 600
   maxReviewCycles: 3
   maxReplayAttempts: 2
   maxCiFixCycles: 3
+  maxRunsWithoutProgress: 3
   autoReplayEvidence: true
   autoPublishEvidence: true
   autoLand: true
@@ -46,9 +51,13 @@ launcher:
 ```bash
 cd conductor && bun install
 
-# 前台运行或后台启动独立 daemon
+# 前台运行或后台启动独立 daemon；--once 只对照 GitHub 推导一次并保存状态
 bun src/runtime/cli.ts run owner/repo#123
+bun src/runtime/cli.ts run owner/repo#123 --once --json
 bun src/runtime/cli.ts start owner/repo#123 --harness agy
+
+# 已停止的 agenda：清除阻塞与重试计数后重新启动
+bun src/runtime/cli.ts retry owner/repo#123
 
 # 查看、停止与读日志
 bun src/runtime/cli.ts ls

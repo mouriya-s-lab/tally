@@ -1,24 +1,32 @@
 ---
 name: writing-complex-issues
-description: 复杂立项与 Issue 树场景路由：先区分多独立专题规划（防跨树耦合与单会话失控）、单棵可执行 Issue 树（--shape 4 种树形）与追溯/修订，再路由到对应下层 skill。单个 issue 转 writing-issue。
+description: 复杂立项与 Issue 树路由：先区分多独立专题规划、4 种可执行树形（--shape）与追溯树，只读命中的 1 份细则；单 PR 可闭合的任务转 writing-issue。
 ---
 
-# writing-complex-issues：复杂立项与 Issue 树路由
+# writing-complex-issues：Issue 树与复杂立项路由
 
-本 skill 只负责**复杂立项的场景分流与防失控红线**。下一层 skill 按同级相对路径 `../<name>/SKILL.md` 只读命中的那 1 份。
+围绕同一专题产出 2+ 个可独立合入的 issue 时建树（拆不开的单个改动转 `../writing-issue/SKILL.md`；互不相关的问题不强行同树）。按表只读命中的 1 份细则：
 
-## 第 0 步：先判场景（严禁把多个独立大任务塞进同一棵树）
-
-| 任务特征 | 进入 skill | 对应模板 / 动作 |
+| 场景 / 树形 | 模板 / 动作 | 细则 |
 |---|---|---|
-| 只有一个独立可合入的改动（或改一处让所有调用方同时坏掉、拆不开） | `../writing-issue/SKILL.md` | 单 issue |
-| 一次提出**多个独立大型任务 / 多专题跨仓规划** | `../tally-issue-portfolio/SKILL.md` | 先出轻量总纲拆独立专题，一树一独立干净会话 |
-| 围绕**单个专题**拆出 2+ 个可独立合入的 child（`根因扩散` / `外部变更` / `新能力` / `发现成组`） | `../tally-issue-tree/SKILL.md` | `ghc template --shape <树形>` + `--role` + `--integration` |
-| 组织已落地工作的 `追溯` 树、修订活跃树、发设计修正 comment 或 re-parent | `../tally-issue-amend/SKILL.md` | `ghc template --shape 追溯` / comment 层 |
+| 一次提出多个独立大型专题 / 跨仓路线图 | 先切独立专题，一树一独立会话 | [portfolio.md](references/portfolio.md) |
+| `根因扩散`（既有 bug 追到根因 A，消费方 B/C/D 跟着改） | `ghc template --shape 根因扩散` | [shape-root-cause.md](references/shape-root-cause.md) |
+| `外部变更`（上游/平台变化，多不共享代码的单元各自适配） | `ghc template --shape 外部变更` | [shape-external.md](references/shape-external.md) |
+| `新能力`（绿地新能力/新契约，多部件协同落地） | `ghc template --shape 新能力` | [shape-feature.md](references/shape-feature.md) |
+| `发现成组`（审计/review 多条发现，按结构根因聚守则） | `ghc template --shape 发现成组` | [shape-findings.md](references/shape-findings.md) |
+| `追溯`（事后归档已落地工作） | `ghc template --shape 追溯` | [retroactive.md](references/retroactive.md) |
 
-## 跨场景防失控红线
+## 单棵可执行树共用流程
 
-- **独立任务不耦合**：`Depends on` 只表达已交付行为的后置条件；共享测试环境/试验床排期、跨任务同文件修改严禁写入 `Depends on`。
-- **确定性核对不派 LLM**：草稿静态校验交 `ghc lint --dir` 与一次性脚本（SHA/路径存在性、占位符与本地路径零泄漏、引用完整性），严禁派 LLM 子代理逐条敲 `git show`/`rg` 查锚点。
-- **发布前有界收敛**：草稿期最多 1 轮阻塞级自审（首查原始意图与独立性，0 blocking 即发布）；**严禁设定「连续一轮无新发现才结束」**，发布且 `ghc lint --tree` 通过即收尾。
-- **按需查工具**：`ghc` 参数与退出码见 `../gh-contract/SKILL.md`。
+观察、原始意图、原因和预期结果写法遵循 `../writing-issue/SKILL.md`；各 child 按 `--scene` 读 `../writing-issue/references/scene-*.md`（无代码 child 读 `../writing-issue/references/no-code.md`）。
+
+1. **按责任单元切分**：每个 child 对应一个责任单元（部件、边界或入口面），不按用户功能切；用户功能写入 `--integration` 总体验收。每项跨单元状态/规则恰有 1 个 owner（读代码确认）；owner 在同 PR 交付契约代码、真实行为与最薄真实入口，不另立空壳基座 child。child 若需锁、对账或补偿才能与 sibling 一致，说明切分或 owner 有误，直接重切。
+2. **依赖只写行为后置**：`Depends on` 仅指向已交付行为的后置条件；共享测试环境排期与同文件修改由交付期分批处理，不写进依赖图。
+3. **写作期只收口目标级与契约级分叉**：会改变操作员观察结果或迫使另一单元同步改动的分叉必须在树根裁决（单元内部命名/结构留给 PR）；可查事实当场查实，操作员独有业务/授权取舍一次问清，追溯不到既有承诺的进口目标不立 child。
+4. **草稿期离线检查 + 单轮阻塞核对**：草稿目录放 `root.md` 与 `<名字>.md`（草稿间用 `{名字}` 互引，现场包与原始意图只在 `root.md` 写）。跑 `ghc lint --dir <目录> --repo <owner/repo>` 退出 0 后，发布前对照原始意图做**最多 1 轮阻塞级核对**（只拦任务独立性被破坏、跨单元契约未闭合或冲突、现场站不住、结果存在硬洞四类问题；措辞与微调不返工）。
+5. **按序发布即收尾**：
+   1. `gh issue create` 创建树根（范围不含 child 编号，发布后不回填）；
+   2. 有新裁决条款时在树根发 append-only 决策 comment（条款首行标 `§N`，替换草稿中的 `决策 <comment-id>`）；
+   3. 按上游到下游依次创建 children，每建一个把其余草稿的 `{名字}` 替换为真实 `owner/repo#N`；
+   4. 创建总体验收 issue；
+   5. 按 `../writing-issue/references/amend.md` 挂接全部 sub-issue，跑 `ghc lint <树根> --tree` 退出 0 即完成并回报结果（后续实质修订走 `amend.md`）。

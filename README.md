@@ -8,20 +8,20 @@
 
 本仓库统一维护这套工作流的三个部分：
 
-- **路由与场景 Skill（`skills/`）**：5 个顶层薄路由 skill（`writing-issue`、`writing-complex-issues`、`delivering-issues`、`writing-pr`、`review-pr`）按任务规模、模板路由与证明分层把会话精确导向对应的下层隐藏场景 skill（`tally-*`，标 `disable-model-invocation: true`）及其 1:1 模板细则（5 种 `--scene`、4 种 `--shape`、4 类外部证明面），避免无关场景规则污染上下文；另配 `gh-contract` 与 `gh-attachment` 两个工具 skill。
-- **确定性核验 CLI（`ghc`）**：把模板解析、结构与依赖检查、现场包与漂移对比、证据采集与校验、review 结论补丁绑定、合并前提与 `ghc land` 落盘等所有有确定答案的环节收进程序化检查，不靠人工或模型重复核对。
+- **路由与场景 Skill（`skills/`）**：5 个流程路由 skill（`writing-issue`、`writing-complex-issues`、`delivering-issues`、`writing-pr`、`review-pr`）各自按任务规模、模板路由与证明分层 1 跳导向 `references/` 下对应的单场景细则（5 种 `--scene`、4 种 `--shape`、多专题规划、4 类外部证明面等），避免无关规则进入上下文；另配 `gh-contract` 与 `gh-attachment` 两个工具 skill。
+- **确定性核验 CLI（`ghc`）**：把模板解析、结构与依赖检查、现场包与漂移对比、证据采集/回放与 L0–L2 补丁等价校验、review 结论补丁绑定、合并前提与 `ghc land` 落盘等所有有确定答案的环节收进程序化检查，不靠人工或模型重复核对。
 - **专属状态机处理器（[`conductor/`](conductor/README.md)）**：面向 `tally` 工作流的独立 daemon issue 处理器，直接 import `ghc` 契约层，无 pane 依赖、无凭据托管，支持全默认 `omp --profile`（经 RPC）与原生 `agy acp`（经 `@botiverse/oar`）双 harness。
 
-### 顶层入口与工具 Skill
+### Skill 清单
 
-| Skill | 职责与路由下层 |
+| Skill | 职责与 1 跳场景细则（`references/`） |
 |---|---|
-| [`writing-issue`](skills/writing-issue/SKILL.md) | 单 issue 立项路由 → `tally-issue-single`（5 种 `--scene` 细则）、`tally-issue-nocode`、`tally-issue-amend` |
-| [`writing-complex-issues`](skills/writing-complex-issues/SKILL.md) | 复杂立项与 Issue 树路由 → `tally-issue-portfolio`（多专题解耦）、`tally-issue-tree`（4 种 `--shape` 细则 + 草稿期单轮阻塞自审）、`tally-issue-amend` |
-| [`delivering-issues`](skills/delivering-issues/SKILL.md) | 交付路由 → `tally-deliver-triage`（核查与无代码关闭）、`tally-deliver-single`、`tally-deliver-tree`（缓冲分支/总体验收/Tree PR）、`tally-contract-gap` |
-| [`writing-pr`](skills/writing-pr/SKILL.md) | PR 与证明分层路由 → `tally-pr-testable`（纯可测试面免 `ghc ev`）、`tally-pr-evidence`（`gui`/`iac`/`agent-config`/回退细则）、`tally-pr-nocode` |
-| [`review-pr`](skills/review-pr/SKILL.md) | 独立只读审查与落盘路由 → `tally-review-code`、`tally-review-nocode`、`tally-review-delta`（增量复核与止损、`ghc land`、关闭资格） |
-| [`gh-contract`](skills/gh-contract/SKILL.md) | 隐藏工具 skill：`ghc` CLI 抓取、模板、lint、证据、review 结论首行、合并前提与落盘 |
+| [`writing-issue`](skills/writing-issue/SKILL.md) | 单 issue 路由 → 5 种 `--scene`、`no-code`、`amend`（修订/comment 层/sub-issue） |
+| [`writing-complex-issues`](skills/writing-complex-issues/SKILL.md) | Issue 树与多专题路由 → `portfolio`（多专题解耦）、4 种 `--shape`、`retroactive`（追溯） |
+| [`delivering-issues`](skills/delivering-issues/SKILL.md) | 交付路由 → `triage`（无代码关闭）、`standalone`、`tree`（缓冲分支/总体验收/Tree PR）、`contract-gap` |
+| [`writing-pr`](skills/writing-pr/SKILL.md) | PR 与证明分层路由 → `testable`（纯可测试面免 `ghc ev`）、`evidence`（`gui`/`iac`/`agent-config`/回退与 `ev replay`）、`no-code` |
+| [`review-pr`](skills/review-pr/SKILL.md) | 独立只读审查路由 → `code`（标准首次审查）、`no-code`、`delta`（增量复核、止损与 `ghc land`） |
+| [`gh-contract`](skills/gh-contract/SKILL.md) | 隐藏工具 skill：`ghc` CLI 抓取、模板、lint、证据采集/回放、review 结论首行、合并前提与落盘 |
 | [`gh-attachment`](skills/gh-attachment/SKILL.md) | 上传图片与视频为 GitHub 附件，`ghc ev` 经它上传证据截图 |
 
 ## 安装
@@ -33,7 +33,7 @@ npx skills add mouriya-s-lab/tally --skill '*' --global --agent codex claude-cod
 ln -sfn ~/.agents/skills/gh-contract/bin/ghc ~/.local/bin/ghc
 ```
 
-Codex、Claude Code 与 omp 读 `~/.agents/skills/` 的安装副本，Antigravity 与 Antigravity CLI 读 `~/.gemini/config/skills/` 的副本（`tally-*` 与 `gh-contract` 均标 `disable-model-invocation: true`，不占用全局可见 skill 列表，由 5 个顶层路由按相对路径按需加载）。`~/.local/bin` 需在 `PATH` 上。`ghc` 软链指向安装副本，之后更新 skill（含同步新增的下层场景 skill）不必重建软链：
+Codex、Claude Code 与 omp 读 `~/.agents/skills/` 的安装副本，Antigravity 与 Antigravity CLI 读 `~/.gemini/config/skills/` 的副本（`gh-contract` 标 `disable-model-invocation: true`，由流程 skill 按需引用）。`~/.local/bin` 需在 `PATH` 上。`ghc` 软链指向安装副本，之后更新 skill 不必重建软链：
 
 ```bash
 npx skills update --source mouriya-s-lab/tally --discover --global --yes

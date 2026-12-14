@@ -142,7 +142,7 @@ function templateSpec(f: Flags): TemplateSpec {
 const SUBCOMMAND_HELP: Readonly<Record<string, string>> = {
   fetch: `用法：ghc fetch <ref> [--out DIR] [--checkout PATH]... [--json]
 完整抓取 issue/PR 到本地（默认 /tmp/ghc/<owner>-<repo>-<N>）；issue 还写出原始意图 intent.md、展开现场包与 drift、列出 Session 日志。
-issue 的 --checkout 是现场包对比用的已有检出（可多个）；PR 只接受一个 --checkout：路径不存在时克隆该仓库，已有检出须属于同一仓库且无未提交改动，随后抓取 PR head 与 base，HEAD 切到 PR head（游离），origin/<base> 同步到 base。`,
+issue 的 --checkout 是现场包对比用的已有检出（可多个）；PR 只接受一个 --checkout：路径不存在时克隆该仓库，已有检出须属于同一仓库且已跟踪文件无未提交改动，随后抓取 PR head 与 base，HEAD 切到 PR head（游离），origin/<base> 同步到 base。`,
   scene: `用法：
   ghc scene create <name> --repo owner/repo [--json]
   ghc scene commit <name> <path>... [--json]

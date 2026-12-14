@@ -323,11 +323,11 @@ async function resolveCheckouts(paths: readonly string[]): Promise<Checkout[]> {
   }
 }
 
-export type CheckoutPlan = { readonly kind: "clone"; readonly path: string } | { readonly kind: "reuse"; readonly path: string };
+type CheckoutPlan = { readonly kind: "clone"; readonly path: string } | { readonly kind: "reuse"; readonly path: string };
 
 export type ReviewCheckout = { readonly path: string; readonly head: string; readonly base: string };
 
-export async function planReviewCheckout(repo: Repo, paths: readonly string[]): Promise<CheckoutPlan | null> {
+async function planReviewCheckout(repo: Repo, paths: readonly string[]): Promise<CheckoutPlan | null> {
   if (paths.length > 1) throw new UsageError(`PR 只接受一个 --checkout，收到 ${paths.length} 个`);
   const [raw] = paths;
   if (raw === undefined) return null;
@@ -339,12 +339,8 @@ export async function planReviewCheckout(repo: Repo, paths: readonly string[]): 
   return { kind: "reuse", path: co.path };
 }
 
-export async function placeReviewCheckout(
-  plan: CheckoutPlan,
-  pr: Pick<PrData, "ref" | "headRefOid" | "baseRefName">,
-  clone: (repo: Repo, dir: string) => Promise<void> = cloneRepo,
-): Promise<ReviewCheckout> {
-  if (plan.kind === "clone") await clone(pr.ref.repo, plan.path);
+async function placeReviewCheckout(plan: CheckoutPlan, pr: PrData): Promise<ReviewCheckout> {
+  if (plan.kind === "clone") await cloneRepo(pr.ref.repo, plan.path);
   await fetchRefs(plan.path, "origin", [`+refs/heads/${pr.baseRefName}:refs/remotes/origin/${pr.baseRefName}`, `refs/pull/${pr.ref.number}/head`]);
   await checkoutDetached(plan.path, pr.headRefOid);
   return { path: plan.path, head: await headOf(plan.path), base: `origin/${pr.baseRefName}` };

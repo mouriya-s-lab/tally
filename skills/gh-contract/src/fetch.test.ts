@@ -1,21 +1,49 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { realpathSync } from "node:fs";
-import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
-import { type CheckoutPlan, placeReviewCheckout, planReviewCheckout } from "./fetch.ts";
-import { run, runOk, UsageError } from "./proc.ts";
-
-const GITHUB_URL = "https://github.com/acme/app.git";
-const repo = { owner: "acme", name: "app" };
+import { field, obj } from "./json.ts";
+import { run, runOk } from "./proc.ts";
 
 let root: string;
 let seed: string;
 let upstream: string;
 let prHead: string;
+let prBin: string;
+let issueBin: string;
+let outs = 0;
 let commits = 0;
 
-const git = (dir: string, ...args: string[]): Promise<string> => runOk(["git", "-C", dir, "-c", "user.email=t@example.com", "-c", "user.name=t", ...args]);
+const git = (dir: string, ...args: string[]): Promise<string> =>
+  runOk(["git", "-C", dir, "-c", "user.email=t@example.com", "-c", "user.name=t", "-c", "commit.gpgsign=false", ...args]);
 const rev = async (dir: string, r = "HEAD"): Promise<string> => (await git(dir, "rev-parse", r)).trim();
+const page = (nodes: readonly unknown[]) => ({ pageInfo: { hasNextPage: false, endCursor: null }, nodes });
+
+function fakeGh(name: string, data: unknown): string {
+  const bin = join(root, name);
+  mkdirSync(bin, { recursive: true });
+  const script = [
+    "#!/bin/sh",
+    `if [ "$1" = repo ] && [ "$2" = clone ]; then exec git clone -q --no-tags "${upstream}" "$4"; fi`,
+    "cat <<'EOF'",
+    JSON.stringify({ data }),
+    "EOF",
+    "",
+  ].join("\n");
+  writeFileSync(join(bin, "gh"), script);
+  chmodSync(join(bin, "gh"), 0o755);
+  return bin;
+}
+
+function ghcFetch(bin: string, cwd: string, ...args: string[]): { code: number; stdout: string; stderr: string } {
+  outs += 1;
+  const r = Bun.spawnSync([process.execPath, join(import.meta.dir, "main.ts"), "fetch", ...args, "--out", join(root, "out", String(outs))], {
+    cwd,
+    env: { ...process.env, PATH: `${bin}:${process.env.PATH}` },
+  });
+  return { code: r.exitCode, stdout: r.stdout.toString(), stderr: r.stderr.toString() };
+}
+
 async function advanceBase(): Promise<string> {
   commits += 1;
   await Bun.write(join(seed, "base.txt"), `${commits}\n`);
@@ -32,10 +60,15 @@ async function cloneAs(name: string, originUrl: string): Promise<string> {
   return dir;
 }
 
-async function plan(paths: readonly string[]): Promise<CheckoutPlan> {
-  const p = await planReviewCheckout(repo, paths);
-  if (p === null) throw new Error("planReviewCheckout returned null for a non-empty path list");
-  return p;
+async function snapshot(dir: string): Promise<readonly unknown[]> {
+  const fetchHead = join(dir, ".git", "FETCH_HEAD");
+  return [
+    await rev(dir),
+    (await run(["git", "-C", dir, "symbolic-ref", "-q", "HEAD"])).stdout.trim(),
+    await git(dir, "for-each-ref"),
+    await git(dir, "status", "--porcelain"),
+    existsSync(fetchHead) ? readFileSync(fetchHead, "utf8") : null,
+  ];
 }
 
 async function expectDetachedReview(path: string, baseTip: string): Promise<void> {
@@ -48,7 +81,7 @@ async function expectDetachedReview(path: string, baseTip: string): Promise<void
 beforeAll(async () => {
   root = await mkdtemp("/tmp/ghc-fetch-test-");
   seed = join(root, "seed");
-  upstream = join(root, "upstream.git");
+  upstream = join(root, "github.com", "acme", "app.git");
   await runOk(["git", "init", "-q", "-b", "main", seed]);
   await Bun.write(join(seed, "a.txt"), "one\n");
   await git(seed, "add", ".");
@@ -61,62 +94,138 @@ beforeAll(async () => {
   await git(seed, "switch", "-q", "main");
   await runOk(["git", "init", "-q", "--bare", "-b", "main", upstream]);
   await git(seed, "push", "-q", upstream, "main", `${prHead}:refs/pull/7/head`);
+  const baseOid = await rev(seed);
+
+  prBin = fakeGh("gh-pr", {
+    repository: {
+      issueOrPullRequest: { __typename: "PullRequest" },
+      pullRequest: {
+        title: "feature",
+        state: "OPEN",
+        isDraft: false,
+        body: "feature",
+        url: "https://github.com/acme/app/pull/7",
+        headRefOid: prHead,
+        headRefName: "feature",
+        baseRefName: "main",
+        baseRefOid: baseOid,
+        mergeable: "MERGEABLE",
+        headRepository: { name: "app", owner: { login: "acme" } },
+        repository: { defaultBranchRef: { name: "main" } },
+        author: { login: "t" },
+        labels: page([]),
+        assignees: page([]),
+        reviewRequests: page([]),
+        commits: page([{ commit: { oid: prHead, tree: { oid: "0".repeat(40) }, statusCheckRollup: null } }]),
+        closingIssuesReferences: page([]),
+        files: page([{ path: "feature.txt" }]),
+        comments: page([]),
+        reviews: page([]),
+        reviewThreads: page([]),
+        timelineItems: page([]),
+      },
+    },
+  });
+  issueBin = fakeGh("gh-issue", {
+    repository: {
+      issueOrPullRequest: { __typename: "Issue" },
+      issue: {
+        id: "I_3",
+        title: "issue",
+        state: "OPEN",
+        stateReason: null,
+        body: "issue",
+        createdAt: "2026-11-01T00:00:00Z",
+        lastEditedAt: null,
+        url: "https://github.com/acme/app/issues/3",
+        parent: null,
+        author: { login: "t" },
+        labels: page([]),
+        assignees: page([]),
+        comments: page([]),
+        subIssues: page([]),
+        timelineItems: page([]),
+      },
+    },
+  });
 });
 
 afterAll(async () => {
   await rm(root, { recursive: true, force: true });
 });
 
-describe("PR review checkout", () => {
-  test("a missing path is cloned and left detached on the PR head with origin/<base> at the base tip", async () => {
+describe("ghc fetch --checkout", () => {
+  test("a PR with a missing --checkout path is cloned there, left detached on the PR head with origin/<base> at the base tip, and reported", async () => {
     const baseTip = await advanceBase();
     const path = join(root, "fresh", "review");
-    const p = await plan([path]);
-    expect(p).toEqual({ kind: "clone", path });
 
-    const placed = await placeReviewCheckout(p, { ref: { repo, number: 7 }, headRefOid: prHead, baseRefName: "main" }, async (_repo, dir) => {
-      await runOk(["git", "clone", "-q", "--no-tags", upstream, dir]);
-    });
+    const r = ghcFetch(prBin, root, "acme/app#7", "--checkout", path);
 
-    expect(placed).toEqual({ path, head: prHead, base: "origin/main" });
+    expect(r.code).toBe(0);
+    expect(r.stderr).toContain(`；检出 ${path} 位于 PR head ${prHead}，base origin/main`);
     await expectDetachedReview(path, baseTip);
   });
 
-  test("a clean checkout of the PR's repo is moved in place to the PR head and its stale origin/<base> is refreshed", async () => {
-    const dir = await cloneAs("existing", GITHUB_URL);
+  test("a PR with a clean checkout of its repo moves that checkout in place to the PR head, refreshes origin/<base>, and reports it in --json", async () => {
+    const dir = await cloneAs("existing", upstream);
     const branchTip = await rev(dir);
     const baseTip = await advanceBase();
     expect(await rev(dir, "origin/main")).toBe(branchTip);
 
-    const p = await plan([dir]);
-    expect(p).toEqual({ kind: "reuse", path: realpathSync(dir) });
-    await git(dir, "config", `url.${upstream}.insteadOf`, GITHUB_URL);
+    const r = ghcFetch(prBin, root, "acme/app#7", "--checkout", dir, "--json");
 
-    const placed = await placeReviewCheckout(p, { ref: { repo, number: 7 }, headRefOid: prHead, baseRefName: "main" });
-
-    expect(placed).toEqual({ path: realpathSync(dir), head: prHead, base: "origin/main" });
+    expect(r.code).toBe(0);
+    expect(field(obj(field(obj(JSON.parse(r.stdout), "fetch --json"), "data"), "data"), "checkout")).toEqual({ path: realpathSync(dir), head: prHead, base: "origin/main" });
     await expectDetachedReview(dir, baseTip);
     expect(await rev(dir, "refs/heads/main")).toBe(branchTip);
   });
 
-  test("a non-checkout, another repo's checkout, a checkout with tracked changes, or several paths are refused before HEAD moves", async () => {
+  test("a PR --checkout that is not a checkout, belongs to another repo, has tracked changes, or is given twice exits 2 and leaves the path untouched", async () => {
     const plain = join(root, "plain");
-    await mkdir(plain, { recursive: true });
-    await expect(planReviewCheckout(repo, [plain])).rejects.toThrow(UsageError);
-    await expect(planReviewCheckout(repo, [plain])).rejects.toThrow("is not inside a git checkout");
+    mkdirSync(plain, { recursive: true });
+    const notCheckout = ghcFetch(prBin, root, "acme/app#7", "--checkout", plain);
+    expect(notCheckout.code).toBe(2);
+    expect(notCheckout.stderr).toContain("is not inside a git checkout");
 
-    const other = await cloneAs("other", "https://github.com/other/repo.git");
-    const otherHead = await rev(other);
-    await expect(planReviewCheckout(repo, [other])).rejects.toThrow("--checkout 指向 other/repo，PR 属于 acme/app");
-    expect(await rev(other)).toBe(otherHead);
+    const other = await cloneAs("other", join(root, "github.com", "other", "repo.git"));
+    const otherBefore = await snapshot(other);
+    const otherRepo = ghcFetch(prBin, root, "acme/app#7", "--checkout", other);
+    expect(otherRepo.code).toBe(2);
+    expect(otherRepo.stderr).toContain("--checkout 指向 other/repo，PR 属于 acme/app");
+    expect(await snapshot(other)).toEqual(otherBefore);
 
-    const dirty = await cloneAs("dirty", GITHUB_URL);
-    const dirtyHead = await rev(dirty);
+    const dirty = await cloneAs("dirty", upstream);
     await Bun.write(join(dirty, "a.txt"), "edited\n");
-    await expect(planReviewCheckout(repo, [dirty])).rejects.toThrow("有未提交的改动");
-    expect(await rev(dirty)).toBe(dirtyHead);
-    expect(await Bun.file(join(dirty, "a.txt")).text()).toBe("edited\n");
+    const dirtyBefore = await snapshot(dirty);
+    const dirtyRun = ghcFetch(prBin, root, "acme/app#7", "--checkout", dirty);
+    expect(dirtyRun.code).toBe(2);
+    expect(dirtyRun.stderr).toContain("有未提交的改动");
+    expect(await snapshot(dirty)).toEqual(dirtyBefore);
 
-    await expect(planReviewCheckout(repo, [plain, dirty])).rejects.toThrow("PR 只接受一个 --checkout，收到 2 个");
+    const twice = ghcFetch(prBin, root, "acme/app#7", "--checkout", other, "--checkout", dirty);
+    expect(twice.code).toBe(2);
+    expect(twice.stderr).toContain("PR 只接受一个 --checkout，收到 2 个");
+    expect(await snapshot(other)).toEqual(otherBefore);
+  });
+
+  test("an issue --checkout stays a read-only drift checkout and a PR fetch without --checkout touches no checkout", async () => {
+    const dir = await cloneAs("issue-drift", upstream);
+    await advanceBase();
+    const before = await snapshot(dir);
+
+    const issue = ghcFetch(issueBin, root, "acme/app#3", "--checkout", dir);
+    expect(issue.code).toBe(0);
+    expect(await snapshot(dir)).toEqual(before);
+
+    const missing = join(root, "issue-missing");
+    const issueMissing = ghcFetch(issueBin, root, "acme/app#3", "--checkout", missing);
+    expect(issueMissing.code).toBe(2);
+    expect(issueMissing.stderr).toContain("is not inside a git checkout");
+    expect(existsSync(missing)).toBe(false);
+
+    const plainPr = ghcFetch(prBin, dir, "acme/app#7", "--json");
+    expect(plainPr.code).toBe(0);
+    expect(field(obj(field(obj(JSON.parse(plainPr.stdout), "fetch --json"), "data"), "data"), "checkout")).toBeNull();
+    expect(await snapshot(dir)).toEqual(before);
   });
 });

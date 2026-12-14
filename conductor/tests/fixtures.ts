@@ -1,0 +1,147 @@
+import type {
+	CheckResult,
+	PrSnapshot,
+	Ref,
+	TallyGraph,
+	TallyNodeSpec,
+} from "../../skills/gh-contract/src/contract/index.ts";
+import type { TallyContractPort } from "../src/ports/tally-contract.ts";
+
+export const repo = { owner: "acme", name: "app" };
+export const P1 = "1".repeat(40);
+export const H1 = "a".repeat(40);
+export const H2 = "b".repeat(40);
+
+export const ref = (number: number): Ref => ({ repo, number });
+
+export function node(number: number, over: Partial<TallyNodeSpec> = {}): TallyNodeSpec {
+	return {
+		ref: ref(number),
+		key: `acme/app#${number}`,
+		title: `Issue ${number}`,
+		state: "OPEN",
+		kind: "standard",
+		parent: null,
+		codeRepo: repo,
+		targetBase: "main",
+		dependsOn: [],
+		composed: [],
+		faces: ["cli"],
+		hasExternalFace: false,
+		bodyRev: "2026-11-01T00:00:00Z",
+		url: `https://github.com/acme/app/issues/${number}`,
+		...over,
+	};
+}
+
+export function standaloneGraph(spec: TallyNodeSpec, lintErrors: readonly string[] = []): TallyGraph {
+	return {
+		root: spec.ref,
+		rootKey: spec.key,
+		rootTitle: spec.title,
+		rootState: "OPEN",
+		isTree: false,
+		bufferBranch: null,
+		repos: [repo],
+		nodes: [spec],
+		integrationNode: null,
+		lintErrors,
+	};
+}
+
+export function treeGraph(children: readonly TallyNodeSpec[], integration: TallyNodeSpec | null): TallyGraph {
+	return {
+		root: ref(1),
+		rootKey: "acme/app#1",
+		rootTitle: "Tree",
+		rootState: "OPEN",
+		isTree: true,
+		bufferBranch: "tree/acme-app-1",
+		repos: [repo],
+		nodes: integration === null ? children : [...children, integration],
+		integrationNode: integration,
+		lintErrors: [],
+	};
+}
+
+export function child(number: number, over: Partial<TallyNodeSpec> = {}): TallyNodeSpec {
+	return node(number, { parent: ref(1), targetBase: "tree/acme-app-1", ...over });
+}
+
+export function prSnap(number: number, head: string = H1, over: Partial<PrSnapshot> = {}): PrSnapshot {
+	return {
+		ref: ref(number),
+		key: `acme/app#${number}`,
+		url: `https://github.com/acme/app/pull/${number}`,
+		state: "OPEN",
+		isDraft: false,
+		headRefName: `tally/acme-app-${number}`,
+		headRefOid: head,
+		headTreeOid: null,
+		baseRefName: "main",
+		mergeable: "MERGEABLE",
+		checks: [{ name: "test", state: "success" }],
+		nonEvChecksState: "success",
+		pendingChecks: [],
+		failedChecks: [],
+		hasTestCheck: true,
+		fingerprint: { head, treeOid: null, patchId: P1, patchIdU0: P1, base: "main", issueRev: "r" },
+		lintErrors: [],
+		...over,
+	};
+}
+
+export function check(complete: boolean, reasons: readonly string[] = complete ? [] : ["stale record"]): CheckResult {
+	return {
+		issue: {
+			ref: ref(7),
+			nodeId: "I",
+			title: "t",
+			state: "OPEN",
+			stateReason: null,
+			body: "",
+			createdAt: "2026-11-01T00:00:00Z",
+			bodyRev: "2026-11-01T00:00:00Z",
+			url: "u",
+			parent: null,
+			subIssues: [],
+			comments: [],
+		},
+		modeKind: "pr",
+		testState: "absent",
+		declaredFaces: ["cli"],
+		expectedOutcomeCount: 1,
+		skippedOutcomes: [],
+		recordsLoaded: 1,
+		outcomes: [],
+		unseenFaces: [],
+		complete,
+		reasons,
+		warnings: [],
+		nextActions: [],
+		patch: P1,
+		heads: [],
+		base: "c".repeat(40),
+	};
+}
+
+export function contract(over: Partial<TallyContractPort>): TallyContractPort {
+	const unexpected = (name: string) => async (): Promise<never> => {
+		throw new Error(`unexpected contract call ${name}`);
+	};
+	return {
+		loadGraph: unexpected("loadGraph"),
+		assessItem: unexpected("assessItem"),
+		assessIntegration: unexpected("assessIntegration"),
+		assessTreeClosure: unexpected("assessTreeClosure"),
+		replayEvidence: unexpected("replayEvidence"),
+		publishEvidence: unexpected("publishEvidence"),
+		postVerdict: unexpected("postVerdict"),
+		landPr: unexpected("landPr"),
+		landTree: unexpected("landTree"),
+		openTreePrs: unexpected("openTreePrs"),
+		recordRunEvidence: unexpected("recordRunEvidence"),
+		recordAttachEvidence: unexpected("recordAttachEvidence"),
+		...over,
+	};
+}

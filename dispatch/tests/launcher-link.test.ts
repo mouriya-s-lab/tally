@@ -148,14 +148,14 @@ describe("Tern frontend: coordinator discovery and launch decision", () => {
 		const { calls, runner } = fakeRunner({
 			...windowed,
 			"tern ls --json": ok(listing([])),
-			"tern new tab --cwd /tmp -- omp --profile ti --dispatch Acme/dispatch#7": ok(""),
+			"tern new tab --cwd /tmp -- omp --profile tally --dispatch Acme/dispatch#7": ok(""),
 		});
 		const outcome = await launchTern(target, runner);
 		expect(outcome).toEqual({ kind: "launched" });
 		expect(calls.map((call) => call.args.join(" "))).toEqual([
 			"inspect --json",
 			"ls --json",
-			"new tab --cwd /tmp -- omp --profile ti --dispatch Acme/dispatch#7",
+			"new tab --cwd /tmp -- omp --profile tally --dispatch Acme/dispatch#7",
 		]);
 	});
 
@@ -199,7 +199,7 @@ describe("Tern frontend: coordinator discovery and launch decision", () => {
 			"tern inspect --json": ok(inspection(["cli"])),
 			"tern ls --json": ok(listing([])),
 			"tern /tmp": ok(""),
-			"tern new tab --cwd /tmp -- omp --profile ti --dispatch Acme/dispatch#7": ok(""),
+			"tern new tab --cwd /tmp -- omp --profile tally --dispatch Acme/dispatch#7": ok(""),
 		});
 		const outcome = await launchTern(target, runner);
 		expect(outcome).toEqual({ kind: "launched" });
@@ -207,7 +207,7 @@ describe("Tern frontend: coordinator discovery and launch decision", () => {
 			"inspect --json",
 			"ls --json",
 			"/tmp",
-			"new tab --cwd /tmp -- omp --profile ti --dispatch Acme/dispatch#7",
+			"new tab --cwd /tmp -- omp --profile tally --dispatch Acme/dispatch#7",
 		]);
 	});
 
@@ -228,7 +228,7 @@ describe("Tern frontend: coordinator discovery and launch decision", () => {
 			"tern inspect --json": failed("no session daemon"),
 			"tern ls --json": [failed("no session daemon"), ok(listing([]))],
 			"tern /tmp": ok(""),
-			"tern new tab --cwd /tmp -- omp --profile ti --dispatch Acme/dispatch#7": ok(""),
+			"tern new tab --cwd /tmp -- omp --profile tally --dispatch Acme/dispatch#7": ok(""),
 		});
 		const outcome = await launchTern(target, runner);
 		expect(outcome).toEqual({ kind: "launched" });
@@ -239,7 +239,7 @@ describe("Tern frontend: coordinator discovery and launch decision", () => {
 		const { runner } = fakeRunner({
 			...windowed,
 			"tern ls --json": ok(listing([])),
-			"tern new tab --cwd /tmp -- omp --profile ti --dispatch Acme/dispatch#7": failed("tern: no session to add a tab to"),
+			"tern new tab --cwd /tmp -- omp --profile tally --dispatch Acme/dispatch#7": failed("tern: no session to add a tab to"),
 		});
 		const outcome = await launchTern(target, runner);
 		expect(outcome.kind).toBe("frontendFailed");
@@ -264,7 +264,7 @@ describe("Tern frontend: coordinator discovery and launch decision", () => {
 		const { calls, runner } = fakeRunner({
 			...windowed,
 			"tern ls --json": ok(listing([])),
-			"tern new tab --cwd /tmp -- omp --profile ti --dispatch Acme/dispatch#7": ok(""),
+			"tern new tab --cwd /tmp -- omp --profile tally --dispatch Acme/dispatch#7": ok(""),
 		});
 		const first = launchFrontend({ kind: "tern" }, target, broken, ompProgram);
 		const second = launchFrontend({ kind: "tern" }, target, runner, ompProgram);
@@ -273,7 +273,7 @@ describe("Tern frontend: coordinator discovery and launch decision", () => {
 		expect(calls.map((call) => call.args.join(" "))).toEqual([
 			"inspect --json",
 			"ls --json",
-			"new tab --cwd /tmp -- omp --profile ti --dispatch Acme/dispatch#7",
+			"new tab --cwd /tmp -- omp --profile tally --dispatch Acme/dispatch#7",
 		]);
 	});
 });

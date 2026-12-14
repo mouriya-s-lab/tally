@@ -34,8 +34,8 @@ function renderPage(outcome: LauncherOutcome, url: string): { status: number; ti
 				status: 200,
 				title: tr("launched", "已启动"),
 				body: tr(
-					`<p>The frontend is running <code>omp --profile ti --dispatch</code> for <em>${escapeHtml(url)}</em>.</p>`,
-					`<p>前端已为 <em>${escapeHtml(url)}</em> 运行 <code>omp --profile ti --dispatch</code>。</p>`,
+					`<p>The frontend is running <code>omp --profile tally --dispatch</code> for <em>${escapeHtml(url)}</em>.</p>`,
+					`<p>前端已为 <em>${escapeHtml(url)}</em> 运行 <code>omp --profile tally --dispatch</code>。</p>`,
 				),
 			};
 		case "existing":

@@ -1,7 +1,7 @@
 {
 	"name": "omp-dispatch",
 	"version": "0.6.0",
-	"description": "Dispatch for trusted-iteration: the ti omp profile moves GitHub issue tickets along a configurable workflow state machine, with durable local protocol state, isolated seats, source-confirmed effects, and native scheduling.",
+	"description": "Dispatch for tally: the tally omp profile moves GitHub issue tickets along a configurable workflow state machine, with durable local protocol state, isolated seats, source-confirmed effects, and native scheduling.",
 	"type": "module",
 	"license": "MIT",
 	"keywords": [

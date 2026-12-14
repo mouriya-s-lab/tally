@@ -244,17 +244,17 @@ describe("omp argv per seat profile", () => {
 	});
 
 	test("default and minimal seats run under the coordinator's omp profile, a named profile replaces it", () => {
-		expect(profileArgs({ profile: { kind: "default" }, seat: "work" }, [ASK], [], "ti")).toEqual(["--profile=ti"]);
-		expect(profileArgs(undefined, [ASK], [], "ti")).toEqual(["--profile=ti"]);
-		expect(profileArgs({ profile: { kind: "minimal" }, seat: "judge" }, [ASK], MINIMAL_ROLE_TOOLS.judge, "ti")).toEqual([
-			"--profile=ti",
+		expect(profileArgs({ profile: { kind: "default" }, seat: "work" }, [ASK], [], "tally")).toEqual(["--profile=tally"]);
+		expect(profileArgs(undefined, [ASK], [], "tally")).toEqual(["--profile=tally"]);
+		expect(profileArgs({ profile: { kind: "minimal" }, seat: "judge" }, [ASK], MINIMAL_ROLE_TOOLS.judge, "tally")).toEqual([
+			"--profile=tally",
 			"--no-extensions",
 			"--extension",
 			ASK,
 			"--no-skills",
 			"--tools=read,bash,grep,glob,find,lsp,todo,wait,ask,dispatch_seat,dispatch_verdict,dispatch_escalate",
 		]);
-		expect(profileArgs({ profile: { kind: "named", name: "work" }, seat: "judge" }, [ASK], [], "ti")).toEqual([
+		expect(profileArgs({ profile: { kind: "named", name: "work" }, seat: "judge" }, [ASK], [], "tally")).toEqual([
 			"--profile=work",
 			"--extension",
 			ASK,

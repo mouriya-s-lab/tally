@@ -4,7 +4,7 @@ import { tr } from "../../omomp-shared/i18n.ts";
 import { diagnosticText } from "./diagnostics.ts";
 import { type Runner, run } from "./exec.ts";
 import type { CoordinatorTarget, LaunchOutcome } from "./frontends.ts";
-import { TI_PROFILE } from "./ti-profile.ts";
+import { TALLY_PROFILE } from "./tally-profile.ts";
 
 export const ternSpec = z.object({ kind: z.literal("tern") }).strict();
 
@@ -34,7 +34,7 @@ export const COORDINATOR_ENTRY = fileURLToPath(new URL("../runtime/coordinator-c
 export function coordinatorArgv(target: CoordinatorTarget): string[] {
 	switch (target.program) {
 		case "omp":
-			return ["omp", "--profile", TI_PROFILE, "--dispatch", target.reference];
+			return ["omp", "--profile", TALLY_PROFILE, "--dispatch", target.reference];
 		case "daemon":
 			return [process.execPath, COORDINATOR_ENTRY, "--dispatch", target.reference];
 	}

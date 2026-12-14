@@ -6,7 +6,7 @@ import { getActiveProfile } from "@oh-my-pi/pi-utils";
 import { tr } from "../../omomp-shared/i18n.ts";
 import { harnessFields } from "../domain/harness.ts";
 import { parseWorkflowPreset, WORKFLOW_PRESETS } from "../domain/profile.ts";
-import { activateTiProfile } from "../launcher/ti-profile.ts";
+import { activateTallyProfile } from "../launcher/tally-profile.ts";
 import { loadMeerkatConfig, type MeerkatConfig } from "../meerkat/config.ts";
 import { createGitHubPort } from "../ports/github.ts";
 import { createGuardiansPort } from "../ports/guardians.ts";
@@ -34,7 +34,7 @@ function option(args: readonly string[], name: string): string | null {
 }
 
 if (import.meta.main) {
-	activateTiProfile();
+	activateTallyProfile();
 	const args = process.argv.slice(2);
 	const identity = parseCoordinatorFlag(option(args, "--dispatch") ?? undefined);
 	if (!identity.ok)

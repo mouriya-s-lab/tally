@@ -4,7 +4,7 @@ import { type AppRegistration, credentialsPath, defaultAppName, readAppCredentia
 import { installLauncher, type LauncherStatus, launcherLogPaths, launcherStatus, portAnswers, uninstallLauncher } from "./launch-agent.ts";
 import { LAUNCHER_PORT } from "./link.ts";
 import { readLauncherSettings, type WebhookAddress } from "./settings.ts";
-import { describeTiProfile, installTiProfile, tiProfileState } from "./ti-profile.ts";
+import { describeTallyProfile, installTallyProfile, tallyProfileState } from "./tally-profile.ts";
 
 export function launcherUsage(): string {
 	return tr(
@@ -52,8 +52,8 @@ export function describeGitHubApp(
 }
 
 async function profileStatus(): Promise<string> {
-	const state = await tiProfileState();
-	return state.ok ? describeTiProfile(state.value) : state.error;
+	const state = await tallyProfileState();
+	return state.ok ? describeTallyProfile(state.value) : state.error;
 }
 
 async function githubAppStatus(): Promise<string> {
@@ -79,13 +79,13 @@ function flags(args: readonly string[]): Result<ReadonlyMap<string, string>, str
 export async function launcherCommand(args: readonly string[]): Promise<Result<string, string>> {
 	const command = args[0] ?? "status";
 	if (command === "install") {
-		const profile = await installTiProfile();
+		const profile = await installTallyProfile();
 		if (!profile.ok) return profile;
 		const result = await installLauncher();
 		return result.ok
 			? {
 					ok: true,
-					value: `${tr("ti profile and Dispatch launcher installed.", "ti profile 与调度启动器已安装。")}\n${await profileStatus()}\n${tr("interpreter:", "解释器：")} ${result.value.interpreter}\n${describeLauncher(result.value.status)}\n${await githubAppStatus()}`,
+					value: `${tr("tally profile and Dispatch launcher installed.", "tally profile 与调度启动器已安装。")}\n${await profileStatus()}\n${tr("interpreter:", "解释器：")} ${result.value.interpreter}\n${describeLauncher(result.value.status)}\n${await githubAppStatus()}`,
 				}
 			: { ok: false, error: result.error.message };
 	}

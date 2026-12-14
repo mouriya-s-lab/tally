@@ -9,7 +9,7 @@ import { tr } from "../../omomp-shared/i18n.ts";
 import type { Result } from "../domain/model.ts";
 import { type Runner, run } from "./exec.ts";
 
-export const TI_PROFILE = "ti";
+export const TALLY_PROFILE = "tally";
 export const ASK_SOLVER_SOURCE = "https://github.com/oh-my-omp/omp-ask-ng#release";
 export const DISPATCH_ROOT = resolve(fileURLToPath(new URL("../..", import.meta.url)));
 const REPOSITORY_SKILLS = join(dirname(DISPATCH_ROOT), "skills");
@@ -29,8 +29,8 @@ const DEFAULT_SOURCES: ProfileSources = { skillsRoot: REPOSITORY_SKILLS, install
 const pluginList = z.object({ npm: z.array(z.object({ name: z.string(), path: z.string() })) });
 const includeSkills = z.object({ value: z.array(z.string()) });
 
-export function activateTiProfile(): void {
-	setProfile(TI_PROFILE);
+export function activateTallyProfile(): void {
+	setProfile(TALLY_PROFILE);
 }
 
 export async function repositorySkills(skillsRoot: string): Promise<string[]> {
@@ -42,13 +42,13 @@ export async function repositorySkills(skillsRoot: string): Promise<string[]> {
 }
 
 async function omp(exec: Runner, args: readonly string[]): Promise<Result<string, string>> {
-	const result = await exec("omp", ["--profile", TI_PROFILE, ...args], { timeoutMs: INSTALL_TIMEOUT_MS });
+	const result = await exec("omp", ["--profile", TALLY_PROFILE, ...args], { timeoutMs: INSTALL_TIMEOUT_MS });
 	return result.code === 0
 		? { ok: true, value: result.stdout }
-		: { ok: false, error: `omp --profile ${TI_PROFILE} ${args.join(" ")}: ${result.stderr.trim() || result.stdout.trim()}` };
+		: { ok: false, error: `omp --profile ${TALLY_PROFILE} ${args.join(" ")}: ${result.stderr.trim() || result.stdout.trim()}` };
 }
 
-export async function installTiProfile(
+export async function installTallyProfile(
 	exec: Runner = run,
 	sources: ProfileSources = DEFAULT_SOURCES,
 ): Promise<Result<ProfileInstall, string>> {
@@ -58,8 +58,8 @@ export async function installTiProfile(
 		return {
 			ok: false,
 			error: tr(
-				`The trusted-iteration skills ${missing.join(", ")} are not installed in ${sources.installedSkills}; run the npx skills add command of the repository README first`,
-				`trusted-iteration 的 skill ${missing.join("、")} 未安装在 ${sources.installedSkills}；请先运行仓库 README 里的 npx skills add 命令`,
+				`The tally skills ${missing.join(", ")} are not installed in ${sources.installedSkills}; run the npx skills add command of the repository README first`,
+				`tally 的 skill ${missing.join("、")} 未安装在 ${sources.installedSkills}；请先运行仓库 README 里的 npx skills add 命令`,
 			),
 		};
 	for (const args of [
@@ -70,10 +70,10 @@ export async function installTiProfile(
 		const step = await omp(exec, args);
 		if (!step.ok) return step;
 	}
-	return { ok: true, value: { root: getProfileRootDir(TI_PROFILE), dispatch: DISPATCH_ROOT, skills } };
+	return { ok: true, value: { root: getProfileRootDir(TALLY_PROFILE), dispatch: DISPATCH_ROOT, skills } };
 }
 
-export async function tiProfileState(exec: Runner = run): Promise<Result<ProfileState, string>> {
+export async function tallyProfileState(exec: Runner = run): Promise<Result<ProfileState, string>> {
 	const plugins = await omp(exec, ["plugin", "list", "--json"]);
 	if (!plugins.ok) return plugins;
 	const skills = await omp(exec, ["config", "get", "skills.includeSkills", "--json"]);
@@ -84,13 +84,13 @@ export async function tiProfileState(exec: Runner = run): Promise<Result<Profile
 		listed = pluginList.parse(JSON.parse(plugins.value));
 		included = includeSkills.parse(JSON.parse(skills.value));
 	} catch (error) {
-		return { ok: false, error: `omp --profile ${TI_PROFILE}: ${error instanceof Error ? error.message : String(error)}` };
+		return { ok: false, error: `omp --profile ${TALLY_PROFILE}: ${error instanceof Error ? error.message : String(error)}` };
 	}
 	const dispatch = listed.npm.find((plugin) => plugin.name === "omp-dispatch");
 	return {
 		ok: true,
 		value: {
-			root: getProfileRootDir(TI_PROFILE),
+			root: getProfileRootDir(TALLY_PROFILE),
 			dispatch: dispatch && existsSync(dispatch.path) ? realpathSync(dispatch.path) : (dispatch?.path ?? null),
 			askSolver: listed.npm.some((plugin) => plugin.name === "omp-ask-ng"),
 			skills: included.value,
@@ -98,7 +98,7 @@ export async function tiProfileState(exec: Runner = run): Promise<Result<Profile
 	};
 }
 
-export function describeTiProfile(state: ProfileState): string {
+export function describeTallyProfile(state: ProfileState): string {
 	const yes = tr("yes", "是"),
 		no = tr("no", "否");
 	const dispatch =
@@ -109,7 +109,7 @@ export function describeTiProfile(state: ProfileState): string {
 					`omp-dispatch：${state.dispatch}（本检出：${state.dispatch === realpathSync(DISPATCH_ROOT) ? yes : no}）`,
 				);
 	return [
-		tr(`omp profile ${TI_PROFILE}: ${state.root}`, `omp profile ${TI_PROFILE}：${state.root}`),
+		tr(`omp profile ${TALLY_PROFILE}: ${state.root}`, `omp profile ${TALLY_PROFILE}：${state.root}`),
 		dispatch,
 		tr(`omp-ask-ng installed: ${state.askSolver ? yes : no}`, `omp-ask-ng 已安装：${state.askSolver ? yes : no}`),
 		tr(`skills: ${state.skills.join(", ") || "(all)"}`, `skill：${state.skills.join("、") || "（全部）"}`),

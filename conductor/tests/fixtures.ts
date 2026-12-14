@@ -1,10 +1,4 @@
-import type {
-	CheckResult,
-	PrSnapshot,
-	Ref,
-	TallyGraph,
-	TallyNodeSpec,
-} from "../../skills/gh-contract/src/contract/index.ts";
+import type { CheckResult, PrSnapshot, Ref, TallyGraph, TallyNodeSpec } from "../../skills/gh-contract/src/contract/index.ts";
 import type { TallyContractPort } from "../src/ports/tally-contract.ts";
 
 export const repo = { owner: "acme", name: "app" };

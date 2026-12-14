@@ -58,9 +58,16 @@ describe("harness failure mapping", () => {
 
 	test("oar failed turns map quota resets, refusals and runtime exits", () => {
 		const resetsAt = utcInstantFromDate(new Date(60_000)) ?? undefined;
-		expect(mapOarFailure({ kind: "failed", failure: "quota", reason: "q", resetsAt }, null, 0)).toEqual({ kind: "rate_limit", resetAt: 60_000 });
+		expect(mapOarFailure({ kind: "failed", failure: "quota", reason: "q", resetsAt }, null, 0)).toEqual({
+			kind: "rate_limit",
+			resetAt: 60_000,
+		});
 		expect(mapOarFailure({ kind: "failed", failure: "auth", reason: "a" }, null, 0).kind).toBe("provider_refusal");
-		expect(mapOarFailure({ kind: "failed", failure: "runtime_exited", reason: "x" }, 137, 0)).toEqual({ kind: "process_exited", code: 137, signal: null });
+		expect(mapOarFailure({ kind: "failed", failure: "runtime_exited", reason: "x" }, 137, 0)).toEqual({
+			kind: "process_exited",
+			code: 137,
+			signal: null,
+		});
 	});
 });
 
@@ -87,14 +94,18 @@ describe("seat tool dispatch", () => {
 			error: "Tool tally_submit is not available for review seat",
 		});
 		expect((await dispatchSeatTool("tally_verdict", { result: "PASS", body: "x" }, "deliver", handlers)).ok).toBe(false);
-		expect((await dispatchSeatTool("tally_record_evidence", { results: [1], shows: "s", quotes: ["q"], command: "c" }, "review", handlers)).ok).toBe(false);
+		expect(
+			(await dispatchSeatTool("tally_record_evidence", { results: [1], shows: "s", quotes: ["q"], command: "c" }, "review", handlers)).ok,
+		).toBe(false);
 	});
 
 	test("arguments are parsed before any handler runs", async () => {
 		calls.length = 0;
 		expect((await dispatchSeatTool("tally_verdict", { result: "MAYBE", body: "x" }, "review", handlers)).ok).toBe(false);
 		expect((await dispatchSeatTool("tally_submit", { summary: "x", pr: "not-a-ref" }, "deliver", handlers)).ok).toBe(false);
-		expect((await dispatchSeatTool("tally_record_evidence", { results: [1], shows: "s", quotes: [], command: "c" }, "deliver", handlers)).ok).toBe(false);
+		expect(
+			(await dispatchSeatTool("tally_record_evidence", { results: [1], shows: "s", quotes: [], command: "c" }, "deliver", handlers)).ok,
+		).toBe(false);
 		await dispatchSeatTool("tally_submit", { summary: "x", pr: "acme/app#12" }, "deliver", handlers);
 		await dispatchSeatTool("tally_verdict", { result: "FAIL@Gate3", body: "x" }, "review", handlers);
 		expect(calls).toEqual(["submit app#12", "verdict fail"]);
@@ -123,8 +134,13 @@ describe("GitHub issues trigger", () => {
 	test("label mode starts when a configured label is added by an allowed author on an open issue", () => {
 		const labelMode = { mode: "label" as const, labels: ["tally"], associations: ["OWNER"] };
 		const labeled = event({ action: "labeled", label: { name: "tally" } }, { labels: [{ name: "tally" }] });
-		expect(decideIssuesEvent(labeled, labelMode)).toEqual({ kind: "launch", target: { issue: { repo, number: 7 }, reference: "acme/app#7" } });
-		expect(decideIssuesEvent(event({ action: "labeled", label: { name: "bug" } }, { labels: [{ name: "bug" }] }), labelMode).kind).toBe("ignored");
+		expect(decideIssuesEvent(labeled, labelMode)).toEqual({
+			kind: "launch",
+			target: { issue: { repo, number: 7 }, reference: "acme/app#7" },
+		});
+		expect(decideIssuesEvent(event({ action: "labeled", label: { name: "bug" } }, { labels: [{ name: "bug" }] }), labelMode).kind).toBe(
+			"ignored",
+		);
 		expect(decideIssuesEvent(event({}, { body: link, author_association: "NONE" }), linkMode).kind).toBe("ignored");
 		expect(decideIssuesEvent(event({}, { body: link, state: "closed" }), linkMode).kind).toBe("ignored");
 	});
@@ -139,10 +155,24 @@ describe("state.json codec", () => {
 			...state,
 			items: {
 				...state.items,
-				[c2.key]: reconcileItem(state.items[c2.key]!, { kind: "assessed", assessment: { kind: "ci_failed", pr: prSnap(20), failedChecks: ["test"] } }, DEFAULT_POLICY, 2),
+				[c2.key]: reconcileItem(
+					state.items[c2.key]!,
+					{ kind: "assessed", assessment: { kind: "ci_failed", pr: prSnap(20), failedChecks: ["test"] } },
+					DEFAULT_POLICY,
+					2,
+				),
 			},
 			activeSeats: {
-				s1: { seatId: "s1", targetKey: c2.key, role: "deliver", harness: { kind: "omp", profile: "tally", effort: "high" }, worktree: "/w", sessionId: null, revision: 2, startedAt: 3 },
+				s1: {
+					seatId: "s1",
+					targetKey: c2.key,
+					role: "deliver",
+					harness: { kind: "omp", profile: "tally", effort: "high" },
+					worktree: "/w",
+					sessionId: null,
+					revision: 2,
+					startedAt: 3,
+				},
 			},
 			closure: { stage: { kind: "opening_tree_prs", missingRepos: [repo] }, runs: { mark: "m", count: 1 }, lastError: "e", updatedAt: 4 },
 		};

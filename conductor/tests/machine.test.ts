@@ -26,7 +26,8 @@ describe("item budgets", () => {
 	test("CI budget counts distinct failing heads, not reconcile passes", () => {
 		const policy = { ...DEFAULT_POLICY, maxCiFixCycles: 2 };
 		let item = fresh().items[spec.key]!;
-		for (let i = 0; i < 4; i += 1) item = reconcileItem(item, assessed({ kind: "ci_failed", pr: prSnap(12, H1), failedChecks: ["test"] }), policy, i);
+		for (let i = 0; i < 4; i += 1)
+			item = reconcileItem(item, assessed({ kind: "ci_failed", pr: prSnap(12, H1), failedChecks: ["test"] }), policy, i);
 		expect(item.ciFixCycles).toBe(1);
 		expect(item.stage.kind).toBe("implementing");
 		item = reconcileItem(item, assessed({ kind: "ci_failed", pr: prSnap(12, H2), failedChecks: ["test"] }), policy, 5);
@@ -59,7 +60,13 @@ describe("item budgets", () => {
 			expect(effect?.kind).toBe("launch_seat");
 			state = applyResult(
 				state,
-				{ kind: "seat_finished", targetKey: spec.key, seatId: `s${run}`, mark: effect!.mark, result: { kind: "handed_off", submittedPr: null, sessionId: null } },
+				{
+					kind: "seat_finished",
+					targetKey: spec.key,
+					seatId: `s${run}`,
+					mark: effect!.mark,
+					result: { kind: "handed_off", submittedPr: null, sessionId: null },
+				},
 				2,
 			);
 			state = withItem(state, reconcileItem(state.items[spec.key]!, assessed(ciFailed(H1)), policy, 3));
@@ -68,13 +75,24 @@ describe("item budgets", () => {
 		expect(planEffects(state, graph, policy, none)).toEqual([]);
 		expect(deriveAgendaStatus(state, graph, policy, none)).toBe("blocked");
 
-		const progressed = reconcileItem({ ...state.items[spec.key]!, stage: { kind: "waiting_ci", prKey: "acme/app#12", pendingChecks: [] } }, assessed(ciFailed(H2)), policy, 4);
+		const progressed = reconcileItem(
+			{ ...state.items[spec.key]!, stage: { kind: "waiting_ci", prKey: "acme/app#12", pendingChecks: [] } },
+			assessed(ciFailed(H2)),
+			policy,
+			4,
+		);
 		expect(progressed.stage.kind).toBe("implementing");
 	});
 
 	test("stale run evidence is replayed at most maxReplayAttempts times, then handed to a deliver seat", () => {
 		const policy = { ...DEFAULT_POLICY, maxReplayAttempts: 1 };
-		const replayable: ItemAssessment = { kind: "evidence_replayable", pr: prSnap(12), runnableCount: 1, manualCount: 0, check: check(false) };
+		const replayable: ItemAssessment = {
+			kind: "evidence_replayable",
+			pr: prSnap(12),
+			runnableCount: 1,
+			manualCount: 0,
+			check: check(false),
+		};
 		let state = withItem(fresh(), reconcileItem(fresh().items[spec.key]!, assessed(replayable), policy, 1));
 		const [replay] = planEffects(state, graph, policy, none);
 		expect(replay?.kind).toBe("replay_evidence");
@@ -157,7 +175,12 @@ describe("tree closure", () => {
 			{ kind: "open_tree_prs", targetKey: "acme/app#1", rootRef: ref(1), repos: [repo], mark: stageMark(closure.stage, null) },
 		]);
 
-		const human = reconcileClosure(closure, { kind: "blocked", problems: [{ severity: "error", where: "acme/app#30", message: "test：failure" }] }, DEFAULT_POLICY, 2);
+		const human = reconcileClosure(
+			closure,
+			{ kind: "blocked", problems: [{ severity: "error", where: "acme/app#30", message: "test：failure" }] },
+			DEFAULT_POLICY,
+			2,
+		);
 		expect(human.stage).toEqual({ kind: "awaiting_human", reason: "acme/app#30: test：failure" });
 
 		const ready = reconcileClosure(closure, { kind: "ready_to_land", treePrs: [{ repo, pr: ref(30) }], repos: [repo] }, DEFAULT_POLICY, 3);

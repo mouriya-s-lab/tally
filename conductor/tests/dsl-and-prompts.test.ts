@@ -1,12 +1,11 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DEFAULT_OMP_PROFILE, harnessForRole, parseHarnessSpec, parsePolicyYaml } from "../src/domain/dsl.ts";
 import { loadPromptTemplate, renderTemplate } from "../src/domain/prompts.ts";
 import { loadConductorConfig } from "../src/runtime/config.ts";
 
-const tempRoot = mkdtempSync(join(tmpdir(), "tally-conductor-dsl-"));
+const tempRoot = mkdtempSync("/tmp/tally-conductor-dsl-");
 afterAll(() => rmSync(tempRoot, { recursive: true, force: true }));
 
 describe("semantic DSL, config, and prompt templates", () => {
@@ -57,8 +56,6 @@ launcher:
   webhookPort: 48592
   githubTrigger: label
   githubTriggerLabels: [ready]
-  repoWorkspaces:
-    acme/app: ${tempRoot}
 `,
 		);
 		const loaded = await loadConductorConfig(cfgPath);
@@ -68,6 +65,20 @@ launcher:
 		expect(loaded.value.policy.routing.defaultHarness).toEqual({ kind: "oar", runtime: "antigravity" });
 		expect(loaded.value.launcher.githubTrigger).toBe("label");
 		expect(loaded.value.launcher.githubTriggerLabels).toEqual(["ready"]);
+	});
+
+	test("an empty config file still takes the data directory from TALLY_CONDUCTOR_DATA_DIR", async () => {
+		const cfgPath = join(tempRoot, "empty.yml");
+		writeFileSync(cfgPath, "");
+		const previous = process.env.TALLY_CONDUCTOR_DATA_DIR;
+		process.env.TALLY_CONDUCTOR_DATA_DIR = join(tempRoot, "from-env");
+		try {
+			const loaded = await loadConductorConfig(cfgPath);
+			expect(loaded.ok && loaded.value.dataDir).toBe(join(tempRoot, "from-env"));
+		} finally {
+			if (previous === undefined) delete process.env.TALLY_CONDUCTOR_DATA_DIR;
+			else process.env.TALLY_CONDUCTOR_DATA_DIR = previous;
+		}
 	});
 
 	test("loads built-in prompt templates and lets promptsDir override individual roles", async () => {

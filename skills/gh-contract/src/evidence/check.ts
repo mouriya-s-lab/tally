@@ -16,11 +16,14 @@ export type Mode =
   | { readonly kind: "local"; readonly checkout: Checkout; readonly baseRef: string }
   | { readonly kind: "integration"; readonly merges: readonly ChildMerge[] };
 
+export type TreeLanding = { readonly tip: string; readonly mergeCommit: string };
+
 export type ChildMerge = {
   readonly child: string;
   readonly repo: Repo;
   readonly commit: string;
   readonly mergedAt: string;
+  readonly landings: readonly TreeLanding[];
   readonly prNumber?: number;
 };
 
@@ -31,6 +34,9 @@ export function hasReplayedPrSubject(subjects: readonly string[], prNumber: numb
 
 async function containsMergedPr(co: Checkout | null, m: ChildMerge, head: string): Promise<boolean> {
   if (await isAncestor(co, m.repo, m.commit, head)) return true;
+  for (const l of m.landings) {
+    if ((await isAncestor(co, m.repo, l.mergeCommit, head)) && (await isAncestor(co, m.repo, m.commit, l.tip))) return true;
+  }
   if (m.prNumber === undefined) return false;
   return hasReplayedPrSubject(await commitSubjectsFromDefault(co, m.repo, head), m.prNumber);
 }

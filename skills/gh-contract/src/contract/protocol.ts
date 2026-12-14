@@ -82,6 +82,11 @@ export type ReviewAssessment =
   | { readonly kind: "missing"; readonly reason: string }
   | { readonly kind: "stale"; readonly previousVerdict: string; readonly previousUrl: string; readonly staleReasons: readonly string[]; readonly mode: "incremental" | "full" };
 
+export type PrPackStatus =
+  | { readonly kind: "current"; readonly url: string }
+  | { readonly kind: "missing" }
+  | { readonly kind: "outdated"; readonly url: string; readonly reason: string };
+
 export type ItemAssessment =
   | { readonly kind: "closed" }
   | { readonly kind: "merged_to_buffer"; readonly mergeCommit: string; readonly prNumber: number; readonly mergedAt: string }
@@ -91,6 +96,7 @@ export type ItemAssessment =
   | { readonly kind: "ci_failed"; readonly pr: PrSnapshot; readonly failedChecks: readonly string[] }
   | { readonly kind: "evidence_replayable"; readonly pr: PrSnapshot; readonly runnableCount: number; readonly manualCount: number; readonly check: CheckResult }
   | { readonly kind: "needs_evidence"; readonly pr: PrSnapshot; readonly assessment: EvidenceAssessment }
+  | { readonly kind: "needs_evidence_publish"; readonly pr: PrSnapshot; readonly reason: string }
   | { readonly kind: "needs_review"; readonly pr: PrSnapshot; readonly review: ReviewAssessment; readonly mode: "full" | "incremental" }
   | { readonly kind: "review_failed"; readonly pr: PrSnapshot; readonly review: Extract<ReviewAssessment, { readonly kind: "failed" }> }
   | { readonly kind: "ready_to_land"; readonly pr: PrSnapshot };

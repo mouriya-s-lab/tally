@@ -21,6 +21,7 @@ export {
   loadTallyGraph,
   outcomeCountSummary,
   postReviewVerdict,
+  prPackStatus,
   publishTargetEvidence,
   replayTargetEvidence,
 } from "./probe.ts";
@@ -30,6 +31,7 @@ export type {
   IntegrationAssessment,
   ItemAssessment,
   PostedVerdict,
+  PrPackStatus,
   PrSnapshot,
   PublishEvidenceResult,
   ReviewAssessment,

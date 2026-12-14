@@ -1,0 +1,162 @@
+import { describe, expect, test } from "bun:test";
+import { utcInstantFromDate } from "@botiverse/oar";
+import { DEFAULT_POLICY } from "../src/domain/dsl.ts";
+import { applyResult, initAgenda, reconcileItem } from "../src/domain/machine.ts";
+import { DEFAULT_RECOVERY, planRecovery, ZERO_COUNTS } from "../src/domain/recovery.ts";
+import type { AgendaState } from "../src/domain/types.ts";
+import { decideIssuesEvent } from "../src/launcher/trigger.ts";
+import { mapOarFailure } from "../src/ports/oar-host.ts";
+import { classifyRpcError } from "../src/ports/omp-rpc-host.ts";
+import { dispatchSeatTool, type SeatToolHandlers } from "../src/ports/seat-tools.ts";
+import { parseAgendaState } from "../src/runtime/state-codec.ts";
+import { child, node, prSnap, repo, treeGraph } from "./fixtures.ts";
+
+describe("seat recovery plan", () => {
+	test("reminds twice, then escalates a seat that keeps ending without a handoff", () => {
+		const first = planRecovery({ kind: "no_handoff" }, ZERO_COUNTS, 0);
+		const second = planRecovery({ kind: "no_handoff" }, first.counts, 0);
+		const third = planRecovery({ kind: "no_handoff" }, second.counts, 0);
+		expect([first.kind, second.kind, third.kind]).toEqual(["remind", "remind", "escalate"]);
+	});
+
+	test("waits until a known rate-limit reset, capped by maxBackoffSeconds", () => {
+		const soon = planRecovery({ kind: "rate_limit", resetAt: 30_000 }, ZERO_COUNTS, 0);
+		expect(soon.kind === "backoff_retry" && soon.delayMs).toBe(30_000);
+		const far = planRecovery({ kind: "rate_limit", resetAt: 10_000_000 }, ZERO_COUNTS, 0);
+		expect(far.kind === "backoff_retry" && far.delayMs).toBe(DEFAULT_RECOVERY.maxBackoffSeconds * 1000);
+	});
+
+	test("backs off transient errors exponentially and escalates after the retry budget", () => {
+		let counts = ZERO_COUNTS;
+		const delays: number[] = [];
+		for (let i = 0; i < DEFAULT_RECOVERY.maxTransientRetries; i += 1) {
+			const action = planRecovery({ kind: "transient_error", message: "502" }, counts, 0);
+			if (action.kind !== "backoff_retry") throw new Error(action.kind);
+			delays.push(action.delayMs);
+			counts = action.counts;
+		}
+		expect(delays).toEqual([15_000, 30_000, 60_000]);
+		expect(planRecovery({ kind: "transient_error", message: "502" }, counts, 0).kind).toBe("escalate");
+	});
+
+	test("reopens a stalled or exited session within the restore budget and escalates provider refusals at once", () => {
+		const stalled = planRecovery({ kind: "stalled", idleSeconds: 600 }, ZERO_COUNTS, 0);
+		expect(stalled.kind).toBe("reopen");
+		const exhausted = { ...ZERO_COUNTS, restores: DEFAULT_RECOVERY.maxRestores };
+		expect(planRecovery({ kind: "process_exited", code: 1, signal: null }, exhausted, 0).kind).toBe("escalate");
+		expect(planRecovery({ kind: "provider_refusal", message: "401" }, ZERO_COUNTS, 0).kind).toBe("escalate");
+	});
+});
+
+describe("harness failure mapping", () => {
+	test("omp rpc errors map to rate limits, refusals and transient failures", () => {
+		expect(classifyRpcError({ httpStatus: 429, message: "slow down" })).toEqual({ kind: "rate_limit", resetAt: null });
+		expect(classifyRpcError({ httpStatus: 401, message: "bad key" }).kind).toBe("provider_refusal");
+		expect(classifyRpcError({ code: "cost_cap", message: "cap" }).kind).toBe("provider_refusal");
+		expect(classifyRpcError({ httpStatus: 503, message: "overloaded" }).kind).toBe("transient_error");
+	});
+
+	test("oar failed turns map quota resets, refusals and runtime exits", () => {
+		const resetsAt = utcInstantFromDate(new Date(60_000)) ?? undefined;
+		expect(mapOarFailure({ kind: "failed", failure: "quota", reason: "q", resetsAt }, null, 0)).toEqual({ kind: "rate_limit", resetAt: 60_000 });
+		expect(mapOarFailure({ kind: "failed", failure: "auth", reason: "a" }, null, 0).kind).toBe("provider_refusal");
+		expect(mapOarFailure({ kind: "failed", failure: "runtime_exited", reason: "x" }, 137, 0)).toEqual({ kind: "process_exited", code: 137, signal: null });
+	});
+});
+
+describe("seat tool dispatch", () => {
+	const calls: string[] = [];
+	const handlers: SeatToolHandlers = {
+		seat: async () => ({ ok: true, value: "{}" }),
+		submit: async (input) => {
+			calls.push(`submit ${input.prRef === null ? "none" : `${input.prRef.repo.name}#${input.prRef.number}`}`);
+			return { ok: true, value: "ok" };
+		},
+		verdict: async (input) => {
+			calls.push(`verdict ${input.verdict.kind}`);
+			return { ok: true, value: "ok" };
+		},
+		recordEvidence: async () => ({ ok: true, value: "ok" }),
+		ask: async () => ({ ok: true, value: "ok" }),
+		escalate: async () => ({ ok: true, value: "ok" }),
+	};
+
+	test("each role reaches only its own handoff tools", async () => {
+		expect(await dispatchSeatTool("tally_submit", { summary: "x" }, "review", handlers)).toEqual({
+			ok: false,
+			error: "Tool tally_submit is not available for review seat",
+		});
+		expect((await dispatchSeatTool("tally_verdict", { result: "PASS", body: "x" }, "deliver", handlers)).ok).toBe(false);
+		expect((await dispatchSeatTool("tally_record_evidence", { results: [1], shows: "s", quotes: ["q"], command: "c" }, "review", handlers)).ok).toBe(false);
+	});
+
+	test("arguments are parsed before any handler runs", async () => {
+		calls.length = 0;
+		expect((await dispatchSeatTool("tally_verdict", { result: "MAYBE", body: "x" }, "review", handlers)).ok).toBe(false);
+		expect((await dispatchSeatTool("tally_submit", { summary: "x", pr: "not-a-ref" }, "deliver", handlers)).ok).toBe(false);
+		expect((await dispatchSeatTool("tally_record_evidence", { results: [1], shows: "s", quotes: [], command: "c" }, "deliver", handlers)).ok).toBe(false);
+		await dispatchSeatTool("tally_submit", { summary: "x", pr: "acme/app#12" }, "deliver", handlers);
+		await dispatchSeatTool("tally_verdict", { result: "FAIL@Gate3", body: "x" }, "review", handlers);
+		expect(calls).toEqual(["submit app#12", "verdict fail"]);
+	});
+});
+
+describe("GitHub issues trigger", () => {
+	const link = "http://127.0.0.1:47591/acme/app/issues/7";
+	const event = (over: Record<string, unknown>, issue: Record<string, unknown> = {}) => ({
+		action: "opened",
+		issue: { number: 7, state: "open", body: "", author_association: "OWNER", labels: [], ...issue },
+		repository: { name: "app", owner: { login: "acme" } },
+		...over,
+	});
+	const linkMode = { mode: "link" as const, labels: [], associations: ["OWNER"] };
+
+	test("link mode starts only for a link naming this issue, and only on the edit that adds it", () => {
+		expect(decideIssuesEvent(event({}, { body: `go ${link}` }), linkMode).kind).toBe("launch");
+		expect(decideIssuesEvent(event({}, { body: "go http://127.0.0.1:47591/acme/app/issues/8" }), linkMode).kind).toBe("ignored");
+		const added = event({ action: "edited", changes: { body: { from: "draft" } } }, { body: `go ${link}` });
+		expect(decideIssuesEvent(added, linkMode).kind).toBe("launch");
+		const kept = event({ action: "edited", changes: { body: { from: `old ${link}` } } }, { body: `go ${link}` });
+		expect(decideIssuesEvent(kept, linkMode).kind).toBe("ignored");
+	});
+
+	test("label mode starts when a configured label is added by an allowed author on an open issue", () => {
+		const labelMode = { mode: "label" as const, labels: ["tally"], associations: ["OWNER"] };
+		const labeled = event({ action: "labeled", label: { name: "tally" } }, { labels: [{ name: "tally" }] });
+		expect(decideIssuesEvent(labeled, labelMode)).toEqual({ kind: "launch", target: { issue: { repo, number: 7 }, reference: "acme/app#7" } });
+		expect(decideIssuesEvent(event({ action: "labeled", label: { name: "bug" } }, { labels: [{ name: "bug" }] }), labelMode).kind).toBe("ignored");
+		expect(decideIssuesEvent(event({}, { body: link, author_association: "NONE" }), linkMode).kind).toBe("ignored");
+		expect(decideIssuesEvent(event({}, { body: link, state: "closed" }), linkMode).kind).toBe("ignored");
+	});
+});
+
+describe("state.json codec", () => {
+	test("round-trips every record shape the daemon persists", () => {
+		const c2 = child(2);
+		const graph = treeGraph([c2, child(3)], child(4, { kind: "integration", composed: [c2.ref] }));
+		let state: AgendaState = initAgenda("acme__app__1", graph, 1);
+		state = {
+			...state,
+			items: {
+				...state.items,
+				[c2.key]: reconcileItem(state.items[c2.key]!, { kind: "assessed", assessment: { kind: "ci_failed", pr: prSnap(20), failedChecks: ["test"] } }, DEFAULT_POLICY, 2),
+			},
+			activeSeats: {
+				s1: { seatId: "s1", targetKey: c2.key, role: "deliver", harness: { kind: "omp", profile: "tally", effort: "high" }, worktree: "/w", sessionId: null, revision: 2, startedAt: 3 },
+			},
+			closure: { stage: { kind: "opening_tree_prs", missingRepos: [repo] }, runs: { mark: "m", count: 1 }, lastError: "e", updatedAt: 4 },
+		};
+		state = applyResult(state, { kind: "action_blocked", targetKey: "acme/app#3", reason: "secrets" }, 5);
+		expect(parseAgendaState(JSON.parse(JSON.stringify(state)))).toEqual({ ok: true, value: state });
+	});
+
+	test("rejects older versions and malformed stages with the offending path", () => {
+		const state = initAgenda("a", treeGraph([node(2)], null), 0);
+		expect(parseAgendaState({ ...state, version: 1 })).toEqual({ ok: false, error: "state.version: expected 2, found 1" });
+		const broken = JSON.parse(JSON.stringify(state));
+		broken.items["acme/app#2"].stage = { kind: "implementing", prKey: null };
+		const parsed = parseAgendaState(broken);
+		expect(parsed.ok).toBe(false);
+		if (!parsed.ok) expect(parsed.error).toBe("state.items.acme/app#2.stage.reason: expected string");
+	});
+});

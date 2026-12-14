@@ -1,296 +1,174 @@
 import { describe, expect, test } from "bun:test";
-import type { CheckResult, PrSnapshot, TallyGraph, TallyNodeSpec } from "../../skills/gh-contract/src/contract/index.ts";
+import type { ItemAssessment } from "../../skills/gh-contract/src/contract/index.ts";
 import { DEFAULT_POLICY } from "../src/domain/dsl.ts";
 import {
-	applyLandPrOutcome,
-	applyLandTreeOutcome,
-	applyPublishOutcome,
-	applyReplayOutcome,
-	applySeatEscalation,
+	applyResult,
 	deriveAgendaStatus,
 	initAgenda,
 	planEffects,
-	reconcileIntegration,
+	reconcileClosure,
 	reconcileItem,
-	reconcileTreeClosure,
-	unsatisfiedDependencies,
+	retryAgenda,
+	stageMark,
+	syncGraph,
 } from "../src/domain/machine.ts";
+import type { AgendaState, ConductorEffect, ItemRecord } from "../src/domain/types.ts";
+import { check, child, H1, H2, node, prSnap, ref, repo, standaloneGraph, treeGraph } from "./fixtures.ts";
 
-const repo = { owner: "acme", name: "app" };
-const P1 = "1".repeat(40);
-const P2 = "2".repeat(40);
-const H1 = "a".repeat(40);
+const none = new Map<string, ConductorEffect["kind"]>();
+const spec = node(7);
+const graph = standaloneGraph(spec);
+const fresh = (): AgendaState => initAgenda("acme__app__7", graph, 0);
+const assessed = (assessment: ItemAssessment) => ({ kind: "assessed" as const, assessment });
+const withItem = (state: AgendaState, item: ItemRecord): AgendaState => ({ ...state, items: { ...state.items, [item.key]: item } });
 
-const makeNode = (num: number, over: Partial<TallyNodeSpec> = {}): TallyNodeSpec => ({
-	ref: { repo, number: num },
-	key: `acme/app#${num}`,
-	title: `Issue ${num}`,
-	state: "OPEN",
-	kind: "standard",
-	parent: { repo, number: 1 },
-	codeRepo: repo,
-	targetBase: "tree/acme-app-1",
-	dependsOn: [],
-	composed: [],
-	faces: ["cli"],
-	hasExternalFace: false,
-	bodyRev: "2026-11-01T00:00:00Z",
-	url: `https://github.com/acme/app/issues/${num}`,
-	...over,
-});
-
-const makePr = (num: number): PrSnapshot => ({
-	ref: { repo, number: num },
-	key: `acme/app#${num}`,
-	url: `https://github.com/acme/app/pull/${num}`,
-	state: "OPEN",
-	isDraft: false,
-	headRefName: `tally-pr-${num}`,
-	headRefOid: H1,
-	headTreeOid: "c".repeat(40),
-	baseRefName: "tree/acme-app-1",
-	mergeable: "MERGEABLE",
-	checks: [{ name: "test", state: "success" }],
-	nonEvChecksState: "success",
-	pendingChecks: [],
-	failedChecks: [],
-	hasTestCheck: true,
-	fingerprint: { head: H1, treeOid: "c".repeat(40), patchId: P1, patchIdU0: P1, base: "tree/acme-app-1", issueRev: "rev1" },
-	lintErrors: [],
-});
-
-const dummyCheck = (complete: boolean): CheckResult => ({
-	issue: {
-		ref: { repo, number: 2 },
-		nodeId: "I",
-		title: "t",
-		state: "OPEN",
-		stateReason: null,
-		body: "",
-		createdAt: "2026-11-01T00:00:00Z",
-		bodyRev: "2026-11-01T00:00:00Z",
-		url: "u",
-		parent: null,
-		subIssues: [],
-		comments: [],
-	},
-	modeKind: "pr",
-	testState: "absent",
-	declaredFaces: ["cli"],
-	expectedOutcomeCount: 1,
-	skippedOutcomes: [],
-	recordsLoaded: 1,
-	outcomes: [],
-	unseenFaces: [],
-	complete,
-	reasons: complete ? [] : ["stale record"],
-	warnings: [],
-	nextActions: [],
-	patch: P1,
-	heads: [],
-	base: "b".repeat(40),
-});
-
-describe("conductor state machines", () => {
-	test("gates dependent child until upstream child merges to buffer, then plans deliver and deterministic effects", () => {
-		const n2 = makeNode(2);
-		const n3 = makeNode(3, { dependsOn: [{ repo, number: 2 }] });
-		const n4 = makeNode(4, {
-			kind: "integration",
-			composed: [
-				{ repo, number: 2 },
-				{ repo, number: 3 },
-			],
-			dependsOn: [
-				{ repo, number: 2 },
-				{ repo, number: 3 },
-			],
-		});
-		const graph: TallyGraph = {
-			root: { repo, number: 1 },
-			rootKey: "acme/app#1",
-			rootTitle: "Root tree",
-			rootState: "OPEN",
-			isTree: true,
-			bufferBranch: "tree/acme-app-1",
-			repos: [repo],
-			nodes: [n2, n3, n4],
-			integrationNode: n4,
-			lintErrors: [],
-		};
-
-		let state = initAgenda("acme__app__1", graph, 100);
-		expect(unsatisfiedDependencies(state.items["acme/app#3"]!, state.items)).toEqual(["acme/app#2"]);
-
-		const r2 = reconcileItem(
-			state.items["acme/app#2"]!,
-			{ kind: "needs_implementation", pr: null, reason: "no PR" },
-			[],
-			DEFAULT_POLICY,
-			200,
-		);
-		state = { ...state, items: { ...state.items, "acme/app#2": r2 } };
-		const effects1 = planEffects(state, DEFAULT_POLICY);
-		expect(effects1).toEqual([{ kind: "launch_seat", targetKey: "acme/app#2", role: "deliver", revision: 2, reason: "no PR" }]);
-
-		const r2Replay = reconcileItem(
-			r2,
-			{ kind: "evidence_replayable", pr: makePr(20), runnableCount: 2, manualCount: 0, check: dummyCheck(false) },
-			[],
-			DEFAULT_POLICY,
-			300,
-		);
-		state = { ...state, items: { ...state.items, "acme/app#2": r2Replay } };
-		expect(planEffects(state, DEFAULT_POLICY)).toEqual([
-			{ kind: "replay_evidence", targetKey: "acme/app#2", ref: { repo, number: 20 }, isIntegration: false },
-		]);
-
-		state = applyReplayOutcome(state, "acme/app#2", false, true, null, 400);
-		expect(state.items["acme/app#2"]!.stage.kind).toBe("publishing_evidence");
-		expect(planEffects(state, DEFAULT_POLICY)).toEqual([
-			{ kind: "publish_evidence", targetKey: "acme/app#2", ref: { repo, number: 20 }, isIntegration: false },
-		]);
-
-		state = applyPublishOutcome(state, "acme/app#2", false, { kind: "published", ok: true, url: "https://gh/c1", reasons: [] }, 500);
-		expect(state.items["acme/app#2"]!.stage).toEqual({ kind: "reviewing", prKey: "acme/app#20", mode: "full", cycle: 1 });
-
-		const r2Land = reconcileItem(state.items["acme/app#2"]!, { kind: "ready_to_land", pr: makePr(20) }, [], DEFAULT_POLICY, 600);
-		state = { ...state, items: { ...state.items, "acme/app#2": r2Land } };
-		expect(planEffects(state, DEFAULT_POLICY)).toEqual([
-			{ kind: "land_pr", targetKey: "acme/app#2", prRef: { repo, number: 20 }, issueRef: { repo, number: 2 } },
-		]);
-
-		state = applyLandPrOutcome(state, "acme/app#2", { kind: "merged", head: H1, rebased: false, patchId: P1 }, 700);
-		expect(state.items["acme/app#2"]!.stage.kind).toBe("merged_to_buffer");
-		expect(unsatisfiedDependencies(state.items["acme/app#3"]!, state.items)).toEqual([]);
+describe("item budgets", () => {
+	test("CI budget counts distinct failing heads, not reconcile passes", () => {
+		const policy = { ...DEFAULT_POLICY, maxCiFixCycles: 2 };
+		let item = fresh().items[spec.key]!;
+		for (let i = 0; i < 4; i += 1) item = reconcileItem(item, assessed({ kind: "ci_failed", pr: prSnap(12, H1), failedChecks: ["test"] }), policy, i);
+		expect(item.ciFixCycles).toBe(1);
+		expect(item.stage.kind).toBe("implementing");
+		item = reconcileItem(item, assessed({ kind: "ci_failed", pr: prSnap(12, H2), failedChecks: ["test"] }), policy, 5);
+		expect(item.stage.kind).toBe("implementing");
+		item = reconcileItem(item, assessed({ kind: "ci_failed", pr: prSnap(12, "c".repeat(40)), failedChecks: ["test"] }), policy, 6);
+		expect(item.stage.kind).toBe("blocked");
 	});
 
-	test("routes land patch_changed to incremental review and conflict back to implementing", () => {
-		const n2 = makeNode(2, { parent: null, targetBase: "main" });
-		const graph: TallyGraph = {
-			root: { repo, number: 2 },
-			rootKey: "acme/app#2",
-			rootTitle: "Standalone",
-			rootState: "OPEN",
-			isTree: false,
-			bufferBranch: null,
-			repos: [repo],
-			nodes: [n2],
-			integrationNode: null,
-			lintErrors: [],
-		};
-		let state = initAgenda("acme__app__2", graph, 100);
-		const r2 = reconcileItem(state.items["acme/app#2"]!, { kind: "ready_to_land", pr: makePr(20) }, [], DEFAULT_POLICY, 200);
-		state = { ...state, items: { ...state.items, "acme/app#2": r2 } };
-
-		const afterPatchChange = applyLandPrOutcome(
-			state,
-			"acme/app#2",
-			{ kind: "patch_changed", oldPatch: P1, newPatch: P2, newHead: H1 },
-			300,
-		);
-		expect(afterPatchChange.items["acme/app#2"]!.stage).toEqual({
-			kind: "reviewing",
-			prKey: "acme/app#20",
-			mode: "incremental",
-			cycle: 1,
-		});
-
-		const afterConflict = applyLandPrOutcome(state, "acme/app#2", { kind: "conflict", files: ["a.ts"] }, 300);
-		expect(afterConflict.items["acme/app#2"]!.stage.kind).toBe("implementing");
-	});
-
-	test("enforces bounded review failure cycles and escalates cleanly", () => {
-		const n2 = makeNode(2, { parent: null, targetBase: "main" });
+	test("review budget counts distinct FAIL verdicts", () => {
 		const policy = { ...DEFAULT_POLICY, maxReviewCycles: 1 };
-		const graph: TallyGraph = {
-			root: { repo, number: 2 },
-			rootKey: "acme/app#2",
-			rootTitle: "Standalone",
-			rootState: "OPEN",
-			isTree: false,
-			bufferBranch: null,
-			repos: [repo],
-			nodes: [n2],
-			integrationNode: null,
-			lintErrors: [],
-		};
-		let state = initAgenda("acme__app__2", graph, 100);
-		const failAssessment = {
-			kind: "review_failed" as const,
-			pr: makePr(20),
-			review: {
-				kind: "failed" as const,
-				verdictText: "FAIL@Gate2",
-				verdictUrl: "https://gh/c2",
-				gate: 2,
-				verdict: { kind: "fail" as const, gate: 2 },
-			},
-		};
-		const firstFail = reconcileItem(state.items["acme/app#2"]!, failAssessment, [], policy, 200);
-		expect(firstFail.stage.kind).toBe("implementing");
-		const backToReview = reconcileItem(
-			firstFail,
-			{ kind: "needs_review", pr: makePr(20), review: { kind: "missing", reason: "re-review" }, mode: "incremental" },
-			[],
-			policy,
-			300,
-		);
-		const secondFail = reconcileItem(backToReview, failAssessment, [], policy, 400);
-		expect(secondFail.stage.kind).toBe("blocked");
-		state = { ...state, items: { ...state.items, "acme/app#2": secondFail } };
-		expect(deriveAgendaStatus(state, policy)).toBe("blocked");
-
-		const escalated = applySeatEscalation(state, "acme/app#2", "ambiguous requirement", 500);
-		expect(escalated.items["acme/app#2"]!.stage).toEqual({
-			kind: "blocked",
-			reason: "ambiguous requirement",
-			recoverable: false,
+		const fail = (url: string): ItemAssessment => ({
+			kind: "review_failed",
+			pr: prSnap(12),
+			review: { kind: "failed", verdictText: "FAIL@Gate2", verdictUrl: url, gate: 2, verdict: { kind: "fail", gate: 2 } },
 		});
+		let item = reconcileItem(fresh().items[spec.key]!, assessed(fail("u1")), policy, 1);
+		item = reconcileItem(item, assessed(fail("u1")), policy, 2);
+		expect(item.reviewCycles).toBe(1);
+		expect(item.stage.kind).toBe("implementing");
+		item = reconcileItem(item, assessed(fail("u2")), policy, 3);
+		expect(item.stage.kind).toBe("blocked");
 	});
 
-	test("reconciles integration and tree closure through land_tree to completed", () => {
-		const n2 = makeNode(2);
-		const n4 = makeNode(4, { kind: "integration", composed: [{ repo, number: 2 }] });
-		const graph: TallyGraph = {
-			root: { repo, number: 1 },
-			rootKey: "acme/app#1",
-			rootTitle: "Tree",
-			rootState: "OPEN",
-			isTree: true,
-			bufferBranch: "tree/acme-app-1",
-			repos: [repo],
-			nodes: [n2, n4],
-			integrationNode: n4,
-			lintErrors: [],
+	test("the same action on an unchanged PR head blocks after maxRunsWithoutProgress, a new head resets it", () => {
+		const policy = { ...DEFAULT_POLICY, maxRunsWithoutProgress: 2 };
+		const ciFailed = (head: string): ItemAssessment => ({ kind: "ci_failed", pr: prSnap(12, head), failedChecks: ["test"] });
+		let state = withItem(fresh(), reconcileItem(fresh().items[spec.key]!, assessed(ciFailed(H1)), policy, 1));
+		for (let run = 0; run < 2; run += 1) {
+			const [effect] = planEffects(state, graph, policy, none);
+			expect(effect?.kind).toBe("launch_seat");
+			state = applyResult(
+				state,
+				{ kind: "seat_finished", targetKey: spec.key, seatId: `s${run}`, mark: effect!.mark, result: { kind: "handed_off", submittedPr: null, sessionId: null } },
+				2,
+			);
+			state = withItem(state, reconcileItem(state.items[spec.key]!, assessed(ciFailed(H1)), policy, 3));
+		}
+		expect(state.items[spec.key]!.stage.kind).toBe("blocked");
+		expect(planEffects(state, graph, policy, none)).toEqual([]);
+		expect(deriveAgendaStatus(state, graph, policy, none)).toBe("blocked");
+
+		const progressed = reconcileItem({ ...state.items[spec.key]!, stage: { kind: "waiting_ci", prKey: "acme/app#12", pendingChecks: [] } }, assessed(ciFailed(H2)), policy, 4);
+		expect(progressed.stage.kind).toBe("implementing");
+	});
+
+	test("stale run evidence is replayed at most maxReplayAttempts times, then handed to a deliver seat", () => {
+		const policy = { ...DEFAULT_POLICY, maxReplayAttempts: 1 };
+		const replayable: ItemAssessment = { kind: "evidence_replayable", pr: prSnap(12), runnableCount: 1, manualCount: 0, check: check(false) };
+		let state = withItem(fresh(), reconcileItem(fresh().items[spec.key]!, assessed(replayable), policy, 1));
+		const [replay] = planEffects(state, graph, policy, none);
+		expect(replay?.kind).toBe("replay_evidence");
+		state = applyResult(state, { kind: "action_finished", targetKey: spec.key, mark: replay!.mark, note: "still stale" }, 2);
+		state = withItem(state, reconcileItem(state.items[spec.key]!, assessed(replayable), policy, 3));
+		expect(state.items[spec.key]!.stage.kind).toBe("collecting_evidence");
+		expect(planEffects(state, graph, policy, none).map((e) => e.kind)).toEqual(["launch_seat"]);
+	});
+});
+
+describe("item routing", () => {
+	test("an unpublished evidence pack is published before review and the policy switch waits for a human", () => {
+		const assessment: ItemAssessment = { kind: "needs_evidence_publish", pr: prSnap(12), reason: "PR 上还没有证据包" };
+		const auto = withItem(fresh(), reconcileItem(fresh().items[spec.key]!, assessed(assessment), DEFAULT_POLICY, 1));
+		expect(planEffects(auto, graph, DEFAULT_POLICY, none).map((e) => e.kind)).toEqual(["publish_evidence"]);
+
+		const manual = { ...DEFAULT_POLICY, autoPublishEvidence: false };
+		const waiting = withItem(fresh(), reconcileItem(fresh().items[spec.key]!, assessed(assessment), manual, 1));
+		expect(waiting.items[spec.key]!.stage.kind).toBe("awaiting_human");
+		expect(planEffects(waiting, graph, manual, none)).toEqual([]);
+		expect(deriveAgendaStatus(waiting, graph, manual, none)).toBe("blocked");
+	});
+
+	test("lands run one at a time across items", () => {
+		const a = node(7);
+		const b = node(8);
+		const g = { ...standaloneGraph(a), nodes: [a, b] };
+		let state = initAgenda("x", g, 0);
+		state = withItem(state, reconcileItem(state.items[a.key]!, assessed({ kind: "ready_to_land", pr: prSnap(12) }), DEFAULT_POLICY, 1));
+		state = withItem(state, reconcileItem(state.items[b.key]!, assessed({ kind: "ready_to_land", pr: prSnap(13) }), DEFAULT_POLICY, 1));
+		expect(planEffects(state, g, DEFAULT_POLICY, none).filter((e) => e.kind === "land_pr")).toHaveLength(1);
+		expect(planEffects(state, g, DEFAULT_POLICY, new Map([[a.key, "land_pr"]]))).toEqual([]);
+	});
+
+	test("a blocked item survives reconcile until its issue closes, and retry clears the block and budgets", () => {
+		let state = applyResult(fresh(), { kind: "action_blocked", targetKey: spec.key, reason: "证据含疑似凭据" }, 1);
+		const blocked = state.items[spec.key]!;
+		expect(reconcileItem(blocked, assessed({ kind: "needs_implementation", pr: null, reason: "x" }), DEFAULT_POLICY, 2)).toBe(blocked);
+		expect(reconcileItem(blocked, assessed({ kind: "closed" }), DEFAULT_POLICY, 2).stage.kind).toBe("done");
+		state = retryAgenda(state, 3);
+		expect(state.items[spec.key]!.stage.kind).toBe("pending_deps");
+		expect(state.items[spec.key]!.runs).toBeNull();
+	});
+
+	test("issue lint errors stop every dispatch", () => {
+		const g = standaloneGraph(spec, ["结果 1 缺少面"]);
+		const state = withItem(
+			initAgenda("x", g, 0),
+			reconcileItem(fresh().items[spec.key]!, assessed({ kind: "needs_implementation", pr: null, reason: "x" }), DEFAULT_POLICY, 1),
+		);
+		expect(planEffects(state, g, DEFAULT_POLICY, none)).toEqual([]);
+		expect(deriveAgendaStatus(state, g, DEFAULT_POLICY, none)).toBe("blocked");
+	});
+
+	test("syncGraph keeps records of surviving issues, adds new ones and drops removed ones", () => {
+		const a = node(7);
+		const b = node(8);
+		const state = initAgenda("x", { ...standaloneGraph(a), nodes: [a, b] }, 0);
+		const marked = withItem(state, { ...state.items[a.key]!, ciFixCycles: 2 });
+		const synced = syncGraph(marked, { ...standaloneGraph(a), nodes: [a, node(9)] }, 1);
+		expect(Object.keys(synced.items).sort()).toEqual(["acme/app#7", "acme/app#9"]);
+		expect(synced.items[a.key]!.ciFixCycles).toBe(2);
+	});
+});
+
+describe("tree closure", () => {
+	const c2 = child(2);
+	const integration = child(4, { kind: "integration", composed: [ref(2)] });
+	const tree = treeGraph([c2], integration);
+
+	test("missing tree PRs are opened, blocking problems wait for a human, a ready tree lands once no seat runs", () => {
+		let closure = initAgenda("t", tree, 0).closure!;
+		closure = reconcileClosure(closure, { kind: "needs_tree_prs", missingRepos: [repo], problems: [] }, DEFAULT_POLICY, 1);
+		let state: AgendaState = {
+			...initAgenda("t", tree, 0),
+			closure,
 		};
-		let state = initAgenda("acme__app__1", graph, 100);
-		state = {
-			...state,
-			items: {
-				"acme/app#2": reconcileItem(
-					state.items["acme/app#2"]!,
-					{ kind: "merged_to_buffer", mergeCommit: H1, prNumber: 20, mergedAt: "2026-11-02T00:00:00Z" },
-					[],
-					DEFAULT_POLICY,
-					200,
-				),
-			},
-		};
-		state = {
-			...state,
-			integration: reconcileIntegration(state.integration!, { kind: "published", packUrl: "https://gh/pack" }, DEFAULT_POLICY, 300),
-		};
-		state = {
-			...state,
-			closure: reconcileTreeClosure(
-				state.integration,
-				{ kind: "ready_to_land", treePrs: [{ repo, pr: { repo, number: 30 } }], repos: [repo] },
-				DEFAULT_POLICY,
-			),
-		};
-		expect(planEffects(state, DEFAULT_POLICY)).toEqual([{ kind: "land_tree", rootRef: { repo, number: 1 } }]);
-		state = applyLandTreeOutcome(state, { kind: "merged", landedPrs: [{ repo, number: 30 }] }, 400);
-		expect(deriveAgendaStatus(state, DEFAULT_POLICY)).toBe("completed");
+		state = withItem(state, { ...state.items[c2.key]!, stage: { kind: "merged_to_buffer", mergeCommit: H1, prNumber: 20 } });
+		expect(planEffects(state, tree, DEFAULT_POLICY, none)).toEqual([
+			{ kind: "open_tree_prs", targetKey: "acme/app#1", rootRef: ref(1), repos: [repo], mark: stageMark(closure.stage, null) },
+		]);
+
+		const human = reconcileClosure(closure, { kind: "blocked", problems: [{ severity: "error", where: "acme/app#30", message: "test：failure" }] }, DEFAULT_POLICY, 2);
+		expect(human.stage).toEqual({ kind: "awaiting_human", reason: "acme/app#30: test：failure" });
+
+		const ready = reconcileClosure(closure, { kind: "ready_to_land", treePrs: [{ repo, pr: ref(30) }], repos: [repo] }, DEFAULT_POLICY, 3);
+		state = { ...state, closure: ready };
+		expect(planEffects(state, tree, DEFAULT_POLICY, none).map((e) => e.kind)).toEqual(["land_tree"]);
+		expect(planEffects(state, tree, DEFAULT_POLICY, new Map([[c2.key, "launch_seat"]])).map((e) => e.kind)).toEqual([]);
+	});
+
+	test("a blocked closure is not overwritten by later assessments until the tree closes", () => {
+		const blocked = { ...initAgenda("t", tree, 0).closure!, stage: { kind: "blocked" as const, reason: "tree PR 落盘受阻" } };
+		expect(reconcileClosure(blocked, { kind: "ready_to_land", treePrs: [], repos: [repo] }, DEFAULT_POLICY, 1)).toBe(blocked);
+		expect(reconcileClosure(blocked, { kind: "closed" }, DEFAULT_POLICY, 1).stage.kind).toBe("done");
 	});
 });

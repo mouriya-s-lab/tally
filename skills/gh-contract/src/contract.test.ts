@@ -718,13 +718,13 @@ describe("evidence check", () => {
 
     const ok = await checkEvidence(issueData(text, { parent: { repo, number: 1 } }), parsed, [rec], {
       kind: "integration",
-      merges: [{ child: "acme/app#83", prNumber: 87, repo, commit: origMerge, mergedAt: "2026-11-02T00:00:00.000Z" }],
+      merges: [{ child: "acme/app#83", prNumber: 87, repo, commit: origMerge, mergedAt: "2026-11-02T00:00:00.000Z", landings: [] }],
     });
     expect(ok.complete).toBe(true);
 
     const wrongPr = await checkEvidence(issueData(text, { parent: { repo, number: 1 } }), parsed, [rec], {
       kind: "integration",
-      merges: [{ child: "acme/app#83", prNumber: 8, repo, commit: origMerge, mergedAt: "2026-11-02T00:00:00.000Z" }],
+      merges: [{ child: "acme/app#83", prNumber: 8, repo, commit: origMerge, mergedAt: "2026-11-02T00:00:00.000Z", landings: [] }],
     });
     expect(wrongPr.complete).toBe(false);
     expect(wrongPr.reasons.some((x) => x.includes("不含 acme/app#83 的合并提交"))).toBe(true);
@@ -732,6 +732,46 @@ describe("evidence check", () => {
     expect(hasReplayedPrSubject(["feat: engine (#83) (#87)"], 87)).toBe(true);
     expect(hasReplayedPrSubject(["feat: engine (#83) (#87)"], 8)).toBe(false);
     expect(hasReplayedPrSubject(["feat: engine (#83) (#87)"], 83)).toBe(false);
+  });
+
+  test("integration mode accepts a child landed by a squash-merged tree PR only when the head holds that landing and its tip holds the child", async () => {
+    const { dir, first } = newRepo({ "a.txt": "1\n" });
+    git(dir, "checkout", "-b", "tree/acme-app-1");
+    const beforeChild = commit(dir, { "pre.txt": "0\n" });
+    const childMerge = commit(dir, { "engine.txt": "v1\n" });
+    git(dir, "checkout", "main");
+    git(dir, "merge", "--squash", "tree/acme-app-1");
+    git(dir, "commit", "-m", "Tree acme/app#1 (#90)");
+    const landing = git(dir, "rev-parse", "HEAD");
+    const advancedMain = commit(dir, { "main.txt": "2\n" });
+    git(dir, "update-ref", "refs/remotes/origin/main", advancedMain);
+    expect(Bun.spawnSync(["git", "merge-base", "--is-ancestor", childMerge, advancedMain], { cwd: dir }).exitCode).toBe(1);
+
+    const text = integrationText(["acme/app#83"], "acme/app#83", "acme/app#83").replace("- gui", "- cli");
+    const parsed = parseIssue(text, { repo, hasParent: true }).value;
+    if (parsed?.kind !== "integration") throw new Error("expected integration body");
+    const o = parsed.outcomes[0]!;
+    const recAt = (head: string) =>
+      recordFor(o, {
+        checkouts: [{ repo: "acme/app", path: dir, head, patchId: null, cleanBefore: true, cleanAfter: true }],
+        startedAt: "2026-11-03T00:00:00.000Z",
+      });
+    const checkWith = (head: string, landings: readonly { tip: string; mergeCommit: string }[]) =>
+      checkEvidence(issueData(text, { parent: { repo, number: 1 } }), parsed, [recAt(head)], {
+        kind: "integration",
+        merges: [{ child: "acme/app#83", prNumber: 87, repo, commit: childMerge, mergedAt: "2026-11-02T00:00:00.000Z", landings }],
+      });
+
+    expect((await checkWith(advancedMain, [{ tip: childMerge, mergeCommit: landing }])).complete).toBe(true);
+
+    for (const rejected of [
+      await checkWith(advancedMain, []),
+      await checkWith(first, [{ tip: childMerge, mergeCommit: landing }]),
+      await checkWith(advancedMain, [{ tip: beforeChild, mergeCommit: landing }]),
+    ]) {
+      expect(rejected.complete).toBe(false);
+      expect(rejected.reasons.some((x) => x.includes("不含 acme/app#83 的合并提交"))).toBe(true);
+    }
   });
 
   test("integrationMerges skips CLOSED composed children without a buffer PR and keeps failing OPEN ones", async () => {
@@ -749,8 +789,14 @@ describe("evidence check", () => {
         child.ref.number === 83
           ? { ref: { repo, number: 87 }, body: "Closes acme/app#83", headRefOid: HEAD, mergeCommit: H2, mergedAt: "2026-11-02T00:00:00Z" }
           : null,
+      treePrs: async (r, buffer) =>
+        r.name === repo.name && buffer === "tree/acme-app-82"
+          ? [{ ref: { repo, number: 90 }, body: "Tree acme/app#82", headRefOid: H2, mergeCommit: HEAD, mergedAt: "2026-11-03T00:00:00Z" }]
+          : [],
     });
-    expect(res.merges).toEqual([{ child: "acme/app#83", prNumber: 87, repo, commit: H2, mergedAt: "2026-11-02T00:00:00Z" }]);
+    expect(res.merges).toEqual([
+      { child: "acme/app#83", prNumber: 87, repo, commit: H2, mergedAt: "2026-11-02T00:00:00Z", landings: [{ tip: H2, mergeCommit: HEAD }] },
+    ]);
     expect(res.problems.map((p) => p.where)).toEqual(["acme/app#99"]);
   });
 
@@ -1960,8 +2006,8 @@ describe("evidence equivalence, secret shift-left and replay", () => {
     const r = await checkEvidence(issueData(text), body, [rec1], {
       kind: "integration",
       merges: [
-        { child: "acme/app#2", repo, commit: first, mergedAt: "2026-11-04T00:00:00Z" },
-        { child: "acme/infra#3", repo: repoB, commit: H2, mergedAt: "2026-11-04T00:00:00Z" },
+        { child: "acme/app#2", repo, commit: first, mergedAt: "2026-11-04T00:00:00Z", landings: [] },
+        { child: "acme/infra#3", repo: repoB, commit: H2, mergedAt: "2026-11-04T00:00:00Z", landings: [] },
       ],
     });
     expect(outcomeVerdict(r.outcomes[0]!)).toBe("linked");

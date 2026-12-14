@@ -1,14 +1,14 @@
 // `ghc ev check` and `ghc ev publish`: compute completeness for a target, render, post.
 
 import { resolve as resolvePath } from "node:path";
-import { getIssue, getPr, type IssueData, type MergedPr, mergedPrsInto, objectKind, type PrData, postComment } from "../github.ts";
+import { getIssue, getPr, type IssueData, type MergedPr, mergedPrsFrom, mergedPrsInto, objectKind, type PrData, postComment } from "../github.ts";
 import { checkoutAt, defaultBranchRef } from "../git.ts";
 import { codeRepo, type IssueBody, parseIssue } from "../issue.ts";
 import { type Diagnostic, err } from "../model.ts";
 import { writeJson } from "../output.ts";
 import { checkBody, checkIdentity, checkNoCode, checkPlacement, firstLine, type NoCodeReport } from "../pr.ts";
 import { UsageError } from "../proc.ts";
-import { type Ref, refKey, repoKey, sameRef, treeBranch } from "../ref.ts";
+import { type Ref, type Repo, refKey, repoKey, sameRef, treeBranch } from "../ref.ts";
 import { type CheckResult, type ChildMerge, checkEvidence, describe, type Mode, outcomeVerdict } from "./check.ts";
 import { type EvidenceRecord, loadRecordsDetailed, tail } from "./record.ts";
 import { type RecordDetail, renderPack, toPack } from "./render.ts";
@@ -78,24 +78,34 @@ export async function bufferMerge(child: IssueData, cache: Map<string, MergedPr[
 export type IntegrationMergeDeps = {
   readonly getIssue: (ref: Ref) => Promise<IssueData>;
   readonly bufferMerge: (child: IssueData, cache: Map<string, MergedPr[]>) => Promise<MergedPr | null>;
+  readonly treePrs: (repo: Repo, buffer: string) => Promise<readonly MergedPr[]>;
 };
 
 export async function integrationMerges(
   body: Extract<IssueBody, { kind: "integration" }>,
-  deps: IntegrationMergeDeps = { getIssue, bufferMerge },
+  deps: IntegrationMergeDeps = { getIssue, bufferMerge, treePrs: mergedPrsFrom },
 ): Promise<{ merges: ChildMerge[]; problems: Diagnostic[] }> {
   const merges: ChildMerge[] = [];
   const problems: Diagnostic[] = [];
   const cache = new Map<string, MergedPr[]>();
+  const treePrCache = new Map<string, readonly MergedPr[]>();
   for (const c of body.composed) {
     const issue = await deps.getIssue(c);
     const m = await deps.bufferMerge(issue, cache);
-    if (m === null) {
+    if (m === null || issue.parent === null) {
       if (issue.state === "CLOSED") continue;
       problems.push(err(refKey(c), "组合对象还没有合入缓冲分支的 PR：总体验收要在全部 child 合入缓冲分支后进行"));
       continue;
     }
-    merges.push({ child: refKey(c), prNumber: m.ref.number, repo: m.ref.repo, commit: m.mergeCommit, mergedAt: m.mergedAt });
+    const buffer = treeBranch(issue.parent);
+    const key = `${repoKey(m.ref.repo)} ${buffer}`;
+    let treePrs = treePrCache.get(key);
+    if (treePrs === undefined) {
+      treePrs = await deps.treePrs(m.ref.repo, buffer);
+      treePrCache.set(key, treePrs);
+    }
+    const landings = treePrs.map((t) => ({ tip: t.headRefOid, mergeCommit: t.mergeCommit }));
+    merges.push({ child: refKey(c), prNumber: m.ref.number, repo: m.ref.repo, commit: m.mergeCommit, mergedAt: m.mergedAt, landings });
   }
   return { merges, problems };
 }

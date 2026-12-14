@@ -267,8 +267,16 @@ export type MergedPr = { readonly ref: Ref; readonly body: string; readonly head
 
 /** PRs merged into `base` (GitHub also marks a PR merged when another PR merges its head commit). */
 export async function mergedPrsInto(repo: Repo, base: string): Promise<MergedPr[]> {
+  return mergedPrs(repo, ["--base", base]);
+}
+
+export async function mergedPrsFrom(repo: Repo, head: string): Promise<MergedPr[]> {
+  return mergedPrs(repo, ["--head", head]);
+}
+
+async function mergedPrs(repo: Repo, branchFilter: readonly string[]): Promise<MergedPr[]> {
   const rows = arr(
-    await ghJson(["pr", "list", "--repo", repoKey(repo), "--base", base, "--state", "merged", "--limit", "500", "--json", "number,body,headRefOid,mergeCommit,mergedAt"]),
+    await ghJson(["pr", "list", "--repo", repoKey(repo), ...branchFilter, "--state", "merged", "--limit", "500", "--json", "number,body,headRefOid,mergeCommit,mergedAt"]),
     "prs",
   );
   return rows.map((r) => {

@@ -11,6 +11,7 @@ export const DEFAULT_POLICY: ConductorPolicy = {
 	maxReviewCycles: 3,
 	maxReplayAttempts: 2,
 	maxCiFixCycles: 3,
+	maxRunsWithoutProgress: 3,
 	autoReplayEvidence: true,
 	autoPublishEvidence: true,
 	autoLand: true,
@@ -172,6 +173,8 @@ export function parsePolicyObject(raw: unknown, base: ConductorPolicy = DEFAULT_
 	if (!maxReplayAttempts.ok) return maxReplayAttempts;
 	const maxCiFixCycles = positiveInt(rec.value.maxCiFixCycles, "maxCiFixCycles", base.maxCiFixCycles);
 	if (!maxCiFixCycles.ok) return maxCiFixCycles;
+	const maxRunsWithoutProgress = positiveInt(rec.value.maxRunsWithoutProgress, "maxRunsWithoutProgress", base.maxRunsWithoutProgress);
+	if (!maxRunsWithoutProgress.ok) return maxRunsWithoutProgress;
 	const autoReplayEvidence = boolField(rec.value.autoReplayEvidence, "autoReplayEvidence", base.autoReplayEvidence);
 	if (!autoReplayEvidence.ok) return autoReplayEvidence;
 	const autoPublishEvidence = boolField(rec.value.autoPublishEvidence, "autoPublishEvidence", base.autoPublishEvidence);
@@ -192,6 +195,7 @@ export function parsePolicyObject(raw: unknown, base: ConductorPolicy = DEFAULT_
 			maxReviewCycles: maxReviewCycles.value,
 			maxReplayAttempts: maxReplayAttempts.value,
 			maxCiFixCycles: maxCiFixCycles.value,
+			maxRunsWithoutProgress: maxRunsWithoutProgress.value,
 			autoReplayEvidence: autoReplayEvidence.value,
 			autoPublishEvidence: autoPublishEvidence.value,
 			autoLand: autoLand.value,

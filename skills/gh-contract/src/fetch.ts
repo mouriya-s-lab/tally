@@ -5,7 +5,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { type Checkout, checkoutAt } from "./git.ts";
 import { type Comment, getIssue, getPr, type IssueData, objectKind, type PrData } from "./github.ts";
-import { type IssueMeta, parseIssue, parseMeta, type SceneBundle, type SessionRef } from "./issue.ts";
+import { type Harness, type IssueMeta, parseIssue, parseMeta, type SceneBundle, type SessionRef } from "./issue.ts";
 import { arr, bool, field, obj, str } from "./json.ts";
 import { EnvError, graphql, run } from "./proc.ts";
 import { type Ref, refKey, repoKey } from "./ref.ts";
@@ -193,7 +193,7 @@ export type SceneOutcome =
   | { readonly kind: "extracted"; readonly dir: string; readonly drift: DriftCounts; readonly changed: readonly ChangedFile[] }
   | { readonly kind: "failed"; readonly error: string };
 export type SceneReport = { readonly url: string; readonly sha256: string; readonly from: string; readonly outcome: SceneOutcome };
-export type SessionReport = { readonly id: string; readonly from: string; readonly log: string | null };
+export type SessionReport = { readonly harness: Harness; readonly id: string; readonly from: string; readonly log: string | null };
 
 async function writeIntent(chain: readonly Held[], dir: string): Promise<IntentReport | null> {
   for (const h of chain) {
@@ -278,16 +278,39 @@ export async function fetchScene(args: {
   return { url: bundle.url, sha256: bundle.sha256, from, outcome };
 }
 
-async function sessionLog(id: string): Promise<string | null> {
-  const root = join(homedir(), ".omp", "agent", "sessions");
-  for await (const hit of new Bun.Glob(`*/*_${id}.jsonl`).scan({ cwd: root, absolute: true })) return hit;
-  return null;
+async function sessionLog(ref: SessionRef): Promise<string | null> {
+  switch (ref.harness) {
+    case "omp": {
+      const root = join(homedir(), ".omp", "agent", "sessions");
+      for await (const hit of new Bun.Glob(`*/*_${ref.id}.jsonl`).scan({ cwd: root, absolute: true })) return hit;
+      return null;
+    }
+    case "agy": {
+      const hit = join(homedir(), ".gemini", "antigravity-cli", "brain", ref.id, ".system_generated", "logs", "transcript.jsonl");
+      return (await Bun.file(hit).exists()) ? hit : null;
+    }
+    case "claude": {
+      const root = join(homedir(), ".claude", "projects");
+      for await (const hit of new Bun.Glob(`*/${ref.id}.jsonl`).scan({ cwd: root, absolute: true })) return hit;
+      return null;
+    }
+    case "codex": {
+      const root = join(homedir(), ".codex", "sessions");
+      for await (const hit of new Bun.Glob(`**/*${ref.id}.jsonl`).scan({ cwd: root, absolute: true })) return hit;
+      return null;
+    }
+  }
 }
 
 async function reportSessions(chain: readonly Held[]): Promise<SessionReport[]> {
   const seen = new Map<string, { ref: SessionRef; from: string }>();
-  for (const h of chain) for (const s of h.meta.sessions) if (!seen.has(s.id)) seen.set(s.id, { ref: s, from: h.from });
-  return Promise.all([...seen.values()].map(async (s) => ({ id: s.ref.id, from: s.from, log: await sessionLog(s.ref.id) })));
+  for (const h of chain) {
+    for (const s of h.meta.sessions) {
+      const key = `${s.harness}:${s.id}`;
+      if (!seen.has(key)) seen.set(key, { ref: s, from: h.from });
+    }
+  }
+  return Promise.all([...seen.values()].map(async (s) => ({ harness: s.ref.harness, id: s.ref.id, from: s.from, log: await sessionLog(s.ref) })));
 }
 
 async function resolveCheckouts(paths: readonly string[]): Promise<Checkout[]> {
@@ -394,7 +417,9 @@ export function sceneLines(report: FetchReport): string[] {
     for (const c of s.outcome.changed) lines.push(`  改动 ${c.label}：${c.diffFile}`);
   }
   for (const x of report.sessions) {
-    lines.push(x.log === null ? `Session omp ${x.id}（来自 ${x.from}）：本机没有日志` : `Session omp ${x.id}（来自 ${x.from}）：${x.log}，可用 session://${x.id} 读取`);
+    if (x.log === null) lines.push(`Session ${x.harness} ${x.id}（来自 ${x.from}）：本机没有日志`);
+    else if (x.harness === "omp") lines.push(`Session omp ${x.id}（来自 ${x.from}）：${x.log}，可用 session://${x.id} 读取`);
+    else lines.push(`Session ${x.harness} ${x.id}（来自 ${x.from}）：${x.log}`);
   }
   return lines;
 }

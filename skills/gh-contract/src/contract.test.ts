@@ -138,7 +138,13 @@ describe("issue contract", () => {
     expect(errors(standard({ head: ["场景：杂项", SESSION] }))).toEqual(["未知的场景「杂项」，可选：界面、工具行为、契约与状态、规则与配置、基础设施"]);
     expect(errors(standard({ head: ["角色：owner", "场景：工具行为", SESSION] }))).toEqual(["头部只能写 「场景：」「Session：」「现场包：」 这几行，不写「角色：」"]);
     expect(errors(standard({ role: "迁移", head: ["场景：工具行为", SESSION] }), true)).toEqual(["头部缺少「角色：」行"]);
-    expect(errors(standard({ head: ["场景：工具行为", "Session：claude abc"] }))).toEqual(["Session「claude abc」格式无效，应写成「omp <会话 id>」"]);
+    expect(errors(standard({ head: ["场景：工具行为", "Session：claude abc"] }))).toEqual(["Session「claude abc」格式无效，应写成「<omp|agy|claude|codex> <会话 id>」"]);
+    expect(errors(standard({ head: ["场景：工具行为", "Session：unknown 01a2426c-b9b9-732e-a936-0f577e60011f"] }))).toEqual([
+      "Session「unknown 01a2426c-b9b9-732e-a936-0f577e60011f」格式无效，应写成「<omp|agy|claude|codex> <会话 id>」",
+    ]);
+    for (const h of ["omp", "agy", "claude", "codex"]) {
+      expect(errors(standard({ head: ["场景：工具行为", `Session：${h} 7964c7d5-0f7e-4c83-b6cd-961b6d18f5b0`] }))).toEqual([]);
+    }
     const bundle = "现场包：https://s3.237575.xyz/gh-issue/scenes/" + "a".repeat(64) + ".tar.gz";
     expect(errors(standard({ head: ["场景：工具行为", SESSION, bundle] }))).toEqual([]);
     expect(errors(standard({ role: "迁移", head: ["角色：迁移", "场景：工具行为", SESSION, bundle] }), true)).toEqual(["头部只能写 「角色：」「场景：」「Session：」 这几行，不写「现场包：」"]);
@@ -1743,6 +1749,32 @@ describe("ghc cli", () => {
     expect(timeoutRun.exitCode).toBe(124);
     expect(timeoutRun.stderr.toString()).toContain("未通过原因：");
     expect(timeoutRun.stderr.toString()).toContain("下一步：");
+  });
+
+  test("subcommands accept --help, -h, and help forms without hijacking --help after --", () => {
+    const cases: readonly (readonly [readonly string[], string])[] = [
+      [["lint", "--help"], "ghc lint --file"],
+      [["lint", "-h"], "ghc lint --dir"],
+      [["ev", "--help"], "ghc ev run"],
+      [["ev", "run", "--help"], "ghc ev run <issue>"],
+      [["ev", "help", "run"], "ghc ev run <issue>"],
+      [["scene", "--help"], "ghc scene commit"],
+      [["scene", "commit", "--help"], "ghc scene commit <name>"],
+      [["help", "gate", "header"], "ghc gate header <PR>"],
+      [["template", "--help"], "ghc template --shape"],
+      [["land", "--help"], "ghc land <树根> --tree"],
+    ];
+    for (const [args, expected] of cases) {
+      const r = Bun.spawnSync([process.execPath, join(import.meta.dir, "main.ts"), ...args]);
+      expect(r.exitCode).toBe(0);
+      expect(r.stdout.toString()).toContain(expected);
+    }
+    const jsonHelp = Bun.spawnSync([process.execPath, join(import.meta.dir, "main.ts"), "ev", "run", "--help", "--json"]);
+    expect(jsonHelp.exitCode).toBe(0);
+    expect(JSON.parse(jsonHelp.stdout.toString())).toMatchObject({ ok: true, command: "help", status: "pass" });
+    const afterSep = Bun.spawnSync([process.execPath, join(import.meta.dir, "main.ts"), "ev", "run", "acme/app#7", "--", "echo", "--help"]);
+    expect(afterSep.exitCode).toBe(2);
+    expect(afterSep.stderr.toString()).toContain("缺少 --result");
   });
 });
 

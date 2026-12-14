@@ -57,7 +57,10 @@ export type IssueBody =
       readonly deps: Deps;
     };
 
-export type SessionRef = { readonly harness: "omp"; readonly id: string };
+export const HARNESSES = ["omp", "agy", "claude", "codex"] as const;
+export type Harness = (typeof HARNESSES)[number];
+export const isHarness = (s: string): s is Harness => (HARNESSES as readonly string[]).includes(s);
+export type SessionRef = { readonly harness: Harness; readonly id: string };
 export type SceneBundle = { readonly url: string; readonly sha256: string };
 export type IssueMeta = {
   readonly sessions: readonly SessionRef[];
@@ -75,20 +78,23 @@ export function preambleField(doc: Doc, name: string): PreambleField | null {
   return null;
 }
 
-const SESSION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const SESSION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const BUNDLE_URL = /^https:\/\/\S+\/([0-9a-f]{64})\.tar\.gz$/;
 
 export function parseSessions(field: PreambleField, d: Diagnostic[]): SessionRef[] {
   const out: SessionRef[] = [];
+  const harnessHint = HARNESSES.join("|");
   for (const item of field.value.split(/[,，、]/).map((x) => x.trim()).filter((x) => x !== "")) {
-    const m = /^omp\s+(\S+)$/.exec(item);
-    if (m === null || !SESSION_ID.test(m[1] as string)) {
-      d.push(err(at(field.n), `Session「${item}」格式无效，应写成「omp <会话 id>」`));
+    const m = /^(\S+)\s+(\S+)$/.exec(item);
+    if (m === null || !isHarness(m[1] as string) || !SESSION_ID.test(m[2] as string)) {
+      d.push(err(at(field.n), `Session「${item}」格式无效，应写成「<${harnessHint}> <会话 id>」`));
       continue;
     }
-    if (!out.some((s) => s.id === m[1])) out.push({ harness: "omp", id: m[1] as string });
+    const harness = m[1] as Harness;
+    const id = m[2] as string;
+    if (!out.some((s) => s.harness === harness && s.id === id)) out.push({ harness, id });
   }
-  if (out.length === 0 && !d.some((x) => x.where === at(field.n))) d.push(err(at(field.n), "Session 至少写一个「omp <会话 id>」"));
+  if (out.length === 0 && !d.some((x) => x.where === at(field.n))) d.push(err(at(field.n), `Session 至少写一个「<${harnessHint}> <会话 id>」`));
   return out;
 }
 

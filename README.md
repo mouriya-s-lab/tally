@@ -1,8 +1,16 @@
 # tally
 
-GitHub 上从 issue 到落盘的交付契约与核验工具。五个流程 skill 规定 issue、issue 树、PR、证据与审查怎样写、怎样判定；`ghc` 把 issue/PR 正文按模板解析成类型化内容，检查其中有确定答案的部分，并负责证据采集、review 结论绑定补丁与 `ghc land` 落盘；`gh-attachment` 把截图和录屏上传成 GitHub 附件。
+`tally` 是一个可信的 GitHub issue–PR 工作流程，把从需求立项到代码落盘默认分支的完整链路做成可核验、可恢复、有界收敛的工程闭环：
 
-[`dispatch/`](dispatch/README.md) 是为这套契约定制的 omp profile 与状态机派工。omp profile `tally` 只带 dispatch、omp-ask-ng 和下表七个 skill；dispatch 在其中把一棵 issue 树编成持久工单，按工作流状态机给每张工单的每个状态分配一次性的 seat 会话，每个效果都回读 GitHub 确认后才推进。
+1. **立项（Issue / Issue 树）**：在真实会话中调查现状、保留现场包与原始意图，按场景与责任单元拆分成可独立交付的 issue 或 issue 树，在写作期收口关键契约决策，保持独立任务解耦并有界收敛。
+2. **交付与证明（Delivery & PR）**：以 GitHub 与 git 的实际状态为准按依赖推进，按证明分层交验——可测试面由随 PR 提交并经 `test` 检查的行为测试证明，外部观察面与总体验收由 `ghc ev` 记录证明；树内 child 先合入缓冲分支，经总体验收后由 tree PR 统一落盘。
+3. **独立审查与落盘（Review & Land）**：实现与审查上下文隔离，只读审查按补丁给出绑定补丁的结论，满足合并前提后只经 `ghc land` 以 squash 合并并读回关闭。
+
+本仓库统一维护这套工作流的三个部分：
+
+- **流程与工具 Skill（`skills/`）**：五个流程 skill 定义 issue、issue 树、交付、PR 证明与审查的工程判断与边界；`gh-contract` 与 `gh-attachment` 提供配套工具入口。
+- **确定性核验 CLI（`ghc`）**：把模板解析、结构与依赖检查、现场包与漂移对比、证据采集与校验、review 结论补丁绑定、合并前提与 `ghc land` 落盘等所有有确定答案的环节收进程序化检查，不靠人工或模型重复核对。
+- **专属状态机处理器（[`dispatch/`](dispatch/README.md)）**：面向 `tally` 工作流定制的 omp profile `tally` 与状态机派工引擎，把 issue 树编成持久工单，按状态轮换隔离 seat 驱动收敛，每次效果都回读 GitHub 确认后推进。
 
 | Skill | 职责 |
 |---|---|

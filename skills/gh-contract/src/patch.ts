@@ -9,6 +9,74 @@ const PATCH_ID = /^[0-9a-f]{40}$/;
 
 export const isPatchId = (s: string): s is PatchId => PATCH_ID.test(s);
 
+export type PatchIds = {
+  readonly patchId: PatchId;
+  readonly patchIdU0: PatchId;
+};
+
+export function stripDiffContext(diff: string): string {
+  if (diff.trim() === "") return "";
+  const lines = diff.split("\n");
+  const out: string[] = [];
+  let inHunk = false;
+  let inBinary = false;
+  let hunkLines: string[] = [];
+
+  const flushHunk = (): void => {
+    if (hunkLines.length === 0) return;
+    let oldCount = 0;
+    let newCount = 0;
+    for (const line of hunkLines) {
+      if (line.startsWith("-")) oldCount += 1;
+      else if (line.startsWith("+")) newCount += 1;
+    }
+    out.push(`@@ -1,${oldCount} +1,${newCount} @@`);
+    out.push(...hunkLines);
+    hunkLines = [];
+  };
+
+  for (const line of lines) {
+    if (line.startsWith("diff --git ")) {
+      flushHunk();
+      inHunk = false;
+      inBinary = false;
+      out.push(line);
+      continue;
+    }
+    if (inBinary) {
+      out.push(line);
+      if (line === "") inBinary = false;
+      continue;
+    }
+    if (!inHunk) {
+      if (line.startsWith("@@ ")) {
+        inHunk = true;
+        continue;
+      }
+      if (line === "GIT binary patch") inBinary = true;
+      out.push(line);
+      continue;
+    }
+    if (line.startsWith("@@ ")) {
+      flushHunk();
+      continue;
+    }
+    if (line.startsWith(" ")) {
+      flushHunk();
+      continue;
+    }
+    if (line.startsWith("+") || line.startsWith("-") || line.startsWith("\\")) {
+      hunkLines.push(line);
+      continue;
+    }
+    flushHunk();
+    inHunk = false;
+    out.push(line);
+  }
+  flushHunk();
+  return out.join("\n");
+}
+
 export async function patchIdOfDiff(diff: string): Promise<PatchId> {
   if (diff.trim() === "") return EMPTY_PATCH;
   const r = await run(["git", "patch-id", "--stable"], { stdin: diff });
@@ -18,11 +86,31 @@ export async function patchIdOfDiff(diff: string): Promise<PatchId> {
   return id;
 }
 
+export async function patchIdU0OfDiff(diff: string): Promise<PatchId> {
+  return patchIdOfDiff(stripDiffContext(diff));
+}
+
+export async function patchIdsOfDiff(diff: string): Promise<PatchIds> {
+  const [patchId, patchIdU0] = await Promise.all([patchIdOfDiff(diff), patchIdU0OfDiff(diff)]);
+  return { patchId, patchIdU0 };
+}
+
 export async function localPatchId(path: string, baseRef: string, head = "HEAD"): Promise<PatchId> {
   const base = (await runOk(["git", "-C", path, "merge-base", baseRef, head])).trim();
   return patchIdOfDiff(await runOk(["git", "-C", path, "diff", "--no-ext-diff", "--no-color", `${base}..${head}`]));
 }
 
+export async function localPatchIds(path: string, baseRef: string, head = "HEAD"): Promise<PatchIds> {
+  const base = (await runOk(["git", "-C", path, "merge-base", baseRef, head])).trim();
+  const diff = await runOk(["git", "-C", path, "diff", "--no-ext-diff", "--no-color", `${base}..${head}`]);
+  return patchIdsOfDiff(diff);
+}
+
 export async function prPatchId(pr: Ref): Promise<PatchId> {
   return patchIdOfDiff(await runOk(["gh", "pr", "diff", String(pr.number), "--repo", repoKey(pr.repo), "--color", "never"]));
+}
+
+export async function prPatchIds(pr: Ref): Promise<PatchIds> {
+  const diff = await runOk(["gh", "pr", "diff", String(pr.number), "--repo", repoKey(pr.repo), "--color", "never"]);
+  return patchIdsOfDiff(diff);
 }

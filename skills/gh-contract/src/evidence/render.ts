@@ -33,15 +33,21 @@ export type PackRow =
       readonly record: string;
     };
 
+export type PackHead = {
+  readonly repo: Repo;
+  readonly head: string;
+  readonly patchId: PatchId | null;
+  readonly patchIdU0?: PatchId | null;
+};
+
 export type Pack = {
   readonly issue: string;
-  /** Digest of the expected results' wording the pack was taken for. */
   readonly outcomesRev: string;
   readonly linked: number;
   readonly total: number;
   readonly unseenFaces: readonly Face[];
   readonly generatedAt: string;
-  readonly heads: readonly { readonly repo: Repo; readonly head: string; readonly patchId: PatchId | null }[];
+  readonly heads: readonly PackHead[];
   readonly rows: readonly PackRow[];
 };
 
@@ -113,12 +119,14 @@ export function toPack(check: CheckResult, generatedAt: string): Pack {
   };
 }
 
-function uniqueHeads(records: readonly EvidenceRecord[]): { repo: Repo; head: string; patchId: PatchId | null }[] {
-  const out: { repo: Repo; head: string; patchId: PatchId | null }[] = [];
+function uniqueHeads(records: readonly EvidenceRecord[]): PackHead[] {
+  const out: PackHead[] = [];
   for (const r of records) {
     for (const c of r.checkouts) {
       const repo = parseRepo(c.repo);
-      if (repo !== null && !out.some((x) => repoKey(x.repo) === c.repo && x.head === c.head)) out.push({ repo, head: c.head, patchId: c.patchId });
+      if (repo !== null && !out.some((x) => repoKey(x.repo) === c.repo && x.head === c.head)) {
+        out.push({ repo, head: c.head, patchId: c.patchId, ...(c.patchIdU0 != null ? { patchIdU0: c.patchIdU0 } : {}) });
+      }
     }
   }
   return out;
@@ -202,7 +210,13 @@ export function renderPack(pack: Pack, details: readonly RecordDetail[], check: 
   const out: string[] = [PACK_TITLE, ""];
   const unseen = pack.unseenFaces.length === 0 ? "无" : pack.unseenFaces.join("、");
   out.push(`> 由 \`ghc\` 生成 · issue ${pack.issue} · 结果摘要 ${pack.outcomesRev} · ${pack.linked}/${pack.total} 条结果齐全 · 未观察的面 ${unseen} · 生成于 ${pack.generatedAt}`);
-  const heads = pack.heads.map((h) => `${repoKey(h.repo)}@${h.head}${h.patchId === null ? "" : ` patch ${h.patchId}`}`).join(", ");
+  const heads = pack.heads
+    .map((h) => {
+      const p = h.patchId === null ? "" : ` patch ${h.patchId}`;
+      const u = h.patchIdU0 != null ? ` u0 ${h.patchIdU0}` : "";
+      return `${repoKey(h.repo)}@${h.head}${p}${u}`;
+    })
+    .join(", ");
   out.push(`> 检出 ${heads || "无"}`, "");
   out.push("| 结果 | 类型 | 面 | 步骤 | 状态 | 命令 | 记录 |", "|---|---|---|---|---|---|---|");
   for (const r of pack.rows) {
@@ -240,17 +254,19 @@ export function parsePack(text: string): Pack | null {
   const header = sec.lines.map((l) => HEADER.exec(l.text)).find((m) => m !== null);
   const checkoutLine = sec.lines.find((l) => l.text.startsWith("> 检出 "));
   if (header === undefined || header === null || checkoutLine === undefined) return null;
-  const heads: { repo: Repo; head: string; patchId: PatchId | null }[] = [];
+  const heads: PackHead[] = [];
   const list = checkoutLine.text.slice("> 检出 ".length).trim();
   if (list !== "无") {
     for (const item of list.split(/,\s*/)) {
       const at = item.indexOf("@");
       if (at < 0) return null;
       const repo = parseRepo(item.slice(0, at));
-      const [head, patchText] = item.slice(at + 1).split(" patch ") as [string, string | undefined];
+      const [headPart, u0Text] = item.slice(at + 1).split(" u0 ") as [string, string | undefined];
+      const [head, patchText] = headPart.split(" patch ") as [string, string | undefined];
       if (repo === null || !/^[0-9a-f]{40}$/.test(head)) return null;
       if (patchText !== undefined && !isPatchId(patchText)) return null;
-      heads.push({ repo, head, patchId: patchText ?? null });
+      if (u0Text !== undefined && !isPatchId(u0Text)) return null;
+      heads.push({ repo, head, patchId: patchText ?? null, ...(u0Text !== undefined ? { patchIdU0: u0Text } : {}) });
     }
   }
   const unseenText = header[5] as string;

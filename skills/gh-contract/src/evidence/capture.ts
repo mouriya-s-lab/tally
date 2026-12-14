@@ -4,17 +4,18 @@ import { createWriteStream } from "node:fs";
 import { readdir, rm, stat } from "node:fs/promises";
 import { extname, join, resolve } from "node:path";
 import { getIssue } from "../github.ts";
-import { type Checkout, checkoutAt, headOf, isClean } from "../git.ts";
+import { type Checkout, checkoutAt, hasRef, headOf, isClean, treeOf } from "../git.ts";
 import { codeRepo, type IssueBody, parseIssue, type TypedOutcome } from "../issue.ts";
 import { type Face, IMAGE_TYPES, isFace, isKind, KINDS, type Kind } from "../model.ts";
 import { writeJson } from "../output.ts";
-import { localPatchId, type PatchId } from "../patch.ts";
+import { localPatchIds, type PatchId } from "../patch.ts";
 import { UsageError } from "../proc.ts";
 import { type Ref, type Repo, refKey, repoKey, sameRepo } from "../ref.ts";
 import { defaultStep, isStep, requirementFor, type Step } from "../requirements.ts";
 import { uploadAttachment } from "../upload.ts";
 import { baseRefFor } from "./publish.ts";
 import { type Attachment, type CheckoutState, type Completion, type EvidenceRecord, missingQuotes, newRecordDir, saveRecord } from "./record.ts";
+import { scanSecrets } from "./secrets.ts";
 
 export type CaptureOptions = {
   readonly issue: Ref;
@@ -128,12 +129,24 @@ function repoWarnings(opened: readonly Opened[], expectedRepo: Repo | null): str
   ];
 }
 
-async function checkoutPatch(path: string, root: Ref | null): Promise<{ patchId: PatchId | null; warning: string | null }> {
+async function checkoutPatch(
+  path: string,
+  root: Ref | null,
+): Promise<{ patchId: PatchId | null; patchIdU0: PatchId | null; warning: string | null }> {
   try {
-    return { patchId: await localPatchId(path, await baseRefFor(path, root)), warning: null };
+    const baseRef = await baseRefFor(path, root);
+    if (!(await hasRef(path, baseRef))) {
+      return {
+        patchId: null,
+        patchIdU0: null,
+        warning: `缺少远端基准分支 ${baseRef}，请先在 ${path} 执行 git fetch origin；rebase 后的补丁等价判定将不可用`,
+      };
+    }
+    const ids = await localPatchIds(path, baseRef);
+    return { patchId: ids.patchId, patchIdU0: ids.patchIdU0, warning: null };
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
-    return { patchId: null, warning: `无法计算 ${path} 的 patch-id：${msg}；rebase 后的补丁等价判定将不可用` };
+    return { patchId: null, patchIdU0: null, warning: `无法计算 ${path} 的 patch-id：${msg}；rebase 后的补丁等价判定将不可用` };
   }
 }
 
@@ -141,8 +154,9 @@ async function stateAfter(opened: readonly Opened[], root: Ref | null): Promise<
   const checkouts: CheckoutState[] = [];
   const warnings: string[] = [];
   for (const { co, head } of opened) {
-    const { patchId, warning } = await checkoutPatch(co.path, root);
+    const { patchId, patchIdU0, warning } = await checkoutPatch(co.path, root);
     if (warning !== null) warnings.push(warning);
+    const treeOid = await treeOf(co.path, head).catch(() => null);
     const cleanAfter = (await isClean(co.path)) && (await headOf(co.path)) === head;
     if (!cleanAfter) {
       warnings.push(`运行后工作区 ${co.path} 有未提交改动或 HEAD 已变化（cleanAfter=false）`);
@@ -151,7 +165,9 @@ async function stateAfter(opened: readonly Opened[], root: Ref | null): Promise<
       repo: repoKey(co.repo),
       path: co.path,
       head,
+      ...(treeOid !== null ? { treeOid } : {}),
       patchId,
+      ...(patchIdU0 !== null ? { patchIdU0 } : {}),
       cleanBefore: true,
       cleanAfter,
     });
@@ -221,10 +237,10 @@ export type RunOptions = CaptureOptions & {
   readonly argv: readonly string[];
   readonly artifacts: string | null;
   readonly timeoutSeconds: number | null;
+  readonly cwd?: string;
   readonly json?: boolean;
 };
 
-/** Run the command, tee its output, store the record. Returns the command's exit status. */
 export async function evRun(o: RunOptions): Promise<number> {
   if (o.argv.length === 0) throw new UsageError('缺少要执行的命令：ghc ev run <issue> --result N --shows "<看点>" --quote "<输出原文>" [--step S] -- <command>');
   if (o.quotes.length === 0) {
@@ -240,9 +256,10 @@ export async function evRun(o: RunOptions): Promise<number> {
   if (pre.warning !== null) warnings.push(pre.warning);
   const { id, dir } = await newRecordDir(o.issue);
   const shell = process.env.SHELL ?? "/bin/sh";
+  const cwd = o.cwd === undefined ? process.cwd() : resolve(o.cwd);
   const command = o.argv.length === 1 ? (o.argv[0] as string) : o.argv.map((a) => (/^[\w@%+=:,./-]+$/.test(a) ? a : `'${a.replace(/'/g, "'\\''")}'`)).join(" ");
   const startedAt = new Date().toISOString();
-  const proc = Bun.spawn([shell, "-c", command], { stdin: "inherit", stdout: "pipe", stderr: "pipe" });
+  const proc = Bun.spawn([shell, "-c", command], { cwd, stdin: "inherit", stdout: "pipe", stderr: "pipe" });
   const tee = async (stream: ReadableStream<Uint8Array>, file: string, sink: NodeJS.WriteStream | null): Promise<number> => {
     const out = createWriteStream(join(dir, file));
     let lines = 0;
@@ -278,8 +295,10 @@ export async function evRun(o: RunOptions): Promise<number> {
     : proc.signalCode !== null
       ? { kind: "signal", signal: String(proc.signalCode) }
       : { kind: "exited", code };
+  const stdoutText = await Bun.file(join(dir, "stdout.txt")).text();
+  const stderrText = await Bun.file(join(dir, "stderr.txt")).text();
   if (completion.kind === "exited") {
-    const output = `${await Bun.file(join(dir, "stdout.txt")).text()}\n${await Bun.file(join(dir, "stderr.txt")).text()}`;
+    const output = `${stdoutText}\n${stderrText}`;
     const missing = missingQuotes(output, o.quotes);
     if (missing.length > 0) {
       await rm(dir, { recursive: true, force: true });
@@ -288,6 +307,20 @@ export async function evRun(o: RunOptions): Promise<number> {
         nextSteps: ["--quote 只写输出里原样出现的文字（空白差异不计），改正后重新采集"],
       });
     }
+  }
+  const secretHits = [
+    ...scanSecrets("command", command),
+    ...scanSecrets("shows", t.shows),
+    ...scanSecrets("quotes", o.quotes.join("\n")),
+    ...scanSecrets("stdout", stdoutText),
+    ...scanSecrets("stderr", stderrText),
+  ];
+  if (secretHits.length > 0) {
+    await rm(dir, { recursive: true, force: true });
+    throw new UsageError(`发现 ${secretHits.length} 处疑似凭据，没有保存这条记录`, {
+      diagnostics: secretHits.map((h) => `疑似凭据（${h.kind}）在 ${h.where} 第 ${h.line} 行`),
+      nextSteps: ["改用不打印凭据的命令（或脱敏输出）重新运行 ghc ev run"],
+    });
   }
   const post = await snapshot(artifactsDir);
   if (post.warning !== null && pre.warning === null) warnings.push(post.warning);
@@ -306,7 +339,7 @@ export async function evRun(o: RunOptions): Promise<number> {
     kind: t.kind,
     step: t.step,
     shows: t.shows,
-    capture: { kind: "run", command, shell, cwd: process.cwd(), completion, stdoutLines, stderrLines, quotes: o.quotes },
+    capture: { kind: "run", command, shell, cwd, completion, stdoutLines, stderrLines, quotes: o.quotes },
     startedAt,
     endedAt,
     checkouts: after.checkouts,
@@ -376,6 +409,13 @@ export type AttachOptions = CaptureOptions & {
 export async function evAttach(o: AttachOptions): Promise<number> {
   if (o.quotes.length > 0) throw new UsageError("ghc ev attach 登记截图，不写 --quote：图里能看出什么写在 --shows");
   const t = await resolveTarget(o);
+  const attachSecrets = scanSecrets("shows", t.shows);
+  if (attachSecrets.length > 0) {
+    throw new UsageError(`发现 ${attachSecrets.length} 处疑似凭据，已拒绝登记附件`, {
+      diagnostics: attachSecrets.map((h) => `疑似凭据（${h.kind}）在 ${h.where} 第 ${h.line} 行`),
+      nextSteps: ["改写 --shows 去除凭据后重新运行 ghc ev attach"],
+    });
+  }
   const cos = await openCheckouts(o.checkouts);
   const warnings = repoWarnings(cos, t.expectedRepo);
   const scanned = await imageFiles(o.files);

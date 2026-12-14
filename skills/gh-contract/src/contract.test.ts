@@ -1,22 +1,24 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { chmodSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { type CheckResult, checkEvidence, describe as describeCheck, hasReplayedPrSubject, type OutcomeStatus, outcomeVerdict, type Proof, type StepStatus } from "./evidence/check.ts";
 import { integrationMerges } from "./evidence/publish.ts";
 import { type EvidenceRecord, loadRecords, loadRecordsDetailed, missingQuotes } from "./evidence/record.ts";
+import { selectReplayCandidates } from "./evidence/replay.ts";
 import { packComplete, parsePack, renderPack, toPack } from "./evidence/render.ts";
 import { scanSecrets } from "./evidence/secrets.ts";
 import { clauseText } from "./fetch.ts";
 import { type GateHeader, gateEntries, headerFor, latestValid, parseHeader, renderHeader } from "./gate.ts";
 import type { Comment, IssueData, PrData, PrState } from "./github.ts";
+import { treeOf } from "./git.ts";
 import { codeRepo, type IssueBody, parseIssue, parseRoot, type TypedOutcome } from "./issue.ts";
-import { checkWaitDecision, type LandDeps, landOrder, landPipeline, type Pipeline, readbackIssue, readbackTree, type ReadbackDeps, rebaseOnto, type RebaseOutcome } from "./land.ts";
+import { checkWaitDecision, type LandDeps, landOrder, landPipeline, landPipelineDetailed, type Pipeline, readbackIssue, readbackTree, type ReadbackDeps, rebaseOnto, type RebaseOutcome } from "./land.ts";
 import { checkTree, summarizeDraftDir, summarizeDraftFile } from "./lint.ts";
 import { checkPrMergeReady } from "./merge.ts";
 import { err, FACES, templateOf } from "./model.ts";
 import { splitJsonFlag } from "./output.ts";
-import { EMPTY_PATCH, localPatchId, patchIdOfDiff } from "./patch.ts";
+import { EMPTY_PATCH, localPatchId, localPatchIds, patchIdOfDiff, patchIdsOfDiff, stripDiffContext } from "./patch.ts";
 import { checkPlacement, checkTreePr } from "./pr.ts";
 import { type Ref, repoFromRemote } from "./ref.ts";
 import { defaultStep, requirementFor } from "./requirements.ts";
@@ -562,6 +564,7 @@ describe("evidence check", () => {
     const before = standard({ outcomes: ["- 结果 1 [新]：a"] });
     const taken = recordFor(firstOutcome(standardBody(before)));
     const reworded = await check(before.replace("：a", "：b"), () => [taken]);
+    const newDigest = standardBody(before.replace("：a", "：b")).outcomes[0]?.digest ?? "";
     expect(reworded.outcomes[0]?.proof).toEqual({
       kind: "records",
       steps: [
@@ -569,7 +572,8 @@ describe("evidence check", () => {
           rule: { step: "run", needsImage: false },
           status: {
             kind: "stale",
-            reason: `结果 1 的文字在采集之后改过（采集摘要 ${taken.results[0]?.digest}，当前 ${standardBody(before.replace("：a", "：b")).outcomes[0]?.digest}）`,
+            reason: `结果 1 的文字在采集之后改过（采集摘要 ${taken.results[0]?.digest}，当前 ${newDigest}）`,
+            staleReason: { kind: "outcome_reworded", expectedDigest: newDigest, recordedDigest: taken.results[0]?.digest ?? null },
             record: taken,
           },
         },
@@ -919,6 +923,7 @@ describe("evidence check after the HEAD moved", () => {
     expect(proof !== undefined && proof.kind === "records" ? proof.steps[0]?.status : null).toEqual({
       kind: "stale",
       reason: `采于 ${first.slice(0, 7)}，当前 HEAD ${head.slice(0, 7)}；之后改动 README.md, src/a.ts`,
+      staleReason: { kind: "code_changed_manual", fromHead: first, toHead: head, changedFiles: ["README.md", "src/a.ts"] },
       record: recordAt(dir, first),
     });
   });
@@ -942,6 +947,7 @@ describe("evidence check after the HEAD moved", () => {
     expect(proof !== undefined && proof.kind === "records" ? proof.steps[0]?.status : null).toEqual({
       kind: "stale",
       reason: `采于 ${side.slice(0, 7)}，当前 HEAD ${head.slice(0, 7)}；当前 HEAD 不是采集 HEAD 的后代`,
+      staleReason: { kind: "code_changed_manual", fromHead: side, toHead: head, changedFiles: [] },
       record: recordAt(dir, side),
     });
     expect(first).not.toBe(side);
@@ -989,7 +995,12 @@ describe("evidence records on the target patch", () => {
       steps: [
         {
           rule: { step: "session", needsImage: false },
-          status: { kind: "stale", reason: `patch 已从 ${takenPatch.slice(0, 7)} 变为 ${current.slice(0, 7)}；之后改动 a.txt`, record: rec },
+          status: {
+            kind: "stale",
+            reason: `patch 已从 ${takenPatch.slice(0, 7)} 变为 ${current.slice(0, 7)}；之后改动 a.txt`,
+            staleReason: { kind: "code_changed_manual", fromHead: taken, toHead: git(dir, "rev-parse", "HEAD"), changedFiles: ["a.txt"] },
+            record: rec,
+          },
         },
       ],
       orderProblem: null,
@@ -1842,5 +1853,192 @@ describe("PR placement", () => {
     expect(msgs(checkTreePr(pr({ base: "tree/acme-app-1", head: "work", closing: [] }), root))).toContain(
       "tree PR 的 head 必须是缓冲分支 tree/acme-app-1，现在是 work",
     );
+  });
+});
+
+describe("evidence equivalence, secret shift-left and replay", () => {
+  test("patchIdU0 stays identical when a clean rebase only changes neighboring context lines", async () => {
+    const baseLines = ["line1", "line2", "line3", "line4", "line5", "line6", "line7", "line8"].join("\n") + "\n";
+    const { dir } = newRepo({ "app.txt": baseLines });
+    git(dir, "checkout", "-b", "work");
+    const workLines = ["line1", "line2", "line3", "line4", "line5", "line6", "CHANGED_WORK", "line8"].join("\n") + "\n";
+    commit(dir, { "app.txt": workLines });
+    const before = await localPatchIds(dir, "main");
+    git(dir, "checkout", "main");
+    const mainLines = ["line1", "line2", "line3", "line4", "CHANGED_MAIN", "line6", "line7", "line8"].join("\n") + "\n";
+    commit(dir, { "app.txt": mainLines });
+    git(dir, "checkout", "work");
+    const rebased = await rebaseOnto(dir, "main");
+    expect(rebased.kind).toBe("rebased");
+    if (rebased.kind !== "rebased") return;
+    expect(rebased.oldPatch).not.toBe(rebased.newPatch);
+    expect(rebased.oldPatchU0).toBe(before.patchIdU0);
+    expect(rebased.newPatchU0).toBe(before.patchIdU0);
+  });
+
+  test("stripDiffContext keeps own-hunk edits distinct in patchIdU0", async () => {
+    const d1 = "diff --git a/x.ts b/x.ts\n--- a/x.ts\n+++ b/x.ts\n@@ -1,3 +1,3 @@\n a\n-b\n+c\n d\n";
+    const d2 = "diff --git a/x.ts b/x.ts\n--- a/x.ts\n+++ b/x.ts\n@@ -1,3 +1,3 @@\n a\n-b\n+e\n d\n";
+    expect(stripDiffContext(d1)).not.toContain("\n a\n");
+    const ids1 = await patchIdsOfDiff(d1);
+    const ids2 = await patchIdsOfDiff(d2);
+    expect(ids1.patchIdU0).not.toBe(ids2.patchIdU0);
+  });
+
+  test("L0 treeOid keeps evidence valid after commit amend with identical tree", async () => {
+    const text = standard({ faces: ["agent-config"], outcomes: ["- 结果 1 [新]：配置生效"] });
+    const { dir, first } = newRepo({ "cfg.txt": "v1\n" });
+    const tree = await treeOf(dir, first);
+    git(dir, "commit", "--amend", "-m", "amended message");
+    const amended = git(dir, "rev-parse", "HEAD");
+    expect(amended).not.toBe(first);
+    const rec = recordFor(firstOutcome(standardBody(text)), {
+      face: "agent-config",
+      step: "session",
+      capture: { kind: "attach" },
+      checkouts: [{ repo: "acme/app", path: dir, head: first, treeOid: tree, patchId: null, patchIdU0: null, cleanBefore: true, cleanAfter: true }],
+    });
+    const r = await checkEvidence(issueData(text), standardBody(text), [rec], { kind: "local", checkout: { path: dir, repo }, baseRef: "HEAD" });
+    expect(r.complete).toBe(true);
+  });
+
+  test("L1 patchIdU0 keeps review PASS and landPipeline valid across context-only rebase", async () => {
+    const issue = issueData(standard());
+    const u0 = "9".repeat(40);
+    const header = headerFor(prData({ baseRefName: "main" }), issue, "PASS", null, P1, u0);
+    expect(parseHeader(header)?.patchU0).toBe(u0);
+    const entries = gateEntries(prData({ comments: [comment(1, "2026-11-03T01:00:00Z", header)], baseRefName: "main" }), issue, P2, u0);
+    expect(entries[0]?.stale).toEqual([]);
+    expect(latestValid(entries)?.header.verdict).toEqual({ kind: "pass" });
+
+    const outcome = await landPipelineDetailed(
+      {
+        ref: { repo, number: 12 },
+        pr: prData({ baseRefName: "main", headRefName: "work" }),
+        base: "main",
+        headRef: "work",
+        checkout: null,
+        pollSeconds: 1,
+        timeoutSeconds: 10,
+        verify: async () => [],
+        readback: async () => ({ ok: true, detail: "MERGED" }),
+      },
+      {
+        workspace: async () => ({ path: "/tmp/fake", close: async () => {} }),
+        fetchRefs: async () => {},
+        revParse: async () => HEAD,
+        checkoutDetached: async () => {},
+        rebaseOnto: async () => ({ kind: "rebased", oldHead: HEAD, newHead: H2, oldPatch: P1, newPatch: P2, oldPatchU0: u0, newPatchU0: u0 }),
+        localPatchId: async () => P2,
+        pushWithLease: async () => {},
+        waitChecks: async () => 0,
+        squashMerge: async () => ({ ok: true, output: "" }),
+        prState: async () => ({ state: "MERGED", defaultBranch: "main" }),
+        issueState: async () => "CLOSED",
+        now: () => 0,
+        sleep: async () => {},
+        log: () => {},
+      },
+    );
+    expect(outcome).toEqual({ kind: "merged", head: H2, rebased: true, patchId: P2 });
+  });
+
+  test("integration evidence only checks child merges named in each outcome's via clause", async () => {
+    const repoB = { owner: "acme", name: "infra" };
+    const text = integrationText(["acme/app#2", "acme/infra#3"], "acme/app#2", "acme/app#2, acme/infra#3")
+      .replace("- gui", "- cli")
+      .replace("提交后可读", "应用生效\n- 结果 2 [新]；经由 acme/infra#3：基础设施生效");
+    const body = parseIssue(text, { repo, hasParent: true }).value;
+    if (body?.kind !== "integration") throw new Error("expected integration");
+    const { dir, first } = newRepo({ "a.ts": "1" });
+    const rec1 = recordFor(body.outcomes[0]!, {
+      face: "cli",
+      step: "run",
+      startedAt: "2026-11-05T00:00:00Z",
+      checkouts: [{ repo: "acme/app", path: dir, head: first, patchId: null, cleanBefore: true, cleanAfter: true }],
+    });
+    const r = await checkEvidence(issueData(text), body, [rec1], {
+      kind: "integration",
+      merges: [
+        { child: "acme/app#2", repo, commit: first, mergedAt: "2026-11-04T00:00:00Z" },
+        { child: "acme/infra#3", repo: repoB, commit: H2, mergedAt: "2026-11-04T00:00:00Z" },
+      ],
+    });
+    expect(outcomeVerdict(r.outcomes[0]!)).toBe("linked");
+    expect(outcomeVerdict(r.outcomes[1]!)).toBe("missing");
+  });
+
+  test("ghc ev run rejects outputs containing secrets before saving record", () => {
+    const { dir } = newRepo();
+    const fakeBin = join(root, "fake-bin-secret");
+    const state = join(root, "ev-secret-state");
+    mkdirSync(fakeBin, { recursive: true });
+    mkdirSync(state, { recursive: true });
+    const issueBody = standard({ faces: ["cli"], outcomes: ["- 结果 1 [新]：输出 ok"] });
+    const payload = JSON.stringify({
+      data: {
+        repository: {
+          issue: {
+            id: "I_fake",
+            title: "t",
+            state: "OPEN",
+            stateReason: null,
+            body: issueBody,
+            createdAt: "2026-11-01T00:00:00Z",
+            lastEditedAt: "2026-11-02T00:00:00Z",
+            url: "https://github.com/acme/app/issues/8",
+            parent: null,
+            comments: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+            subIssues: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+          },
+        },
+      },
+    });
+    writeFileSync(join(fakeBin, "gh"), `#!/bin/sh\ncat <<'EOF'\n${payload}\nEOF\n`);
+    chmodSync(join(fakeBin, "gh"), 0o755);
+    const env = { ...process.env, PATH: `${fakeBin}:${process.env.PATH}`, XDG_STATE_HOME: state };
+    const secretToken = `ghp_${"A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"}`;
+    const res = Bun.spawnSync(
+      [process.execPath, join(import.meta.dir, "main.ts"), "ev", "run", "acme/app#8", "--result", "1", "--shows", "输出检查", "--quote", "ok", "--", "sh", "-c", `echo ok ${secretToken}`],
+      { cwd: dir, env },
+    );
+    expect(res.exitCode).toBe(2);
+    expect(res.stderr.toString()).toContain("处疑似凭据，没有保存这条记录");
+    expect(res.stderr.toString()).toContain("GitHub token");
+    const issueStore = join(state, "ghc", "acme", "app", "8");
+    const saved = existsSync(issueStore) ? readdirSync(issueStore) : [];
+    expect(saved).toEqual([]);
+  });
+
+  test("selectReplayCandidates separates replayable run records, manual attach records, and unpushed heads", async () => {
+    const text = standard({ faces: ["agent-config"], outcomes: ["- 结果 1 [新]：cli ok", "- 结果 2 [新]：manual ok"] });
+    const body = standardBody(text);
+    const { dir, first } = newRepo({ "a.ts": "1" });
+    const head = commit(dir, { "a.ts": "2" });
+    const runRec = recordFor(body.outcomes[0]!, {
+      id: "r1",
+      face: "agent-config",
+      step: "session",
+      startedAt: "2026-11-02T00:00:00Z",
+      checkouts: [{ repo: "acme/app", path: dir, head: first, patchId: null, cleanBefore: true, cleanAfter: true }],
+    });
+    const attachRec = recordFor(body.outcomes[1]!, {
+      id: "r2",
+      face: "agent-config",
+      step: "session",
+      startedAt: "2026-11-02T00:01:00Z",
+      capture: { kind: "attach" },
+      checkouts: [{ repo: "acme/app", path: dir, head: first, patchId: null, cleanBefore: true, cleanAfter: true }],
+    });
+    const checked = await checkEvidence(issueData(text), body, [runRec, attachRec], {
+      kind: "local",
+      checkout: { path: dir, repo },
+      baseRef: first,
+    });
+    expect(head).not.toBe(first);
+    const sel = selectReplayCandidates(checked, { staleOnly: true });
+    expect(sel.runnable.map((r) => r.id)).toEqual(["r1"]);
+    expect(sel.manual.map((m) => m.recordId)).toEqual(["r2"]);
+    expect(sel.unpushed).toEqual([]);
   });
 });

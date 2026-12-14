@@ -19,7 +19,7 @@ import { formatDiagnostic } from "./lint.ts";
 import { prMergeReady, treeMergeReady, treeStatus } from "./merge.ts";
 import type { Diagnostic } from "./model.ts";
 import { type CommandStatus, type JsonEnvelope, writeJson } from "./output.ts";
-import { localPatchId, type PatchId } from "./patch.ts";
+import { localPatchId, localPatchIds, type PatchId } from "./patch.ts";
 import { run, runOk, UsageError } from "./proc.ts";
 import { type Ref, refKey, type Repo, repoKey, sameRepo } from "./ref.ts";
 
@@ -42,13 +42,30 @@ function reportStage(name: string, problems: readonly Diagnostic[], write: (line
 
 export type RebaseOutcome =
   | { readonly kind: "up-to-date"; readonly head: string }
-  | { readonly kind: "rebased"; readonly oldHead: string; readonly newHead: string; readonly oldPatch: PatchId; readonly newPatch: PatchId }
+  | {
+      readonly kind: "rebased";
+      readonly oldHead: string;
+      readonly newHead: string;
+      readonly oldPatch: PatchId;
+      readonly newPatch: PatchId;
+      readonly oldPatchU0?: PatchId;
+      readonly newPatchU0?: PatchId;
+    }
   | { readonly kind: "conflict"; readonly files: readonly string[] };
+
+export type LandOutcome =
+  | { readonly kind: "merged"; readonly head: string; readonly rebased: boolean; readonly patchId: PatchId }
+  | { readonly kind: "conflict"; readonly files: readonly string[] }
+  | { readonly kind: "patch_changed"; readonly oldPatch: PatchId; readonly newPatch: PatchId; readonly newHead: string }
+  | { readonly kind: "checks_failed"; readonly detail: string }
+  | { readonly kind: "not_merge_ready"; readonly diagnostics: readonly Diagnostic[] }
+  | { readonly kind: "merge_refused"; readonly detail: string }
+  | { readonly kind: "readback_failed"; readonly detail: string };
 
 export async function rebaseOnto(path: string, baseRef: string): Promise<RebaseOutcome> {
   const oldHead = await headOf(path);
   if (await localAncestor(path, baseRef, oldHead)) return { kind: "up-to-date", head: oldHead };
-  const oldPatch = await localPatchId(path, baseRef, oldHead);
+  const oldIds = await localPatchIds(path, baseRef, oldHead);
   const r = await run(["git", "-C", path, "rebase", baseRef]);
   if (r.code !== 0) {
     const files = await unmergedFiles(path);
@@ -56,7 +73,16 @@ export async function rebaseOnto(path: string, baseRef: string): Promise<RebaseO
     return { kind: "conflict", files };
   }
   const newHead = await headOf(path);
-  return { kind: "rebased", oldHead, newHead, oldPatch, newPatch: await localPatchId(path, baseRef, newHead) };
+  const newIds = await localPatchIds(path, baseRef, newHead);
+  return {
+    kind: "rebased",
+    oldHead,
+    newHead,
+    oldPatch: oldIds.patchId,
+    newPatch: newIds.patchId,
+    oldPatchU0: oldIds.patchIdU0,
+    newPatchU0: newIds.patchIdU0,
+  };
 }
 
 export type Workspace = { readonly path: string; readonly close: () => Promise<void> };
@@ -249,7 +275,7 @@ export async function readbackIssue(issue: Ref, pollSeconds: number, timeoutSeco
   }
 }
 
-export async function landPipeline(p: Pipeline, deps: LandDeps = LAND_DEPS): Promise<number> {
+export async function landPipelineDetailed(p: Pipeline, deps: LandDeps = LAND_DEPS): Promise<LandOutcome> {
   const step = (name: string, detail: string): void => deps.log(`${name}\t${detail}\n`);
   const ws = await deps.workspace(p.pr, p.checkout);
   try {
@@ -262,7 +288,7 @@ export async function landPipeline(p: Pipeline, deps: LandDeps = LAND_DEPS): Pro
     if (rebase.kind === "conflict") {
       step("rebase", `${rebase.files.length} 个文件冲突，已 abort，远端分支不变`);
       for (const f of rebase.files) deps.log(`冲突\t${f}\n`);
-      return 1;
+      return { kind: "conflict", files: rebase.files };
     }
     let current = head;
     if (rebase.kind === "up-to-date") step("rebase", `分支已是最新（已包含 ${baseRef}，HEAD ${short(head)}），无需 rebase`);
@@ -274,32 +300,40 @@ export async function landPipeline(p: Pipeline, deps: LandDeps = LAND_DEPS): Pro
     if (rebase.kind === "rebased") {
       step("patch-id", `${short(rebase.oldPatch)} → ${short(patch)}`);
       await deps.pushWithLease(ws.path, p.headRef, rebase.oldHead);
-      if (rebase.oldPatch !== patch) {
+      const u0Matches =
+        rebase.oldPatchU0 !== undefined && rebase.newPatchU0 !== undefined && rebase.oldPatchU0 === rebase.newPatchU0;
+      if (rebase.oldPatch !== patch && !u0Matches) {
         step(
           "patch-changed",
           `已将新 HEAD ${short(current)} 推送到 origin/${p.headRef}；patch 已从 ${short(rebase.oldPatch)} 变为 ${short(patch)}，需要复核（复核后运行 ghc gate header ${refKey(p.ref)} --result PASS 并重跑 ghc land）`,
         );
-        return 1;
+        return { kind: "patch_changed", oldPatch: rebase.oldPatch, newPatch: patch, newHead: current };
+      }
+      if (rebase.oldPatch !== patch && u0Matches) {
+        step("patch-u0", `仅上下文变化（u0 ${short(rebase.newPatchU0!)} 不变），补丁等价`);
       }
     } else step("patch-id", patch);
     const checks = await deps.waitChecks(p.ref, current, p.pollSeconds, p.timeoutSeconds);
-    if (checks !== 0) return checks;
+    if (checks !== 0) return { kind: "checks_failed", detail: `HEAD ${short(current)} 的检查未通过` };
     const problems = await p.verify(current);
-    if (!reportStage("merge-ready", problems, deps.log)) return 1;
+    if (!reportStage("merge-ready", problems, deps.log)) return { kind: "not_merge_ready", diagnostics: problems };
     const merge = await deps.squashMerge(p.ref, current);
     if (!merge.ok) {
       step("merge", merge.output);
-      return 1;
+      return { kind: "merge_refused", detail: merge.output };
     }
     step("merge", `squash --delete-branch --match-head-commit ${short(current)}`);
     const state = await deps.prState(p.ref);
     if (state.state !== "MERGED") {
-      step("readback", `PR 状态是 ${state.state}（期望 MERGED）`);
-      return 1;
+      const detail = `PR 状态是 ${state.state}（期望 MERGED）`;
+      step("readback", detail);
+      return { kind: "readback_failed", detail };
     }
     const readback = await p.readback(state);
     step("readback", readback.detail);
-    return readback.ok ? 0 : 1;
+    return readback.ok
+      ? { kind: "merged", head: current, rebased: rebase.kind === "rebased", patchId: patch }
+      : { kind: "readback_failed", detail: readback.detail };
   } finally {
     try {
       await ws.close();
@@ -310,6 +344,11 @@ export async function landPipeline(p: Pipeline, deps: LandDeps = LAND_DEPS): Pro
   }
 }
 
+export async function landPipeline(p: Pipeline, deps: LandDeps = LAND_DEPS): Promise<number> {
+  const outcome = await landPipelineDetailed(p, deps);
+  return outcome.kind === "merged" ? 0 : 1;
+}
+
 export type LandOptions = {
   readonly issue: Ref;
   readonly checkout: string | null;
@@ -317,17 +356,19 @@ export type LandOptions = {
   readonly timeoutSeconds: number;
 };
 
-export async function landPr(ref: Ref, o: LandOptions, deps: LandDeps = LAND_DEPS): Promise<number> {
+export async function landPrDetailed(ref: Ref, o: LandOptions, deps: LandDeps = LAND_DEPS): Promise<LandOutcome> {
   const pr = await getPr(ref);
   if (pr.state !== "OPEN") {
-    deps.log(`pr\t${refKey(ref)} 状态是 ${pr.state}（必须为 OPEN 才能落盘）\n`);
-    return 1;
+    const detail = `${refKey(ref)} 状态是 ${pr.state}（必须为 OPEN 才能落盘）`;
+    deps.log(`pr\t${detail}\n`);
+    return { kind: "merge_refused", detail };
   }
   if (pr.headRepo !== null && !sameRepo(pr.headRepo, pr.ref.repo)) {
-    deps.log(`pr\t${refKey(ref)} 的 head 在 fork ${repoKey(pr.headRepo)}：无法推送，拒绝落盘\n`);
-    return 1;
+    const detail = `${refKey(ref)} 的 head 在 fork ${repoKey(pr.headRepo)}：无法推送，拒绝落盘`;
+    deps.log(`pr\t${detail}\n`);
+    return { kind: "merge_refused", detail };
   }
-  return landPipeline({
+  return landPipelineDetailed({
     ref,
     pr,
     base: pr.baseRefName,
@@ -343,6 +384,10 @@ export async function landPr(ref: Ref, o: LandOptions, deps: LandDeps = LAND_DEP
   }, deps);
 }
 
+export async function landPr(ref: Ref, o: LandOptions, deps: LandDeps = LAND_DEPS): Promise<number> {
+  return (await landPrDetailed(ref, o, deps)).kind === "merged" ? 0 : 1;
+}
+
 export type TreeLandOptions = { readonly pollSeconds: number; readonly timeoutSeconds: number };
 
 /** The order tree PRs are landed in: every other repo first, the root repo last. */
@@ -350,24 +395,35 @@ export function landOrder<T extends { readonly repo: Repo }>(steps: readonly T[]
   return [...steps.filter((s) => !sameRepo(s.repo, root)), ...steps.filter((s) => sameRepo(s.repo, root))];
 }
 
-export async function landTree(root: Ref, o: TreeLandOptions, deps: LandDeps = LAND_DEPS): Promise<number> {
+export type TreeLandOutcome =
+  | { readonly kind: "merged"; readonly landedPrs: readonly Ref[] }
+  | { readonly kind: "not_merge_ready"; readonly diagnostics: readonly Diagnostic[] }
+  | { readonly kind: "pr_blocked"; readonly pr: Ref; readonly outcome: Exclude<LandOutcome, { readonly kind: "merged" }> }
+  | { readonly kind: "readback_failed"; readonly detail: string };
+
+export async function landTreeDetailed(root: Ref, o: TreeLandOptions, deps: LandDeps = LAND_DEPS): Promise<TreeLandOutcome> {
   const status = await treeStatus(root);
-  if (!reportStage("merge-ready", status.problems, deps.log)) return 1;
+  if (!reportStage("merge-ready", status.problems, deps.log)) {
+    return { kind: "not_merge_ready", diagnostics: status.problems };
+  }
   const ordered = landOrder(status.treePrs, root.repo);
   if (ordered.length === 0) {
     deps.log("tree-prs\t所有 repo 的 tree PR 已合并，跳过合并阶段，直接等待 issue CLOSED\n");
   }
+  const landedPrs: Ref[] = [];
   for (const step of ordered) {
     const pr = await getPr(step.pr);
     if (pr.state !== "OPEN") {
-      deps.log(`pr\t${refKey(step.pr)} 状态是 ${pr.state}（必须为 OPEN 才能落盘）\n`);
-      return 1;
+      const detail = `${refKey(step.pr)} 状态是 ${pr.state}（必须为 OPEN 才能落盘）`;
+      deps.log(`pr\t${detail}\n`);
+      return { kind: "pr_blocked", pr: step.pr, outcome: { kind: "merge_refused", detail } };
     }
     if (pr.defaultBranch === "") {
-      deps.log(`pr\t${repoKey(step.repo)} 没有默认分支\n`);
-      return 1;
+      const detail = `${repoKey(step.repo)} 没有默认分支`;
+      deps.log(`pr\t${detail}\n`);
+      return { kind: "pr_blocked", pr: step.pr, outcome: { kind: "merge_refused", detail } };
     }
-    const code = await landPipeline({
+    const outcome = await landPipelineDetailed({
       ref: step.pr,
       pr,
       base: pr.defaultBranch,
@@ -378,12 +434,17 @@ export async function landTree(root: Ref, o: TreeLandOptions, deps: LandDeps = L
       verify: () => treeMergeReady(root),
       readback: async () => ({ ok: true, detail: "MERGED" }),
     }, deps);
-    if (code !== 0) return code;
+    if (outcome.kind !== "merged") return { kind: "pr_blocked", pr: step.pr, outcome };
+    landedPrs.push(step.pr);
   }
   const issues = [status.root.ref, ...status.root.subIssues.map((s) => s.ref)];
   const readback = await readbackTree(issues, o.pollSeconds, o.timeoutSeconds, deps);
   deps.log(`readback\t${readback.detail}\n`);
-  return readback.ok ? 0 : 1;
+  return readback.ok ? { kind: "merged", landedPrs } : { kind: "readback_failed", detail: readback.detail };
+}
+
+export async function landTree(root: Ref, o: TreeLandOptions, deps: LandDeps = LAND_DEPS): Promise<number> {
+  return (await landTreeDetailed(root, o, deps)).kind === "merged" ? 0 : 1;
 }
 
 export async function landCommand(

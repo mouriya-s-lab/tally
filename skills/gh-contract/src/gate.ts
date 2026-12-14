@@ -9,6 +9,7 @@ export type Verdict = { readonly kind: "pass" } | { readonly kind: "fail"; reado
 export type GateHeader = {
   readonly verdict: Verdict;
   readonly patch: PatchId;
+  readonly patchU0?: PatchId;
   readonly head: string;
   readonly base: string;
   readonly issueRev: string;
@@ -32,10 +33,11 @@ export function parseVerdict(text: string): Verdict | null {
 }
 
 export function renderHeader(h: GateHeader): string {
-  return `Gate 结论 · review · ${verdictText(h.verdict)} · patch ${h.patch} · HEAD ${h.head} · base ${h.base} · issue rev ${h.issueRev} · 设计 ${h.design ?? "无"}`;
+  const u0 = h.patchU0 === undefined ? "" : ` · u0 ${h.patchU0}`;
+  return `Gate 结论 · review · ${verdictText(h.verdict)} · patch ${h.patch} · HEAD ${h.head} · base ${h.base} · issue rev ${h.issueRev} · 设计 ${h.design ?? "无"}${u0}`;
 }
 
-const HEADER = /^Gate 结论 · review · (PASS|FAIL(?:@Gate[1-6])?) · patch ([0-9a-f]{40}) · HEAD ([0-9a-f]{40}) · base (\S+) · issue rev (\S+) · 设计 (.+)$/;
+const HEADER = /^Gate 结论 · review · (PASS|FAIL(?:@Gate[1-6])?) · patch ([0-9a-f]{40}) · HEAD ([0-9a-f]{40}) · base (\S+) · issue rev (\S+) · 设计 (.+?)(?: · u0 ([0-9a-f]{40}))?$/;
 
 export function parseHeader(body: string): GateHeader | null {
   const first = body.split(/\r?\n/).find((l) => l.trim() !== "")?.trim();
@@ -45,26 +47,43 @@ export function parseHeader(body: string): GateHeader | null {
   const verdict = parseVerdict(m[1] as string);
   if (verdict === null) return null;
   const design = (m[6] as string).trim();
-  return { verdict, patch: m[2] as string, head: m[3] as string, base: m[4] as string, issueRev: m[5] as string, design: design === "无" ? null : design };
+  const patchU0 = m[7];
+  return {
+    verdict,
+    patch: m[2] as string,
+    ...(patchU0 !== undefined ? { patchU0 } : {}),
+    head: m[3] as string,
+    base: m[4] as string,
+    issueRev: m[5] as string,
+    design: design === "无" ? null : design,
+  };
 }
 
-export function headerFor(pr: PrData, issue: IssueData, verdict: string, design: string | null, patch: PatchId): string {
+export function headerFor(pr: PrData, issue: IssueData, verdict: string, design: string | null, patch: PatchId, patchU0?: PatchId): string {
   const v = parseVerdict(verdict);
   if (v === null) throw new UsageError(`--result「${verdict}」无效：只能是 PASS、FAIL 或 FAIL@Gate1..FAIL@Gate6`);
-  return renderHeader({ verdict: v, patch, head: pr.headRefOid, base: pr.baseRefName, issueRev: issue.bodyRev, design });
+  return renderHeader({
+    verdict: v,
+    patch,
+    ...(patchU0 !== undefined ? { patchU0 } : {}),
+    head: pr.headRefOid,
+    base: pr.baseRefName,
+    issueRev: issue.bodyRev,
+    design,
+  });
 }
 
 export type GateEntry = { readonly comment: Comment; readonly header: GateHeader; readonly stale: readonly string[] };
 
-/** Every review verdict on the PR with the inputs that changed since it was given. A verdict is anchored to the patch it reviewed: HEAD moving (by rebase or by catching up with the base) never invalidates a PASS; only a changed patch does. */
-export function gateEntries(pr: PrData, issue: IssueData, patch: PatchId): GateEntry[] {
+export function gateEntries(pr: PrData, issue: IssueData, patch: PatchId, patchU0?: PatchId | null): GateEntry[] {
   const out: GateEntry[] = [];
   for (const c of pr.comments) {
     const h = parseHeader(c.body);
     if (h === null) continue;
     const stale: string[] = [];
     if (h.base !== pr.baseRefName) stale.push(`base 已从 ${h.base} 变为 ${pr.baseRefName}`);
-    if (h.patch !== patch) stale.push(`patch 已从 ${h.patch.slice(0, 7)} 变为 ${patch.slice(0, 7)}`);
+    const patchMatches = h.patch === patch || (h.patchU0 !== undefined && patchU0 != null && h.patchU0 === patchU0);
+    if (!patchMatches) stale.push(`patch 已从 ${h.patch.slice(0, 7)} 变为 ${patch.slice(0, 7)}`);
     if (h.verdict.kind !== "pass" && h.issueRev !== issue.bodyRev) stale.push(`issue 正文已修订（${h.issueRev} → ${issue.bodyRev}）`);
     out.push({ comment: c, header: h, stale });
   }

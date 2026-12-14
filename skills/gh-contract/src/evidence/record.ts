@@ -34,8 +34,9 @@ export type CheckoutState = {
   readonly repo: string;
   readonly path: string;
   readonly head: string;
-  /** The patch of `head` against the issue's target base at capture time; null when the base could not be resolved. */
+  readonly treeOid?: string | null;
   readonly patchId: PatchId | null;
+  readonly patchIdU0?: PatchId | null;
   readonly cleanBefore: boolean;
   readonly cleanAfter: boolean;
 };
@@ -138,11 +139,23 @@ export function parseRecord(v: unknown): EvidenceRecord {
       const co = obj(c, "checkout");
       const patchId = strOrNull(field(co, "patchId"), "checkout.patchId");
       if (patchId !== null && !isPatchId(patchId)) throw new Error(`checkout.patchId: not a patch id ${patchId}`);
+      const rawPatchIdU0 = field(co, "patchIdU0");
+      const patchIdU0 = rawPatchIdU0 === undefined ? undefined : strOrNull(rawPatchIdU0, "checkout.patchIdU0");
+      if (patchIdU0 !== undefined && patchIdU0 !== null && !isPatchId(patchIdU0)) {
+        throw new Error(`checkout.patchIdU0: not a patch id ${patchIdU0}`);
+      }
+      const rawTreeOid = field(co, "treeOid");
+      const treeOid = rawTreeOid === undefined ? undefined : strOrNull(rawTreeOid, "checkout.treeOid");
+      if (treeOid !== undefined && treeOid !== null && !isPatchId(treeOid)) {
+        throw new Error(`checkout.treeOid: not a tree oid ${treeOid}`);
+      }
       return {
         repo: str(field(co, "repo"), "checkout.repo"),
         path: str(field(co, "path"), "checkout.path"),
         head: str(field(co, "head"), "checkout.head"),
+        ...(treeOid !== undefined ? { treeOid } : {}),
         patchId,
+        ...(patchIdU0 !== undefined ? { patchIdU0 } : {}),
         cleanBefore: bool(field(co, "cleanBefore"), "checkout.cleanBefore"),
         cleanAfter: bool(field(co, "cleanAfter"), "checkout.cleanAfter"),
       };

@@ -1,11 +1,10 @@
-import { dlopen, FFIType, read } from "bun:ffi";
 import { execFile } from "node:child_process";
 import { access, mkdir, open, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { setTimeout as sleep } from "node:timers/promises";
 import { promisify } from "node:util";
 import type { Repo } from "../../../skills/gh-contract/src/contract/index.ts";
 import type { Result } from "../domain/types.ts";
+import { lockExclusive } from "./flock.ts";
 
 const runFile = promisify(execFile);
 
@@ -23,47 +22,12 @@ async function gitOk(args: readonly string[], cwd?: string): Promise<boolean> {
 	}
 }
 
-const LOCK_EX = 2;
-const LOCK_NB = 4;
-const EINTR = 4;
-const RETRY_MS = 20;
-
-type Flock = { flock: (fd: number, operation: number) => number; errno: () => number; wouldBlock: number };
-let kernel: Flock | null = null;
-
-function flock(): Flock {
-	if (kernel !== null) return kernel;
-	if (process.platform === "darwin") {
-		const { symbols } = dlopen("/usr/lib/libSystem.B.dylib", {
-			flock: { args: [FFIType.i32, FFIType.i32], returns: FFIType.i32 },
-			__error: { args: [], returns: FFIType.ptr },
-		});
-		kernel = { flock: symbols.flock, errno: () => read.i32(symbols.__error()!), wouldBlock: 35 };
-	} else if (process.platform === "linux") {
-		const { symbols } = dlopen("libc.so.6", {
-			flock: { args: [FFIType.i32, FFIType.i32], returns: FFIType.i32 },
-			__errno_location: { args: [], returns: FFIType.ptr },
-		});
-		kernel = { flock: symbols.flock, errno: () => read.i32(symbols.__errno_location()!), wouldBlock: 11 };
-	} else {
-		throw new Error(`Repository cache locking needs flock(2), unsupported on ${process.platform}`);
-	}
-	return kernel;
-}
-
 export async function lockBare<T>(bare: string, work: () => Promise<T>): Promise<T> {
 	const path = `${bare}.lock`;
 	await mkdir(dirname(path), { recursive: true, mode: 0o700 });
-	const system = flock();
 	const handle = await open(path, "a", 0o600);
 	try {
-		while (system.flock(handle.fd, LOCK_EX | LOCK_NB) !== 0) {
-			const errno = system.errno();
-			if (errno !== system.wouldBlock && errno !== EINTR) {
-				throw new Error(`Cannot lock ${path}: flock failed with errno ${errno}`);
-			}
-			await sleep(RETRY_MS);
-		}
+		await lockExclusive(handle.fd, path);
 		return await work();
 	} finally {
 		await handle.close();
@@ -76,7 +40,12 @@ export type WorktreeSpec =
 			readonly repo: Repo;
 			readonly targetBase: string;
 			readonly branchName: string;
-			readonly existingRemoteBranch?: string | null;
+			readonly remoteUrl?: string | null;
+	  }
+	| {
+			readonly kind: "base_readonly";
+			readonly repo: Repo;
+			readonly targetBase: string;
 			readonly remoteUrl?: string | null;
 	  }
 	| {
@@ -169,12 +138,16 @@ export function createWorktreeManager(reposDir: string): WorktreeManager {
 						return { bare, path: worktreePath, head, baseRef: `origin/${spec.targetBase}` };
 					}
 
-					const startRef =
-						spec.existingRemoteBranch !== undefined &&
-						spec.existingRemoteBranch !== null &&
-						(await gitOk(["-C", bare, "rev-parse", "--verify", "--quiet", `refs/remotes/origin/${spec.existingRemoteBranch}`]))
-							? `refs/remotes/origin/${spec.existingRemoteBranch}`
-							: baseRemoteRef;
+					if (spec.kind === "base_readonly") {
+						await git(["-C", bare, "worktree", "add", "--detach", "--quiet", worktreePath, `${baseRemoteRef}^{commit}`]);
+						const head = await git(["-C", worktreePath, "rev-parse", "HEAD"]);
+						return { bare, path: worktreePath, head, baseRef: `origin/${spec.targetBase}` };
+					}
+
+					const branchRemoteRef = `refs/remotes/origin/${spec.branchName}`;
+					const startRef = (await gitOk(["-C", bare, "rev-parse", "--verify", "--quiet", branchRemoteRef]))
+						? branchRemoteRef
+						: baseRemoteRef;
 					const startCommit = await git(["-C", bare, "rev-parse", `${startRef}^{commit}`]);
 					await git(["-C", bare, "worktree", "add", "-B", spec.branchName, "--quiet", worktreePath, startCommit]);
 					const head = await git(["-C", worktreePath, "rev-parse", "HEAD"]);

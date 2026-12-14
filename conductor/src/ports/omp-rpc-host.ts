@@ -31,10 +31,8 @@ export type OmpRpcOpenOptions = {
 	readonly sessionDir: string;
 	readonly handlers: SeatToolHandlers;
 	readonly ompBin?: string;
-	readonly extraArgs?: readonly string[];
-	readonly restore?: string | null;
-	readonly fork?: string | null;
-	readonly readyTimeoutMs?: number;
+	readonly resume?: string | null;
+	readonly startupTimeoutMs?: number;
 	readonly now?: () => Millis;
 	readonly onEvent?: (frame: Readonly<Record<string, unknown>>) => void;
 };
@@ -43,9 +41,7 @@ export function buildOmpRpcArgv(opts: {
 	readonly harness: OmpHarnessSpec;
 	readonly sessionDir: string;
 	readonly ompBin?: string;
-	readonly extraArgs?: readonly string[];
-	readonly restore?: string | null;
-	readonly fork?: string | null;
+	readonly resume?: string | null;
 }): string[] {
 	const argv = [
 		opts.ompBin ?? "omp",
@@ -62,13 +58,11 @@ export function buildOmpRpcArgv(opts: {
 	];
 	if (opts.harness.model !== undefined) argv.push("--model", opts.harness.model);
 	if (opts.harness.effort !== undefined) argv.push("--thinking", opts.harness.effort);
-	if (opts.restore !== undefined && opts.restore !== null) argv.push("--restore", opts.restore);
-	else if (opts.fork !== undefined && opts.fork !== null) argv.push("--fork", opts.fork);
-	if (opts.extraArgs !== undefined) argv.push(...opts.extraArgs);
+	if (opts.resume !== undefined && opts.resume !== null) argv.push("--resume", opts.resume);
 	return argv;
 }
 
-function classifyRpcError(error: Readonly<Record<string, unknown>>): SeatFailure {
+export function classifyRpcError(error: Readonly<Record<string, unknown>>): SeatFailure {
 	const message = typeof error.message === "string" ? error.message : "unknown omp rpc error";
 	const httpStatus = typeof error.httpStatus === "number" ? error.httpStatus : null;
 	const retryable = error.retryable === true;
@@ -109,7 +103,6 @@ export async function openOmpRpcSession(options: OmpRpcOpenOptions): Promise<Res
 	const pendingResponses = new Map<string, Deferred<Record<string, unknown>>>();
 	const pendingPrompts = new Map<string, Deferred<OmpTurnOutcome>>();
 	let settledWaiter: Deferred<void> | null = null;
-	const ready = Promise.withResolvers<void>();
 
 	const send = (frame: Record<string, unknown>): void => {
 		if (disposed || exitedCode !== null) return;
@@ -151,10 +144,6 @@ export async function openOmpRpcSession(options: OmpRpcOpenOptions): Promise<Res
 		lastEventAt = now();
 		options.onEvent?.(frame);
 		const type = typeof frame.type === "string" ? frame.type : "";
-		if (type === "ready") {
-			ready.resolve();
-			return;
-		}
 		if (type === "response") {
 			const id = typeof frame.id === "string" ? frame.id : "";
 			const waiter = pendingResponses.get(id);
@@ -261,9 +250,8 @@ export async function openOmpRpcSession(options: OmpRpcOpenOptions): Promise<Res
 
 	void proc.exited.then((code) => {
 		exitedCode = code;
-		ready.reject(new Error(`omp rpc exited early with code ${code}: ${stderrTail.trim()}`));
 		for (const waiter of pendingResponses.values()) {
-			waiter.reject(new Error(`omp rpc exited with code ${code}`));
+			waiter.reject(new Error(`omp rpc exited with code ${code}: ${stderrTail.trim()}`));
 		}
 		pendingResponses.clear();
 		const signal = proc.signalCode === null ? null : String(proc.signalCode);
@@ -275,20 +263,6 @@ export async function openOmpRpcSession(options: OmpRpcOpenOptions): Promise<Res
 		settledWaiter = null;
 	});
 
-	const readyTimeout = options.readyTimeoutMs ?? 30_000;
-	const readyTimer = setTimeout(() => {
-		ready.reject(new Error(`omp rpc did not emit ready frame within ${readyTimeout}ms`));
-	}, readyTimeout);
-	try {
-		await ready.promise;
-	} catch (error) {
-		clearTimeout(readyTimer);
-		proc.kill();
-		await Promise.allSettled([proc.exited, readStdout, readStderr]);
-		return { ok: false, error: error instanceof Error ? error.message : String(error) };
-	}
-	clearTimeout(readyTimer);
-
 	try {
 		const hostTools = seatToolDefinitions(options.role).map((t) => ({
 			name: t.name,
@@ -297,7 +271,7 @@ export async function openOmpRpcSession(options: OmpRpcOpenOptions): Promise<Res
 			parameters: t.parameters,
 			loadMode: "essential",
 		}));
-		const reg = await request({ type: "set_host_tools", tools: hostTools });
+		const reg = await request({ type: "set_host_tools", tools: hostTools }, options.startupTimeoutMs ?? 120_000);
 		if (reg.success !== true) {
 			throw new Error(`set_host_tools failed: ${String(reg.error ?? "unknown")}`);
 		}
@@ -333,6 +307,11 @@ export async function openOmpRpcSession(options: OmpRpcOpenOptions): Promise<Res
 				if (ack.success !== true) {
 					pendingPrompts.delete(id);
 					return { kind: "failed", failure: { kind: "transient_error", message: String(ack.error ?? "prompt rejected") } };
+				}
+				const data = typeof ack.data === "object" && ack.data !== null ? (ack.data as Record<string, unknown>) : {};
+				if (data.agentInvoked === false) {
+					pendingPrompts.delete(id);
+					return { kind: "completed" };
 				}
 			} catch {
 				pendingPrompts.delete(id);

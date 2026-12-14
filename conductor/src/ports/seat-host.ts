@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
+import { rm } from "node:fs/promises";
 import { join } from "node:path";
 import type { RuntimeRegistry } from "@botiverse/oar";
-import type { Ref } from "../../../skills/gh-contract/src/contract/index.ts";
 import { DEFAULT_RECOVERY, planRecovery, type RecoveryPolicy, type SeatFailure, ZERO_COUNTS } from "../domain/recovery.ts";
 import type { ActiveSeat, HarnessSpec, Millis, Result, SeatRole } from "../domain/types.ts";
 import { type ConductorMcpServer, startConductorMcpServer } from "./mcp-server.ts";
@@ -10,6 +10,8 @@ import { type OmpRpcSession, openOmpRpcSession } from "./omp-rpc-host.ts";
 import type { SeatHandoff, SeatToolHandlers } from "./seat-tools.ts";
 import type { PreparedWorktree, WorktreeManager, WorktreeSpec } from "./worktrees.ts";
 
+export type EvidenceInput = Parameters<SeatToolHandlers["recordEvidence"]>[0];
+
 export type SeatLaunchRequest = {
 	readonly agendaId: string;
 	readonly targetKey: string;
@@ -17,7 +19,7 @@ export type SeatLaunchRequest = {
 	readonly revision: number;
 	readonly harness: HarnessSpec;
 	readonly worktreeSpec: WorktreeSpec;
-	readonly brief: string;
+	readonly brief: (worktree: string) => string;
 	readonly priorSessionId?: string | null;
 	readonly seatContext: () => Promise<string>;
 	readonly onVerdict: (input: {
@@ -25,7 +27,7 @@ export type SeatLaunchRequest = {
 		readonly body: string;
 		readonly design: string | null;
 	}) => Promise<Result<string, string>>;
-	readonly onRecordEvidence: SeatToolHandlers["recordEvidence"];
+	readonly onRecordEvidence: (input: EvidenceInput, worktree: string) => Promise<Result<string, string>>;
 };
 
 export type SeatOutcome =
@@ -35,7 +37,7 @@ export type SeatOutcome =
 
 export type SeatHost = {
 	launch(req: SeatLaunchRequest, onDone: (seat: ActiveSeat, outcome: SeatOutcome) => void): Promise<Result<ActiveSeat, string>>;
-	activeSeats(): readonly ActiveSeat[];
+	discardStale(agendaId: string): Promise<void>;
 	cancelAll(reason?: string): Promise<void>;
 	dispose(): Promise<void>;
 };
@@ -43,14 +45,17 @@ export type SeatHost = {
 export type SeatHostOptions = {
 	readonly dataDir: string;
 	readonly worktrees: WorktreeManager;
+	readonly idleTimeoutMs: number;
 	readonly oarRegistry?: RuntimeRegistry;
 	readonly ompBin?: string;
 	readonly recovery?: RecoveryPolicy;
+	readonly abortGraceMs?: number;
 	readonly now?: () => Millis;
 };
 
 type UnifiedSession = {
 	sessionId(): string | null;
+	lastEventAt(): Millis;
 	prompt(text: string): Promise<SeatFailure | null>;
 	abort(): Promise<void>;
 	reopen(): Promise<Result<null, string>>;
@@ -75,14 +80,11 @@ function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
 export function createSeatHost(options: SeatHostOptions): SeatHost {
 	const now = options.now ?? Date.now;
 	const recovery = options.recovery ?? DEFAULT_RECOVERY;
-	const live = new Map<string, { readonly seat: ActiveSeat; readonly abort: AbortController; done: Promise<void> }>();
+	const abortGraceMs = options.abortGraceMs ?? 10_000;
+	const watchMs = Math.max(20, Math.min(10_000, Math.floor(options.idleTimeoutMs / 4)));
+	const live = new Map<string, { readonly abort: AbortController; done: Promise<void> }>();
 	let mcpPromise: Promise<ConductorMcpServer> | null = null;
 	let disposed = false;
-
-	const ensureMcp = (): Promise<ConductorMcpServer> => {
-		mcpPromise ??= startConductorMcpServer();
-		return mcpPromise;
-	};
 
 	const openUnifiedSession = async (
 		req: SeatLaunchRequest,
@@ -92,8 +94,7 @@ export function createSeatHost(options: SeatHostOptions): SeatHost {
 	): Promise<Result<{ readonly session: UnifiedSession; readonly cleanupMcp: () => Promise<void> }, string>> => {
 		if (req.harness.kind === "omp") {
 			const harness = req.harness;
-			let current: OmpRpcSession | null = null;
-			const open = async (restore: string | null): Promise<Result<OmpRpcSession, string>> =>
+			const open = (resume: string | null): Promise<Result<OmpRpcSession, string>> =>
 				openOmpRpcSession({
 					harness,
 					role: req.role,
@@ -101,14 +102,15 @@ export function createSeatHost(options: SeatHostOptions): SeatHost {
 					sessionDir,
 					handlers,
 					...(options.ompBin !== undefined ? { ompBin: options.ompBin } : {}),
-					restore,
+					resume,
 					now,
 				});
 			const first = await open(null);
 			if (!first.ok) return first;
-			current = first.value;
+			let current: OmpRpcSession | null = first.value;
 			const session: UnifiedSession = {
 				sessionId: () => current?.sessionId() ?? null,
+				lastEventAt: () => current?.telemetry().lastEventAt ?? now(),
 				async prompt(text) {
 					if (current === null) return { kind: "process_exited", code: null, signal: null };
 					const res = await current.prompt(text);
@@ -118,9 +120,10 @@ export function createSeatHost(options: SeatHostOptions): SeatHost {
 					await current?.abort();
 				},
 				async reopen() {
-					const restorePath = current?.sessionFile() ?? null;
+					const resume = current?.sessionFile() ?? null;
 					await current?.dispose();
-					const next = await open(restorePath);
+					current = null;
+					const next = await open(resume);
 					if (!next.ok) return next;
 					current = next.value;
 					return { ok: true, value: null };
@@ -133,7 +136,8 @@ export function createSeatHost(options: SeatHostOptions): SeatHost {
 			return { ok: true, value: { session, cleanupMcp: async () => {} } };
 		}
 
-		const mcp = await ensureMcp();
+		mcpPromise ??= startConductorMcpServer();
+		const mcp = await mcpPromise;
 		const reg = mcp.register(req.role, handlers);
 		const opened = await openOarSeatSession({
 			harness: req.harness,
@@ -150,6 +154,7 @@ export function createSeatHost(options: SeatHostOptions): SeatHost {
 		const oar: OarSeatSession = opened.value;
 		const session: UnifiedSession = {
 			sessionId: () => oar.sessionId(),
+			lastEventAt: () => oar.lastEventAt(),
 			async prompt(text) {
 				const res = await oar.prompt(text);
 				return res.kind === "failed" ? res.failure : null;
@@ -158,15 +163,26 @@ export function createSeatHost(options: SeatHostOptions): SeatHost {
 			reopen: () => oar.reopen(),
 			dispose: () => oar.dispose(),
 		};
-		return {
-			ok: true,
-			value: {
-				session,
-				cleanupMcp: async () => {
-					mcp.unregister(reg.id);
-				},
-			},
-		};
+		return { ok: true, value: { session, cleanupMcp: async () => mcp.unregister(reg.id) } };
+	};
+
+	const watchedPrompt = async (session: UnifiedSession, text: string, signal: AbortSignal): Promise<SeatFailure | null> => {
+		const turn = session.prompt(text).then((failure) => ({ failure }));
+		for (;;) {
+			const tick = await Promise.race([turn, sleepAbortable(watchMs, signal).then(() => null)]);
+			if (tick !== null) return tick.failure;
+			if (signal.aborted) {
+				const graceful = await Promise.race([turn, Bun.sleep(abortGraceMs).then(() => null)]);
+				if (graceful !== null) return graceful.failure;
+				await session.dispose();
+				return (await turn).failure;
+			}
+			const idleMs = now() - session.lastEventAt();
+			if (idleMs >= options.idleTimeoutMs) {
+				await session.abort();
+				return { kind: "stalled", idleSeconds: Math.round(idleMs / 1000) };
+			}
+		}
 	};
 
 	return {
@@ -196,7 +212,7 @@ export function createSeatHost(options: SeatHostOptions): SeatHost {
 					handoff = { kind: "verdict", verdict: input.verdict, body: input.body, design: input.design };
 					return { ok: true, value: posted.value };
 				},
-				recordEvidence: req.onRecordEvidence,
+				recordEvidence: (input) => req.onRecordEvidence(input, worktree.path),
 				async ask(input) {
 					return {
 						ok: true,
@@ -227,12 +243,12 @@ export function createSeatHost(options: SeatHostOptions): SeatHost {
 				startedAt: now(),
 			};
 			const abort = new AbortController();
-			const entry = { seat, abort, done: Promise.resolve() };
+			const entry = { abort, done: Promise.resolve() };
 			live.set(seatId, entry);
 
 			const supervise = async (): Promise<void> => {
 				let counts = ZERO_COUNTS;
-				let nextPrompt = req.brief;
+				let nextPrompt = req.brief(worktree.path);
 				let outcome: SeatOutcome | null = null;
 				const onAbort = () => {
 					void session.abort();
@@ -244,7 +260,7 @@ export function createSeatHost(options: SeatHostOptions): SeatHost {
 							outcome = { kind: "aborted", reason: String(abort.signal.reason ?? "cancelled"), sessionId: session.sessionId() };
 							break;
 						}
-						const failure = await session.prompt(nextPrompt);
+						const failure = await watchedPrompt(session, nextPrompt, abort.signal);
 						if (handoff !== null) {
 							outcome =
 								handoff.kind === "escalate"
@@ -256,26 +272,19 @@ export function createSeatHost(options: SeatHostOptions): SeatHost {
 							outcome = { kind: "aborted", reason: String(abort.signal.reason ?? "cancelled"), sessionId: session.sessionId() };
 							break;
 						}
-						const effectiveFailure: SeatFailure = failure ?? { kind: "no_handoff" };
-						const action = planRecovery(effectiveFailure, counts, now(), recovery);
+						const action = planRecovery(failure ?? { kind: "no_handoff" }, counts, now(), recovery);
 						counts = action.counts;
 						if (action.kind === "escalate") {
 							outcome = { kind: "escalated", reason: action.reason, sessionId: session.sessionId() };
 							break;
 						}
-						if (action.kind === "backoff_retry") {
-							await sleepAbortable(action.delayMs, abort.signal);
-							nextPrompt = action.message;
-							continue;
-						}
+						if (action.kind === "backoff_retry") await sleepAbortable(action.delayMs, abort.signal);
 						if (action.kind === "reopen") {
 							const reopened = await session.reopen();
 							if (!reopened.ok) {
 								outcome = { kind: "escalated", reason: `Session reopen failed: ${reopened.error}`, sessionId: session.sessionId() };
 								break;
 							}
-							nextPrompt = action.message;
-							continue;
 						}
 						nextPrompt = action.message;
 					}
@@ -299,7 +308,9 @@ export function createSeatHost(options: SeatHostOptions): SeatHost {
 			return { ok: true, value: seat };
 		},
 
-		activeSeats: () => [...live.values()].map((e) => e.seat),
+		async discardStale(agendaId) {
+			await rm(join(options.dataDir, "worktrees", agendaId), { recursive: true, force: true });
+		},
 
 		async cancelAll(reason = "conductor shutting down") {
 			const entries = [...live.values()];
@@ -318,5 +329,3 @@ export function createSeatHost(options: SeatHostOptions): SeatHost {
 		},
 	};
 }
-
-export type SeatRefHelper = Ref;

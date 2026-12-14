@@ -20,6 +20,7 @@ import { codeRepo, isRootText, outcomesDigest, parseIssue, parseRoot } from "../
 import { type LandOutcome, landPrDetailed, type TreeLandOutcome, landTreeDetailed } from "../land.ts";
 import { checkTree } from "../lint.ts";
 import { treeStatus } from "../merge.ts";
+import { type OpenedTreePr, openTreePrs } from "../tree-pr.ts";
 import { proofOf } from "../model.ts";
 import { type PatchId, prPatchIds } from "../patch.ts";
 import { checkBody, checkIdentity, checkNoCode, checkPlacement, firstLine } from "../pr.ts";
@@ -482,14 +483,16 @@ export async function assessTreeClosure(rootRef: Ref): Promise<TreeClosureAssess
   if (status.root.state === "CLOSED" && status.root.subIssues.every((s) => s.state === "CLOSED")) {
     return { kind: "closed" };
   }
-  const errors = status.problems.filter((p) => p.severity === "error");
-  if (errors.length === 0) {
-    return { kind: "ready_to_land", treePrs: status.treePrs, repos: status.repos };
+  if (status.missingTreePrRepos.length > 0) {
+    return { kind: "needs_tree_prs", missingRepos: status.missingTreePrRepos, problems: status.blocking };
   }
-  const missingTreePrRepos = status.repos.filter((repo) =>
-    errors.some((e) => e.where === repoKey(repo) && e.message.includes("没有从") && e.message.includes("tree PR")),
-  );
-  return { kind: "blocked", problems: status.problems, missingTreePrRepos, repos: status.repos };
+  if (status.blocking.length > 0) return { kind: "blocked", problems: status.blocking };
+  if (status.waiting.length > 0) return { kind: "waiting", reasons: status.waiting.map((p) => `${p.where}: ${p.message}`) };
+  return { kind: "ready_to_land", treePrs: status.treePrs, repos: status.repos };
+}
+
+export async function openMissingTreePrs(rootRef: Ref, repos: readonly Repo[]): Promise<readonly OpenedTreePr[]> {
+  return openTreePrs(rootRef, repos);
 }
 
 export async function replayTargetEvidence(ref: Ref, opts?: ReplayOptions): Promise<ReplayReport> {

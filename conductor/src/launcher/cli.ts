@@ -79,7 +79,6 @@ async function main(): Promise<number> {
 							mode: fresh.value.launcher.githubTrigger,
 							labels: fresh.value.launcher.githubTriggerLabels,
 							associations: fresh.value.launcher.githubTriggerAssociations,
-							workspaces: fresh.value.launcher.repoWorkspaces,
 						},
 					};
 				},

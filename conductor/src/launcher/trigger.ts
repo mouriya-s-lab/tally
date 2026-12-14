@@ -1,13 +1,10 @@
-import { stat } from "node:fs/promises";
 import { type Ref, refKey, sameRef } from "../../../skills/gh-contract/src/contract/index.ts";
-import { type RepoWorkspace, workspaceForRepo } from "../runtime/config.ts";
 import { type LaunchTarget, launcherLinks, resolveTarget } from "./link.ts";
 
 export type TriggerSettings = {
 	readonly mode: "link" | "label";
 	readonly labels: readonly string[];
 	readonly associations: readonly string[];
-	readonly workspaces: readonly RepoWorkspace[];
 };
 
 export type TriggerDecision =
@@ -24,10 +21,10 @@ function labelMatches(snapshot: Snapshot, settings: TriggerSettings): boolean {
 	return snapshot.labels.some((l) => wanted.has(l.toLowerCase()));
 }
 
-async function linkedTarget(body: string, issue: Ref): Promise<Holds> {
+function linkedTarget(body: string, issue: Ref): Holds {
 	const reasons: string[] = [];
 	for (const link of launcherLinks(body)) {
-		const target = await resolveTarget({ pathname: link.pathname, search: link.search });
+		const target = resolveTarget(link.pathname);
 		if (!target.ok) {
 			reasons.push(target.error.reason);
 			continue;
@@ -41,26 +38,15 @@ async function linkedTarget(body: string, issue: Ref): Promise<Holds> {
 	return { kind: "missing", reason: reasons.length > 0 ? reasons.join("; ") : `no launcher link for ${refKey(issue)}` };
 }
 
-async function workspaceTarget(issue: Ref, workspaces: readonly RepoWorkspace[]): Promise<Holds> {
-	const cwd = workspaceForRepo(workspaces, issue.repo);
-	if (cwd === null) return { kind: "missing", reason: `no repoWorkspaces mapping for ${issue.repo.owner}/${issue.repo.name}` };
-	const info = await stat(cwd).catch(() => null);
-	if (!info?.isDirectory()) return { kind: "missing", reason: `mapped workspace is not a directory: ${cwd}` };
-	return { kind: "holds", target: { issue, reference: refKey(issue), cwd } };
-}
-
-async function holds(snapshot: Snapshot, issue: Ref, settings: TriggerSettings): Promise<Holds> {
+function holds(snapshot: Snapshot, issue: Ref, settings: TriggerSettings): Holds {
 	if (settings.mode === "link") return linkedTarget(snapshot.body, issue);
 	if (!labelMatches(snapshot, settings)) {
 		return { kind: "missing", reason: settings.labels.length > 0 ? `missing label in [${settings.labels.join(", ")}]` : "no label" };
 	}
-	const linked = await linkedTarget(snapshot.body, issue);
-	if (linked.kind === "holds") return linked;
-	const mapped = await workspaceTarget(issue, settings.workspaces);
-	return mapped.kind === "holds" ? mapped : { kind: "missing", reason: `${linked.reason}; ${mapped.reason}` };
+	return { kind: "holds", target: { issue, reference: refKey(issue) } };
 }
 
-export async function decideIssuesEvent(payload: unknown, settings: TriggerSettings): Promise<TriggerDecision> {
+export function decideIssuesEvent(payload: unknown, settings: TriggerSettings): TriggerDecision {
 	if (typeof payload !== "object" || payload === null || Array.isArray(payload)) return ignored("payload must be an object");
 	const ev = payload as Record<string, unknown>;
 	const action = typeof ev.action === "string" ? ev.action : "";
@@ -120,9 +106,9 @@ export async function decideIssuesEvent(payload: unknown, settings: TriggerSetti
 	if (!settings.associations.some((a) => a.toUpperCase() === assoc)) {
 		return ignored(`author association ${assoc} not allowed`);
 	}
-	const after = await holds(nowSnap, issue, settings);
+	const after = holds(nowSnap, issue, settings);
 	if (after.kind === "missing") return ignored(after.reason);
-	if (before !== null && (await holds(before, issue, settings)).kind === "holds") {
+	if (before !== null && holds(before, issue, settings).kind === "holds") {
 		return ignored(`trigger already held before ${action}`);
 	}
 	return { kind: "launch", target: after.target };

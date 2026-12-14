@@ -7,6 +7,7 @@ import { scanSecrets } from "../evidence/secrets.ts";
 import { gateEntries, headerFor, latestValid, type Verdict, verdictText } from "../gate.ts";
 import {
   type Check,
+  type Comment,
   getIssue,
   getPr,
   type IssueData,
@@ -31,6 +32,7 @@ import type {
   IntegrationAssessment,
   ItemAssessment,
   PostedVerdict,
+  PrPackStatus,
   PrSnapshot,
   PublishEvidenceResult,
   ReviewAssessment,
@@ -113,12 +115,37 @@ export function classifyReview(pr: PrData, issue: IssueData, patchId: PatchId, p
   };
 }
 
+export function prPackStatus(
+  comments: readonly Comment[],
+  check: CheckResult,
+  patchId: PatchId,
+  patchIdU0: PatchId,
+): PrPackStatus {
+  const latest = comments
+    .flatMap((c) => {
+      const pack = parsePack(c.body);
+      return pack === null ? [] : [{ pack, url: c.url }];
+    })
+    .at(-1);
+  if (latest === undefined) return { kind: "missing" };
+  if (!packComplete(latest.pack)) return { kind: "outdated", url: latest.url, reason: "最新证据包不齐全" };
+  if (latest.pack.outcomesRev !== outcomesDigest(check.outcomes.map((x) => x.outcome))) {
+    return { kind: "outdated", url: latest.url, reason: "最新证据包采集之后预期结果的文字改过" };
+  }
+  const covers = latest.pack.heads.some(
+    (h) => (h.patchId !== null && h.patchId === patchId) || (h.patchIdU0 != null && h.patchIdU0 === patchIdU0),
+  );
+  if (!covers) return { kind: "outdated", url: latest.url, reason: `最新证据包不覆盖当前补丁 ${patchId.slice(0, 7)}` };
+  return { kind: "current", url: latest.url };
+}
+
 export function classifyItem(input: {
   readonly node: TallyNodeSpec;
   readonly issueState: "OPEN" | "CLOSED";
   readonly bufferMerged: { readonly mergeCommit: string; readonly prNumber: number; readonly mergedAt: string } | null;
   readonly pr: PrSnapshot | null;
   readonly evidence: EvidenceAssessment | null;
+  readonly pack: PrPackStatus;
   readonly review: ReviewAssessment | null;
 }): ItemAssessment {
   if (input.issueState === "CLOSED") return { kind: "closed" };
@@ -174,6 +201,13 @@ export function classifyItem(input: {
       case "incomplete":
         return { kind: "needs_evidence", pr: input.pr, assessment: ev };
       case "satisfied":
+        if (!ev.viaTestOnly && input.pack.kind !== "current") {
+          return {
+            kind: "needs_evidence_publish",
+            pr: input.pr,
+            reason: input.pack.kind === "missing" ? "PR 上还没有证据包" : `${input.pack.reason}：${input.pack.url}`,
+          };
+        }
         break;
     }
   }
@@ -332,14 +366,21 @@ export async function assessItem(node: TallyNodeSpec, knownPr?: Ref | null): Pro
     const merged = await bufferMerge(issue, new Map<string, MergedPr[]>());
     if (merged !== null) {
       mergedInfo = { mergeCommit: merged.mergeCommit, prNumber: merged.ref.number, mergedAt: merged.mergedAt };
-      return classifyItem({ node, issueState: issue.state, bufferMerged: mergedInfo, pr: null, evidence: null, review: null });
+      return classifyItem({ node, issueState: issue.state, bufferMerged: mergedInfo, pr: null, evidence: null, pack: { kind: "missing" }, review: null });
     }
   }
-  const prRef = knownPr ?? (await findOpenPrForIssue(node));
+  let prRef = knownPr ?? (await findOpenPrForIssue(node));
   if (prRef === null) {
-    return classifyItem({ node, issueState: issue.state, bufferMerged: null, pr: null, evidence: null, review: null });
+    return classifyItem({ node, issueState: issue.state, bufferMerged: null, pr: null, evidence: null, pack: { kind: "missing" }, review: null });
   }
-  const pr = await getPr(prRef);
+  let pr = await getPr(prRef);
+  if (pr.state !== "OPEN" && knownPr != null) {
+    const open = await findOpenPrForIssue(node);
+    if (open !== null && !sameRef(open, prRef)) {
+      prRef = open;
+      pr = await getPr(open);
+    }
+  }
   const { patchId, patchIdU0 } = await prPatchIds(prRef);
   const checksSummary = classifyChecks(pr.checks);
   const parsedBody = parseIssue(issue.body, { repo: issue.ref.repo, hasParent: issue.parent !== null }).value;
@@ -379,6 +420,7 @@ export async function assessItem(node: TallyNodeSpec, knownPr?: Ref | null): Pro
   };
 
   let evidence: EvidenceAssessment | null = null;
+  let pack: PrPackStatus = { kind: "missing" };
   if (parsedBody !== null && parsedBody.kind === "standard") {
     const loaded = await loadRecordsDetailed(issue.ref);
     const check = await checkEvidence(
@@ -390,9 +432,10 @@ export async function assessItem(node: TallyNodeSpec, knownPr?: Ref | null): Pro
       { extraWarnings: loaded.warnings },
     );
     evidence = classifyEvidence(check);
+    pack = prPackStatus(pr.comments, check, patchId, patchIdU0);
   }
   const review = classifyReview(pr, issue, patchId, patchIdU0);
-  return classifyItem({ node, issueState: issue.state, bufferMerged: null, pr: snapshot, evidence, review });
+  return classifyItem({ node, issueState: issue.state, bufferMerged: null, pr: snapshot, evidence, pack, review });
 }
 
 export async function assessIntegration(node: TallyNodeSpec): Promise<IntegrationAssessment> {

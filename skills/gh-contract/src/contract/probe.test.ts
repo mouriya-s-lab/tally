@@ -1,10 +1,11 @@
 import { describe, expect, test } from "bun:test";
 import type { CheckResult } from "../evidence/check.ts";
 import type { EvidenceRecord } from "../evidence/record.ts";
+import { renderPack, toPack } from "../evidence/render.ts";
 import { renderHeader } from "../gate.ts";
 import type { Comment, IssueData, PrData } from "../github.ts";
 import { parseIssue } from "../issue.ts";
-import { classifyChecks, classifyEvidence, classifyItem, classifyReview } from "./probe.ts";
+import { classifyChecks, classifyEvidence, classifyItem, classifyReview, prPackStatus } from "./probe.ts";
 import type { PrSnapshot, TallyNodeSpec } from "./protocol.ts";
 
 const repo = { owner: "acme", name: "app" };
@@ -212,8 +213,55 @@ describe("direct-import tally contract classifiers", () => {
       bufferMerged: null,
       pr: prSnap(),
       evidence: { kind: "satisfied", viaTestOnly: true, check: { ...replayCheck, complete: true } },
+      pack: { kind: "missing" },
       review: { kind: "passed", verdictUrl: "u", patch: P1 },
     });
     expect(item.kind).toBe("ready_to_land");
+
+    const linkedCheck: CheckResult = {
+      ...replayCheck,
+      complete: true,
+      reasons: [],
+      outcomes: [
+        {
+          outcome,
+          face: "cli",
+          kind: "新",
+          proof: {
+            kind: "records",
+            steps: [{ rule: { step: "run", needsImage: false }, status: { kind: "linked", record: runRecord } }],
+            orderProblem: null,
+          },
+        },
+      ],
+    };
+    const packBody = renderPack(toPack(linkedCheck, "2026-11-04T00:00:00Z"), [], linkedCheck);
+    expect(prPackStatus([], linkedCheck, P2, U1)).toEqual({ kind: "missing" });
+    expect(prPackStatus([comment(3, packBody)], linkedCheck, P2, U1).kind).toBe("current");
+    expect(prPackStatus([comment(3, packBody)], linkedCheck, P1, U1).kind).toBe("outdated");
+    const u0Check: CheckResult = { ...linkedCheck, heads: [{ repo, head: H2, patchId: P2, patchIdU0: U1 }] };
+    const u0Body = renderPack(toPack(u0Check, "2026-11-04T00:00:00Z"), [], u0Check);
+    expect(prPackStatus([comment(4, u0Body)], u0Check, P1, U1).kind).toBe("current");
+
+    const unpublished = classifyItem({
+      node,
+      issueState: "OPEN",
+      bufferMerged: null,
+      pr: prSnap(),
+      evidence: { kind: "satisfied", viaTestOnly: false, check: linkedCheck },
+      pack: prPackStatus([], linkedCheck, P2, U1),
+      review: { kind: "passed", verdictUrl: "u", patch: P1 },
+    });
+    expect(unpublished.kind).toBe("needs_evidence_publish");
+    const published = classifyItem({
+      node,
+      issueState: "OPEN",
+      bufferMerged: null,
+      pr: prSnap(),
+      evidence: { kind: "satisfied", viaTestOnly: false, check: linkedCheck },
+      pack: prPackStatus([comment(3, packBody)], linkedCheck, P2, U1),
+      review: { kind: "missing", reason: "尚未 review" },
+    });
+    expect(published.kind).toBe("needs_review");
   });
 });

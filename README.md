@@ -60,6 +60,7 @@ cd conductor && bun install && bun src/launcher/cli.ts install
 ```bash
 bun test
 cd conductor && bun run check && bun run test
+cd conductor && bun run e2e:omp
 ```
 
-根目录的 `bunfig.toml` 把根目录的 `bun test` 限定在 `skills/`；`conductor/` 是独立的 bun 包，有自己的 `bun.lock`。`.github/workflows/test.yml` 在 PR（`main` 与 `tree/**`）、合并队列和推送 `main` 时依次运行这两组命令，检查名为 `test`。
+根目录的 `bunfig.toml` 把根目录的 `bun test` 限定在 `skills/`；`conductor/` 是独立的 bun 包，有自己的 `bun.lock`。`.github/workflows/test.yml` 在 PR（`main` 与 `tree/**`）、合并队列和推送 `main` 时依次运行前两组命令，检查名为 `test`。`bun run e2e:omp` 用本机 `omp --profile tally` 跑一次真实 RPC 席位（打开会话、模型调用 host tool、`--resume` 恢复），会调用模型，不进 CI，改动 `omp` 接入或升级 `omp` 后手动运行。

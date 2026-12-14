@@ -4,24 +4,38 @@ import { dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseRef, refKey } from "../../../skills/gh-contract/src/contract/index.ts";
 import { parseHarnessSpec } from "../domain/dsl.ts";
+import { retryAgenda } from "../domain/machine.ts";
 import type { ConductorPolicy } from "../domain/types.ts";
 import { createSeatHost } from "../ports/seat-host.ts";
 import { createLiveTallyContractPort } from "../ports/tally-contract.ts";
 import { createWorktreeManager } from "../ports/worktrees.ts";
 import { expandPath, loadConductorConfig } from "./config.ts";
 import { runAgendaDaemon } from "./daemon.ts";
-import { agendaIdForRef, daemonLogPath, isPidAlive, listAgendas, loadAgendaState, readAgendaEvents, readPidLock } from "./store.ts";
+import {
+	acquireAgendaLock,
+	agendaIdForRef,
+	agendaLockHolder,
+	daemonLogPath,
+	listAgendas,
+	loadAgendaState,
+	readAgendaEvents,
+	saveAgendaState,
+} from "./store.ts";
 
 const HELP = `tally-conductor — standalone daemon issue processor for tally
 
 Usage:
   tally-conductor run <owner/repo#N> [--config PATH] [--harness omp|omp:<profile>|agy|oar:<rt>] [--prompts-dir DIR] [--once] [--json]
   tally-conductor start <owner/repo#N> [--config PATH] [--harness omp|omp:<profile>|agy|oar:<rt>] [--prompts-dir DIR] [--json]
+  tally-conductor retry <owner/repo#N> [--config PATH] [--json]
   tally-conductor status <owner/repo#N> [--config PATH] [--json]
   tally-conductor ls [--config PATH] [--json]
   tally-conductor stop <owner/repo#N> [--config PATH]
   tally-conductor logs <owner/repo#N> [--tail N] [--config PATH]
-  tally-conductor config [--config PATH] [--json]`;
+  tally-conductor config [--config PATH] [--json]
+
+  run --once     reconcile against GitHub once and save state (--json prints it); no seats or actions
+  retry          clear blocked stages and retry budgets of a stopped agenda, then start its daemon`;
 
 type ParsedArgs = {
 	readonly positional: string[];
@@ -78,8 +92,8 @@ export async function spawnDetachedConductor(options: {
 	const ref = parseRef(options.reference);
 	if (ref === null) throw new Error(`Invalid issue reference: ${options.reference}`);
 	const agendaId = agendaIdForRef(ref);
-	const existing = await readPidLock(options.dataDir, agendaId);
-	if (existing !== null && isPidAlive(existing.pid)) {
+	const existing = await agendaLockHolder(options.dataDir, agendaId);
+	if (existing !== null) {
 		return { kind: "existing", pid: existing.pid, logPath: existing.logPath };
 	}
 	const logPath = daemonLogPath(options.dataDir, agendaId);
@@ -159,27 +173,34 @@ async function main(): Promise<number> {
 				return 2;
 			}
 			const agendaId = agendaIdForRef(ref);
-			const state = await loadAgendaState(config.dataDir, agendaId);
+			const loaded = await loadAgendaState(config.dataDir, agendaId);
+			if (!loaded.ok) {
+				process.stderr.write(`Unreadable state for ${refKey(ref)}: ${loaded.error}\n`);
+				return 1;
+			}
+			const state = loaded.value;
 			if (state === null) {
 				process.stderr.write(`No state found for ${refKey(ref)}\n`);
 				return 1;
 			}
-			const lock = await readPidLock(config.dataDir, agendaId);
-			const alive = lock !== null && isPidAlive(lock.pid);
+			const holder = await agendaLockHolder(config.dataDir, agendaId);
 			if (json) {
-				process.stdout.write(`${JSON.stringify({ state, daemon: { pid: alive ? lock.pid : null, alive } }, null, 2)}\n`);
+				process.stdout.write(`${JSON.stringify({ state, daemon: { pid: holder?.pid ?? null, alive: holder !== null } }, null, 2)}\n`);
 				return 0;
 			}
-			process.stdout.write(`${state.rootKey} (${state.status}) daemon=${alive ? `pid:${lock.pid}` : "stopped"}\n`);
+			process.stdout.write(`${state.rootKey} (${state.status}) daemon=${holder !== null ? `pid:${holder.pid}` : "stopped"}\n`);
+			for (const error of state.graphErrors) process.stdout.write(`  issue lint: ${error}\n`);
+			const detail = (stage: { readonly kind: string; readonly reason?: string }, lastError: string | null): string =>
+				`${stage.kind}${stage.reason !== undefined ? `: ${stage.reason}` : lastError !== null ? ` (last: ${lastError})` : ""}`;
 			for (const item of Object.values(state.items)) {
-				process.stdout.write(`  item ${item.spec.key}: ${item.stage.kind}${item.prRef ? ` (PR #${item.prRef.number})` : ""}\n`);
+				process.stdout.write(
+					`  item ${item.key}${item.prRef ? ` (PR #${item.prRef.number})` : ""}: ${detail(item.stage, item.lastError)}\n`,
+				);
 			}
 			if (state.integration !== null) {
-				process.stdout.write(`  integration ${state.integration.spec.key}: ${state.integration.stage.kind}\n`);
+				process.stdout.write(`  integration ${state.integration.key}: ${detail(state.integration.stage, state.integration.lastError)}\n`);
 			}
-			if (state.closure !== null) {
-				process.stdout.write(`  closure: ${state.closure.kind}\n`);
-			}
+			if (state.closure !== null) process.stdout.write(`  closure: ${detail(state.closure.stage, state.closure.lastError)}\n`);
 			return 0;
 		}
 		case "logs": {
@@ -203,13 +224,42 @@ async function main(): Promise<number> {
 				process.stderr.write("tally-conductor stop requires <owner/repo#N>\n");
 				return 2;
 			}
-			const lock = await readPidLock(config.dataDir, agendaIdForRef(ref));
-			if (lock === null || !isPidAlive(lock.pid)) {
+			const holder = await agendaLockHolder(config.dataDir, agendaIdForRef(ref));
+			if (holder === null || holder.pid <= 0) {
 				process.stdout.write(`${refKey(ref)} is not running.\n`);
 				return 0;
 			}
-			process.kill(lock.pid, "SIGTERM");
-			process.stdout.write(`Sent SIGTERM to ${refKey(ref)} daemon (PID ${lock.pid}).\n`);
+			process.kill(holder.pid, "SIGTERM");
+			process.stdout.write(`Sent SIGTERM to ${refKey(ref)} daemon (PID ${holder.pid}).\n`);
+			return 0;
+		}
+		case "retry": {
+			const refArg = args.positional[1];
+			const ref = refArg ? parseRef(refArg) : null;
+			if (ref === null) {
+				process.stderr.write("tally-conductor retry requires <owner/repo#N>\n");
+				return 2;
+			}
+			const agendaId = agendaIdForRef(ref);
+			const lock = await acquireAgendaLock(config.dataDir, agendaId, refKey(ref));
+			if (!lock.ok) {
+				process.stderr.write(`${refKey(ref)} daemon is running (PID ${lock.error.holder?.pid ?? "?"}); stop it before retry.\n`);
+				return 1;
+			}
+			try {
+				const loaded = await loadAgendaState(config.dataDir, agendaId);
+				if (loaded.ok && loaded.value !== null) await saveAgendaState(config.dataDir, retryAgenda(loaded.value, Date.now()));
+			} finally {
+				await lock.value.release();
+			}
+			const started = await spawnDetachedConductor({
+				reference: refKey(ref),
+				dataDir: config.dataDir,
+				configPath: args.values.get("--config"),
+			});
+			if (json) process.stdout.write(`${JSON.stringify(started, null, 2)}\n`);
+			else
+				process.stdout.write(`Reset retry budgets and started daemon for ${refKey(ref)} (PID ${started.pid}, log: ${started.logPath})\n`);
 			return 0;
 		}
 		case "start": {
@@ -245,7 +295,7 @@ async function main(): Promise<number> {
 			}
 			const policy = applyPolicyOverrides(config.policy, args);
 			const worktrees = createWorktreeManager(`${config.dataDir}/repos`);
-			const seatHost = createSeatHost({ dataDir: config.dataDir, worktrees });
+			const seatHost = createSeatHost({ dataDir: config.dataDir, worktrees, idleTimeoutMs: policy.seatIdleTimeoutSeconds * 1000 });
 			const contract = createLiveTallyContractPort();
 			const result = await runAgendaDaemon({
 				rootRef: ref,
@@ -270,11 +320,9 @@ async function main(): Promise<number> {
 
 if (import.meta.main) {
 	main()
-		.then((code) => {
-			process.exitCode = code;
-		})
+		.then((code) => process.exit(code))
 		.catch((error) => {
 			process.stderr.write(`tally-conductor: ${error instanceof Error ? error.message : String(error)}\n`);
-			process.exitCode = 2;
+			process.exit(2);
 		});
 }

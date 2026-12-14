@@ -1,7 +1,9 @@
-import { appendFile, mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, open, readdir, readFile, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { Ref } from "../../../skills/gh-contract/src/contract/index.ts";
 import type { AgendaState, Millis, Result } from "../domain/types.ts";
+import { tryLockExclusive } from "../ports/flock.ts";
+import { parseAgendaState } from "./state-codec.ts";
 
 export type PidLock = {
 	readonly pid: number;
@@ -39,18 +41,12 @@ export function pidFilePath(dataDir: string, agendaId: string): string {
 	return join(agendaDir(dataDir, agendaId), "daemon.pid");
 }
 
-export function daemonLogPath(dataDir: string, agendaId: string): string {
-	return join(agendaDir(dataDir, agendaId), "daemon.log");
+function lockFilePath(dataDir: string, agendaId: string): string {
+	return join(agendaDir(dataDir, agendaId), "daemon.lock");
 }
 
-export function isPidAlive(pid: number): boolean {
-	if (!Number.isInteger(pid) || pid <= 0) return false;
-	try {
-		process.kill(pid, 0);
-		return true;
-	} catch (error) {
-		return (error as NodeJS.ErrnoException).code === "EPERM";
-	}
+export function daemonLogPath(dataDir: string, agendaId: string): string {
+	return join(agendaDir(dataDir, agendaId), "daemon.log");
 }
 
 export async function readPidLock(dataDir: string, agendaId: string): Promise<PidLock | null> {
@@ -73,30 +69,37 @@ export async function readPidLock(dataDir: string, agendaId: string): Promise<Pi
 	}
 }
 
-export async function acquirePidLock(dataDir: string, agendaId: string, rootKey: string): Promise<Result<PidLock, PidLock>> {
-	const dir = agendaDir(dataDir, agendaId);
-	await mkdir(dir, { recursive: true, mode: 0o700 });
-	const existing = await readPidLock(dataDir, agendaId);
-	if (existing !== null && existing.pid !== process.pid && isPidAlive(existing.pid)) {
-		return { ok: false, error: existing };
+export type AgendaLock = { readonly info: PidLock; release(): Promise<void> };
+
+export type LockHeld = { readonly kind: "held"; readonly holder: PidLock | null };
+
+export async function acquireAgendaLock(dataDir: string, agendaId: string, rootKey: string): Promise<Result<AgendaLock, LockHeld>> {
+	await mkdir(agendaDir(dataDir, agendaId), { recursive: true, mode: 0o700 });
+	const path = lockFilePath(dataDir, agendaId);
+	const handle = await open(path, "a", 0o600);
+	if (!tryLockExclusive(handle.fd, path)) {
+		await handle.close();
+		return { ok: false, error: { kind: "held", holder: await readPidLock(dataDir, agendaId) } };
 	}
-	const lock: PidLock = {
-		pid: process.pid,
-		agendaId,
-		rootKey,
-		startedAt: Date.now(),
-		logPath: daemonLogPath(dataDir, agendaId),
-	};
+	const info: PidLock = { pid: process.pid, agendaId, rootKey, startedAt: Date.now(), logPath: daemonLogPath(dataDir, agendaId) };
 	const tmp = `${pidFilePath(dataDir, agendaId)}.${process.pid}.tmp`;
-	await writeFile(tmp, `${JSON.stringify(lock, null, 2)}\n`, { mode: 0o600 });
+	await writeFile(tmp, `${JSON.stringify(info, null, 2)}\n`, { mode: 0o600 });
 	await rename(tmp, pidFilePath(dataDir, agendaId));
-	return { ok: true, value: lock };
+	return { ok: true, value: { info, release: () => handle.close() } };
 }
 
-export async function releasePidLock(dataDir: string, agendaId: string): Promise<void> {
-	const existing = await readPidLock(dataDir, agendaId);
-	if (existing !== null && existing.pid !== process.pid) return;
-	await rm(pidFilePath(dataDir, agendaId), { force: true });
+export async function agendaLockHolder(dataDir: string, agendaId: string): Promise<PidLock | null> {
+	const path = lockFilePath(dataDir, agendaId);
+	const handle = await open(path, "a", 0o600).catch(() => null);
+	if (handle === null) return null;
+	try {
+		if (tryLockExclusive(handle.fd, path)) return null;
+		return (
+			(await readPidLock(dataDir, agendaId)) ?? { pid: 0, agendaId, rootKey: "", startedAt: 0, logPath: daemonLogPath(dataDir, agendaId) }
+		);
+	} finally {
+		await handle.close();
+	}
 }
 
 export async function saveAgendaState(dataDir: string, state: AgendaState): Promise<void> {
@@ -108,16 +111,16 @@ export async function saveAgendaState(dataDir: string, state: AgendaState): Prom
 	await rename(tmp, target);
 }
 
-export async function loadAgendaState(dataDir: string, agendaId: string): Promise<AgendaState | null> {
+export async function loadAgendaState(dataDir: string, agendaId: string): Promise<Result<AgendaState | null, string>> {
 	const raw = await readFile(stateFilePath(dataDir, agendaId), "utf8").catch(() => null);
-	if (raw === null) return null;
+	if (raw === null) return { ok: true, value: null };
+	let json: unknown;
 	try {
-		const parsed = JSON.parse(raw) as Partial<AgendaState>;
-		if (parsed.version !== 1 || typeof parsed.agendaId !== "string" || typeof parsed.rootKey !== "string") return null;
-		return parsed as AgendaState;
-	} catch {
-		return null;
+		json = JSON.parse(raw);
+	} catch (error) {
+		return { ok: false, error: `state.json is not JSON: ${error instanceof Error ? error.message : String(error)}` };
 	}
+	return parseAgendaState(json);
 }
 
 export async function appendAgendaEvent(dataDir: string, agendaId: string, event: Omit<AgendaEvent, "at">): Promise<void> {
@@ -148,7 +151,6 @@ export type AgendaSummary = {
 	readonly rootKey: string;
 	readonly status: AgendaState["status"];
 	readonly pid: number | null;
-	readonly alive: boolean;
 	readonly activeSeatCount: number;
 	readonly itemCount: number;
 	readonly updatedAt: Millis;
@@ -160,16 +162,15 @@ export async function listAgendas(dataDir: string): Promise<readonly AgendaSumma
 	const out: AgendaSummary[] = [];
 	for (const entry of entries) {
 		if (!entry.isDirectory()) continue;
-		const state = await loadAgendaState(dataDir, entry.name);
-		if (state === null) continue;
-		const lock = await readPidLock(dataDir, entry.name);
-		const alive = lock !== null && isPidAlive(lock.pid);
+		const loaded = await loadAgendaState(dataDir, entry.name);
+		if (!loaded.ok || loaded.value === null) continue;
+		const state = loaded.value;
+		const holder = await agendaLockHolder(dataDir, entry.name);
 		out.push({
 			agendaId: state.agendaId,
 			rootKey: state.rootKey,
 			status: state.status,
-			pid: alive ? lock.pid : null,
-			alive,
+			pid: holder?.pid ?? null,
 			activeSeatCount: Object.keys(state.activeSeats).length,
 			itemCount: Object.keys(state.items).length,
 			updatedAt: state.updatedAt,

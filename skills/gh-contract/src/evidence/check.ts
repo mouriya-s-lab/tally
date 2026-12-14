@@ -1,12 +1,12 @@
 // Evidence completeness: for every expected result and every step it owes, is there a record valid for the current inputs?
 
 import { type Changes, type Check, type IssueData, mergeBaseRemote, type PrData } from "../github.ts";
-import { type Checkout, changedFiles, checkoutAt, commitSubjectsFromDefault, headOf, isAncestor, mergeBase } from "../git.ts";
+import { type Checkout, changedFiles, checkoutAt, commitSubjectsFromDefault, headOf, isAncestor, mergeBase, treeOf } from "../git.ts";
 import { codeRepo, type IssueBody, type TypedOutcome } from "../issue.ts";
 import { type Diagnostic, type Face, IMAGE_TYPES, type Kind, proofOf } from "../model.ts";
-import { localPatchId, type PatchId, prPatchId } from "../patch.ts";
+import { localPatchIds, type PatchId, prPatchIds } from "../patch.ts";
 import { EnvError } from "../proc.ts";
-import { parseRepo, type Repo, refKey, repoKey, sameRepo } from "../ref.ts";
+import { parseRef, parseRepo, type Repo, refKey, repoKey, sameRef, sameRepo } from "../ref.ts";
 import { requirementFor, type Step, type StepRule } from "../requirements.ts";
 import type { EvidenceRecord } from "./record.ts";
 
@@ -44,9 +44,19 @@ export type NearMiss = {
   readonly mismatch: string;
 };
 
+export type StaleReason =
+  | { readonly kind: "outcome_reworded"; readonly expectedDigest: string; readonly recordedDigest: string | null }
+  | { readonly kind: "repo_mismatch"; readonly expectedRepo: string; readonly recordedRepos: readonly string[] }
+  | { readonly kind: "unpushed_local_head"; readonly localHead: string; readonly prHead: string }
+  | { readonly kind: "code_changed_replayable"; readonly fromHead: string; readonly toHead: string; readonly changedFiles: readonly string[] }
+  | { readonly kind: "code_changed_manual"; readonly fromHead: string; readonly toHead: string; readonly changedFiles: readonly string[] }
+  | { readonly kind: "integration_missing_repo"; readonly repo: string; readonly child: string }
+  | { readonly kind: "integration_missing_merge"; readonly repo: string; readonly child: string; readonly head: string }
+  | { readonly kind: "integration_before_merge"; readonly child: string; readonly startedAt: string; readonly mergedAt: string };
+
 export type StepStatus =
   | { readonly kind: "linked"; readonly record: EvidenceRecord }
-  | { readonly kind: "stale"; readonly reason: string; readonly record: EvidenceRecord; readonly otherFailures?: readonly string[] }
+  | { readonly kind: "stale"; readonly reason: string; readonly staleReason?: StaleReason; readonly record: EvidenceRecord; readonly otherFailures?: readonly string[] }
   | { readonly kind: "invalid"; readonly reason: string; readonly record: EvidenceRecord; readonly otherFailures?: readonly string[] }
   | { readonly kind: "missing"; readonly nearMisses?: readonly NearMiss[] };
 
@@ -90,33 +100,36 @@ export type CheckResult = {
   readonly reasons: readonly string[];
   readonly warnings: readonly string[];
   readonly nextActions: readonly string[];
-  /** The patch of the target the evidence is checked against; null for integration mode or when it cannot be computed. */
   readonly patch: PatchId | null;
-  /** Target commit and patch per repo the evidence must sit on (empty for integration mode). */
-  readonly heads: readonly { readonly repo: Repo; readonly head: string; readonly patchId: PatchId | null }[];
+  readonly patchU0?: PatchId | null;
+  readonly heads: readonly { readonly repo: Repo; readonly head: string; readonly patchId: PatchId | null; readonly patchIdU0?: PatchId | null }[];
   readonly base: string | null;
 };
 
 type Facts = {
   head: { repo: Repo; sha: string } | null;
+  treeOid: string | null;
   base: string | null;
   local: Checkout | null;
   patch: PatchId | null;
+  patchU0: PatchId | null;
   warnings: string[];
 };
 
-/** A PR's patch and merge base, resolved by the caller so the same check runs without reading GitHub. */
-export type TargetFacts = { readonly patch: PatchId; readonly base: string | null };
+export type TargetFacts = { readonly patch: PatchId; readonly patchU0?: PatchId | null; readonly treeOid?: string | null; readonly base: string | null };
 
 async function factsFor(mode: Mode, target: TargetFacts | undefined, expectedRepo: Repo | null): Promise<Facts> {
   switch (mode.kind) {
     case "pr": {
       const repo = mode.pr.headRepo ?? mode.pr.ref.repo;
+      const ids = target === undefined ? await prPatchIds(mode.pr.ref) : { patchId: target.patch, patchIdU0: target.patchU0 ?? null };
       return {
         head: { repo, sha: mode.pr.headRefOid },
+        treeOid: target?.treeOid ?? mode.pr.headTreeOid ?? null,
         base: target === undefined ? await mergeBaseRemote(mode.pr.ref.repo, mode.pr.baseRefOid, mode.pr.headRefOid) : target.base,
         local: null,
-        patch: target === undefined ? await prPatchId(mode.pr.ref) : target.patch,
+        patch: ids.patchId,
+        patchU0: ids.patchIdU0,
         warnings: [],
       };
     }
@@ -128,11 +141,16 @@ async function factsFor(mode: Mode, target: TargetFacts | undefined, expectedRep
         );
       }
       const sha = await headOf(mode.checkout.path);
+      const treeOid = await treeOf(mode.checkout.path, sha).catch(() => null);
       let patch: PatchId | null;
+      let patchU0: PatchId | null;
       try {
-        patch = await localPatchId(mode.checkout.path, mode.baseRef);
+        const ids = await localPatchIds(mode.checkout.path, mode.baseRef);
+        patch = ids.patchId;
+        patchU0 = ids.patchIdU0;
       } catch (e) {
         patch = null;
+        patchU0 = null;
         const msg = e instanceof Error ? e.message : String(e);
         warnings.push(`无法计算相对 ${mode.baseRef} 的本地 patch-id：${msg}；rebase 后的 patch 等价判定将降级为 SHA 比较`);
       }
@@ -147,14 +165,16 @@ async function factsFor(mode: Mode, target: TargetFacts | undefined, expectedRep
       }
       return {
         head: { repo: mode.checkout.repo, sha },
+        treeOid,
         base,
         local: mode.checkout,
         patch,
+        patchU0,
         warnings,
       };
     }
     case "integration":
-      return { head: null, base: null, local: null, patch: null, warnings: [] };
+      return { head: null, treeOid: null, base: null, local: null, patch: null, patchU0: null, warnings: [] };
   }
 }
 
@@ -168,13 +188,19 @@ type Drift =
   | { readonly kind: "docs-only" }
   | { readonly kind: "code"; readonly changes: Changes };
 
-const isMarkdown = (path: string): boolean => path.toLowerCase().endsWith(".md");
+const NON_RUNTIME_BASENAMES = new Set([".gitignore", ".gitattributes", ".editorconfig", "license", "authors", "notice"]);
 
-/** Whether everything between the record's HEAD and the target HEAD is Markdown, so what the record observed still holds. */
+const isNonRuntimePath = (path: string): boolean => {
+  const lower = path.toLowerCase();
+  if (lower.endsWith(".md")) return true;
+  const base = lower.split("/").at(-1) ?? lower;
+  return NON_RUNTIME_BASENAMES.has(base) || base.startsWith("license.");
+};
+
 async function driftSince(co: Checkout | null, repo: Repo, from: string, to: string): Promise<Drift> {
   if (!(await isAncestor(co, repo, from, to))) return { kind: "diverged" };
   const changes = await changedFiles(co, repo, from, to);
-  return changes.kind === "all" && changes.files.every(isMarkdown) ? { kind: "docs-only" } : { kind: "code", changes };
+  return changes.kind === "all" && changes.files.every(isNonRuntimePath) ? { kind: "docs-only" } : { kind: "code", changes };
 }
 
 function driftNote(d: Drift | null): string {
@@ -198,8 +224,13 @@ function driftNote(d: Drift | null): string {
   }
 }
 
-/** Why the record is not valid for the current inputs, or null when it is. */
-async function judge(r: EvidenceRecord, rule: StepRule, outcome: TypedOutcome, mode: Mode, a: Facts): Promise<{ kind: "stale" | "invalid"; reason: string } | null> {
+async function judge(
+  r: EvidenceRecord,
+  rule: StepRule,
+  outcome: TypedOutcome,
+  mode: Mode,
+  a: Facts,
+): Promise<{ kind: "stale"; reason: string; staleReason: StaleReason } | { kind: "invalid"; reason: string } | null> {
   if (r.capture.kind === "run" && r.capture.completion.kind !== "exited") {
     return {
       kind: "invalid",
@@ -219,20 +250,44 @@ async function judge(r: EvidenceRecord, rule: StepRule, outcome: TypedOutcome, m
     return {
       kind: "stale",
       reason: `结果 ${outcome.id} 的文字在采集之后改过${takenDigest === undefined ? "" : `（采集摘要 ${takenDigest}，当前 ${outcome.digest}）`}`,
+      staleReason: { kind: "outcome_reworded", expectedDigest: outcome.digest, recordedDigest: takenDigest ?? null },
     };
   }
   switch (mode.kind) {
     case "integration": {
-      for (const m of mode.merges) {
+      const relevantMerges =
+        outcome.via.length === 0
+          ? mode.merges
+          : mode.merges.filter((m) => {
+              const parsed = parseRef(m.child);
+              return parsed !== null && outcome.via.some((v) => sameRef(parsed, v));
+            });
+      for (const m of relevantMerges) {
         const co = r.checkouts.find((c) => {
           const repo = parseRepo(c.repo);
           return repo !== null && sameRepo(repo, m.repo);
         });
-        if (co === undefined) return { kind: "stale", reason: `没有 ${m.repo.owner}/${m.repo.name} 的检出（${m.child}）` };
-        if (!(await containsMergedPr(await localCheckout(co.path), m, co.head))) {
-          return { kind: "stale", reason: `${m.repo.owner}/${m.repo.name}@${co.head.slice(0, 7)} 不含 ${m.child} 的合并提交` };
+        if (co === undefined) {
+          return {
+            kind: "stale",
+            reason: `没有 ${m.repo.owner}/${m.repo.name} 的检出（${m.child}）`,
+            staleReason: { kind: "integration_missing_repo", repo: repoKey(m.repo), child: m.child },
+          };
         }
-        if (r.startedAt <= m.mergedAt) return { kind: "stale", reason: `采集时间 ${r.startedAt} 早于 ${m.child} 合并时间 ${m.mergedAt}` };
+        if (!(await containsMergedPr(await localCheckout(co.path), m, co.head))) {
+          return {
+            kind: "stale",
+            reason: `${m.repo.owner}/${m.repo.name}@${co.head.slice(0, 7)} 不含 ${m.child} 的合并提交`,
+            staleReason: { kind: "integration_missing_merge", repo: repoKey(m.repo), child: m.child, head: co.head },
+          };
+        }
+        if (r.startedAt <= m.mergedAt) {
+          return {
+            kind: "stale",
+            reason: `采集时间 ${r.startedAt} 早于 ${m.child} 合并时间 ${m.mergedAt}`,
+            staleReason: { kind: "integration_before_merge", child: m.child, startedAt: r.startedAt, mergedAt: m.mergedAt },
+          };
+        }
       }
       return null;
     }
@@ -248,15 +303,34 @@ async function judge(r: EvidenceRecord, rule: StepRule, outcome: TypedOutcome, m
       });
       if (co === undefined) {
         const recorded = r.checkouts.map((c) => `${c.repo}@${c.head.slice(0, 7)}`).join(", ");
-        return { kind: "stale", reason: `记录采于仓库 ${recorded}，与目标仓库 ${repoKey(head.repo)}@${head.sha.slice(0, 7)} 不匹配` };
+        return {
+          kind: "stale",
+          reason: `记录采于仓库 ${recorded}，与目标仓库 ${repoKey(head.repo)}@${head.sha.slice(0, 7)} 不匹配`,
+          staleReason: { kind: "repo_mismatch", expectedRepo: repoKey(head.repo), recordedRepos: r.checkouts.map((c) => c.repo) },
+        };
       }
+      if (co.treeOid != null && a.treeOid !== null && co.treeOid === a.treeOid) return null;
       if (co.patchId !== null && a.patch !== null && co.patchId === a.patch) return null;
-      const drift = await driftSince(a.local ?? (await localCheckout(co.path)), head.repo, co.head, head.sha);
-      if (drift.kind === "docs-only") return null;
-      if (co.patchId !== null && a.patch !== null) {
-        return { kind: "stale", reason: `patch 已从 ${co.patchId.slice(0, 7)} 变为 ${a.patch.slice(0, 7)}${driftNote(drift)}` };
+      if (co.patchIdU0 != null && a.patchU0 !== null && co.patchIdU0 === a.patchU0) return null;
+      const localCo = a.local ?? (await localCheckout(co.path));
+      if (mode.kind === "pr" && localCo !== null && (await isAncestor(localCo, head.repo, head.sha, co.head))) {
+        return {
+          kind: "stale",
+          reason: `本地已提交 ${co.head.slice(0, 7)} 但尚未推送到 PR（PR HEAD 仍为 ${head.sha.slice(0, 7)}）；先 git push 再检查`,
+          staleReason: { kind: "unpushed_local_head", localHead: co.head, prHead: head.sha },
+        };
       }
-      return { kind: "stale", reason: `采于 ${co.head.slice(0, 7)}，当前 HEAD ${head.sha.slice(0, 7)}${driftNote(drift)}` };
+      const drift = await driftSince(localCo, head.repo, co.head, head.sha);
+      if (drift.kind === "docs-only") return null;
+      const changed = drift.kind === "code" ? drift.changes.files : [];
+      const staleReason: StaleReason =
+        r.capture.kind === "run"
+          ? { kind: "code_changed_replayable", fromHead: co.head, toHead: head.sha, changedFiles: changed }
+          : { kind: "code_changed_manual", fromHead: co.head, toHead: head.sha, changedFiles: changed };
+      if (co.patchId !== null && a.patch !== null) {
+        return { kind: "stale", reason: `patch 已从 ${co.patchId.slice(0, 7)} 变为 ${a.patch.slice(0, 7)}${driftNote(drift)}`, staleReason };
+      }
+      return { kind: "stale", reason: `采于 ${co.head.slice(0, 7)}，当前 HEAD ${head.sha.slice(0, 7)}${driftNote(drift)}`, staleReason };
     }
   }
 }
@@ -285,24 +359,32 @@ function collectNearMisses(o: TypedOutcome, face: Face, kind: Kind, rule: StepRu
 
 async function stepStatus(o: TypedOutcome, face: Face, kind: Kind, rule: StepRule, records: readonly EvidenceRecord[], mode: Mode, a: Facts): Promise<StepStatus> {
   const candidates = records.filter((r) => r.results.some((x) => x.id === o.id) && r.step === rule.step && r.face === face && r.kind === kind).sort(newestFirst);
-  const stale: { record: EvidenceRecord; reason: string }[] = [];
+  const stale: { record: EvidenceRecord; reason: string; staleReason: StaleReason }[] = [];
   const invalid: { record: EvidenceRecord; reason: string }[] = [];
   for (const r of candidates) {
     const v = await judge(r, rule, o, mode, a);
     if (v === null) return { kind: "linked", record: r };
-    if (v.kind === "stale") stale.push({ record: r, reason: v.reason });
+    if (v.kind === "stale") stale.push({ record: r, reason: v.reason, staleReason: v.staleReason });
     else invalid.push({ record: r, reason: v.reason });
   }
-  const primary = stale[0] ?? invalid[0];
-  if (primary !== undefined) {
-    const kindTag = stale[0] !== undefined ? "stale" : "invalid";
-    const others = [...stale, ...invalid]
-      .filter((x) => x !== primary)
-      .map((x) => `${x.record.id}: ${x.reason}`);
+  const primaryStale = stale[0];
+  if (primaryStale !== undefined) {
+    const others = [...stale.slice(1), ...invalid].map((x) => `${x.record.id}: ${x.reason}`);
     return {
-      kind: kindTag,
-      reason: primary.reason,
-      record: primary.record,
+      kind: "stale",
+      reason: primaryStale.reason,
+      staleReason: primaryStale.staleReason,
+      record: primaryStale.record,
+      ...(others.length > 0 ? { otherFailures: others } : {}),
+    };
+  }
+  const primaryInvalid = invalid[0];
+  if (primaryInvalid !== undefined) {
+    const others = invalid.slice(1).map((x) => `${x.record.id}: ${x.reason}`);
+    return {
+      kind: "invalid",
+      reason: primaryInvalid.reason,
+      record: primaryInvalid.record,
       ...(others.length > 0 ? { otherFailures: others } : {}),
     };
   }
@@ -483,10 +565,17 @@ export async function checkEvidence(
                 ? `（找到 ${st.nearMisses.length} 条不匹配记录：${st.nearMisses.map((m) => `${m.recordId}: ${m.mismatch}`).join("；")}）`
                 : "（没有任何候选记录）";
             reasons.push(`结果 ${x.outcome.id}（${x.face} ${s.rule.step}）：缺失有效记录${missNote}`);
+            nextActions.push(captureHint(issueRef, x.outcome.id, x.face, x.kind, s.rule, body.scope.faces.length, totalSteps));
           } else {
             reasons.push(`结果 ${x.outcome.id}（${x.face} ${s.rule.step}）：记录 ${st.record.id} ${st.kind}（${st.reason}）`);
+            if (st.kind === "stale" && st.staleReason?.kind === "unpushed_local_head") {
+              nextActions.push("先执行 git push 推送本地最新提交，再重跑 ghc ev check");
+            } else if (st.kind === "stale" && st.staleReason?.kind === "code_changed_replayable") {
+              nextActions.push(`ghc ev replay ${issueRef} --stale-only`);
+            } else {
+              nextActions.push(captureHint(issueRef, x.outcome.id, x.face, x.kind, s.rule, body.scope.faces.length, totalSteps));
+            }
           }
-          nextActions.push(captureHint(issueRef, x.outcome.id, x.face, x.kind, s.rule, body.scope.faces.length, totalSteps));
         }
         if (x.proof.orderProblem !== null) {
           reasons.push(`结果 ${x.outcome.id}（${x.face}）步骤顺序错误：${x.proof.orderProblem}`);
@@ -526,7 +615,11 @@ export async function checkEvidence(
     warnings: [...new Set(warnings)],
     nextActions: dedupedNext,
     patch: a.patch,
-    heads: a.head === null ? [] : [{ repo: a.head.repo, head: a.head.sha, patchId: a.patch }],
+    ...(a.patchU0 !== null ? { patchU0: a.patchU0 } : {}),
+    heads:
+      a.head === null
+        ? []
+        : [{ repo: a.head.repo, head: a.head.sha, patchId: a.patch, ...(a.patchU0 !== null ? { patchIdU0: a.patchU0 } : {}) }],
     base: a.base,
   };
 }

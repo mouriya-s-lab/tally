@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { evAttach, evRun } from "./evidence/capture.ts";
 import { evPlan } from "./evidence/plan.ts";
 import { evCheck, evPublish } from "./evidence/publish.ts";
+import { evReplay } from "./evidence/replay.ts";
 import { fetchWithReport, sceneLines, sceneWarnings } from "./fetch.ts";
 import { gateEntries, headerFor, latestValid, verdictText } from "./gate.ts";
 import { getIssue, getPr } from "./github.ts";
@@ -12,7 +13,7 @@ import { landCommand } from "./land.ts";
 import { lint, lintDraft } from "./lint.ts";
 import { mergeReadyCommand } from "./merge.ts";
 import { type CommandStatus, formatErrorText, type JsonEnvelope, splitJsonFlag, writeJson } from "./output.ts";
-import { prPatchId } from "./patch.ts";
+import { prPatchIds } from "./patch.ts";
 import { checkIdentity } from "./pr.ts";
 import { EnvError, UsageError } from "./proc.ts";
 import { parseRefArg, refKey } from "./ref.ts";
@@ -42,6 +43,8 @@ const HELP = `ghc — GitHub issue/PR 内容契约
   ghc ev attach <issue> --result N[,M] --shows "<看点>" [--face F] [--kind 改|新|删|保持] [--step S] [--checkout PATH]... [--json] <image|dir>...
   ghc ev check <issue|PR> [--checkout PATH] [--json]
                                               证据是否齐全（issue：对当前检出 HEAD；PR：对 PR HEAD）
+  ghc ev replay <issue|PR> [--stale-only] [--checkout PATH] [--timeout SEC] [--json]
+                                              回放可重跑的过期 run 证据记录
   ghc ev publish <PR|总体验收 issue> [--json] 发布证据包 comment
   ghc gate header <PR> --result PASS|FAIL|FAIL@Gate1..6 [--design REF] [--json]
                                               review 结论 comment 的第一行（含当前 patch）
@@ -164,6 +167,7 @@ const SUBCOMMAND_HELP: Readonly<Record<string, string>> = {
   ghc ev run <issue> --result N[,M] --shows "<看点>" --quote "<输出原文>"... [--face F] [--kind 改|新|删|保持] [--step S] [--artifacts DIR] [--checkout PATH]... [--timeout SEC] [--json] -- <command>
   ghc ev attach <issue> --result N[,M] --shows "<看点>" [--face F] [--kind 改|新|删|保持] [--step S] [--checkout PATH]... [--json] <image|dir>...
   ghc ev check <issue|PR> [--checkout PATH] [--json]
+  ghc ev replay <issue|PR> [--stale-only] [--checkout PATH] [--timeout SEC] [--json]
   ghc ev publish <PR|总体验收 issue> [--json]`,
   "ev plan": `用法：ghc ev plan <issue> [--json]
 列出每条预期结果的类型、证明面、模板与步骤。`,
@@ -173,6 +177,8 @@ const SUBCOMMAND_HELP: Readonly<Record<string, string>> = {
 把截图或媒体目录作为证据记录保存（gui 面常用 --step after）。`,
   "ev check": `用法：ghc ev check <issue|PR> [--checkout PATH] [--json]
 检查证据是否齐全（issue 对当前检出 HEAD；PR 对 PR HEAD），逐条报告 linked / stale / invalid / missing。`,
+  "ev replay": `用法：ghc ev replay <issue|PR> [--stale-only] [--checkout PATH] [--timeout SEC] [--json]
+按原采集顺序自动回放已过期且可重跑的 run 记录；attach 截图记录与结果措辞改动的项会留给人工重采。`,
   "ev publish": `用法：ghc ev publish <PR|总体验收 issue> [--json]
 发布证据包 comment（或无代码 PR 检查结果）。`,
   gate: `用法：
@@ -368,13 +374,26 @@ async function main(argv: readonly string[], json: boolean): Promise<number> {
           ensureMaxPositional(f, 1, "ev check");
           return evCheck(parseRefArg(f.positional[0], "issue 或 PR"), { json, checkout: one(f, "--checkout") });
         }
+        case "replay": {
+          const f = parseFlags(rest, ["--checkout", "--timeout"], ["--stale-only", "--all"]);
+          ensureMaxPositional(f, 1, "ev replay");
+          const t = one(f, "--timeout");
+          const timeout = t === null ? null : Number(t);
+          if (timeout !== null && (!Number.isFinite(timeout) || timeout <= 0)) throw new UsageError("--timeout 必须是正数秒");
+          return evReplay(parseRefArg(f.positional[0], "issue 或 PR"), {
+            staleOnly: !f.bools.has("--all"),
+            checkout: one(f, "--checkout"),
+            timeoutSeconds: timeout,
+            json,
+          });
+        }
         case "publish": {
           const f = parseFlags(rest, [], []);
           ensureMaxPositional(f, 1, "ev publish");
           return evPublish(parseRefArg(f.positional[0], "PR 或总体验收 issue"), { json });
         }
         default:
-          throw new UsageError(`未知的 ev 子命令「${sub ?? ""}」，可选：plan、run、attach、check、publish`);
+          throw new UsageError(`未知的 ev 子命令「${sub ?? ""}」，可选：plan、run、attach、check、replay、publish`);
       }
     }
     case "gate": {
@@ -397,9 +416,9 @@ async function main(argv: readonly string[], json: boolean): Promise<number> {
           throw new UsageError("tree PR 没有 review 结论：合并前提用 ghc merge-ready <树根> --tree");
         }
         const issue = await getIssue(target.issue);
-        const patch = await prPatchId(pr.ref);
+        const { patchId: patch, patchIdU0: patchU0 } = await prPatchIds(pr.ref);
         const design = one(f, "--design");
-        const header = headerFor(pr, issue, result, design, patch);
+        const header = headerFor(pr, issue, result, design, patch, patchU0);
         if (json) {
           writeJson({
             ok: true,
@@ -410,7 +429,7 @@ async function main(argv: readonly string[], json: boolean): Promise<number> {
             reasons: [],
             warnings: [],
             nextSteps: ["将该行原样放在 review comment 的第一行发布"],
-            data: { header, verdict: result, patch, head: pr.headRefOid, base: pr.baseRefName, issueRev: issue.bodyRev, design },
+            data: { header, verdict: result, patch, patchU0, head: pr.headRefOid, base: pr.baseRefName, issueRev: issue.bodyRev, design },
           });
         } else {
           process.stdout.write(`${header}\n`);
@@ -430,8 +449,8 @@ async function main(argv: readonly string[], json: boolean): Promise<number> {
         throw new UsageError("tree PR 没有 review 结论：合并前提用 ghc merge-ready <树根> --tree");
       }
       const issue = await getIssue(target.issue);
-      const patch = await prPatchId(pr.ref);
-      const entries = gateEntries(pr, issue, patch);
+      const { patchId: patch, patchIdU0: patchU0 } = await prPatchIds(pr.ref);
+      const entries = gateEntries(pr, issue, patch, patchU0);
       const active = latestValid(entries);
       const prKey = refKey(pr.ref);
       const warnings =

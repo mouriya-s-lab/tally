@@ -20,6 +20,7 @@ disable-model-invocation: true
 | `ghc ev plan <issue>` | 开工前定证据计划 |
 | `ghc ev run / attach <issue> …` | 采集一条记录：命令输出带 `--shows` 与 `--quote`，截图带 `--shows` |
 | `ghc ev check <issue\|PR>` | 开 PR 前与发布前：逐条报告 linked / stale / invalid / missing 与下一步 |
+| `ghc ev replay <issue\|PR> [--stale-only]` | 按原序自动回放已过期且可重跑的 `run` 证据记录；`attach` 与改写措辞的项留待人工重采 |
 | `ghc ev publish <PR\|总体验收 issue>` | 发布证据包 comment |
 | `ghc gate header <PR> --result …` | review 结论 comment 的第一行 |
 | `ghc gate list <PR>` | 各 review 结论对当前补丁是否仍有效 |
@@ -32,4 +33,4 @@ disable-model-invocation: true
 - 截图经 `../gh-attachment/SKILL.md` 上传。
 - 树的缓冲分支是 `tree/<树根 owner>-<树根 repo>-<树根编号>`；child 的 PR 在 issue `## 上下文` 的 `**Repo**` 所写 repo 里找，issue 与代码分处两个 repo 时这一行写代码所在的 repo。
 
-退出码：`0` 通过；`1` 检查未通过或落盘未完成；`2` 用法或环境错误。`ghc ev run` 返回被执行命令自己的退出码（超时 124，信号 128），`--quote` 找不到时不保存记录、退出 2。
+退出码：`0` 通过；`1` 检查未通过或落盘未完成；`2` 用法或环境错误。`ghc ev run` 返回被执行命令自己的退出码（超时 124，信号 128），`--quote` 找不到或检出疑似凭据时不保存记录、退出 2。

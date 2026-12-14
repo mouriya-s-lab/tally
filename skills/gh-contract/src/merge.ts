@@ -9,12 +9,13 @@ import { outcomesDigest, parseIssue } from "./issue.ts";
 import { formatDiagnostic } from "./lint.ts";
 import { type Diagnostic, err } from "./model.ts";
 import { type CommandStatus, type JsonEnvelope, writeJson } from "./output.ts";
-import { type PatchId, patchIdOfDiff, prPatchId } from "./patch.ts";
+import { type PatchId, patchIdsOfDiff, prPatchIds } from "./patch.ts";
 import { checkBody, checkIdentity, checkNoCode, checkPlacement, checkTreePr } from "./pr.ts";
 import { type Ref, type Repo, refKey, repoKey, sameRef, sameRepo, treeBranch } from "./ref.ts";
 
 export type MergeDeps = {
   readonly patch: PatchId;
+  readonly patchU0?: PatchId | null;
   readonly evidence: CheckResult | null;
 };
 
@@ -36,7 +37,7 @@ function assessPrMergeReady(
     if (c.state === "pending") d.push(err("checks", `${c.name}：pending（检查仍在运行，等待完成）`));
     else if (c.state !== "success") d.push(err("checks", `${c.name}：${c.state}（先修复失败检查）`));
   }
-  const entries = gateEntries(pr, issue, deps.patch);
+  const entries = gateEntries(pr, issue, deps.patch, deps.patchU0);
   const review = latestValid(entries);
   if (review === null) {
     if (entries.length === 0) {
@@ -81,10 +82,10 @@ export async function prMergeReady(ref: Ref, o: { readonly issue: Ref; readonly 
 async function prMergeReadyDetail(
   ref: Ref,
   o: { readonly issue: Ref; readonly head: string | null },
-): Promise<{ readonly diagnostics: Diagnostic[]; readonly checked: readonly string[]; readonly patch: PatchId; readonly head: string }> {
+): Promise<{ readonly diagnostics: Diagnostic[]; readonly checked: readonly string[]; readonly patch: PatchId; readonly patchU0: PatchId; readonly head: string }> {
   const pr = await getPr(ref);
   const issue = await getIssue(o.issue);
-  const patch = await prPatchId(ref);
+  const { patchId: patch, patchIdU0: patchU0 } = await prPatchIds(ref);
   const body = parseIssue(issue.body, { repo: issue.ref.repo, hasParent: issue.parent !== null }).value;
   const extra: Diagnostic[] = [];
   let evidence: CheckResult | null = null;
@@ -96,11 +97,12 @@ async function prMergeReadyDetail(
     extra.push(...checkedEv.problems);
     skipMissingEvidence = evidence === null && checkedEv.problems.length > 0;
   }
-  const assessed = assessPrMergeReady(pr, issue, o, { patch, evidence }, skipMissingEvidence);
+  const assessed = assessPrMergeReady(pr, issue, o, { patch, patchU0, evidence }, skipMissingEvidence);
   return {
     diagnostics: [...extra, ...assessed.diagnostics],
     checked: assessed.checked,
     patch,
+    patchU0,
     head: pr.headRefOid,
   };
 }
@@ -119,7 +121,7 @@ export async function treeStatus(rootRef: Ref): Promise<TreeStatus> {
   const buffer = treeBranch(root.ref);
   const cache = new Map<string, MergedPr[]>();
   const repos: Repo[] = [root.ref.repo];
-  let integration: { data: IssueData; heads: readonly { repo: Repo; head: string; patchId: PatchId | null }[] | null; composed: readonly Ref[] } | null = null;
+  let integration: { data: IssueData; heads: readonly { repo: Repo; head: string; patchId: PatchId | null; patchIdU0?: PatchId | null }[] | null; composed: readonly Ref[] } | null = null;
   const others: IssueData[] = [];
   for (const s of root.subIssues) {
     const data = await getIssue(s.ref);
@@ -161,10 +163,15 @@ export async function treeStatus(rootRef: Ref): Promise<TreeStatus> {
     }
     const packHead = integration?.heads?.find((h) => sameRepo(h.repo, repo));
     if (integration?.heads != null && packHead?.head !== tip) {
-      const current = await patchIdOfDiff(await compareDiff(repo, await repoDefaultBranch(repo), tip));
+      const current = await patchIdsOfDiff(await compareDiff(repo, await repoDefaultBranch(repo), tip));
       if (packHead === undefined) d.push(err(repoKey(repo), `总体验收证据包里没有 ${repoKey(repo)} 的检出：在 ${buffer} 上重采再发布`));
-      else if (packHead.patchId === null || packHead.patchId !== current) {
-        d.push(err(repoKey(repo), `总体验收证据与 ${buffer} 当前补丁不等（证据包 patch ${packHead.patchId === null ? "无" : packHead.patchId.slice(0, 7)}，当前 ${current.slice(0, 7)}）：在 ${buffer} 上重采再发布`));
+      else {
+        const patchMatches =
+          (packHead.patchId !== null && packHead.patchId === current.patchId) ||
+          (packHead.patchIdU0 != null && packHead.patchIdU0 === current.patchIdU0);
+        if (!patchMatches) {
+          d.push(err(repoKey(repo), `总体验收证据与 ${buffer} 当前补丁不等（证据包 patch ${packHead.patchId === null ? "无" : packHead.patchId.slice(0, 7)}，当前 ${current.patchId.slice(0, 7)}）：在 ${buffer} 上重采再发布`));
+        }
       }
     }
     const open = await prsFrom(repo, buffer, "open");

@@ -20,6 +20,14 @@ export async function headOf(path: string): Promise<string> {
   return (await runOk(["git", "-C", path, "rev-parse", "HEAD"])).trim();
 }
 
+export async function treeOf(path: string, rev = "HEAD"): Promise<string> {
+  return (await runOk(["git", "-C", path, "rev-parse", `${rev}^{tree}`])).trim();
+}
+
+export async function hasRef(path: string, ref: string): Promise<boolean> {
+  return (await run(["git", "-C", path, "rev-parse", "--verify", "--quiet", ref])).code === 0;
+}
+
 /** Tracked changes (staged or unstaged); untracked files do not change what HEAD builds. */
 export async function isClean(path: string): Promise<boolean> {
   return (await runOk(["git", "-C", path, "status", "--porcelain", "--untracked-files=no"])).trim() === "";

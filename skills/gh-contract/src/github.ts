@@ -38,6 +38,7 @@ export type PrData = {
   readonly body: string;
   readonly url: string;
   readonly headRefOid: string;
+  readonly headTreeOid?: string | null;
   readonly headRefName: string;
   readonly headRepo: Repo | null;
   readonly baseRefName: string;
@@ -72,14 +73,16 @@ function parseCheck(o: Obj): Check {
   throw new EnvError(`unexpected check type ${t}`);
 }
 
-function rollupOf(core: Obj): { readonly head: string | null; readonly checks: readonly Check[] } {
+function rollupOf(core: Obj): { readonly head: string | null; readonly treeOid: string | null; readonly checks: readonly Check[] } {
   const last = arr(field(obj(field(core, "commits"), "commits"), "nodes"), "commits").at(-1);
-  if (last === undefined) return { head: null, checks: [] };
+  if (last === undefined) return { head: null, treeOid: null, checks: [] };
   const commit = obj(field(obj(last, "c"), "commit"), "commit");
   const head = strOrNull(field(commit, "oid"), "commit.oid");
+  const tree = objOrNull(field(commit, "tree"), "commit.tree");
+  const treeOid = tree === null ? null : strOrNull(field(tree, "oid"), "commit.tree.oid");
   const rollup = objOrNull(field(commit, "statusCheckRollup"), "rollup");
   const nodes = rollup === null ? [] : arr(field(obj(field(rollup, "contexts"), "contexts"), "nodes"), "contexts");
-  return { head, checks: nodes.map((c) => parseCheck(obj(c, "check"))) };
+  return { head, treeOid, checks: nodes.map((c) => parseCheck(obj(c, "check"))) };
 }
 
 const PAGE = "pageInfo { hasNextPage endCursor }";
@@ -194,7 +197,7 @@ export async function getPr(ref: Ref): Promise<PrData> {
         title state isDraft body url headRefOid headRefName baseRefName baseRefOid mergeable
         headRepository { name owner { login } }
         repository { defaultBranchRef { name } }
-        commits(last:1){ nodes { commit { oid statusCheckRollup { contexts(first:100){ nodes { __typename
+        commits(last:1){ nodes { commit { oid tree { oid } statusCheckRollup { contexts(first:100){ nodes { __typename
           ... on CheckRun { name status conclusion } ... on StatusContext { context state } } } } } } }
       }}}`,
       v,
@@ -231,7 +234,8 @@ export async function getPr(ref: Ref): Promise<PrData> {
   const mergeable = str(field(core, "mergeable"), "mergeable");
   if (mergeable !== "MERGEABLE" && mergeable !== "CONFLICTING" && mergeable !== "UNKNOWN") throw new EnvError(`unexpected mergeable ${mergeable}`);
   const headRepo = objOrNull(field(core, "headRepository"), "headRepository");
-  const checks = rollupOf(core).checks;
+  const rollup = rollupOf(core);
+  const checks = rollup.checks;
   const defaultRef = objOrNull(field(obj(field(core, "repository"), "repository"), "defaultBranchRef"), "defaultBranchRef");
   return {
     ref,
@@ -241,6 +245,7 @@ export async function getPr(ref: Ref): Promise<PrData> {
     body: str(field(core, "body"), "body"),
     url: str(field(core, "url"), "url"),
     headRefOid: str(field(core, "headRefOid"), "headRefOid"),
+    headTreeOid: rollup.treeOid,
     headRefName: str(field(core, "headRefName"), "headRefName"),
     headRepo:
       headRepo === null
@@ -335,7 +340,7 @@ export async function prChecks(ref: Ref): Promise<PrChecks> {
   const core = node(
     await graphql(
       `query($o:String!,$n:String!,$num:Int!){repository(owner:$o,name:$n){pullRequest(number:$num){
-        commits(last:1){ nodes { commit { oid statusCheckRollup { contexts(first:100){ nodes { __typename
+        commits(last:1){ nodes { commit { oid tree { oid } statusCheckRollup { contexts(first:100){ nodes { __typename
           ... on CheckRun { name status conclusion } ... on StatusContext { context state } } } } } } }
       }}}`,
       { o: ref.repo.owner, n: ref.repo.name, num: ref.number },

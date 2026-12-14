@@ -1,26 +1,23 @@
 ---
 name: delivering-issues
-description: 实现与交付 issue 的场景路由：先 ghc fetch 核对实时状态，再按无代码关闭、单/批量独立 issue、单棵 Issue 树（缓冲分支与总体验收）或交付期契约偏差分流到对应下层 skill。
+description: 实现与交付 issue 的场景路由：先 ghc fetch 核对实时状态与现场包漂移，按无代码关闭、单/批量独立 issue、单棵 Issue 树或契约偏差分流，只读命中的 1 份细则。
 ---
 
 # delivering-issues：issue 交付路由
 
-本 skill 规定会话把 issue 推进到「代码落盘默认分支、issue 已关闭」时的场景分流。不经本会话派工的执行方（如独立 seat）只遵守 `writing-issue`、`writing-pr`、`review-pr` 与 `gh-contract` 的契约。
+管会话把 issue 推进到「代码落盘默认分支、issue 已关闭」的执行流程（由 `conductor/` 独立 seat 驱动时，按 seat prompt 调用工具并遵守 `writing-pr`/`review-pr`/`gh-contract`，不自行 `ghc land`）。
 
-## 第 0 步：先抓权威状态再分类
+先执行 `ghc fetch <issue> --checkout <检出>` 读正文、comment、契约引用、`intent.md` 与现场包（`scene/drift/` 报「一致」的文件直接采信作者调研结论，「变了/已删」按 diff 处理；推理不清读 `Session` 日志）。按实时状态只读命中的 1 份：
 
-对目标 issue 先运行 `ghc fetch <issue> --checkout <要改 repo 的检出>`（CLI 速查见 `../gh-contract/SKILL.md`），不凭来源假定它未完成或必须写代码，按实时状态进入对应下层 skill（只读命中的那 1 份）：
-
-| 实时状态 / 任务形态 | 进入 skill |
+| 实时状态 / 场景 | 细则 |
 |---|---|
-| open 但已满足、重复、无效、越界或失去意义；或已关闭但无合并 PR 且无理由 | `../tally-deliver-triage/SKILL.md` |
-| 单个独立 issue，或用户给出的一批平铺独立 issue（合入默认分支） | `../tally-deliver-single/SKILL.md` |
-| 一棵 Issue 树（含树根、实现 children 与总体验收，经缓冲分支与 tree PR 落盘） | `../tally-deliver-tree/SKILL.md` |
-| 实现、采证或审查中遇到结果不成立、本层无入口或跨单元设计缺口 | `../tally-contract-gap/SKILL.md` |
+| open 但已满足、重复、无效、越界或失去意义；或无理由误关需重开 | [triage.md](references/triage.md) |
+| 单个独立 issue，或平铺的一批独立 issue（合入默认分支） | [standalone.md](references/standalone.md) |
+| 一棵 Issue 树（缓冲分支 → child 合入缓冲 → 总体验收 → Tree PR） | [tree.md](references/tree.md) |
+| 实现、采证或审查中遇到结果不成立、本层无入口或跨单元设计缺口 | [contract-gap.md](references/contract-gap.md) |
 
-## 跨场景铁律
+## 共用底线
 
-- **状态以 GitHub 与 git 为准**：本地计划只是索引，压缩或换会话后重新按实时状态核对。
-- **每样只跑一次**：实现切片不跑全套测试与 GitHub、review 不重跑证据、合并后不重跑；通过后只经 `ghc land`（树用 `ghc land --tree`）以 squash 落盘。
-- **通过后的新问题开新 issue**：取得 `PASS` 后暴露的任何缺陷一律另开新 issue 和新 PR，不在已通过 PR 上重采重审。
-- **配套路由**：PR 正文与证明转 `../writing-pr/SKILL.md`；只读审查与落盘转 `../review-pr/SKILL.md`。
+- **权威状态在 GitHub 与 git**：本地计划只作索引，压缩或换会话后重新按实时状态校准；接手旧分支前确认原会话已结束，推送被拒不强推。
+- **每样只跑一次**：实现切片不跑全套构建/测试与 GitHub、review 不重跑证据、落盘只经 `ghc land`（树用 `--tree`）；`PASS` 后暴露的任何新缺陷一律另开新 issue 和 PR。
+- **不为可查的事停下**：能查的自查，设计缺口按 [contract-gap.md](references/contract-gap.md) 裁定记录；仅当缺操作员独有业务/授权事实且无保底不扩权方案，或遇外部 owner/认证/权限/网络/所有权冲突阻塞时停下报告。

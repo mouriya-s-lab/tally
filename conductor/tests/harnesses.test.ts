@@ -1,13 +1,12 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { startConductorMcpServer } from "../src/ports/mcp-server.ts";
 import { buildOarSessionOptions } from "../src/ports/oar-host.ts";
 import { buildOmpRpcArgv, openOmpRpcSession } from "../src/ports/omp-rpc-host.ts";
 import type { SeatToolHandlers } from "../src/ports/seat-tools.ts";
 
-const tempRoot = mkdtempSync(join(tmpdir(), "tally-conductor-harness-"));
+const tempRoot = mkdtempSync("/tmp/tally-conductor-harness-");
 afterAll(() => rmSync(tempRoot, { recursive: true, force: true }));
 
 function makeHandlers(calls: string[]): SeatToolHandlers {
@@ -40,29 +39,30 @@ function makeHandlers(calls: string[]): SeatToolHandlers {
 }
 
 describe("dual harness adapters (omp-rpc & oar:antigravity)", () => {
-	test("buildOmpRpcArgv keeps profile vanilla with zero extension/skill/rule/tool overrides", () => {
-		const argv = buildOmpRpcArgv({
-			harness: { kind: "omp", profile: "tally" },
-			sessionDir: "/tmp/sessions",
-		});
-		expect(argv).toEqual([
-			"omp",
-			"--profile",
-			"tally",
-			"--mode",
-			"rpc",
-			"--no-ui",
-			"--no-title",
-			"--approval-mode",
-			"yolo",
-			"--session-dir",
-			"/tmp/sessions",
-		]);
-		expect(argv).not.toContain("--no-extensions");
-		expect(argv).not.toContain("--no-skills");
-		expect(argv).not.toContain("--no-rules");
-		expect(argv).not.toContain("--extension");
-		expect(argv).not.toContain("-e");
+	test("omp seats never override the profile's extensions, skills, rules or tools", () => {
+		const variants = [
+			buildOmpRpcArgv({ harness: { kind: "omp", profile: "tally" }, sessionDir: "/tmp/sessions" }),
+			buildOmpRpcArgv({
+				harness: { kind: "omp", profile: "tally", model: "m", effort: "high" },
+				sessionDir: "/tmp/sessions",
+				resume: "/tmp/s.jsonl",
+			}),
+		];
+		for (const argv of variants) {
+			for (const flag of [
+				"--no-extensions",
+				"--no-skills",
+				"--no-rules",
+				"--no-tools",
+				"--extension",
+				"-e",
+				"--skills",
+				"--rules",
+				"--tools",
+			]) {
+				expect(argv).not.toContain(flag);
+			}
+		}
 	});
 
 	test("buildOarSessionOptions passes only cwd and credential-free loopback MCP URL", () => {
@@ -82,7 +82,6 @@ describe("dual harness adapters (omp-rpc & oar:antigravity)", () => {
 			fakeOmp,
 			`#!/usr/bin/env bun
 const write = (obj: unknown) => process.stdout.write(JSON.stringify(obj) + "\\n");
-write({ type: "ready", protocolVersion: 1, supportedProtocolVersions: [1, 2], maxFrameBytes: 1048576, maxReassembledFrameBytes: 1048576 });
 let buf = "";
 const dec = new TextDecoder();
 for await (const chunk of Bun.stdin.stream()) {

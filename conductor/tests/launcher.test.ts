@@ -56,7 +56,17 @@ describe("launcher", () => {
 				value: {
 					kind: "present",
 					path: "/tmp/app.json",
-					app: { id: 1, slug: "s", name: "n", owner: "o", htmlUrl: "u", webhookSecret: secret, pem: "p", clientId: "c", clientSecret: "cs" },
+					app: {
+						id: 1,
+						slug: "s",
+						name: "n",
+						owner: "o",
+						htmlUrl: "u",
+						webhookSecret: secret,
+						pem: "p",
+						clientId: "c",
+						clientSecret: "cs",
+					},
 				},
 			}),
 			settings: async () => ({ ok: true, value: { mode: "link", labels: [], associations: ["OWNER"] } }),

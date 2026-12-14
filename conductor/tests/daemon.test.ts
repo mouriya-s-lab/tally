@@ -18,7 +18,12 @@ afterAll(() => rmSync(root, { recursive: true, force: true }));
 const FAKE_OMP = join(import.meta.dir, "fake-omp.ts");
 const STORE = join(import.meta.dir, "../src/runtime/store.ts");
 const policy: ConductorPolicy = { ...DEFAULT_POLICY, recomputeIntervalSeconds: 0.05, ciPollSeconds: 1, landTimeoutSeconds: 5 };
-const identity = { GIT_AUTHOR_NAME: "seat", GIT_AUTHOR_EMAIL: "seat@example.com", GIT_COMMITTER_NAME: "seat", GIT_COMMITTER_EMAIL: "seat@example.com" };
+const identity = {
+	GIT_AUTHOR_NAME: "seat",
+	GIT_AUTHOR_EMAIL: "seat@example.com",
+	GIT_COMMITTER_NAME: "seat",
+	GIT_COMMITTER_EMAIL: "seat@example.com",
+};
 
 function git(cwd: string, ...args: string[]): string {
 	const r = Bun.spawnSync(["git", "-C", cwd, ...args], { env: { ...process.env, ...identity } });
@@ -251,7 +256,9 @@ describe("agenda daemon with real git, store, seat host and an omp rpc peer", ()
 			loadGraph: async () => tree,
 			assessItem: async () => ({ kind: "merged_to_buffer", mergeCommit: buffer, prNumber: 20, mergedAt: "2026-12-01T00:00:00Z" }),
 			assessIntegration: async () =>
-				recorded.length > 0 ? { kind: "closed" } : { kind: "needs_evidence", reasons: ["结果 1 缺少证据"], nextActions: [], check: check(false) },
+				recorded.length > 0
+					? { kind: "closed" }
+					: { kind: "needs_evidence", reasons: ["结果 1 缺少证据"], nextActions: [], check: check(false) },
 			assessTreeClosure: async () => ({ kind: "closed" }),
 			recordRunEvidence: async (input) => {
 				recorded.push({ cwd: input.cwd ?? null, checkouts: input.checkouts ?? null });

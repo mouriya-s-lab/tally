@@ -12,7 +12,8 @@
 		"typecheck": "tsc --noEmit",
 		"lint": "biome check .",
 		"check": "bun run lint && bun run typecheck",
-		"test": "bun test"
+		"test": "bun test",
+		"e2e:omp": "bun e2e/omp-rpc.ts"
 	},
 	"dependencies": {
 		"@botiverse/oar": "latest"

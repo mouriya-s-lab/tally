@@ -38,7 +38,9 @@ function plan(scenario: FakeScenario, role: FakeRole, cwd: string, argv: readonl
 			return { kind: "calls", calls: [{ tool: "tally_submit", args: { summary: "pushed", pr: "acme/app#12" } }] };
 		}
 		case "stall_once":
-			return argv.includes("--resume") ? { kind: "calls", calls: [{ tool: "tally_submit", args: { summary: "resumed" } }] } : { kind: "stall" };
+			return argv.includes("--resume")
+				? { kind: "calls", calls: [{ tool: "tally_submit", args: { summary: "resumed" } }] }
+				: { kind: "stall" };
 		case "integration_evidence":
 			return {
 				kind: "calls",

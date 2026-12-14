@@ -1,10 +1,9 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createWorktreeManager } from "../src/ports/worktrees.ts";
 
-const tempRoot = mkdtempSync(join(tmpdir(), "tally-conductor-wt-"));
+const tempRoot = mkdtempSync("/tmp/tally-conductor-wt-");
 afterAll(() => rmSync(tempRoot, { recursive: true, force: true }));
 
 function gitSync(cwd: string, ...args: string[]): string {

@@ -1,25 +1,31 @@
-import { type Ref, refKey, repoKey } from "../../../skills/gh-contract/src/contract/index.ts";
+import {
+	type LandOutcome,
+	type Ref,
+	refKey,
+	repoKey,
+	type TallyGraph,
+	type TreeLandOutcome,
+} from "../../../skills/gh-contract/src/contract/index.ts";
 import { harnessForRole } from "../domain/dsl.ts";
 import {
-	applyLandPrOutcome,
-	applyLandTreeOutcome,
-	applyPublishOutcome,
-	applyReplayOutcome,
-	applySeatEscalation,
+	applyResult,
+	closureReady,
 	deriveAgendaStatus,
 	initAgenda,
+	itemNodes,
 	planEffects,
+	reconcileClosure,
 	reconcileIntegration,
 	reconcileItem,
-	reconcileTreeClosure,
+	syncGraph,
 	unsatisfiedDependencies,
 } from "../domain/machine.ts";
 import { loadPromptTemplate, renderTemplate } from "../domain/prompts.ts";
-import type { ActiveSeat, AgendaState, ConductorEffect, ConductorPolicy, Millis, Result, SeatRole } from "../domain/types.ts";
+import type { ActiveSeat, AgendaState, ConductorEffect, ConductorPolicy, EffectResult, Millis, Result, SeatRole } from "../domain/types.ts";
 import type { SeatHost, SeatLaunchRequest, SeatOutcome } from "../ports/seat-host.ts";
 import type { TallyContractPort } from "../ports/tally-contract.ts";
 import type { WorktreeSpec } from "../ports/worktrees.ts";
-import { acquirePidLock, agendaIdForRef, appendAgendaEvent, loadAgendaState, releasePidLock, saveAgendaState } from "./store.ts";
+import { acquireAgendaLock, agendaIdForRef, appendAgendaEvent, loadAgendaState, saveAgendaState } from "./store.ts";
 
 export type DaemonOptions = {
 	readonly rootRef: Ref;
@@ -44,29 +50,78 @@ function slugifyBranch(key: string): string {
 		.toLowerCase()}`;
 }
 
+function message(error: unknown): string {
+	return error instanceof Error ? error.message : String(error);
+}
+
+function describeLand(outcome: LandOutcome): string | null {
+	switch (outcome.kind) {
+		case "merged":
+			return null;
+		case "conflict":
+			return `rebase 冲突：${outcome.files.join(", ")}`;
+		case "patch_changed":
+			return `rebase 后补丁变化（${outcome.oldPatch.slice(0, 7)} -> ${outcome.newPatch.slice(0, 7)}），需增量复核`;
+		case "checks_failed":
+			return `落盘前检查失败：${outcome.detail}`;
+		case "not_merge_ready":
+			return `不满足合并前提：${outcome.diagnostics.map((d) => `${d.where}: ${d.message}`).join("；")}`;
+		case "merge_refused":
+		case "readback_failed":
+			return `落盘失败：${outcome.detail}`;
+	}
+}
+
+function describeTreeLand(outcome: TreeLandOutcome): string | null {
+	switch (outcome.kind) {
+		case "merged":
+			return null;
+		case "not_merge_ready":
+			return `树不满足合并前提：${outcome.diagnostics.map((d) => `${d.where}: ${d.message}`).join("；")}`;
+		case "pr_blocked":
+			return `tree PR ${refKey(outcome.pr)} 落盘受阻：${describeLand(outcome.outcome) ?? outcome.outcome.kind}`;
+		case "readback_failed":
+			return `树落盘读回失败：${outcome.detail}`;
+	}
+}
+
+function seatResult(outcome: SeatOutcome): Extract<EffectResult, { readonly kind: "seat_finished" }>["result"] {
+	switch (outcome.kind) {
+		case "handed_off":
+			return {
+				kind: "handed_off",
+				submittedPr: outcome.handoff.kind === "submit" ? outcome.handoff.prRef : null,
+				sessionId: outcome.sessionId,
+			};
+		case "escalated":
+			return { kind: "escalated", reason: outcome.reason, sessionId: outcome.sessionId };
+		case "aborted":
+			return { kind: "aborted", reason: outcome.reason };
+	}
+}
+
 export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<DaemonResult, string>> {
 	const now = options.now ?? Date.now;
 	const log = options.log ?? ((line: string) => process.stdout.write(`${line}\n`));
+	const policy = options.policy;
+	const contract = options.contract;
 	const rootKey = refKey(options.rootRef);
 	const agendaId = agendaIdForRef(options.rootRef);
 
-	const lock = await acquirePidLock(options.dataDir, agendaId, rootKey);
+	const lock = await acquireAgendaLock(options.dataDir, agendaId, rootKey);
 	if (!lock.ok) {
+		const holder = lock.error.holder;
 		return {
 			ok: false,
-			error: `Agenda ${rootKey} is already managed by running daemon PID ${lock.error.pid} (log: ${lock.error.logPath})`,
+			error: `Agenda ${rootKey} is already managed by a running daemon${holder === null ? "" : ` (PID ${holder.pid}, log: ${holder.logPath})`}`,
 		};
 	}
 
 	let wakeup = Promise.withResolvers<void>();
-	let wakePending = false;
 	let stopping = false;
 	const triggerWake = (): void => {
-		wakePending = true;
 		wakeup.resolve();
-		wakeup = Promise.withResolvers<void>();
 	};
-
 	const onSignal = (): void => {
 		stopping = true;
 		triggerWake();
@@ -79,140 +134,88 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 		log(`[${new Date().toISOString()}] ${kind}${target ? ` (${target})` : ""}: ${detail}`);
 	};
 
+	const results: EffectResult[] = [];
+	const inflight = new Map<string, ConductorEffect["kind"]>();
+	const seats = new Map<string, ActiveSeat>();
+	const report = (result: EffectResult): void => {
+		results.push(result);
+		triggerWake();
+	};
+
+	let state: AgendaState | null = null;
+	let graph: TallyGraph | null = null;
+
 	try {
-		const graph = await options.contract.loadGraph(options.rootRef);
-		const existing = await loadAgendaState(options.dataDir, agendaId);
-		let state: AgendaState =
-			existing !== null ? { ...existing, activeSeats: {}, status: "running", updatedAt: now() } : initAgenda(agendaId, graph, now());
-		for (const node of graph.nodes) {
-			if (node.kind === "integration") continue;
-			if (state.items[node.key] === undefined) {
-				state = {
-					...state,
-					items: {
-						...state.items,
-						[node.key]: {
-							spec: node,
-							stage: { kind: "pending_deps", waitingOn: node.dependsOn.map(refKey) },
-							prRef: null,
-							prUrl: null,
-							revision: 1,
-							reviewCycles: 0,
-							ciFixCycles: 0,
-							replayAttempts: 0,
-							lastError: null,
-							lastSessionId: null,
-							updatedAt: now(),
-						},
-					},
-				};
-			}
+		await options.seatHost.discardStale(agendaId);
+		const loaded = await loadAgendaState(options.dataDir, agendaId);
+		if (loaded.ok) {
+			state = loaded.value === null ? null : { ...loaded.value, status: "running", activeSeats: {}, updatedAt: now() };
+		} else {
+			await emit("state_reset", loaded.error);
 		}
-		await saveAgendaState(options.dataDir, state);
-		await emit("daemon_started", `root=${rootKey} tree=${graph.isTree} items=${Object.keys(state.items).length}`);
+		await emit("daemon_started", `root=${rootKey} pid=${process.pid}`);
 
-		const inflightEffects = new Set<string>();
-		const pendingSeatFinishes: Array<{ readonly seat: ActiveSeat; readonly outcome: SeatOutcome }> = [];
-
-		const reconcile = async (): Promise<void> => {
-			for (const finished of pendingSeatFinishes.splice(0)) {
-				const remainingSeats = { ...state.activeSeats };
-				delete remainingSeats[finished.seat.seatId];
-				state = { ...state, activeSeats: remainingSeats, updatedAt: now() };
-				if (finished.outcome.kind === "escalated") {
-					state = applySeatEscalation(state, finished.seat.targetKey, finished.outcome.reason, now());
-					await emit("seat_escalated", finished.outcome.reason, finished.seat.targetKey, { role: finished.seat.role });
-				} else if (finished.outcome.kind === "handed_off") {
-					if (finished.outcome.handoff.kind === "submit" && finished.outcome.handoff.prRef !== null) {
-						const item = state.items[finished.seat.targetKey];
-						if (item !== undefined) {
-							state = {
-								...state,
-								items: {
-									...state.items,
-									[finished.seat.targetKey]: {
-										...item,
-										prRef: finished.outcome.handoff.prRef,
-										lastSessionId: finished.outcome.sessionId,
-									},
-								},
-							};
-						}
-					}
-					await emit("seat_handed_off", finished.outcome.handoff.kind, finished.seat.targetKey, { role: finished.seat.role });
-				} else {
-					await emit("seat_aborted", finished.outcome.reason, finished.seat.targetKey, { role: finished.seat.role });
-				}
-			}
-
-			const updatedItems = { ...state.items };
-			for (const item of Object.values(state.items)) {
-				const waitingOn = unsatisfiedDependencies(item, updatedItems);
+		const assess = async (s: AgendaState, g: TallyGraph): Promise<AgendaState> => {
+			const items = { ...s.items };
+			for (const node of itemNodes(g)) {
+				const item = items[node.key];
+				if (item === undefined) continue;
+				const waitingOn = unsatisfiedDependencies(node, items);
 				if (waitingOn.length > 0) {
-					updatedItems[item.spec.key] = reconcileItem(
-						item,
-						{ kind: "needs_implementation", pr: null, reason: `等待依赖：${waitingOn.join(", ")}` },
-						waitingOn,
-						options.policy,
-						now(),
-					);
+					items[node.key] = reconcileItem(item, { kind: "waiting", waitingOn }, policy, now());
 					continue;
 				}
-				const assessment = await options.contract.assessItem(item.spec, item.prRef);
-				updatedItems[item.spec.key] = reconcileItem(item, assessment, [], options.policy, now());
+				try {
+					const assessment = await contract.assessItem(node, item.prRef);
+					items[node.key] = reconcileItem(item, { kind: "assessed", assessment }, policy, now());
+				} catch (error) {
+					await emit("assess_error", message(error), node.key);
+				}
 			}
-			state = { ...state, items: updatedItems, updatedAt: now() };
-
-			if (state.integration !== null) {
-				const intAssessment = await options.contract.assessIntegration(state.integration.spec);
-				state = {
-					...state,
-					integration: reconcileIntegration(state.integration, intAssessment, options.policy, now()),
-					updatedAt: now(),
-				};
+			let next: AgendaState = { ...s, items };
+			const integration = next.integration;
+			if (integration !== null && g.integrationNode !== null) {
+				try {
+					const assessment = await contract.assessIntegration(g.integrationNode);
+					next = { ...next, integration: reconcileIntegration(integration, assessment, policy, now()) };
+				} catch (error) {
+					await emit("assess_error", message(error), integration.key);
+				}
 			}
-
-			if (state.isTree) {
-				const closureAssessment = await options.contract.assessTreeClosure(state.root);
-				state = {
-					...state,
-					closure: reconcileTreeClosure(state.integration, closureAssessment, options.policy),
-					updatedAt: now(),
-				};
+			if (next.closure !== null) {
+				if (!closureReady(next)) {
+					next = { ...next, closure: reconcileClosure(next.closure, null, policy, now()) };
+				} else {
+					try {
+						const assessment = await contract.assessTreeClosure(g.root);
+						next = { ...next, closure: reconcileClosure(next.closure, assessment, policy, now()) };
+					} catch (error) {
+						await emit("assess_error", message(error), rootKey);
+					}
+				}
 			}
-
-			state = { ...state, status: deriveAgendaStatus(state, options.policy), updatedAt: now() };
-			await saveAgendaState(options.dataDir, state);
+			return next;
 		};
 
 		const buildLaunchRequest = async (
+			g: TallyGraph,
 			targetKey: string,
 			role: SeatRole,
 			revision: number,
 			reason: string,
 		): Promise<Result<SeatLaunchRequest, string>> => {
-			const harness = harnessForRole(options.policy, role);
-			const template = await loadPromptTemplate(role, options.policy.routing.promptsDir);
+			const s = state;
+			if (s === null) return { ok: false, error: "Agenda state missing" };
+			const harness = harnessForRole(policy, role);
+			const template = await loadPromptTemplate(role, policy.routing.promptsDir);
+			const spec = g.nodes.find((n) => n.key === targetKey);
+			if (spec === undefined) return { ok: false, error: `Unknown target ${targetKey}` };
 
 			if (role === "integration") {
-				const integration = state.integration;
+				const integration = s.integration;
 				if (integration === null) return { ok: false, error: "Integration record missing" };
-				const bufferBranch = state.bufferBranch ?? integration.spec.targetBase;
-				const worktreeSpec: WorktreeSpec = {
-					kind: "branch",
-					repo: integration.spec.codeRepo,
-					targetBase: bufferBranch,
-					branchName: slugifyBranch(`${integration.spec.key}-integration`),
-				};
-				const brief = renderTemplate(template, {
-					issueKey: integration.spec.key,
-					rootKey: state.rootKey,
-					issueUrl: integration.spec.url,
-					bufferBranch,
-					composed: integration.spec.composed.map(refKey).join(", "),
-					context: reason,
-					worktree: "(bound seat cwd)",
-				});
+				const bufferBranch = g.bufferBranch ?? spec.targetBase;
+				const context = integration.lastError === null ? reason : `${reason}\n\n上一轮：${integration.lastError}`;
 				return {
 					ok: true,
 					value: {
@@ -221,32 +224,35 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 						role,
 						revision,
 						harness,
-						worktreeSpec,
-						brief,
+						worktreeSpec: { kind: "base_readonly", repo: spec.codeRepo, targetBase: bufferBranch },
+						brief: (worktree) =>
+							renderTemplate(template, {
+								issueKey: spec.key,
+								rootKey: g.rootKey,
+								issueUrl: spec.url,
+								bufferBranch,
+								composed: spec.composed.map(refKey).join(", "),
+								context,
+								worktree,
+							}),
 						priorSessionId: integration.lastSessionId,
 						seatContext: async () =>
-							JSON.stringify({
-								role,
-								targetKey,
-								rootKey: state.rootKey,
-								bufferBranch,
-								stage: state.integration?.stage,
-								spec: integration.spec,
-							}),
+							JSON.stringify({ role, targetKey, rootKey: g.rootKey, bufferBranch, stage: state?.integration?.stage, spec }),
 						onVerdict: async () => ({ ok: false, error: "Integration seat cannot submit review verdicts" }),
-						onRecordEvidence: async (input) => {
+						onRecordEvidence: async (input, worktree) => {
 							try {
-								const code = await options.contract.recordRunEvidence({
-									issue: integration.spec.ref,
+								const code = await contract.recordRunEvidence({
+									issue: spec.ref,
 									results: input.results,
 									face: input.face,
 									kind: input.kind,
 									step: input.step,
 									shows: input.shows,
 									quotes: input.quotes,
-									checkouts: [process.cwd()],
+									checkouts: [worktree],
 									artifacts: null,
 									timeoutSeconds: input.timeoutSeconds,
+									cwd: worktree,
 									argv: [input.command],
 									json: false,
 								});
@@ -254,36 +260,23 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 									? { ok: true, value: "Evidence recorded (exit 0)" }
 									: { ok: false, error: `Command exited with code ${code}` };
 							} catch (error) {
-								return { ok: false, error: error instanceof Error ? error.message : String(error) };
+								return { ok: false, error: message(error) };
 							}
 						},
 					},
 				};
 			}
 
-			const item = state.items[targetKey];
+			const item = s.items[targetKey];
 			if (item === undefined) return { ok: false, error: `Unknown item ${targetKey}` };
 			const prKey = item.prRef !== null ? refKey(item.prRef) : "none";
 			const prUrl = item.prUrl ?? "none";
+			const context = item.lastError === null ? reason : `${reason}\n\n上一轮：${item.lastError}`;
 
 			if (role === "review") {
 				if (item.prRef === null) return { ok: false, error: `Cannot launch review seat for ${targetKey} without PR` };
 				const prRef = item.prRef;
 				const mode = item.stage.kind === "reviewing" ? item.stage.mode : "full";
-				const worktreeSpec: WorktreeSpec = {
-					kind: "pr_readonly",
-					repo: item.spec.codeRepo,
-					targetBase: item.spec.targetBase,
-					prNumber: prRef.number,
-				};
-				const brief = renderTemplate(template, {
-					issueKey: item.spec.key,
-					prKey,
-					prUrl,
-					reviewMode: mode,
-					context: reason,
-					worktree: "(bound read-only PR HEAD cwd)",
-				});
 				return {
 					ok: true,
 					value: {
@@ -292,24 +285,15 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 						role,
 						revision,
 						harness,
-						worktreeSpec,
-						brief,
-						seatContext: async () =>
-							JSON.stringify({
-								role,
-								targetKey,
-								prKey,
-								prUrl,
-								mode,
-								stage: state.items[targetKey]?.stage,
-								spec: item.spec,
-							}),
+						worktreeSpec: { kind: "pr_readonly", repo: spec.codeRepo, targetBase: spec.targetBase, prNumber: prRef.number },
+						brief: (worktree) => renderTemplate(template, { issueKey: spec.key, prKey, prUrl, reviewMode: mode, context, worktree }),
+						seatContext: async () => JSON.stringify({ role, targetKey, prKey, prUrl, mode, stage: state?.items[targetKey]?.stage, spec }),
 						onVerdict: async (input) => {
 							try {
-								const posted = await options.contract.postVerdict(prRef, input.verdict, input.body, input.design);
+								const posted = await contract.postVerdict(prRef, input.verdict, input.body, input.design);
 								return { ok: true, value: JSON.stringify(posted) };
 							} catch (error) {
-								return { ok: false, error: error instanceof Error ? error.message : String(error) };
+								return { ok: false, error: message(error) };
 							}
 						},
 						onRecordEvidence: async () => ({ ok: false, error: "Review seat is read-only and does not record evidence" }),
@@ -319,21 +303,10 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 
 			const worktreeSpec: WorktreeSpec = {
 				kind: "branch",
-				repo: item.spec.codeRepo,
-				targetBase: item.spec.targetBase,
-				branchName: slugifyBranch(item.spec.key),
+				repo: spec.codeRepo,
+				targetBase: spec.targetBase,
+				branchName: item.prBranch ?? slugifyBranch(spec.key),
 			};
-			const brief = renderTemplate(template, {
-				issueKey: item.spec.key,
-				issueTitle: item.spec.title,
-				issueUrl: item.spec.url,
-				codeRepo: repoKey(item.spec.codeRepo),
-				targetBase: item.spec.targetBase,
-				stage: item.stage.kind,
-				prSummary: item.prRef !== null ? `${prKey} (${prUrl})` : "none yet",
-				context: reason,
-				worktree: "(bound seat cwd)",
-			});
 			return {
 				ok: true,
 				value: {
@@ -343,7 +316,18 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 					revision,
 					harness,
 					worktreeSpec,
-					brief,
+					brief: (worktree) =>
+						renderTemplate(template, {
+							issueKey: spec.key,
+							issueTitle: spec.title,
+							issueUrl: spec.url,
+							codeRepo: repoKey(spec.codeRepo),
+							targetBase: spec.targetBase,
+							stage: item.stage.kind,
+							prSummary: item.prRef !== null ? `${prKey} (${prUrl})` : "none yet",
+							context,
+							worktree,
+						}),
 					priorSessionId: item.lastSessionId,
 					seatContext: async () =>
 						JSON.stringify({
@@ -351,27 +335,25 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 							targetKey,
 							prKey,
 							prUrl,
-							targetBase: item.spec.targetBase,
-							stage: state.items[targetKey]?.stage,
-							spec: item.spec,
+							targetBase: spec.targetBase,
+							stage: state?.items[targetKey]?.stage,
+							spec,
 						}),
 					onVerdict: async () => ({ ok: false, error: "Deliver seat cannot submit review verdicts" }),
-					onRecordEvidence: async (input) => {
+					onRecordEvidence: async (input, worktree) => {
 						try {
-							const activeSeat = Object.values(state.activeSeats).find((s) => s.targetKey === targetKey);
-							const coPath = activeSeat?.worktree ?? process.cwd();
-							const code = await options.contract.recordRunEvidence({
-								issue: item.spec.ref,
+							const code = await contract.recordRunEvidence({
+								issue: spec.ref,
 								results: input.results,
 								face: input.face,
 								kind: input.kind,
 								step: input.step,
 								shows: input.shows,
 								quotes: input.quotes,
-								checkouts: [coPath],
+								checkouts: [worktree],
 								artifacts: null,
 								timeoutSeconds: input.timeoutSeconds,
-								cwd: coPath,
+								cwd: worktree,
 								argv: [input.command],
 								json: false,
 							});
@@ -379,149 +361,172 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 								? { ok: true, value: "Evidence recorded (exit 0)" }
 								: { ok: false, error: `Command exited with code ${code}` };
 						} catch (error) {
-							return { ok: false, error: error instanceof Error ? error.message : String(error) };
+							return { ok: false, error: message(error) };
 						}
 					},
 				},
 			};
 		};
 
-		const executeEffect = async (effect: ConductorEffect): Promise<void> => {
-			const effectKey = `${effect.kind}:${"targetKey" in effect ? effect.targetKey : state.rootKey}`;
-			if (inflightEffects.has(effectKey)) return;
-			inflightEffects.add(effectKey);
-			try {
-				switch (effect.kind) {
-					case "replay_evidence": {
-						await emit("evidence_replay_started", `replaying stale run records`, effect.targetKey);
-						try {
-							const report = await options.contract.replayEvidence(effect.ref, { staleOnly: true });
-							const failed = report.replayed.filter((r) => !r.ok);
-							const ok = report.check.complete && failed.length === 0;
-							const errMsg = ok
-								? null
-								: [
-										...failed.map((f) => `${f.sourceRecordId}: ${f.error}`),
-										...report.manual.map((m) => `结果 ${m.outcomeId} 需人工重采：${m.reason}`),
-									].join("；") || "回放后证据仍不齐全";
-							state = applyReplayOutcome(state, effect.targetKey, effect.isIntegration, ok, errMsg, now());
-							await emit("evidence_replay_done", ok ? "complete" : (errMsg ?? "incomplete"), effect.targetKey);
-						} catch (error) {
-							const msg = error instanceof Error ? error.message : String(error);
-							state = applyReplayOutcome(state, effect.targetKey, effect.isIntegration, false, msg, now());
-							await emit("evidence_replay_error", msg, effect.targetKey);
-						}
-						await saveAgendaState(options.dataDir, state);
-						triggerWake();
-						break;
-					}
-					case "publish_evidence": {
-						await emit("evidence_publish_started", `publishing evidence pack`, effect.targetKey);
-						const published = await options.contract.publishEvidence(effect.ref);
-						state = applyPublishOutcome(state, effect.targetKey, effect.isIntegration, published, now());
-						await emit("evidence_publish_done", published.kind, effect.targetKey);
-						await saveAgendaState(options.dataDir, state);
-						triggerWake();
-						break;
-					}
-					case "land_pr": {
-						await emit("land_pr_started", `landing ${refKey(effect.prRef)}`, effect.targetKey);
-						const outcome = await options.contract.landPr(effect.prRef, effect.issueRef, {
-							pollSeconds: options.policy.ciPollSeconds,
-							timeoutSeconds: options.policy.landTimeoutSeconds,
-						});
-						state = applyLandPrOutcome(state, effect.targetKey, outcome, now());
-						await emit("land_pr_done", outcome.kind, effect.targetKey);
-						await saveAgendaState(options.dataDir, state);
-						triggerWake();
-						break;
-					}
-					case "land_tree": {
-						await emit("land_tree_started", `landing tree ${refKey(effect.rootRef)}`);
-						const outcome = await options.contract.landTree(effect.rootRef, {
-							pollSeconds: options.policy.ciPollSeconds,
-							timeoutSeconds: options.policy.landTimeoutSeconds,
-						});
-						state = applyLandTreeOutcome(state, outcome, now());
-						await emit("land_tree_done", outcome.kind);
-						await saveAgendaState(options.dataDir, state);
-						triggerWake();
-						break;
-					}
-					case "launch_seat": {
-						const built = await buildLaunchRequest(effect.targetKey, effect.role, effect.revision, effect.reason);
-						if (!built.ok) {
-							state = applySeatEscalation(state, effect.targetKey, built.error, now());
-							await emit("seat_launch_failed", built.error, effect.targetKey, { role: effect.role });
-							await saveAgendaState(options.dataDir, state);
-							return;
-						}
-						const launched = await options.seatHost.launch(built.value, (seat, outcome) => {
-							pendingSeatFinishes.push({ seat, outcome });
-							triggerWake();
-						});
-						if (!launched.ok) {
-							state = applySeatEscalation(state, effect.targetKey, launched.error, now());
-							await emit("seat_launch_failed", launched.error, effect.targetKey, { role: effect.role });
-							await saveAgendaState(options.dataDir, state);
-							return;
-						}
-						state = {
-							...state,
-							activeSeats: { ...state.activeSeats, [launched.value.seatId]: launched.value },
-							updatedAt: now(),
-						};
-						await saveAgendaState(options.dataDir, state);
-						await emit(
-							"seat_launched",
-							`${effect.role} via ${launched.value.harness.kind === "omp" ? `omp:${launched.value.harness.profile}` : `oar:${launched.value.harness.runtime}`}`,
-							effect.targetKey,
-							{ seatId: launched.value.seatId, worktree: launched.value.worktree },
-						);
-						break;
-					}
+		const runAction = async (effect: Exclude<ConductorEffect, { readonly kind: "launch_seat" }>): Promise<EffectResult> => {
+			const done = (note: string | null): EffectResult => ({
+				kind: "action_finished",
+				targetKey: effect.targetKey,
+				mark: effect.mark,
+				note,
+			});
+			switch (effect.kind) {
+				case "replay_evidence": {
+					const report = await contract.replayEvidence(effect.ref, { staleOnly: true });
+					const failed = report.replayed.filter((r) => !r.ok);
+					if (report.check.complete && failed.length === 0) return done(null);
+					return done(
+						[
+							...failed.map((f) => `${f.sourceRecordId}: ${f.error}`),
+							...report.manual.map((m) => `结果 ${m.outcomeId} 需人工重采：${m.reason}`),
+						].join("；") || "回放后证据仍不齐全",
+					);
 				}
-			} finally {
-				inflightEffects.delete(effectKey);
+				case "publish_evidence": {
+					const published = await contract.publishEvidence(effect.ref);
+					if (published.kind === "blocked_secrets") {
+						return { kind: "action_blocked", targetKey: effect.targetKey, reason: `证据含疑似凭据：${published.reasons.join("；")}` };
+					}
+					return done(published.kind === "published" && !published.ok ? `证据包已发布但不齐全：${published.reasons.join("；")}` : null);
+				}
+				case "land_pr":
+					return done(
+						describeLand(
+							await contract.landPr(effect.prRef, effect.issueRef, {
+								pollSeconds: policy.ciPollSeconds,
+								timeoutSeconds: policy.landTimeoutSeconds,
+							}),
+						),
+					);
+				case "open_tree_prs": {
+					const opened = await contract.openTreePrs(effect.rootRef, effect.repos);
+					await emit("tree_prs_opened", opened.map((o) => o.url).join(", "), effect.targetKey);
+					return done(null);
+				}
+				case "land_tree":
+					return done(
+						describeTreeLand(
+							await contract.landTree(effect.rootRef, { pollSeconds: policy.ciPollSeconds, timeoutSeconds: policy.landTimeoutSeconds }),
+						),
+					);
 			}
 		};
 
+		const dispatch = async (g: TallyGraph, effect: ConductorEffect): Promise<void> => {
+			inflight.set(effect.targetKey, effect.kind);
+			if (effect.kind !== "launch_seat") {
+				await emit(`${effect.kind}_started`, effect.mark, effect.targetKey);
+				const result = await runAction(effect).catch(
+					(error): EffectResult => ({
+						kind: "action_finished",
+						targetKey: effect.targetKey,
+						mark: effect.mark,
+						note: `${effect.kind} 失败：${message(error)}`,
+					}),
+				);
+				inflight.delete(effect.targetKey);
+				await emit(
+					`${effect.kind}_done`,
+					result.kind === "action_finished" ? (result.note ?? "ok") : result.kind === "action_blocked" ? result.reason : result.kind,
+					effect.targetKey,
+				);
+				report(result);
+				return;
+			}
+			const failed = (error: string): void => {
+				inflight.delete(effect.targetKey);
+				report({ kind: "launch_failed", targetKey: effect.targetKey, mark: effect.mark, error });
+			};
+			const built = await buildLaunchRequest(g, effect.targetKey, effect.role, effect.revision, effect.reason).catch(
+				(error): Result<SeatLaunchRequest, string> => ({ ok: false, error: message(error) }),
+			);
+			if (!built.ok) {
+				await emit("seat_launch_failed", built.error, effect.targetKey, { role: effect.role });
+				failed(built.error);
+				return;
+			}
+			const launched = await options.seatHost
+				.launch(built.value, (seat, outcome) => {
+					seats.delete(seat.seatId);
+					inflight.delete(effect.targetKey);
+					void emit(`seat_${outcome.kind}`, outcome.kind === "handed_off" ? outcome.handoff.kind : outcome.reason, seat.targetKey, {
+						role: seat.role,
+						seatId: seat.seatId,
+					});
+					report({
+						kind: "seat_finished",
+						targetKey: effect.targetKey,
+						seatId: seat.seatId,
+						mark: effect.mark,
+						result: seatResult(outcome),
+					});
+				})
+				.catch((error): Result<ActiveSeat, string> => ({ ok: false, error: message(error) }));
+			if (!launched.ok) {
+				await emit("seat_launch_failed", launched.error, effect.targetKey, { role: effect.role });
+				failed(launched.error);
+				return;
+			}
+			seats.set(launched.value.seatId, launched.value);
+			const h = launched.value.harness;
+			await emit("seat_launched", `${effect.role} via ${h.kind === "omp" ? `omp:${h.profile}` : `oar:${h.runtime}`}`, effect.targetKey, {
+				seatId: launched.value.seatId,
+				worktree: launched.value.worktree,
+			});
+		};
+
 		for (;;) {
-			await reconcile();
+			wakeup = Promise.withResolvers<void>();
+			try {
+				graph = await contract.loadGraph(options.rootRef);
+			} catch (error) {
+				await emit("graph_error", message(error));
+			}
+			if (graph !== null) {
+				let s: AgendaState = state === null ? initAgenda(agendaId, graph, now()) : syncGraph(state, graph, now());
+				for (const result of results.splice(0)) s = applyResult(s, result, now());
+				s = await assess(s, graph);
+				for (const result of results.splice(0)) s = applyResult(s, result, now());
+				s = { ...s, activeSeats: Object.fromEntries(seats), updatedAt: now() };
+				s = { ...s, status: deriveAgendaStatus(s, graph, policy, inflight) };
+				state = s;
+				await saveAgendaState(options.dataDir, s);
+				if (s.graphErrors.length > 0) await emit("graph_invalid", s.graphErrors.join("；"));
+			}
 			if (stopping) {
 				await options.seatHost.cancelAll("daemon received stop signal");
-				state = { ...state, status: "stopped", activeSeats: {}, updatedAt: now() };
-				await saveAgendaState(options.dataDir, state);
+				if (state !== null) {
+					state = { ...state, status: "stopped", activeSeats: {}, updatedAt: now() };
+					await saveAgendaState(options.dataDir, state);
+				}
 				await emit("daemon_stopped", "received signal");
-				return { ok: true, value: { state, exitCode: 0 } };
+				return state === null ? { ok: false, error: "stopped before the first graph load" } : { ok: true, value: { state, exitCode: 0 } };
 			}
-			if (state.status === "completed") {
-				await emit("daemon_completed", `agenda ${rootKey} completed`);
-				return { ok: true, value: { state, exitCode: 0 } };
+			if (state !== null && graph !== null) {
+				if (state.status === "completed") {
+					await emit("daemon_completed", `agenda ${rootKey} completed`);
+					return { ok: true, value: { state, exitCode: 0 } };
+				}
+				if (state.status === "blocked") {
+					await emit("daemon_blocked", `agenda ${rootKey} blocked with no runnable work`);
+					return { ok: true, value: { state, exitCode: 1 } };
+				}
+				if (options.once) return { ok: true, value: { state, exitCode: 0 } };
+				for (const effect of planEffects(state, graph, policy, inflight)) void dispatch(graph, effect);
 			}
-			if (state.status === "blocked") {
-				await emit("daemon_blocked", `agenda ${rootKey} blocked with no runnable work`);
-				return { ok: true, value: { state, exitCode: 1 } };
+			if (results.length === 0 && !stopping) {
+				await Promise.race([wakeup.promise, Bun.sleep(policy.recomputeIntervalSeconds * 1000)]);
 			}
-			const effects = planEffects(state, options.policy);
-			for (const effect of effects) {
-				await executeEffect(effect);
-			}
-			if (options.once) {
-				await options.seatHost.cancelAll("single pass complete");
-				return { ok: true, value: { state, exitCode: 0 } };
-			}
-			if (wakePending || pendingSeatFinishes.length > 0) {
-				wakePending = false;
-				continue;
-			}
-			await Promise.race([wakeup.promise, Bun.sleep(options.policy.recomputeIntervalSeconds * 1000)]);
-			wakePending = false;
 		}
 	} finally {
 		process.off("SIGINT", onSignal);
 		process.off("SIGTERM", onSignal);
 		await options.seatHost.dispose().catch(() => {});
-		await releasePidLock(options.dataDir, agendaId).catch(() => {});
+		await lock.value.release().catch(() => {});
 	}
 }

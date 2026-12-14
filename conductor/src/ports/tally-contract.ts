@@ -10,6 +10,8 @@ import {
 	landIssueTree,
 	landItemPr,
 	loadTallyGraph,
+	type OpenedTreePr,
+	openMissingTreePrs,
 	type PostedVerdict,
 	type PublishEvidenceResult,
 	postReviewVerdict,
@@ -17,6 +19,7 @@ import {
 	type Ref,
 	type ReplayOptions,
 	type ReplayReport,
+	type Repo,
 	replayTargetEvidence,
 	type TallyGraph,
 	type TallyNodeSpec,
@@ -39,6 +42,7 @@ export type TallyContractPort = {
 		opts?: { readonly checkout?: string | null; readonly pollSeconds?: number; readonly timeoutSeconds?: number },
 	): Promise<LandOutcome>;
 	landTree(rootRef: Ref, opts?: { readonly pollSeconds?: number; readonly timeoutSeconds?: number }): Promise<TreeLandOutcome>;
+	openTreePrs(rootRef: Ref, repos: readonly Repo[]): Promise<readonly OpenedTreePr[]>;
 	recordRunEvidence: typeof evRun;
 	recordAttachEvidence: typeof evAttach;
 };
@@ -54,6 +58,7 @@ export function createLiveTallyContractPort(): TallyContractPort {
 		postVerdict: postReviewVerdict,
 		landPr: landItemPr,
 		landTree: landIssueTree,
+		openTreePrs: openMissingTreePrs,
 		recordRunEvidence: evRun,
 		recordAttachEvidence: evAttach,
 	};

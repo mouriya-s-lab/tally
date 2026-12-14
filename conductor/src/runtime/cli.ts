@@ -304,6 +304,7 @@ async function main(): Promise<number> {
 				contract,
 				seatHost,
 				once: args.bools.has("--once"),
+				...(json ? { log: (line: string) => process.stderr.write(`${line}\n`) } : {}),
 			});
 			if (!result.ok) {
 				process.stderr.write(`tally-conductor: ${result.error}\n`);

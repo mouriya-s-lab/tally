@@ -155,7 +155,8 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 		}
 		await emit("daemon_started", `root=${rootKey} pid=${process.pid}`);
 
-		const assess = async (s: AgendaState, g: TallyGraph): Promise<AgendaState> => {
+		const assess = async (s: AgendaState, g: TallyGraph): Promise<{ readonly next: AgendaState; readonly unreadable: number }> => {
+			let unreadable = 0;
 			const items = { ...s.items };
 			for (const node of itemNodes(g)) {
 				const item = items[node.key];
@@ -169,6 +170,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 					const assessment = await contract.assessItem(node, item.prRef);
 					items[node.key] = reconcileItem(item, { kind: "assessed", assessment }, policy, now());
 				} catch (error) {
+					unreadable += 1;
 					await emit("assess_error", message(error), node.key);
 				}
 			}
@@ -179,6 +181,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 					const assessment = await contract.assessIntegration(g.integrationNode);
 					next = { ...next, integration: reconcileIntegration(integration, assessment, policy, now()) };
 				} catch (error) {
+					unreadable += 1;
 					await emit("assess_error", message(error), integration.key);
 				}
 			}
@@ -190,11 +193,12 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 						const assessment = await contract.assessTreeClosure(g.root);
 						next = { ...next, closure: reconcileClosure(next.closure, assessment, policy, now()) };
 					} catch (error) {
+						unreadable += 1;
 						await emit("assess_error", message(error), rootKey);
 					}
 				}
 			}
-			return next;
+			return { next, unreadable };
 		};
 
 		const buildLaunchRequest = async (
@@ -490,10 +494,12 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 			if (graph !== null) {
 				let s: AgendaState = state === null ? initAgenda(agendaId, graph, now()) : syncGraph(state, graph, now());
 				for (const result of results.splice(0)) s = applyResult(s, result, now());
-				s = await assess(s, graph);
-				for (const result of results.splice(0)) s = applyResult(s, result, now());
+				const assessed = await assess(s, graph);
+				s = assessed.next;
 				s = { ...s, activeSeats: Object.fromEntries(seats), updatedAt: now() };
-				s = { ...s, status: deriveAgendaStatus(s, graph, policy, inflight) };
+				const status = deriveAgendaStatus(s, graph, policy, inflight);
+				const unsettled = assessed.unreadable > 0 || results.length > 0;
+				s = { ...s, status: status === "blocked" && unsettled && s.graphErrors.length === 0 ? "running" : status };
 				state = s;
 				await saveAgendaState(options.dataDir, s);
 				if (s.graphErrors.length > 0) await emit("graph_invalid", s.graphErrors.join("；"));
@@ -517,7 +523,10 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 					return { ok: true, value: { state, exitCode: 1 } };
 				}
 				if (options.once) return { ok: true, value: { state, exitCode: 0 } };
-				for (const effect of planEffects(state, graph, policy, inflight)) void dispatch(graph, effect);
+				const stale = new Set(results.map((r) => r.targetKey));
+				for (const effect of planEffects(state, graph, policy, inflight)) {
+					if (!stale.has(effect.targetKey)) void dispatch(graph, effect);
+				}
 			}
 			if (results.length === 0 && !stopping) {
 				await Promise.race([wakeup.promise, Bun.sleep(policy.recomputeIntervalSeconds * 1000)]);

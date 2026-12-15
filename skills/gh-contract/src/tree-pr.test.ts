@@ -1,8 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import type { IssueData, MergedPr, PrData } from "./github.ts";
+import { GHC_LABEL, type IssueData, type MergedPr, type PrData } from "./github.ts";
 import { checkTreePr, firstLine } from "./pr.ts";
 import { parseRef, type Ref, type Repo } from "./ref.ts";
-import { renderTreePrBody, treePrLines } from "./tree-pr.ts";
+import { openTreePrs, renderTreePrBody, treePrLines } from "./tree-pr.ts";
 
 const repo = { owner: "acme", name: "app" };
 const lib = { owner: "acme", name: "lib" };
@@ -110,5 +110,47 @@ describe("tree PR body", () => {
     const body = renderTreePrBody(root, await treePrLines(root, repo, [], async () => null));
     const rebasedPr: PrData = { ...treePr(body, "tree/acme-app-1"), headRefOid: "e".repeat(40) };
     expect(checkTreePr(rebasedPr, root)).toEqual([]);
+  });
+
+  test("openTreePrs ensures and applies the ghc label when the root issue carries the ghc label", async () => {
+    const ensured: { repo: Repo; name: string }[] = [];
+    const added: { ref: Ref; label: string }[] = [];
+    const root = issue(1, { title: "Ship search", body: "## 目标\nx", labels: [GHC_LABEL] });
+    const opened = await openTreePrs(root.ref, [repo], {
+      getIssue: async () => root,
+      repoDefaultBranch: async () => "main",
+      transitMerge: async () => null,
+      createPr: async () => "https://github.com/acme/app/pull/88\n",
+      ensureLabel: async (r, name) => {
+        ensured.push({ repo: r, name });
+      },
+      addLabel: async (r, label) => {
+        added.push({ ref: r, label });
+      },
+    });
+    expect(opened).toEqual([{ repo, pr: { repo, number: 88 }, url: "https://github.com/acme/app/pull/88" }]);
+    expect(ensured).toEqual([{ repo, name: GHC_LABEL }]);
+    expect(added).toEqual([{ ref: { repo, number: 88 }, label: GHC_LABEL }]);
+  });
+
+  test("openTreePrs skips applying the ghc label when the root issue is unlabeled", async () => {
+    const ensured: string[] = [];
+    const added: string[] = [];
+    const root = issue(1, { title: "Plain", body: "plain", labels: [] });
+    const opened = await openTreePrs(root.ref, [repo], {
+      getIssue: async () => root,
+      repoDefaultBranch: async () => "main",
+      transitMerge: async () => null,
+      createPr: async () => "https://github.com/acme/app/pull/89\n",
+      ensureLabel: async (_r, name) => {
+        ensured.push(name);
+      },
+      addLabel: async (_r, label) => {
+        added.push(label);
+      },
+    });
+    expect(opened).toEqual([{ repo, pr: { repo, number: 89 }, url: "https://github.com/acme/app/pull/89" }]);
+    expect(ensured).toEqual([]);
+    expect(added).toEqual([]);
   });
 });

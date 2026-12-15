@@ -7,6 +7,7 @@ import {
   enqueueNativeMergeQueue,
   getIssue,
   getPr,
+  hasGhcLabel,
   type IssueData,
   MERGE_QUEUE_LABELS,
   type MergeQueueMode,
@@ -37,13 +38,13 @@ import {
 } from "./git.ts";
 import { codeRepo } from "./issue.ts";
 import { formatDiagnostic } from "./lint.ts";
-import { prMergeReady, TREE_DEPS, type TreeDeps, treeStatus } from "./merge.ts";
+import { assessUnlabeledPrMergeReady, prMergeReady, TREE_DEPS, type TreeDeps, treeStatus } from "./merge.ts";
 import { type Diagnostic, err } from "./model.ts";
 import { type CommandStatus, type JsonEnvelope, writeJson } from "./output.ts";
 import { localPatchId, localPatchIds, type PatchId } from "./patch.ts";
 import { checkTreePr } from "./pr.ts";
 import { run, runOk, UsageError } from "./proc.ts";
-import { type Ref, refKey, type Repo, repoKey, sameRepo } from "./ref.ts";
+import { type Ref, refKey, type Repo, repoKey, sameRepo, treeBranch } from "./ref.ts";
 
 const short = (sha: string): string => sha.slice(0, 7);
 
@@ -223,11 +224,13 @@ export type Pipeline = {
   readonly pollSeconds: number;
   readonly timeoutSeconds: number;
   readonly checks: "await" | "skip";
+  readonly enforcePatchConservation?: boolean;
   readonly verify: (head: string, mergeable?: PrData["mergeable"]) => Promise<readonly Diagnostic[]>;
   readonly readback: (state: PrState) => Promise<{ readonly ok: boolean; readonly detail: string }>;
 };
 
 export type LandDeps = {
+  readonly getPr?: (ref: Ref) => Promise<PrData>;
   readonly workspace: (pr: PrData, checkout: string | null) => Promise<Workspace>;
   readonly fetchRefs: (path: string, remote: string, refs: readonly string[]) => Promise<void>;
   readonly revParse: (path: string, rev: string) => Promise<string>;
@@ -251,6 +254,7 @@ export type LandDeps = {
 };
 
 const LAND_DEPS: LandDeps = {
+  getPr,
   workspace: workspaceFor,
   fetchRefs,
   revParse: async (path, rev) => (await runOk(["git", "-C", path, "rev-parse", rev])).trim(),
@@ -343,17 +347,19 @@ export async function landPipelineDetailed(p: Pipeline, deps: LandDeps = LAND_DE
     if (rebase.kind === "rebased") {
       step("patch-id", `${short(rebase.oldPatch)} → ${short(patch)}`);
       await deps.pushWithLease(ws.path, p.headRef, rebase.oldHead);
-      const u0Matches =
-        rebase.oldPatchU0 !== undefined && rebase.newPatchU0 !== undefined && rebase.oldPatchU0 === rebase.newPatchU0;
-      if (rebase.oldPatch !== patch && !u0Matches) {
-        step(
-          "patch-changed",
-          `已将新 HEAD ${short(current)} 推送到 origin/${p.headRef}；patch 已从 ${short(rebase.oldPatch)} 变为 ${short(patch)}，需要复核（复核后运行 ghc gate header ${refKey(p.ref)} --result PASS 并重跑 ghc land）`,
-        );
-        return { kind: "patch_changed", oldPatch: rebase.oldPatch, newPatch: patch, newHead: current };
-      }
-      if (rebase.oldPatch !== patch && u0Matches) {
-        step("patch-u0", `仅上下文变化（u0 ${short(rebase.newPatchU0!)} 不变），补丁等价`);
+      if (p.enforcePatchConservation !== false) {
+        const u0Matches =
+          rebase.oldPatchU0 !== undefined && rebase.newPatchU0 !== undefined && rebase.oldPatchU0 === rebase.newPatchU0;
+        if (rebase.oldPatch !== patch && !u0Matches) {
+          step(
+            "patch-changed",
+            `已将新 HEAD ${short(current)} 推送到 origin/${p.headRef}；patch 已从 ${short(rebase.oldPatch)} 变为 ${short(patch)}，需要复核（复核后运行 ghc gate header ${refKey(p.ref)} --result PASS 并重跑 ghc land）`,
+          );
+          return { kind: "patch_changed", oldPatch: rebase.oldPatch, newPatch: patch, newHead: current };
+        }
+        if (rebase.oldPatch !== patch && u0Matches) {
+          step("patch-u0", `仅上下文变化（u0 ${short(rebase.newPatchU0!)} 不变），补丁等价`);
+        }
       }
     } else step("patch-id", patch);
     switch (p.checks) {
@@ -363,7 +369,12 @@ export async function landPipelineDetailed(p: Pipeline, deps: LandDeps = LAND_DE
         break;
       }
       case "skip":
-        step("checks", "不等待：交付 PR 只经 diff 审查合入中转分支，检查由中转 PR 负责");
+        step(
+          "checks",
+          p.enforcePatchConservation === false
+            ? "不等待：未打 ghc 标签的非默认分支 PR，直接托管合并"
+            : "不等待：交付 PR 只经 diff 审查合入中转分支，检查由中转 PR 负责",
+        );
         break;
     }
     const settledMergeable =
@@ -410,14 +421,118 @@ export async function landPipeline(p: Pipeline, deps: LandDeps = LAND_DEPS): Pro
 }
 
 export type LandOptions = {
-  readonly issue: Ref;
+  readonly issue: Ref | null;
   readonly checkout: string | null;
   readonly pollSeconds: number;
   readonly timeoutSeconds: number;
 };
 
+async function verifyUnlabeledPr(
+  prRef: Ref,
+  expectedHead: string,
+  settled: PrData["mergeable"] | undefined,
+  getPrFn: (ref: Ref) => Promise<PrData>,
+): Promise<readonly Diagnostic[]> {
+  const fresh = await getPrFn(prRef);
+  const mergeable = fresh.mergeable === "UNKNOWN" && settled !== undefined ? settled : fresh.mergeable;
+  return assessUnlabeledPrMergeReady({ ...fresh, mergeable }, { head: expectedHead }).diagnostics;
+}
+
+async function landUnlabeledPr(
+  pr: PrData,
+  o: {
+    readonly checkout: string | null;
+    readonly pollSeconds: number;
+    readonly timeoutSeconds: number;
+    readonly enqueueOnly?: boolean;
+  },
+  deps: LandDeps,
+  getPrFn: (ref: Ref) => Promise<PrData>,
+): Promise<LandOutcome> {
+  if (pr.state !== "OPEN") {
+    const detail = `${refKey(pr.ref)} 状态是 ${pr.state}（必须为 OPEN 才能落盘）`;
+    deps.log(`pr\t${detail}\n`);
+    return { kind: "merge_refused", detail };
+  }
+  const onDefaultBranch = pr.defaultBranch !== "" && pr.baseRefName === pr.defaultBranch;
+  if (onDefaultBranch) {
+    const mode: MergeQueueMode = deps.queueMode ? await deps.queueMode(pr.ref.repo, pr) : "direct";
+    switch (mode) {
+      case "native": {
+        if (!pr.isInMergeQueue) {
+          const enqueue = deps.enqueueNative ?? enqueueNativeMergeQueue;
+          const res = await enqueue(pr.nodeId ?? "", pr.headRefOid);
+          if (!res.ok) {
+            deps.log(`merge-queue\t${refKey(pr.ref)} 入队失败：${res.output}\n`);
+            return { kind: "merge_refused", detail: res.output };
+          }
+          deps.log(`merge-queue\t${refKey(pr.ref)} 已加入原生 merge queue（${res.output}）\n`);
+        } else {
+          deps.log(`merge-queue\t${refKey(pr.ref)} 已在原生 merge queue 中（${pr.mergeQueueEntryState ?? "QUEUED"}）\n`);
+        }
+        if (o.enqueueOnly) return { kind: "queued", head: pr.headRefOid, mode: "native" };
+        const waited = await pollMergeQueue(pr.ref, "native", { pollSeconds: o.pollSeconds, timeoutSeconds: o.timeoutSeconds }, deps);
+        if (waited.kind === "blocked") return waited.outcome;
+        return { kind: "merged", head: pr.headRefOid, rebased: false, patchId: "" };
+      }
+      case "label": {
+        const labels = pr.labels ?? [];
+        if (labels.includes(MERGE_QUEUE_LABELS.actionRequired)) {
+          await (deps.removeLabel ?? removeLabel)(pr.ref, MERGE_QUEUE_LABELS.actionRequired);
+        }
+        if (!labels.includes(MERGE_QUEUE_LABELS.ready) && !labels.includes(MERGE_QUEUE_LABELS.processing)) {
+          await (deps.addLabel ?? addLabel)(pr.ref, MERGE_QUEUE_LABELS.ready);
+          deps.log(`merge-queue\t${refKey(pr.ref)} 已打标 ${MERGE_QUEUE_LABELS.ready} 进入标签 merge queue\n`);
+        } else {
+          deps.log(`merge-queue\t${refKey(pr.ref)} 已在标签 merge queue 中\n`);
+        }
+        if (o.enqueueOnly) return { kind: "queued", head: pr.headRefOid, mode: "label" };
+        const waited = await pollMergeQueue(pr.ref, "label", { pollSeconds: o.pollSeconds, timeoutSeconds: o.timeoutSeconds }, deps);
+        if (waited.kind === "blocked") return waited.outcome;
+        return { kind: "merged", head: pr.headRefOid, rebased: false, patchId: "" };
+      }
+      case "direct":
+        break;
+    }
+  }
+  if (pr.headRepo !== null && !sameRepo(pr.headRepo, pr.ref.repo)) {
+    const detail = `${refKey(pr.ref)} 的 head 在 fork ${repoKey(pr.headRepo)}：无法推送，拒绝落盘`;
+    deps.log(`pr\t${detail}\n`);
+    return { kind: "merge_refused", detail };
+  }
+  return landPipelineDetailed(
+    {
+      ref: pr.ref,
+      pr,
+      base: pr.baseRefName,
+      headRef: pr.headRefName,
+      checkout: o.checkout,
+      pollSeconds: o.pollSeconds,
+      timeoutSeconds: o.timeoutSeconds,
+      checks: onDefaultBranch ? "await" : "skip",
+      enforcePatchConservation: false,
+      verify: (head, settled) => verifyUnlabeledPr(pr.ref, head, settled, getPrFn),
+      readback: async () => ({ ok: true, detail: "MERGED" }),
+    },
+    deps,
+  );
+}
+
 export async function landPrDetailed(ref: Ref, o: LandOptions, deps: LandDeps = LAND_DEPS): Promise<LandOutcome> {
-  const pr = await getPr(ref);
+  const getPrFn = deps.getPr ?? getPr;
+  const pr = await getPrFn(ref);
+  if (!hasGhcLabel(pr.labels)) {
+    deps.log("mode\t未打 ghc 标签：跳过全部契约检查，仅托管合并\n");
+    return landUnlabeledPr(
+      pr,
+      { checkout: o.checkout, pollSeconds: o.pollSeconds, timeoutSeconds: o.timeoutSeconds },
+      deps,
+      getPrFn,
+    );
+  }
+  if (o.issue === null) {
+    throw new UsageError("带 ghc 标签的交付 PR 需要 --issue <ref>；中转根请使用 --tree");
+  }
   if (pr.state !== "OPEN") {
     const detail = `${refKey(ref)} 状态是 ${pr.state}（必须为 OPEN 才能落盘）`;
     deps.log(`pr\t${detail}\n`);
@@ -428,6 +543,7 @@ export async function landPrDetailed(ref: Ref, o: LandOptions, deps: LandDeps = 
     deps.log(`pr\t${detail}\n`);
     return { kind: "merge_refused", detail };
   }
+  const issueRef = o.issue;
   return landPipelineDetailed({
     ref,
     pr,
@@ -437,7 +553,7 @@ export async function landPrDetailed(ref: Ref, o: LandOptions, deps: LandDeps = 
     pollSeconds: o.pollSeconds,
     timeoutSeconds: o.timeoutSeconds,
     checks: "skip",
-    verify: (head) => prMergeReady(ref, { issue: o.issue, head }),
+    verify: (head) => prMergeReady(ref, { issue: issueRef, head }),
     readback: async () => ({ ok: true, detail: "MERGED" }),
   }, deps);
 }
@@ -557,6 +673,42 @@ async function verifyDirectTransitPr(
 }
 
 export async function landTreeDetailed(root: Ref, o: TreeLandOptions, deps: LandDeps = LAND_DEPS, tree: TreeDeps = TREE_DEPS): Promise<TreeLandOutcome> {
+  const rootIssue = await tree.getIssue(root);
+  if (!hasGhcLabel(rootIssue.labels)) {
+    deps.log("mode\t未打 ghc 标签：跳过全部契约检查，仅托管合并\n");
+    const openPrs = await tree.prsFrom(rootIssue.ref.repo, treeBranch(rootIssue.ref), "open");
+    if (openPrs.length === 0) {
+      const diagnostics = [
+        err(refKey(rootIssue.ref), "未打 ghc 标签且没有找到中转分支 PR；普通 PR 请直接运行 ghc land <PR>"),
+      ];
+      reportStage("merge-ready", diagnostics, deps.log);
+      return { kind: "not_merge_ready", diagnostics };
+    }
+    const landedPrs: Ref[] = [];
+    for (const prRef of openPrs) {
+      const pr = await tree.getPr(prRef);
+      const outcome = await landUnlabeledPr(
+        pr,
+        {
+          checkout: null,
+          pollSeconds: o.pollSeconds,
+          timeoutSeconds: o.timeoutSeconds,
+          ...(o.enqueueOnly !== undefined ? { enqueueOnly: o.enqueueOnly } : {}),
+        },
+        deps,
+        tree.getPr,
+      );
+      if (outcome.kind === "queued") {
+        return { kind: "queued", queuedPrs: [{ pr: prRef, mode: outcome.mode }], landedPrs };
+      }
+      if (outcome.kind !== "merged") return { kind: "pr_blocked", pr: prRef, outcome };
+      landedPrs.push(prRef);
+    }
+    const issues = [rootIssue.ref, ...rootIssue.subIssues.map((s) => s.ref)];
+    const readback = await readbackTree(issues, o.pollSeconds, o.timeoutSeconds, deps);
+    deps.log(`readback\t${readback.detail}\n`);
+    return readback.ok ? { kind: "merged", landedPrs } : { kind: "readback_failed", detail: readback.detail };
+  }
   let status = await treeStatus(root, tree);
   if (
     deps.prMergeable !== undefined &&
@@ -749,7 +901,7 @@ export async function landCommand(
     : await landPrDetailed(
         ref,
         {
-          issue: opts.issue as Ref,
+          issue: opts.issue,
           checkout: opts.checkout,
           pollSeconds: opts.pollSeconds,
           timeoutSeconds: opts.timeoutSeconds,

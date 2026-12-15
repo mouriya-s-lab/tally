@@ -1,10 +1,11 @@
 import { existsSync } from "node:fs";
 import { resolve as resolvePath } from "node:path";
+import { getIssue, getPr, objectKind } from "../github.ts";
 import { writeJson } from "../output.ts";
 import { type Ref, refKey } from "../ref.ts";
 import { evRun } from "./capture.ts";
 import { type CheckResult, type StaleReason, outcomeVerdict } from "./check.ts";
-import { resolve, runCheck } from "./publish.ts";
+import { checkGhcManagedTarget, reportUnlabeledEvidenceSkip, type ResolveDeps, resolve, runCheck } from "./publish.ts";
 import type { EvidenceRecord } from "./record.ts";
 
 export type ReplayManualItem = {
@@ -145,7 +146,13 @@ export async function replayEvidence(ref: Ref, opts: ReplayOptions = {}): Promis
   };
 }
 
-export async function evReplay(ref: Ref, opts: ReplayOptions = {}): Promise<number> {
+export async function evReplay(
+  ref: Ref,
+  opts: ReplayOptions = {},
+  deps: ResolveDeps = { objectKind, getPr, getIssue },
+): Promise<number> {
+  const checked = await checkGhcManagedTarget(ref, deps);
+  if (!checked.managed) return reportUnlabeledEvidenceSkip("ev replay", ref, checked.kind, opts.json === true);
   const report = await replayEvidence(ref, opts);
   const failed = report.replayed.filter((x) => !x.ok);
   const ok = report.check.complete && failed.length === 0 && report.unpushed.length === 0;

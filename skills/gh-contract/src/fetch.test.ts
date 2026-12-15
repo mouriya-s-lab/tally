@@ -300,6 +300,42 @@ describe("ghc fetch --checkout", () => {
 
     const issueRes = ghcFetch(issueBin, root, "acme/app#3", "--json");
     expect(issueRes.code).toBe(0);
-    expect(field(obj(field(obj(JSON.parse(issueRes.stdout), "fetch --json"), "data"), "data"), "diffFile")).toBeNull();
+    const issueData = obj(field(obj(JSON.parse(issueRes.stdout), "fetch --json"), "data"), "data");
+    expect(field(issueData, "diffFile")).toBeNull();
+    expect(field(issueData, "ghcManaged")).toBe(false);
+    expect(field(issueData, "notes")).toEqual([]);
+    expect(field(issueData, "contractRefs")).toEqual([]);
+
+    const issueText = ghcFetch(issueBin, root, "acme/app#3");
+    expect(issueText.code).toBe(0);
+    expect(issueText.stderr).toContain("未打 ghc 标签：不做契约检查，ghc 仅托管合并（普通 PR 模板：ghc template --pr）");
+
+    const labeledIssueBin = fakeGh("gh-issue-ghc", {
+      repository: {
+        issueOrPullRequest: { __typename: "Issue" },
+        issue: {
+          id: "I_4",
+          title: "managed issue",
+          state: "OPEN",
+          stateReason: null,
+          body: "Session：omp 01a2426c-b9b9-732e-a936-0f577e60011f\n\n## 原始意图\nintent text\n",
+          createdAt: "2026-11-01T00:00:00Z",
+          lastEditedAt: null,
+          url: "https://github.com/acme/app/issues/4",
+          parent: null,
+          author: { login: "t" },
+          labels: page([{ name: "ghc" }]),
+          assignees: page([]),
+          comments: page([]),
+          subIssues: page([]),
+          timelineItems: page([]),
+        },
+      },
+    });
+    const managedRes = ghcFetch(labeledIssueBin, root, "acme/app#4", "--json");
+    expect(managedRes.code).toBe(0);
+    const managedData = obj(field(obj(JSON.parse(managedRes.stdout), "fetch --json"), "data"), "data");
+    expect(field(managedData, "ghcManaged")).toBe(true);
+    expect(field(managedData, "intent")).not.toBeNull();
   });
 });

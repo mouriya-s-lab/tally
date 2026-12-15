@@ -2,21 +2,22 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { checkoutPatch } from "./evidence/capture.ts";
+import { checkoutPatch, evAttach, evRun } from "./evidence/capture.ts";
 import { type CheckResult, checkEvidence, describe as describeCheck, hasReplayedPrSubject, type OutcomeStatus, outcomeVerdict, type Proof, type StepStatus } from "./evidence/check.ts";
-import { integrationMerges, resolve, type ResolveDeps, transitMerge } from "./evidence/publish.ts";
+import { evPlan } from "./evidence/plan.ts";
+import { evCheck, evPublish, integrationMerges, resolve, type ResolveDeps, transitMerge } from "./evidence/publish.ts";
 import { type EvidenceRecord, loadRecords, loadRecordsDetailed, missingQuotes } from "./evidence/record.ts";
-import { selectReplayCandidates } from "./evidence/replay.ts";
+import { evReplay, selectReplayCandidates } from "./evidence/replay.ts";
 import { packComplete, parsePack, renderPack, toPack } from "./evidence/render.ts";
 import { scanSecrets } from "./evidence/secrets.ts";
 import { clauseText } from "./fetch.ts";
 import { type GateHeader, gateEntries, headerFor, latestValid, parseHeader, renderHeader } from "./gate.ts";
-import { type Comment, type IssueData, MERGE_QUEUE_LABELS, type MergedPr, type PrData, type PrQueueSnapshot, type PrState, repoMergeQueueMode, resetMergeQueueModeCache } from "./github.ts";
+import { type Comment, GHC_LABEL, hasGhcLabel, type IssueData, MERGE_QUEUE_LABELS, type MergedPr, type PrData, type PrQueueSnapshot, type PrState, repoMergeQueueMode, resetMergeQueueModeCache } from "./github.ts";
 import { treeOf } from "./git.ts";
 import { codeRepo, type IssueBody, parseIssue, parseRoot, type TypedOutcome } from "./issue.ts";
-import { checkWaitDecision, type LandDeps, landOrder, landPipeline, landPipelineDetailed, landTreeDetailed, type Pipeline, readbackTree, type ReadbackDeps, rebaseOnto, type RebaseOutcome, waitMergeable } from "./land.ts";
-import { checkTree, summarizeDraftDir, summarizeDraftFile, summarizeIssue, summarizeTree } from "./lint.ts";
-import { checkPrMergeReady, packCoverage, transitPackProblems, type TreeDeps, treeStatus } from "./merge.ts";
+import { checkWaitDecision, type LandDeps, landOrder, landPipeline, landPipelineDetailed, landPrDetailed, landTreeDetailed, type Pipeline, readbackTree, type ReadbackDeps, rebaseOnto, type RebaseOutcome, waitMergeable } from "./land.ts";
+import { checkTree, lint, summarizeDraftDir, summarizeDraftFile, summarizeIssue, summarizePr, summarizeTree } from "./lint.ts";
+import { checkPrMergeReady, packCoverage, prMergeReadyDetail, transitPackProblems, type TreeDeps, treeStatus } from "./merge.ts";
 import { err, FACES, templateOf } from "./model.ts";
 import { splitJsonFlag } from "./output.ts";
 import { EMPTY_PATCH, localPatchId, localPatchIds, patchIdOfDiff, patchIdsOfDiff, stripDiffContext } from "./patch.ts";
@@ -24,6 +25,7 @@ import { checkPlacement, checkTreePr } from "./pr.ts";
 import { UsageError } from "./proc.ts";
 import { type Ref, repoFromRemote } from "./ref.ts";
 import { defaultStep, requirementFor } from "./requirements.ts";
+import { PLAIN_PR_TEMPLATE } from "./template.ts";
 
 const repo = { owner: "acme", name: "app" };
 const errors = (text: string, hasParent = false) =>
@@ -592,6 +594,7 @@ const issueData = (body = "", over: Partial<IssueData> = {}): IssueData => ({
   parent: null,
   subIssues: [],
   comments: [],
+  labels: [GHC_LABEL],
   ...over,
 });
 
@@ -620,6 +623,7 @@ const prData = (over: Partial<PrData> = {}): PrData => ({
   files: [],
   commits: [],
   comments: [],
+  labels: [GHC_LABEL],
   ...over,
 });
 
@@ -2720,6 +2724,7 @@ describe("ghc cli", () => {
             createdAt: "2026-11-01T00:00:00Z",
             lastEditedAt: "2026-11-02T00:00:00Z",
             url: "https://github.com/acme/app/issues/7",
+            labels: { nodes: [{ name: "ghc" }] },
             parent: null,
             comments: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
             subIssues: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
@@ -3011,6 +3016,7 @@ describe("evidence equivalence, secret shift-left and replay", () => {
             createdAt: "2026-11-01T00:00:00Z",
             lastEditedAt: "2026-11-02T00:00:00Z",
             url: "https://github.com/acme/app/issues/8",
+            labels: { nodes: [{ name: "ghc" }] },
             parent: null,
             comments: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
             subIssues: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
@@ -3064,5 +3070,587 @@ describe("evidence equivalence, secret shift-left and replay", () => {
     expect(sel.runnable.map((r) => r.id)).toEqual(["r1"]);
     expect(sel.manual.map((m) => m.recordId)).toEqual(["r2"]);
     expect(sel.unpushed).toEqual([]);
+  });
+});
+
+describe("ghc label opt-in and merge-only mode", () => {
+  const captureStdout = async <T>(fn: () => Promise<T>): Promise<{ readonly result: T; readonly stdout: string }> => {
+    const chunks: string[] = [];
+    const orig = process.stdout.write.bind(process.stdout);
+    process.stdout.write = ((chunk: string | Uint8Array): boolean => {
+      chunks.push(typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8"));
+      return true;
+    }) as typeof process.stdout.write;
+    try {
+      const result = await fn();
+      return { result, stdout: chunks.join("") };
+    } finally {
+      process.stdout.write = orig;
+    }
+  };
+
+  const runCli = (args: readonly string[], env?: Record<string, string | undefined>) => {
+    const r = Bun.spawnSync([process.execPath, join(import.meta.dir, "main.ts"), ...args], {
+      cwd: import.meta.dir,
+      env: env ?? process.env,
+    });
+    return { code: r.exitCode, stdout: r.stdout.toString(), stderr: r.stderr.toString() };
+  };
+
+  test("hasGhcLabel matches ghc case-insensitively and returns false when absent", () => {
+    expect(hasGhcLabel(["ghc"])).toBe(true);
+    expect(hasGhcLabel(["bug", "GHC"])).toBe(true);
+    expect(hasGhcLabel([])).toBe(false);
+    expect(hasGhcLabel(undefined)).toBe(false);
+    expect(hasGhcLabel(["ghc-other"])).toBe(false);
+  });
+
+  test("ghc template --pr renders the evidence-free PR template and conflicts with issue flags", () => {
+    const res = runCli(["template", "--pr"]);
+    expect(res.code).toBe(0);
+    expect(res.stdout).toBe(PLAIN_PR_TEMPLATE);
+    expect(res.stdout).not.toContain("证据");
+    expect(res.stdout).not.toContain("ghc ev");
+
+    const jsonRes = runCli(["template", "--pr", "--json"]);
+    expect(jsonRes.code).toBe(0);
+    const parsed = JSON.parse(jsonRes.stdout) as { ok: boolean; command: string; data: { text: string } };
+    expect(parsed.ok).toBe(true);
+    expect(parsed.command).toBe("template");
+    expect(parsed.data.text).toBe(PLAIN_PR_TEMPLATE);
+
+    const conflict = runCli(["template", "--pr", "--scene", "工具行为"]);
+    expect(conflict.code).toBe(2);
+  });
+
+  test("unlabeled issue, PR, and tree skip lint with exit 0 and noop status", async () => {
+    const unlabeledIssue = issueData("totally freeform body", { labels: [] });
+    const unlabeledPr = prData({ body: "just a normal PR without Closes", labels: [], baseRefName: "main" });
+
+    expect(summarizeIssue(unlabeledIssue)).toEqual({
+      kind: "issue",
+      ref: "acme/app#7",
+      subkind: "unlabeled",
+      checked: [],
+      diagnostics: [],
+      skipped: "unlabeled",
+    });
+
+    const prSum = await summarizePr(unlabeledPr.ref, {
+      getPr: async () => unlabeledPr,
+      getIssue: async () => {
+        throw new Error("should not fetch issue for unlabeled PR");
+      },
+    });
+    expect(prSum.skipped).toBe("unlabeled");
+    expect(prSum.diagnostics).toEqual([]);
+
+    const treeSum = await summarizeTree(unlabeledIssue.ref, {
+      getIssue: async () => unlabeledIssue,
+    });
+    expect(treeSum.skipped).toBe("unlabeled");
+    expect(treeSum.diagnostics).toEqual([]);
+
+    const issueRun = await captureStdout(() =>
+      lint(
+        unlabeledIssue.ref,
+        false,
+        { json: true },
+        {
+          objectKind: async () => "Issue",
+          getIssue: async () => unlabeledIssue,
+          getPr: async () => unlabeledPr,
+        },
+      ),
+    );
+    expect(issueRun.result).toBe(0);
+    expect(JSON.parse(issueRun.stdout)).toMatchObject({
+      ok: true,
+      command: "lint",
+      status: "noop",
+      data: { skipped: true, reason: "unlabeled" },
+    });
+
+    const prRun = await captureStdout(() =>
+      lint(
+        unlabeledPr.ref,
+        false,
+        { json: true },
+        {
+          objectKind: async () => "PullRequest",
+          getIssue: async () => unlabeledIssue,
+          getPr: async () => unlabeledPr,
+        },
+      ),
+    );
+    expect(prRun.result).toBe(0);
+    const prEnvelope = JSON.parse(prRun.stdout) as { ok: boolean; status: string; nextSteps: string[]; data: { skipped: boolean; reason: string } };
+    expect(prEnvelope.ok).toBe(true);
+    expect(prEnvelope.status).toBe("noop");
+    expect(prEnvelope.data.skipped).toBe(true);
+    expect(prEnvelope.nextSteps).toContain("普通 PR 模板（无证据要求）：ghc template --pr");
+
+    const treeRun = await captureStdout(() =>
+      lint(
+        unlabeledIssue.ref,
+        true,
+        { json: true },
+        {
+          objectKind: async () => "Issue",
+          getIssue: async () => unlabeledIssue,
+          getPr: async () => unlabeledPr,
+        },
+      ),
+    );
+    expect(treeRun.result).toBe(0);
+    expect(JSON.parse(treeRun.stdout)).toMatchObject({
+      ok: true,
+      command: "lint --tree",
+      status: "noop",
+      data: { skipped: true, reason: "unlabeled" },
+    });
+  });
+
+  test("unlabeled issue and PR skip ev plan, run, attach, check, replay, and publish cleanly with exit 0", async () => {
+    const unlabeledIssue = issueData("freeform body", { labels: [] });
+    const unlabeledPr = prData({ body: "freeform pr", labels: [], baseRefName: "main" });
+    const issueDeps: ResolveDeps = {
+      objectKind: async () => "Issue",
+      getIssue: async () => unlabeledIssue,
+      getPr: async () => unlabeledPr,
+    };
+    const prDeps: ResolveDeps = {
+      objectKind: async () => "PullRequest",
+      getIssue: async () => unlabeledIssue,
+      getPr: async () => unlabeledPr,
+    };
+
+    const planIssue = await captureStdout(() => evPlan(unlabeledIssue.ref, { json: true }, issueDeps));
+    expect(planIssue.result).toBe(0);
+    expect(JSON.parse(planIssue.stdout)).toMatchObject({ ok: true, command: "ev plan", status: "noop", data: { skipped: true, reason: "unlabeled" } });
+
+    const planPr = await captureStdout(() => evPlan(unlabeledPr.ref, { json: true }, prDeps));
+    expect(planPr.result).toBe(0);
+    expect(JSON.parse(planPr.stdout)).toMatchObject({ ok: true, command: "ev plan", status: "noop", data: { skipped: true, reason: "unlabeled" } });
+
+    const runRes = await captureStdout(() =>
+      evRun(
+        {
+          issue: unlabeledIssue.ref,
+          results: [1],
+          face: null,
+          kind: null,
+          step: null,
+          shows: null,
+          quotes: [],
+          checkouts: [],
+          artifacts: null,
+          timeoutSeconds: null,
+          argv: [],
+          json: true,
+        },
+        { getIssue: async () => unlabeledIssue },
+      ),
+    );
+    expect(runRes.result).toBe(0);
+    expect(JSON.parse(runRes.stdout)).toMatchObject({ ok: true, command: "ev run", status: "noop", data: { skipped: true, reason: "unlabeled" } });
+
+    const attachRes = await captureStdout(() =>
+      evAttach(
+        {
+          issue: unlabeledIssue.ref,
+          results: [1],
+          face: null,
+          kind: null,
+          step: null,
+          shows: null,
+          quotes: [],
+          checkouts: [],
+          files: [],
+          json: true,
+        },
+        { getIssue: async () => unlabeledIssue },
+      ),
+    );
+    expect(attachRes.result).toBe(0);
+    expect(JSON.parse(attachRes.stdout)).toMatchObject({ ok: true, command: "ev attach", status: "noop", data: { skipped: true, reason: "unlabeled" } });
+
+    const checkPr = await captureStdout(() => evCheck(unlabeledPr.ref, { json: true }, prDeps));
+    expect(checkPr.result).toBe(0);
+    expect(JSON.parse(checkPr.stdout)).toMatchObject({ ok: true, command: "ev check", status: "noop", data: { skipped: true, reason: "unlabeled" } });
+
+    const replayPr = await captureStdout(() => evReplay(unlabeledPr.ref, { json: true }, prDeps));
+    expect(replayPr.result).toBe(0);
+    expect(JSON.parse(replayPr.stdout)).toMatchObject({ ok: true, command: "ev replay", status: "noop", data: { skipped: true, reason: "unlabeled" } });
+
+    const pubIssue = await captureStdout(() => evPublish(unlabeledIssue.ref, { json: true }, issueDeps));
+    expect(pubIssue.result).toBe(0);
+    expect(JSON.parse(pubIssue.stdout)).toMatchObject({ ok: true, command: "ev publish", status: "noop", data: { skipped: true, reason: "unlabeled" } });
+  });
+
+  test("unlabeled PR skips gate header, gate list, and merge-ready works without --issue via CLI", () => {
+    const fakeBin = join(root, "fake-bin-unlabeled");
+    mkdirSync(fakeBin, { recursive: true });
+    const prPayload = JSON.stringify({
+      data: {
+        repository: {
+          issueOrPullRequest: { __typename: "PullRequest" },
+          pullRequest: {
+            id: "PR_77",
+            title: "plain pr",
+            state: "OPEN",
+            isDraft: false,
+            body: "## 摘要\n\nplain change",
+            url: "https://github.com/acme/app/pull/77",
+            headRefOid: HEAD,
+            headRefName: "feat/plain",
+            baseRefName: "main",
+            baseRefOid: "b".repeat(40),
+            mergeable: "MERGEABLE",
+            isMergeQueueEnabled: false,
+            isInMergeQueue: false,
+            mergeQueueEntry: null,
+            autoMergeRequest: null,
+            labels: { nodes: [] },
+            headRepository: { name: "app", owner: { login: "acme" } },
+            repository: { defaultBranchRef: { name: "main" } },
+            commits: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [{ commit: { oid: HEAD, tree: { oid: "0".repeat(40) }, statusCheckRollup: null } }] },
+            closingIssuesReferences: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+            files: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+            comments: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+          },
+        },
+      },
+    });
+    writeFileSync(join(fakeBin, "gh"), `#!/bin/sh\ncat <<'EOF'\n${prPayload}\nEOF\n`);
+    chmodSync(join(fakeBin, "gh"), 0o755);
+    const env = { ...process.env, PATH: `${fakeBin}:${process.env.PATH}` };
+
+    const gateHeader = runCli(["gate", "header", "acme/app#77", "--result", "PASS", "--json"], env);
+    expect(gateHeader.code).toBe(0);
+    expect(JSON.parse(gateHeader.stdout)).toMatchObject({ ok: true, command: "gate header", status: "noop", data: { skipped: true, reason: "unlabeled" } });
+
+    const gateList = runCli(["gate", "list", "acme/app#77", "--json"], env);
+    expect(gateList.code).toBe(0);
+    expect(JSON.parse(gateList.stdout)).toMatchObject({ ok: true, command: "gate list", status: "noop", data: { skipped: true, reason: "unlabeled" } });
+
+    const mr = runCli(["merge-ready", "acme/app#77", "--json"], env);
+    expect(mr.code).toBe(0);
+    const mrJson = JSON.parse(mr.stdout) as { ok: boolean; status: string; summary: string; nextSteps: string[]; data: { managed: boolean } };
+    expect(mrJson.ok).toBe(true);
+    expect(mrJson.status).toBe("pass");
+    expect(mrJson.summary).toContain("未打 ghc 标签：跳过契约检查，仅托管合并");
+    expect(mrJson.data.managed).toBe(false);
+    expect(mrJson.nextSteps).toContain("运行 ghc land acme/app#77 托管合并");
+  });
+
+  test("unlabeled PR merge-ready checks only OPEN, MERGEABLE, and optional --head; labeled PR still requires --issue", async () => {
+    const plainOpen = prData({ body: "no closes", baseRefName: "main", labels: [], comments: [] });
+    const detail = await prMergeReadyDetail(
+      plainOpen.ref,
+      { issue: null, head: null },
+      {
+        getPr: async () => plainOpen,
+        getIssue: async () => {
+          throw new Error("should not fetch issue");
+        },
+        prPatchIds: async () => {
+          throw new Error("should not compute patchId");
+        },
+        checkNoCode: async () => {
+          throw new Error("should not run checkNoCode");
+        },
+      },
+    );
+    expect(detail.managed).toBe(false);
+    expect(detail.diagnostics).toEqual([]);
+
+    const conflictPr = prData({ body: "no closes", baseRefName: "main", labels: [], mergeable: "CONFLICTING" });
+    const conflictDetail = await prMergeReadyDetail(
+      conflictPr.ref,
+      { issue: null, head: H2 },
+      {
+        getPr: async () => conflictPr,
+        getIssue: async () => issueData(),
+        prPatchIds: async () => ({ patchId: P1, patchIdU0: P1 }),
+        checkNoCode: async () => ({ diagnostics: [], report: { outside: [], untouched: [], links: [] } }),
+      },
+    );
+    expect(conflictDetail.diagnostics.map((d) => d.message)).toEqual([
+      expect.stringContaining("CONFLICTING"),
+      expect.stringContaining(`授权的是 ${H2}`),
+    ]);
+
+    const labeledPr = prData({ labels: [GHC_LABEL] });
+    await expect(
+      prMergeReadyDetail(
+        labeledPr.ref,
+        { issue: null, head: null },
+        {
+          getPr: async () => labeledPr,
+          getIssue: async () => issueData(),
+          prPatchIds: async () => ({ patchId: P1, patchIdU0: P1 }),
+          checkNoCode: async () => ({ diagnostics: [], report: { outside: [], untouched: [], links: [] } }),
+        },
+      ),
+    ).rejects.toThrow(UsageError);
+  });
+
+  test("unlabeled treeStatus skips contract checks and hints when no transit PR exists", async () => {
+    const unlabeledRoot = issueData("freeform root without template", { labels: [] });
+    const noPrStatus = await treeStatus(unlabeledRoot.ref, {
+      getIssue: async () => unlabeledRoot,
+      getPr: async () => prData({ labels: [] }),
+      prsFrom: async () => [],
+      branchHead: async () => null,
+      branchPatchIds: async () => ({ patchId: P1, patchIdU0: P1 }),
+      transitMerge: async () => null,
+      integrationMerges: async () => ({ problems: [] }),
+      runCheck: async () => {
+        throw new Error("should not run evidence check");
+      },
+    });
+    expect(noPrStatus.problems.map((p) => p.message)).toEqual([
+      "未打 ghc 标签且没有找到中转分支 PR；普通 PR 请直接运行 ghc merge-ready <PR> 或 ghc land <PR>",
+    ]);
+
+    const openTransit = prData({ ref: { repo, number: 99 }, baseRefName: "main", labels: [], body: "plain" });
+    const readyStatus = await treeStatus(unlabeledRoot.ref, {
+      getIssue: async () => unlabeledRoot,
+      getPr: async () => openTransit,
+      prsFrom: async (_r, _h, state) => (state === "open" ? [openTransit.ref] : []),
+      branchHead: async () => HEAD,
+      branchPatchIds: async () => ({ patchId: P1, patchIdU0: P1 }),
+      transitMerge: async () => null,
+      integrationMerges: async () => ({ problems: [] }),
+      runCheck: async () => {
+        throw new Error("should not run evidence check");
+      },
+    });
+    expect(readyStatus.problems).toEqual([]);
+    expect(readyStatus.treePrs).toEqual([{ repo, pr: openTransit.ref }]);
+  });
+
+  test("unlabeled PR land routes default-branch PRs through native queue, label queue, and direct mode without patch conservation", async () => {
+    const baseDeps = (over: Partial<LandDeps> = {}): LandDeps => ({
+      workspace: async () => ({ path: "/tmp/ws", close: async () => {} }),
+      fetchRefs: async () => {},
+      revParse: async () => HEAD,
+      checkoutDetached: async () => {},
+      rebaseOnto: async () => ({ kind: "rebased", oldHead: HEAD, newHead: H2, oldPatch: P1, newPatch: P2, oldPatchU0: P1, newPatchU0: P2 }),
+      localPatchId: async () => P2,
+      pushWithLease: async () => {},
+      waitChecks: async () => 0,
+      squashMerge: async () => ({ ok: true, output: "" }),
+      prState: async () => ({ state: "MERGED", headRefOid: H2, baseRefName: "main", defaultBranch: "main" }),
+      issueState: async () => "CLOSED",
+      now: () => 0,
+      sleep: async () => {},
+      log: () => {},
+      ...over,
+    });
+
+    const defaultPr = prData({
+      nodeId: "PR_node_77",
+      body: "plain body without closes",
+      baseRefName: "main",
+      defaultBranch: "main",
+      labels: [],
+      isMergeQueueEnabled: true,
+    });
+
+    let nativeEnqueued = false;
+    const nativeOutcome = await landPrDetailed(
+      defaultPr.ref,
+      { issue: null, checkout: null, pollSeconds: 1, timeoutSeconds: 10 },
+      baseDeps({
+        getPr: async () => defaultPr,
+        queueMode: async () => "native",
+        enqueueNative: async (id, head) => {
+          nativeEnqueued = id === "PR_node_77" && head === HEAD;
+          return { ok: true, output: "QUEUED" };
+        },
+        prQueueSnapshot: async () => ({
+          state: "MERGED",
+          headRefOid: HEAD,
+          mergeable: "MERGEABLE",
+          isInMergeQueue: false,
+          mergeQueueState: null,
+          labels: [],
+          latestComment: null,
+        }),
+      }),
+    );
+    expect(nativeEnqueued).toBe(true);
+    expect(nativeOutcome.kind).toBe("merged");
+
+    const removedLabels: string[] = [];
+    const addedLabels: string[] = [];
+    const labelPr = prData({
+      body: "plain body",
+      baseRefName: "main",
+      defaultBranch: "main",
+      labels: [MERGE_QUEUE_LABELS.actionRequired],
+    });
+    const labelOutcome = await landPrDetailed(
+      labelPr.ref,
+      { issue: null, checkout: null, pollSeconds: 1, timeoutSeconds: 10 },
+      baseDeps({
+        getPr: async () => labelPr,
+        queueMode: async () => "label",
+        removeLabel: async (_r, l) => {
+          removedLabels.push(l);
+        },
+        addLabel: async (_r, l) => {
+          addedLabels.push(l);
+        },
+        prQueueSnapshot: async () => ({
+          state: "MERGED",
+          headRefOid: HEAD,
+          mergeable: "MERGEABLE",
+          isInMergeQueue: false,
+          mergeQueueState: null,
+          labels: [MERGE_QUEUE_LABELS.ready],
+          latestComment: null,
+        }),
+      }),
+    );
+    expect(removedLabels).toEqual([MERGE_QUEUE_LABELS.actionRequired]);
+    expect(addedLabels).toEqual([MERGE_QUEUE_LABELS.ready]);
+    expect(labelOutcome.kind).toBe("merged");
+
+    let waitedChecks = false;
+    let getPrCalls = 0;
+    const directPr = prData({
+      body: "plain body",
+      baseRefName: "main",
+      defaultBranch: "main",
+      labels: [],
+    });
+    const directOutcome = await landPrDetailed(
+      directPr.ref,
+      { issue: null, checkout: null, pollSeconds: 1, timeoutSeconds: 10 },
+      baseDeps({
+        getPr: async () => {
+          getPrCalls += 1;
+          return getPrCalls === 1 ? directPr : { ...directPr, headRefOid: H2 };
+        },
+        queueMode: async () => "direct",
+        waitChecks: async () => {
+          waitedChecks = true;
+          return 0;
+        },
+      }),
+    );
+    expect(waitedChecks).toBe(true);
+    expect(directOutcome).toEqual({ kind: "merged", head: H2, rebased: true, patchId: P2 });
+
+    let nonDefaultWaited = false;
+    let nonDefaultCalls = 0;
+    const nonDefaultPr = prData({
+      body: "plain body",
+      baseRefName: "feature/base",
+      defaultBranch: "main",
+      labels: [],
+    });
+    const nonDefaultOutcome = await landPrDetailed(
+      nonDefaultPr.ref,
+      { issue: null, checkout: null, pollSeconds: 1, timeoutSeconds: 10 },
+      baseDeps({
+        getPr: async () => {
+          nonDefaultCalls += 1;
+          return nonDefaultCalls === 1 ? nonDefaultPr : { ...nonDefaultPr, headRefOid: H2 };
+        },
+        waitChecks: async () => {
+          nonDefaultWaited = true;
+          return 0;
+        },
+      }),
+    );
+    expect(nonDefaultWaited).toBe(false);
+    expect(nonDefaultOutcome).toEqual({ kind: "merged", head: H2, rebased: true, patchId: P2 });
+
+    const labeledPr = prData({ labels: [GHC_LABEL] });
+    await expect(
+      landPrDetailed(
+        labeledPr.ref,
+        { issue: null, checkout: null, pollSeconds: 1, timeoutSeconds: 10 },
+        baseDeps({ getPr: async () => labeledPr }),
+      ),
+    ).rejects.toThrow(UsageError);
+  });
+
+  test("unlabeled landTreeDetailed lands open transit PR without contract checks and reports when missing", async () => {
+    const unlabeledRoot = issueData("freeform root", { labels: [] });
+    const deps: LandDeps = {
+      workspace: async () => ({ path: "/tmp/ws", close: async () => {} }),
+      fetchRefs: async () => {},
+      revParse: async () => HEAD,
+      checkoutDetached: async () => {},
+      rebaseOnto: async () => ({ kind: "rebased", oldHead: HEAD, newHead: H2, oldPatch: P1, newPatch: P2, oldPatchU0: P1, newPatchU0: P2 }),
+      localPatchId: async () => P2,
+      pushWithLease: async () => {},
+      waitChecks: async () => 0,
+      squashMerge: async () => ({ ok: true, output: "" }),
+      prState: async () => ({ state: "MERGED", headRefOid: H2, baseRefName: "main", defaultBranch: "main" }),
+      issueState: async () => "CLOSED",
+      now: () => 0,
+      sleep: async () => {},
+      log: () => {},
+      queueMode: async () => "direct",
+    };
+
+    const missing = await landTreeDetailed(
+      unlabeledRoot.ref,
+      { pollSeconds: 1, timeoutSeconds: 10 },
+      deps,
+      {
+        getIssue: async () => unlabeledRoot,
+        getPr: async () => prData({ labels: [] }),
+        prsFrom: async () => [],
+        branchHead: async () => null,
+        branchPatchIds: async () => ({ patchId: P1, patchIdU0: P1 }),
+        transitMerge: async () => null,
+        integrationMerges: async () => ({ problems: [] }),
+        runCheck: async () => {
+          throw new Error("should not run evidence check");
+        },
+      },
+    );
+    expect(missing.kind).toBe("not_merge_ready");
+    if (missing.kind === "not_merge_ready") {
+      expect(missing.diagnostics[0]?.message).toContain("ghc land <PR>");
+    }
+
+    const transitPrRef: Ref = { repo, number: 88 };
+    let prReads = 0;
+    const transitPrObj = prData({
+      ref: transitPrRef,
+      body: "plain transit",
+      baseRefName: "main",
+      defaultBranch: "main",
+      labels: [],
+    });
+    const landed = await landTreeDetailed(
+      unlabeledRoot.ref,
+      { pollSeconds: 1, timeoutSeconds: 10 },
+      deps,
+      {
+        getIssue: async () => unlabeledRoot,
+        getPr: async () => {
+          prReads += 1;
+          return prReads === 1 ? transitPrObj : { ...transitPrObj, headRefOid: H2 };
+        },
+        prsFrom: async (_r, _h, state) => (state === "open" ? [transitPrRef] : []),
+        branchHead: async () => HEAD,
+        branchPatchIds: async () => ({ patchId: P1, patchIdU0: P1 }),
+        transitMerge: async () => null,
+        integrationMerges: async () => ({ problems: [] }),
+        runCheck: async () => {
+          throw new Error("should not run evidence check");
+        },
+      },
+    );
+    expect(landed).toEqual({ kind: "merged", landedPrs: [transitPrRef] });
   });
 });

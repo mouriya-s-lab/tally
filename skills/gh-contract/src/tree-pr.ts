@@ -1,6 +1,6 @@
 import { transitMerge } from "./evidence/publish.ts";
 import { parsePack } from "./evidence/render.ts";
-import { getIssue, type IssueData, type MergedPr, repoDefaultBranch } from "./github.ts";
+import { addLabel, ensureLabel, GHC_LABEL, getIssue, hasGhcLabel, type IssueData, type MergedPr, repoDefaultBranch } from "./github.ts";
 import { codeRepo, parseIssue } from "./issue.ts";
 import { EnvError, runOk } from "./proc.ts";
 import { type Ref, type Repo, refKey, repoKey, sameRepo, treeBranch } from "./ref.ts";
@@ -54,23 +54,64 @@ export async function treePrLines(
   return lines;
 }
 
-export async function openTreePrs(rootRef: Ref, repos: readonly Repo[]): Promise<readonly OpenedTreePr[]> {
-  const root = await getIssue(rootRef);
+export type OpenTreePrDeps = {
+  readonly getIssue: (ref: Ref) => Promise<IssueData>;
+  readonly repoDefaultBranch: (repo: Repo) => Promise<string>;
+  readonly transitMerge: (sub: IssueData, cache: Map<string, MergedPr[]>) => Promise<MergedPr | null>;
+  readonly createPr: (args: {
+    readonly repo: Repo;
+    readonly head: string;
+    readonly base: string;
+    readonly title: string;
+    readonly body: string;
+  }) => Promise<string>;
+  readonly ensureLabel: (repo: Repo, name: string) => Promise<void>;
+  readonly addLabel: (ref: Ref, label: string) => Promise<void>;
+};
+
+const LIVE_OPEN_TREE_PR: OpenTreePrDeps = {
+  getIssue,
+  repoDefaultBranch,
+  transitMerge,
+  createPr: async ({ repo, head, base, title, body }) =>
+    runOk(
+      ["gh", "pr", "create", "--repo", repoKey(repo), "--head", head, "--base", base, "--title", title, "--body-file", "-"],
+      { stdin: body },
+    ),
+  ensureLabel,
+  addLabel,
+};
+
+export async function openTreePrs(
+  rootRef: Ref,
+  repos: readonly Repo[],
+  deps: OpenTreePrDeps = LIVE_OPEN_TREE_PR,
+): Promise<readonly OpenedTreePr[]> {
+  const root = await deps.getIssue(rootRef);
   const transit = treeBranch(root.ref);
-  const subs = await Promise.all(root.subIssues.filter((s) => s.state === "OPEN").map((s) => getIssue(s.ref)));
+  const subs = await Promise.all(root.subIssues.filter((s) => s.state === "OPEN").map((s) => deps.getIssue(s.ref)));
   const cache = new Map<string, MergedPr[]>();
   const opened: OpenedTreePr[] = [];
+  const managed = hasGhcLabel(root.labels);
   for (const repo of repos) {
-    const body = renderTreePrBody(root, await treePrLines(root, repo, subs, (sub) => transitMerge(sub, cache)));
-    const base = await repoDefaultBranch(repo);
-    const out = await runOk(
-      ["gh", "pr", "create", "--repo", repoKey(repo), "--head", transit, "--base", base, "--title", `Tree ${refKey(root.ref)}: ${root.title}`, "--body-file", "-"],
-      { stdin: body },
-    );
+    const body = renderTreePrBody(root, await treePrLines(root, repo, subs, (sub) => deps.transitMerge(sub, cache)));
+    const base = await deps.repoDefaultBranch(repo);
+    const out = await deps.createPr({
+      repo,
+      head: transit,
+      base,
+      title: `Tree ${refKey(root.ref)}: ${root.title}`,
+      body,
+    });
     const url = out.trim().split("\n").at(-1) ?? "";
     const number = Number(/\/pull\/(\d+)$/.exec(url)?.[1]);
     if (!Number.isInteger(number)) throw new EnvError(`gh pr create for ${repoKey(repo)} printed no PR URL: ${out.trim()}`);
-    opened.push({ repo, pr: { repo, number }, url });
+    const pr: Ref = { repo, number };
+    if (managed) {
+      await deps.ensureLabel(repo, GHC_LABEL);
+      await deps.addLabel(pr, GHC_LABEL);
+    }
+    opened.push({ repo, pr, url });
   }
   return opened;
 }

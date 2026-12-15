@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { parseIssue, parseRoot } from "./issue.ts";
 import { ROLES, SCENES, SHAPES } from "./model.ts";
 import { parseRepo } from "./ref.ts";
-import { renderTemplate, type TemplateSpec } from "./template.ts";
+import { PLAIN_PR_TEMPLATE, renderTemplate, type TemplateSpec } from "./template.ts";
 
 const repo = parseRepo("acme/app") ?? (() => { throw new Error("repo"); })();
 const SESSION = "01a2426c-b9b9-732e-a936-0f577e60011f";
@@ -33,5 +33,17 @@ describe("ghc template", () => {
     const text = renderTemplate({ kind: "child", role: "发现", scene: "界面" }, SESSION);
     expect(text).toContain("![<画面说明>](<截图链接>)");
     expect(renderTemplate({ kind: "standalone", scene: "工具行为" }, SESSION)).not.toContain("![");
+  });
+
+  test("plain-pr renders a concise evidence-free PR template", () => {
+    const text = renderTemplate({ kind: "plain-pr" }, SESSION);
+    expect(text).toBe(PLAIN_PR_TEMPLATE);
+    expect(text).toContain("## 摘要");
+    expect(text).toContain("## 改动说明");
+    expect(text).toContain("## 关联（可选）");
+    expect(text).toContain("- Closes <owner>/<repo>#<N>");
+    expect(text).not.toContain("证据");
+    expect(text).not.toContain("ghc ev");
+    expect(text).not.toContain("Session：");
   });
 });

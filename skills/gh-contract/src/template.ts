@@ -6,7 +6,24 @@ export type TemplateSpec =
   | { readonly kind: "child"; readonly role: Role; readonly scene: Scene }
   | { readonly kind: "root"; readonly shape: Shape }
   | { readonly kind: "no-code"; readonly child: boolean }
-  | { readonly kind: "integration" };
+  | { readonly kind: "integration" }
+  | { readonly kind: "plain-pr" };
+
+type IssueTemplateSpec = Exclude<TemplateSpec, { readonly kind: "plain-pr" }>;
+
+const PLAIN_PR_LINES = [
+  "## 摘要",
+  "",
+  "<1–3 句：本次改动的目的与结果。>",
+  "",
+  "## 改动说明",
+  "",
+  "- <核心改动点与影响范围>",
+  "",
+  "## 关联（可选）",
+  "",
+  "- Closes <owner>/<repo>#<N>",
+];
 
 const OBSERVATION = (entry: string, seen: string, picture: boolean): string[] => [
   "### 观察 1",
@@ -20,7 +37,7 @@ const OBSERVATION = (entry: string, seen: string, picture: boolean): string[] =>
 const SEEN = "原样记录：引用块、行内代码，或下一行缩进的代码块";
 const FACE_LIST = FACES.join("|");
 
-function headLines(spec: TemplateSpec, session: string): string[] {
+function headLines(spec: IssueTemplateSpec, session: string): string[] {
   const s = session.includes(" ") ? `Session：${session}` : `Session：omp ${session}`;
   const bundle = "现场包：<ghc scene publish 输出的链接；目标 repo 私有时删去这一行>";
   switch (spec.kind) {
@@ -37,7 +54,7 @@ function headLines(spec: TemplateSpec, session: string): string[] {
   }
 }
 
-function testForm(spec: TemplateSpec): string {
+function testForm(spec: IssueTemplateSpec): string {
   switch (spec.kind) {
     case "child":
       return spec.role === "owner" ? "最薄入口" : "集成";
@@ -46,7 +63,7 @@ function testForm(spec: TemplateSpec): string {
   }
 }
 
-function sectionBody(title: string, spec: TemplateSpec): string[] {
+function sectionBody(title: string, spec: IssueTemplateSpec): string[] {
   const noCode = spec.kind === "no-code";
   switch (title) {
     case "原始意图":
@@ -118,7 +135,7 @@ function sectionBody(title: string, spec: TemplateSpec): string[] {
   }
 }
 
-function sectionsOf(spec: TemplateSpec): readonly string[] {
+function sectionsOf(spec: IssueTemplateSpec): readonly string[] {
   switch (spec.kind) {
     case "standalone":
       return layoutOf("standard", false, null).sections;
@@ -133,9 +150,11 @@ function sectionsOf(spec: TemplateSpec): readonly string[] {
   }
 }
 
-/** The empty body for one route: head lines and every section of its layout, in order, with a prompt for each. */
 export function renderTemplate(spec: TemplateSpec, session: string): string {
+  if (spec.kind === "plain-pr") return `${PLAIN_PR_LINES.join("\n")}\n`;
   const out = [...headLines(spec, session)];
   for (const title of sectionsOf(spec)) out.push("", `## ${title}`, "", ...sectionBody(title, spec));
   return `${out.join("\n")}\n`;
 }
+
+export const PLAIN_PR_TEMPLATE = renderTemplate({ kind: "plain-pr" }, "");

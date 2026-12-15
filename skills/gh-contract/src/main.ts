@@ -8,7 +8,7 @@ import { evCheck, evPublish } from "./evidence/publish.ts";
 import { evReplay } from "./evidence/replay.ts";
 import { fetchWithReport, sceneLines, sceneWarnings } from "./fetch.ts";
 import { gateEntries, headerFor, latestValid, verdictText } from "./gate.ts";
-import { getIssue, getPr } from "./github.ts";
+import { getIssue, getPr, hasGhcLabel } from "./github.ts";
 import { landCommand } from "./land.ts";
 import { lint, lintDraft } from "./lint.ts";
 import { mergeReadyCommand } from "./merge.ts";
@@ -30,8 +30,8 @@ const HELP = `ghc — GitHub issue/PR 内容契约
                                               新建现场包暂存区（调查时用）
   ghc scene commit <name> <path>... [--json]  把调查用到的文件/目录存入暂存区（同仓库同路径后者覆盖）
   ghc scene publish <name> [--json]           发布到公开 Silo bucket，输出要写进 issue 头部的 现场包/Session 行
-  ghc template --scene <场景> | --role <角色> --scene <场景> | --shape <树形> | --no-code [--child] | --integration
-                                              输出这条路由的 issue 空模板：独立 issue、树内 child、树根、无代码变更、总体验收
+  ghc template --scene <场景> | --role <角色> --scene <场景> | --shape <树形> | --no-code [--child] | --integration | --pr
+                                              输出 issue 空模板，或普通 PR 正文模板（--pr，无证据要求）
   ghc lint <ref> [--tree] [--json]            检查 issue / PR / 整棵 issue 树
   ghc lint --file <草稿.md> [--child] [--repo owner/repo] [--json]
                                               发布前离线检查一份 issue 草稿（--child：树内 child）
@@ -50,12 +50,12 @@ const HELP = `ghc — GitHub issue/PR 内容契约
   ghc gate header <PR> --result PASS|FAIL|FAIL@Gate1..6 [--design REF] [--json]
                                               review 结论 comment 的第一行（含当前 patch）
   ghc gate list <PR> [--json]                 列出 review 结论的 patch 与有效性，以及当前 patch
-  ghc merge-ready <交付 PR> --issue <ref> [--head <sha>] [--json]
-                                              交付 PR 合入中转分支前的检查：OPEN、可合并、HEAD 固定、身份与落点、当前补丁 PASS；不等检查、不要证据
+  ghc merge-ready <PR> [--issue <ref>] [--head <sha>] [--json]
+                                              带 ghc 标签的交付 PR 需要 --issue <ref> 并走完整契约检查；未打 ghc 标签的 PR 跳过契约检查，仅检查 OPEN/可合并
   ghc merge-ready <中转根> --tree [--json]
                                               中转根合入默认分支前的检查：交付 PR 与全部 sub-issue 已合入中转分支、中转 PR 检查通过、验收证据覆盖当前补丁
-  ghc land <交付 PR> --issue <ref> [--checkout PATH] [--timeout SEC] [--json]
-                                              rebase 到中转分支、不等检查、squash 合入中转分支（读回 MERGED）
+  ghc land <PR> [--issue <ref>] [--checkout PATH] [--timeout SEC] [--json]
+                                              带 ghc 标签的交付 PR 需要 --issue <ref> 并合入中转分支；未打 ghc 标签的 PR 跳过契约检查，仅托管合并（默认分支按队列或直合）
   ghc land <中转根> --tree [--timeout SEC] [--json]
                                               核对中转根合并前提后，交由仓库 merge queue（原生 / 标签队列）或直接末步 rebase+等检查+squash 合入默认分支，读回中转根与全部 sub-issue CLOSED
 
@@ -131,10 +131,12 @@ function templateSpec(f: Flags): TemplateSpec {
   const shape: Shape | null = pick("--shape", one(f, "--shape"), SHAPES);
   const noCode = f.bools.has("--no-code");
   const integration = f.bools.has("--integration");
+  const plainPr = f.bools.has("--pr");
   const child = f.bools.has("--child");
-  const routes = [scene !== null || role !== null, shape !== null, noCode, integration].filter(Boolean).length;
-  if (routes !== 1) throw new UsageError("template 只选一条路由：--scene [--role]、--shape、--no-code [--child] 或 --integration");
+  const routes = [scene !== null || role !== null, shape !== null, noCode, integration, plainPr].filter(Boolean).length;
+  if (routes !== 1) throw new UsageError("template 只选一条路由：--scene [--role]、--shape、--no-code [--child]、--integration 或 --pr");
   if (child && !noCode) throw new UsageError("--child 只用于 --no-code：实现 child 用 --role");
+  if (plainPr) return { kind: "plain-pr" };
   if (shape !== null) return { kind: "root", shape };
   if (noCode) return { kind: "no-code", child };
   if (integration) return { kind: "integration" };
@@ -161,7 +163,8 @@ issue 的 --checkout 是现场包对比用的已有检出（可多个）；PR �
   ghc template --role <owner|跟随|迁移|发现> --scene <场景> [--json]
   ghc template --shape <根因扩散|外部变更|新能力|发现成组|追溯> [--json]
   ghc template --no-code [--child] [--json]
-  ghc template --integration [--json]`,
+  ghc template --integration [--json]
+  ghc template --pr [--json]`,
   lint: `用法：
   ghc lint <ref> [--tree] [--json]
   ghc lint --file <草稿.md> [--child] [--repo owner/repo] [--json]
@@ -193,14 +196,16 @@ issue 的 --checkout 是现场包对比用的已有检出（可多个）；PR �
   "gate list": `用法：ghc gate list <PR> [--json]
 列出 PR 上全部 review 结论的有效性与当前 patch。`,
   "merge-ready": `用法：
-  ghc merge-ready <交付 PR> --issue <ref> [--head <sha>] [--json]
+  ghc merge-ready <PR> [--issue <ref>] [--head <sha>] [--json]
   ghc merge-ready <中转根> --tree [--json]
-交付 PR：合入中转分支前的检查（OPEN、可合并、HEAD 固定、身份与落点、当前补丁 PASS），不等检查、不要证据。
+带 ghc 标签的交付 PR：需要 --issue <ref>，检查合入中转分支前的全部契约前提（OPEN、可合并、HEAD 固定、身份与落点、当前补丁 PASS）。
+未打 ghc 标签的 PR：不需要 --issue，跳过全部契约检查，仅检查 OPEN、可合并与可选 --head，由 ghc 托管合并。
 --tree：中转根合入默认分支前的检查（交付 PR 与全部 sub-issue 已合入中转分支、中转 PR 检查通过、验收证据覆盖当前补丁）。`,
   land: `用法：
-  ghc land <交付 PR> --issue <ref> [--checkout PATH] [--timeout SEC] [--json]
+  ghc land <PR> [--issue <ref>] [--checkout PATH] [--timeout SEC] [--json]
   ghc land <中转根> --tree [--timeout SEC] [--json]
-交付 PR：rebase 到中转分支、不等检查、squash 合入中转分支，读回 MERGED。
+带 ghc 标签的交付 PR：需要 --issue <ref>，rebase 到中转分支、不等检查、squash 合入中转分支，读回 MERGED。
+未打 ghc 标签的 PR：不需要 --issue，跳过全部契约检查，仅托管合并（指向默认分支时按仓库 merge queue 或 rebase+等检查+squash 落盘；非默认分支直接 rebase+squash）。
 --tree：核对合并前提与验收证据后，交由仓库 merge queue（原生 merge queue / merge-queue 标签队列）入队等待合入，无队列时执行末步 rebase（u0 不变时不重采证据）、等检查与 squash 合入默认分支，最后读回中转根与全部 sub-issue CLOSED。`,
 };
 
@@ -294,6 +299,9 @@ async function main(argv: readonly string[], json: boolean): Promise<number> {
       } else {
         process.stdout.write(`${report.dir}\n`);
         process.stderr.write(`ghc fetch: ${summary}\n`);
+        if (!report.ghcManaged) {
+          process.stderr.write("  未打 ghc 标签：不做契约检查，ghc 仅托管合并（普通 PR 模板：ghc template --pr）\n");
+        }
         for (const l of sceneLines(report)) process.stderr.write(`  ${l}\n`);
         for (const w of warnings) process.stderr.write(`WARN  ${w}\n`);
         for (const s of nextSteps) process.stderr.write(`下一步：${s}\n`);
@@ -328,13 +336,23 @@ async function main(argv: readonly string[], json: boolean): Promise<number> {
       }
     }
     case "template": {
-      const f = parseFlags(tailArgs(sub, rest), ["--scene", "--role", "--shape"], ["--no-code", "--child", "--integration"]);
+      const f = parseFlags(tailArgs(sub, rest), ["--scene", "--role", "--shape"], ["--no-code", "--child", "--integration", "--pr"]);
       ensureMaxPositional(f, 0, "template");
       const detected = sessionFromEnv();
       const session = detected === null ? "<omp|agy|claude|codex> <会话 id>" : `${detected.harness} ${detected.id}`;
-      const text = renderTemplate(templateSpec(f), session);
+      const spec = templateSpec(f);
+      const text = renderTemplate(spec, session);
       if (json) {
-        writeJson({ ok: true, command: "template", status: "pass", summary: "issue 模板", reasons: [], warnings: [], nextSteps: [], data: { text } });
+        writeJson({
+          ok: true,
+          command: "template",
+          status: "pass",
+          summary: spec.kind === "plain-pr" ? "普通 PR 模板（无证据要求）" : "issue 模板",
+          reasons: [],
+          warnings: [],
+          nextSteps: [],
+          data: { text },
+        });
       } else {
         process.stdout.write(text);
       }
@@ -414,6 +432,27 @@ async function main(argv: readonly string[], json: boolean): Promise<number> {
         const result = one(f, "--result");
         if (result === null) throw new UsageError("gate header 需要 --result（PASS、FAIL 或 FAIL@Gate1..FAIL@Gate6）");
         const pr = await getPr(parseRefArg(f.positional[0], "PR"));
+        if (!hasGhcLabel(pr.labels)) {
+          const prKey = refKey(pr.ref);
+          const summary = `${prKey} 未打 ghc 标签，不做 review Gate 检查，ghc 仅托管合并；普通 PR 模板见 ghc template --pr`;
+          const nextSteps = ["普通 PR 模板（无证据要求）：ghc template --pr", `托管合并：ghc land ${prKey}`];
+          if (json) {
+            writeJson({
+              ok: true,
+              command: "gate header",
+              status: "noop",
+              target: { kind: "pr", ref: prKey },
+              summary,
+              reasons: [],
+              warnings: [],
+              nextSteps,
+              data: { skipped: true, reason: "unlabeled" },
+            });
+          } else {
+            process.stdout.write(`${summary}\n`);
+          }
+          return 0;
+        }
         const target = checkIdentity(pr, null).target;
         if (target === null) {
           throw new UsageError("PR 正文第一行没有 Closes，无法确定 issue", {
@@ -447,6 +486,27 @@ async function main(argv: readonly string[], json: boolean): Promise<number> {
       const f = parseFlags(rest, [], []);
       ensureMaxPositional(f, 1, "gate list");
       const pr = await getPr(parseRefArg(f.positional[0], "PR"));
+      if (!hasGhcLabel(pr.labels)) {
+        const prKey = refKey(pr.ref);
+        const summary = `${prKey} 未打 ghc 标签，不做 review Gate 检查，ghc 仅托管合并；普通 PR 模板见 ghc template --pr`;
+        const nextSteps = ["普通 PR 模板（无证据要求）：ghc template --pr", `托管合并：ghc land ${prKey}`];
+        if (json) {
+          writeJson({
+            ok: true,
+            command: "gate list",
+            status: "noop",
+            target: { kind: "pr", ref: prKey },
+            summary,
+            reasons: [],
+            warnings: [],
+            nextSteps,
+            data: { skipped: true, reason: "unlabeled" },
+          });
+        } else {
+          process.stdout.write(`${summary}\n`);
+        }
+        return 0;
+      }
       const target = checkIdentity(pr, null).target;
       if (target === null) {
         throw new UsageError("PR 正文第一行没有 Closes，无法确定 issue", {
@@ -546,10 +606,11 @@ async function main(argv: readonly string[], json: boolean): Promise<number> {
       if (isTree && (one(f, "--issue") !== null || one(f, "--head") !== null)) {
         throw new UsageError("merge-ready --tree 不能与 --issue 或 --head 同时使用");
       }
-      const ref = parseRefArg(f.positional[0], "交付 PR 或中转根");
+      const ref = parseRefArg(f.positional[0], "PR 或中转根");
+      const issueArg = one(f, "--issue");
       return mergeReadyCommand(ref, {
         tree: isTree,
-        issue: isTree ? null : parseRefArg(one(f, "--issue") ?? undefined, "--issue"),
+        issue: isTree || issueArg === null ? null : parseRefArg(issueArg, "--issue"),
         head: one(f, "--head"),
         json,
       });
@@ -564,10 +625,11 @@ async function main(argv: readonly string[], json: boolean): Promise<number> {
       const raw = one(f, "--timeout");
       const timeoutSeconds = raw === null ? 1800 : Number(raw);
       if (!Number.isFinite(timeoutSeconds) || timeoutSeconds <= 0) throw new UsageError("--timeout 必须是正数秒");
-      const ref = parseRefArg(f.positional[0], "交付 PR 或中转根");
+      const ref = parseRefArg(f.positional[0], "PR 或中转根");
+      const issueArg = one(f, "--issue");
       return landCommand(ref, {
         tree: isTree,
-        issue: isTree ? null : parseRefArg(one(f, "--issue") ?? undefined, "--issue"),
+        issue: isTree || issueArg === null ? null : parseRefArg(issueArg, "--issue"),
         checkout: one(f, "--checkout"),
         pollSeconds: 20,
         timeoutSeconds,

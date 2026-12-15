@@ -4,13 +4,14 @@ import { type CheckResult, describe } from "./evidence/check.ts";
 import { integrationMerges, runCheck, type Target, transitMerge } from "./evidence/publish.ts";
 import { type PackHead, packComplete, parsePack } from "./evidence/render.ts";
 import { gateEntries, latestValid, verdictText } from "./gate.ts";
-import { branchHead, compareDiff, getIssue, getPr, type IssueData, type MergedPr, type PrData, prsFrom, repoDefaultBranch } from "./github.ts";
+import { branchHead, compareDiff, getIssue, getPr, hasGhcLabel, type IssueData, type MergedPr, type PrData, prsFrom, repoDefaultBranch } from "./github.ts";
 import { codeRepo, type IssueBody, isRootText, outcomesDigest, parseIssue } from "./issue.ts";
 import { formatDiagnostic } from "./lint.ts";
 import { type Diagnostic, err } from "./model.ts";
 import { type CommandStatus, type JsonEnvelope, writeJson } from "./output.ts";
 import { type PatchId, type PatchIds, patchIdsOfDiff, prPatchIds } from "./patch.ts";
 import { checkBody, checkIdentity, checkNoCode, checkPlacement, checkTreePr } from "./pr.ts";
+import { UsageError } from "./proc.ts";
 import { type Ref, type Repo, refKey, repoKey, sameRef, sameRepo, treeBranch } from "./ref.ts";
 
 export type MergeDeps = {
@@ -58,25 +59,88 @@ function assessPrMergeReady(
   return { diagnostics: d, checked };
 }
 
+export function assessUnlabeledPrMergeReady(
+  pr: PrData,
+  o: { readonly head: string | null },
+): { readonly diagnostics: Diagnostic[]; readonly checked: readonly string[] } {
+  const d: Diagnostic[] = [];
+  if (pr.state !== "OPEN") d.push(err("pr", `PR 状态是 ${pr.state}（必须为 OPEN）`));
+  if (pr.mergeable === "CONFLICTING") d.push(err("pr", `mergeable = CONFLICTING（存在合并冲突，先 rebase ${pr.baseRefName} 解决冲突）`));
+  else if (pr.mergeable !== "MERGEABLE") d.push(err("pr", `mergeable = ${pr.mergeable}（GitHub 正在计算可合并性，稍后重试）`));
+  if (o.head !== null && pr.headRefOid !== o.head) d.push(err("pr", `HEAD 是 ${pr.headRefOid}，授权的是 ${o.head}`));
+  const checked = [
+    "模式=未打 ghc 标签（跳过契约检查，仅托管合并）",
+    `PR 状态=${pr.state}, mergeable=${pr.mergeable}`,
+    `目标分支=${pr.baseRefName}`,
+  ];
+  return { diagnostics: d, checked };
+}
+
 export async function checkPrMergeReady(pr: PrData, issue: IssueData, o: { readonly issue: Ref; readonly head: string | null }, deps: MergeDeps): Promise<Diagnostic[]> {
+  if (!hasGhcLabel(pr.labels)) return assessUnlabeledPrMergeReady(pr, { head: o.head }).diagnostics;
   return assessPrMergeReady(pr, issue, o, deps).diagnostics;
 }
 
-export async function prMergeReady(ref: Ref, o: { readonly issue: Ref; readonly head: string | null }): Promise<Diagnostic[]> {
-  return (await prMergeReadyDetail(ref, o)).diagnostics;
+export type PrMergeReadyDeps = {
+  readonly getPr: (ref: Ref) => Promise<PrData>;
+  readonly getIssue: (ref: Ref) => Promise<IssueData>;
+  readonly prPatchIds: (ref: Ref) => Promise<PatchIds>;
+  readonly checkNoCode: typeof checkNoCode;
+};
+
+const LIVE_PR_MERGE_READY: PrMergeReadyDeps = { getPr, getIssue, prPatchIds, checkNoCode };
+
+export type PrMergeReadyDetail =
+  | {
+      readonly managed: false;
+      readonly diagnostics: readonly Diagnostic[];
+      readonly checked: readonly string[];
+      readonly head: string;
+    }
+  | {
+      readonly managed: true;
+      readonly issue: Ref;
+      readonly diagnostics: readonly Diagnostic[];
+      readonly checked: readonly string[];
+      readonly patch: PatchId;
+      readonly patchU0: PatchId;
+      readonly head: string;
+    };
+
+export async function prMergeReady(
+  ref: Ref,
+  o: { readonly issue: Ref | null; readonly head: string | null },
+  deps: PrMergeReadyDeps = LIVE_PR_MERGE_READY,
+): Promise<Diagnostic[]> {
+  return [...(await prMergeReadyDetail(ref, o, deps)).diagnostics];
 }
 
-async function prMergeReadyDetail(
+export async function prMergeReadyDetail(
   ref: Ref,
-  o: { readonly issue: Ref; readonly head: string | null },
-): Promise<{ readonly diagnostics: Diagnostic[]; readonly checked: readonly string[]; readonly patch: PatchId; readonly patchU0: PatchId; readonly head: string }> {
-  const pr = await getPr(ref);
-  const issue = await getIssue(o.issue);
-  const { patchId: patch, patchIdU0: patchU0 } = await prPatchIds(ref);
+  o: { readonly issue: Ref | null; readonly head: string | null },
+  deps: PrMergeReadyDeps = LIVE_PR_MERGE_READY,
+): Promise<PrMergeReadyDetail> {
+  const pr = await deps.getPr(ref);
+  if (!hasGhcLabel(pr.labels)) {
+    const assessed = assessUnlabeledPrMergeReady(pr, { head: o.head });
+    return {
+      managed: false,
+      diagnostics: assessed.diagnostics,
+      checked: assessed.checked,
+      head: pr.headRefOid,
+    };
+  }
+  if (o.issue === null) {
+    throw new UsageError("带 ghc 标签的交付 PR 需要 --issue <ref>；中转根请使用 --tree");
+  }
+  const issue = await deps.getIssue(o.issue);
+  const { patchId: patch, patchIdU0: patchU0 } = await deps.prPatchIds(ref);
   const body = parseIssue(issue.body, { repo: issue.ref.repo, hasParent: issue.parent !== null }).value;
-  const extra = body !== null && body.kind === "no-code" ? (await checkNoCode(pr, body)).diagnostics : [];
-  const assessed = assessPrMergeReady(pr, issue, o, { patch, patchU0 });
+  const extra = body !== null && body.kind === "no-code" ? (await deps.checkNoCode(pr, body)).diagnostics : [];
+  const assessed = assessPrMergeReady(pr, issue, { issue: o.issue, head: o.head }, { patch, patchU0 });
   return {
+    managed: true,
+    issue: o.issue,
     diagnostics: [...extra, ...assessed.diagnostics],
     checked: assessed.checked,
     patch,
@@ -201,8 +265,43 @@ export type TreeStatusOptions = {
   readonly deferEvidence?: boolean;
 };
 
+async function unlabeledTreeStatus(root: IssueData, deps: TreeDeps): Promise<TreeStatus> {
+  const transit = treeBranch(root.ref);
+  const repo = root.ref.repo;
+  const open = await deps.prsFrom(repo, transit, "open");
+  const merged = await deps.prsFrom(repo, transit, "merged");
+  const d: Diagnostic[] = [];
+  const waiting: Diagnostic[] = [];
+  const missingTreePr: Diagnostic[] = [];
+  const missingTreePrRepos: Repo[] = [];
+  const treePrs: { repo: Repo; pr: Ref }[] = [];
+  if (open.length === 0) {
+    if (merged.length === 0) {
+      const missing = err(refKey(root.ref), "未打 ghc 标签且没有找到中转分支 PR；普通 PR 请直接运行 ghc merge-ready <PR> 或 ghc land <PR>");
+      d.push(missing);
+      missingTreePr.push(missing);
+      missingTreePrRepos.push(repo);
+    }
+  } else {
+    for (const r of open) {
+      const pr = await deps.getPr(r);
+      if (pr.state !== "OPEN") d.push(err(refKey(r), `PR 状态是 ${pr.state}（必须为 OPEN）`));
+      if (pr.mergeable === "CONFLICTING") d.push(err(refKey(r), "mergeable = CONFLICTING（存在合并冲突，先解决冲突）"));
+      else if (pr.mergeable !== "MERGEABLE") {
+        const w = err(refKey(r), `mergeable = ${pr.mergeable}（GitHub 正在计算可合并性，稍后重试）`);
+        waiting.push(w);
+        d.push(w);
+      }
+      treePrs.push({ repo, pr: r });
+    }
+  }
+  const blocking = d.filter((x) => x.severity === "error" && !waiting.includes(x) && !missingTreePr.includes(x));
+  return { root, repos: [repo], treePrs, transitTips: [], problems: d, missingTreePrRepos, waiting, blocking };
+}
+
 export async function treeStatus(rootRef: Ref, deps: TreeDeps = TREE_DEPS, opts: TreeStatusOptions = {}): Promise<TreeStatus> {
   const root = await deps.getIssue(rootRef);
+  if (!hasGhcLabel(root.labels)) return unlabeledTreeStatus(root, deps);
   const rootKey = refKey(root.ref);
   const notRoot = (message: string): TreeStatus => {
     const problem = err(rootKey, message);
@@ -367,12 +466,45 @@ export async function mergeReadyCommand(
     return ok ? 0 : 1;
   }
 
-  const issueRef = opts.issue as Ref;
-  const detail = await prMergeReadyDetail(ref, { issue: issueRef, head: opts.head });
+  const detail = await prMergeReadyDetail(ref, { issue: opts.issue, head: opts.head });
   const errors = detail.diagnostics.filter((p) => p.severity === "error");
   const warnings = detail.diagnostics.filter((p) => p.severity === "warn");
   const ok = errors.length === 0;
   const cmdStatus: CommandStatus = ok ? (warnings.length > 0 ? "warn" : "pass") : "fail";
+  if (!detail.managed) {
+    const summary = ok
+      ? `READY ${refKey(ref)} (未打 ghc 标签：跳过契约检查，仅托管合并)`
+      : `NOT READY ${refKey(ref)} (未打 ghc 标签：跳过契约检查，仅托管合并)：${errors.length} 个错误，${warnings.length} 条警告`;
+    const nextSteps = ok
+      ? [`运行 ghc land ${refKey(ref)} 托管合并`, "普通 PR 模板：ghc template --pr"]
+      : [`解决上述阻塞项后重跑 ghc merge-ready ${refKey(ref)}`, "普通 PR 模板：ghc template --pr"];
+    if (opts.json) {
+      const envelope: JsonEnvelope = {
+        ok,
+        command: "merge-ready",
+        status: cmdStatus,
+        target: { kind: "pr", ref: refKey(ref), head: detail.head, managed: false },
+        summary,
+        reasons: errors.map(formatDiagnostic),
+        warnings: warnings.map(formatDiagnostic),
+        nextSteps,
+        data: {
+          managed: false,
+          checked: detail.checked,
+          head: detail.head,
+          diagnostics: detail.diagnostics,
+        },
+      };
+      writeJson(envelope);
+      return ok ? 0 : 1;
+    }
+    for (const p of detail.diagnostics) process.stdout.write(`${formatDiagnostic(p)}\n`);
+    if (ok) for (const c of detail.checked) process.stdout.write(`✓ ${c}\n`);
+    process.stdout.write(`${summary}\n`);
+    for (const s of nextSteps) process.stdout.write(`下一步：${s}\n`);
+    return ok ? 0 : 1;
+  }
+  const issueRef = detail.issue;
   const summary = ok
     ? `READY ${refKey(ref)} (PR for ${refKey(issueRef)})：满足全部合并前提（patch ${detail.patch.slice(0, 7)}，${warnings.length} 条警告）`
     : `NOT READY ${refKey(ref)} (PR for ${refKey(issueRef)})：${errors.length} 个错误，${warnings.length} 条警告`;

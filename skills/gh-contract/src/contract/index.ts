@@ -4,8 +4,11 @@ export type { ReplayOptions, ReplayReport } from "../evidence/replay.ts";
 export { fetchWithReport } from "../fetch.ts";
 export { parseVerdict, type Verdict, verdictText } from "../gate.ts";
 export {
+  ensureLabel,
+  GHC_LABEL,
   getIssue,
   getPr,
+  hasGhcLabel,
   MERGE_QUEUE_LABELS,
   type MergeQueueMode,
   postComment,

@@ -2,7 +2,7 @@
 
 import { readdir } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
-import { getIssue, getPr, type IssueData, objectKind } from "./github.ts";
+import { getIssue, getPr, hasGhcLabel, type IssueData, objectKind, type PrData } from "./github.ts";
 import { type IssueBody, isRootText, issueKindOf, parseIssue, parseRoot, roleOf } from "./issue.ts";
 import { parseDoc } from "./markdown.ts";
 import { type Diagnostic, err, rolesFor } from "./model.ts";
@@ -17,6 +17,7 @@ export type LintSummary = {
   readonly subkind: string;
   readonly checked: readonly string[];
   readonly diagnostics: readonly Diagnostic[];
+  readonly skipped?: "unlabeled";
 };
 
 export function formatDiagnostic(x: Diagnostic): string {
@@ -56,16 +57,43 @@ function summarizeText(node: Node, hasParent: boolean, isRoot: boolean): LintSum
 }
 
 export function summarizeIssue(issue: IssueData): LintSummary {
+  if (!hasGhcLabel(issue.labels)) {
+    return {
+      kind: "issue",
+      ref: refKey(issue.ref),
+      subkind: "unlabeled",
+      checked: [],
+      diagnostics: [],
+      skipped: "unlabeled",
+    };
+  }
   return summarizeText({ ref: issue.ref, repo: issue.ref.repo, label: refKey(issue.ref), text: issue.body }, issue.parent !== null, isRootText(issue.body));
 }
+
+export type PrLintDeps = {
+  readonly getPr: (ref: Ref) => Promise<PrData>;
+  readonly getIssue: (ref: Ref) => Promise<IssueData>;
+};
+
+const LIVE_PR: PrLintDeps = { getPr, getIssue };
 
 export async function lintPr(ref: Ref): Promise<Diagnostic[]> {
   return (await summarizePr(ref)).diagnostics as Diagnostic[];
 }
 
-async function summarizePr(ref: Ref): Promise<LintSummary> {
-  const pr = await getPr(ref);
+export async function summarizePr(ref: Ref, deps: PrLintDeps = LIVE_PR): Promise<LintSummary> {
+  const pr = await deps.getPr(ref);
   const key = refKey(ref);
+  if (!hasGhcLabel(pr.labels)) {
+    return {
+      kind: "pr",
+      ref: key,
+      subkind: "unlabeled",
+      checked: [],
+      diagnostics: [],
+      skipped: "unlabeled",
+    };
+  }
   const id = checkIdentity(pr, null);
   if (id.target === null) {
     return {
@@ -77,7 +105,7 @@ async function summarizePr(ref: Ref): Promise<LintSummary> {
     };
   }
   if (id.target.kind === "tree") {
-    const root = await getIssue(id.target.root);
+    const root = await deps.getIssue(id.target.root);
     return {
       kind: "pr",
       ref: key,
@@ -86,7 +114,7 @@ async function summarizePr(ref: Ref): Promise<LintSummary> {
       diagnostics: [...id.diagnostics, ...checkTreePr(pr, root)],
     };
   }
-  const issue = await getIssue(id.target.issue);
+  const issue = await deps.getIssue(id.target.issue);
   const parsed = parseIssue(issue.body, { repo: issue.ref.repo, hasParent: issue.parent !== null });
   const d = [...id.diagnostics, ...checkPlacement(pr, issue)];
   const checked = ["PR 身份与 draft", "目标分支是所属中转分支"];
@@ -178,6 +206,16 @@ const LIVE: TreeLintDeps = { getIssue };
 export async function summarizeTree(umbrella: Ref, deps: TreeLintDeps = LIVE): Promise<LintSummary> {
   const root = await deps.getIssue(umbrella);
   const key = refKey(umbrella);
+  if (!hasGhcLabel(root.labels)) {
+    return {
+      kind: "tree",
+      ref: key,
+      subkind: "unlabeled",
+      checked: [],
+      diagnostics: [],
+      skipped: "unlabeled",
+    };
+  }
   if (!isRootText(root.body)) {
     return {
       kind: "tree",
@@ -260,6 +298,31 @@ export async function summarizeDraftDir(dir: string, repo: Repo): Promise<LintSu
 }
 
 function report(res: LintSummary, command: string, rerun: string, json: boolean): number {
+  if (res.skipped === "unlabeled") {
+    const summary = `SKIP ${res.ref} (${res.kind}/unlabeled)：未打 ghc 标签，不做任何检查，ghc 仅托管合并`;
+    const nextSteps = [
+      "普通 PR 模板（无证据要求）：ghc template --pr",
+      res.kind === "pr" ? `托管合并：ghc land ${res.ref}` : "托管合并：ghc land <PR>",
+    ];
+    if (json) {
+      const envelope: JsonEnvelope = {
+        ok: true,
+        command,
+        status: "noop",
+        target: { kind: res.kind, ref: res.ref, subkind: res.subkind },
+        summary,
+        reasons: [],
+        warnings: [],
+        nextSteps,
+        data: { skipped: true, reason: "unlabeled", checked: [], errorCount: 0, warningCount: 0, diagnostics: [] },
+      };
+      writeJson(envelope);
+      return 0;
+    }
+    process.stdout.write(`${summary}\n`);
+    for (const s of nextSteps) process.stdout.write(`下一步：${s}\n`);
+    return 0;
+  }
   const errors = res.diagnostics.filter((x) => x.severity === "error");
   const warnings = res.diagnostics.filter((x) => x.severity === "warn");
   const status: CommandStatus = errors.length > 0 ? "fail" : warnings.length > 0 ? "warn" : "pass";
@@ -290,12 +353,20 @@ function report(res: LintSummary, command: string, rerun: string, json: boolean)
   return errors.length === 0 ? 0 : 1;
 }
 
-export async function lint(ref: Ref, tree: boolean, opts: { readonly json?: boolean } = {}): Promise<number> {
+export type LintDeps = {
+  readonly objectKind: (ref: Ref) => Promise<"Issue" | "PullRequest">;
+  readonly getIssue: (ref: Ref) => Promise<IssueData>;
+  readonly getPr: (ref: Ref) => Promise<PrData>;
+};
+
+const LIVE_LINT: LintDeps = { objectKind, getIssue, getPr };
+
+export async function lint(ref: Ref, tree: boolean, opts: { readonly json?: boolean } = {}, deps: LintDeps = LIVE_LINT): Promise<number> {
   const res = tree
-    ? await summarizeTree(ref)
-    : (await objectKind(ref)) === "PullRequest"
-      ? await summarizePr(ref)
-      : summarizeIssue(await getIssue(ref));
+    ? await summarizeTree(ref, { getIssue: deps.getIssue })
+    : (await deps.objectKind(ref)) === "PullRequest"
+      ? await summarizePr(ref, { getPr: deps.getPr, getIssue: deps.getIssue })
+      : summarizeIssue(await deps.getIssue(ref));
   return report(res, tree ? "lint --tree" : "lint", `ghc lint ${res.ref}${tree ? " --tree" : ""}`, opts.json === true);
 }
 

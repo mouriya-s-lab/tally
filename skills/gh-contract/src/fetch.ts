@@ -5,7 +5,7 @@ import { mkdir, rm } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { type Checkout, checkoutAt, checkoutDetached, cloneRepo, fetchRefs, headOf, isClean } from "./git.ts";
-import { type Comment, getIssue, getPr, type IssueData, objectKind, type PrData } from "./github.ts";
+import { type Comment, getIssue, getPr, hasGhcLabel, type IssueData, objectKind, type PrData } from "./github.ts";
 import { type Harness, type IssueMeta, parseIssue, parseMeta, type SceneBundle, type SessionRef } from "./issue.ts";
 import { arr, bool, field, obj, str } from "./json.ts";
 import { EnvError, graphql, run, UsageError } from "./proc.ts";
@@ -350,6 +350,7 @@ export type FetchReport = {
   readonly dir: string;
   readonly kind: "Issue" | "PullRequest";
   readonly ref: string;
+  readonly ghcManaged: boolean;
   readonly diffFile: string | null;
   readonly comments: number;
   readonly reviews: number;
@@ -370,6 +371,7 @@ export async function fetchWithReport(ref: Ref, outDir: string | null, checkoutP
   const kind = await objectKind(ref);
   let core: IssueData | PrData;
   let extras: Record<string, unknown>;
+  let ghcManaged = false;
   const texts: string[] = [];
   let diffFile: string | null = null;
   let reviewsCount = 0;
@@ -384,19 +386,23 @@ export async function fetchWithReport(ref: Ref, outDir: string | null, checkoutP
     const checkouts = await resolveCheckouts(checkoutPaths);
     const issue = await getIssue(ref);
     core = issue;
+    ghcManaged = hasGhcLabel(issue.labels);
     extras = await issueExtras(ref);
-    contractRefs = await expandRefs(issue, join(dir, "refs"));
+    if (ghcManaged) {
+      contractRefs = await expandRefs(issue, join(dir, "refs"));
+      const walked = await metaChain(issue);
+      notes.push(...walked.notes);
+      intent = await writeIntent(walked.chain, dir);
+      const held = walked.chain.find((h) => h.meta.scene !== null);
+      if (held?.meta.scene) scene = await fetchScene({ bundle: held.meta.scene, from: held.from, dir, checkouts });
+      sessions = await reportSessions(walked.chain);
+    }
     extras.contractRefs = contractRefs;
-    const walked = await metaChain(issue);
-    notes.push(...walked.notes);
-    intent = await writeIntent(walked.chain, dir);
-    const held = walked.chain.find((h) => h.meta.scene !== null);
-    if (held?.meta.scene) scene = await fetchScene({ bundle: held.meta.scene, from: held.from, dir, checkouts });
-    sessions = await reportSessions(walked.chain);
   } else {
     const plan = await planReviewCheckout(ref.repo, checkoutPaths);
     const pr = await getPr(ref);
     core = pr;
+    ghcManaged = hasGhcLabel(pr.labels);
     extras = await prExtras(ref);
     const diffRes = await run(["gh", "pr", "diff", String(ref.number), "--repo", repoKey(ref.repo), "--color", "never"]);
     if (diffRes.code === 0) {
@@ -427,6 +433,7 @@ export async function fetchWithReport(ref: Ref, outDir: string | null, checkoutP
     dir,
     kind,
     ref: refKey(ref),
+    ghcManaged,
     diffFile,
     comments: core.comments.length,
     reviews: reviewsCount,

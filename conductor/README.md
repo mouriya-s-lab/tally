@@ -1,17 +1,18 @@
 # conductor (`tally-conductor`)
 
-`conductor` 是 `tally` 的专属独立 daemon issue 处理器，直接 import `skills/gh-contract/src/contract/` 契约层，无终端 pane 依赖、无凭据托管，负责把单 issue 或 issue 树自动推进到落盘默认分支。
+`conductor` 是 `tally` 的专属独立 daemon issue 处理器，直接 import `skills/gh-contract/src/contract/` 契约层，无终端 pane 依赖、无凭据托管，负责把单 issue 或 issue 树经中转分支自动推进到落盘默认分支。
 
 ## 能力边界
 
 - **直接绑定 `ghc` 契约**：通过同仓 TypeScript 直接 import 读取 DAG、检查证据与 review 结论、执行 `ev replay` / `ev publish`、发布 `gate header` 与执行 `land`，不重复实现规则。
-- **三类状态机**：独立管理单 issue（`Item`）、树内总体验收（`Integration`）与树关闭（`TreeClosure`），每轮从 GitHub 读回推导阶段。确定性操作（自动回放过期 `run` 证据、在审查前发布证据包、生成 review 首行、按 `tree.md` 模板为缺少 Tree PR 的仓库开 PR、落盘）由 daemon 直接执行，不消耗模型上下文。
-- **有界收敛**：同一 PR head 上的同一步（席位、回放、发布、落盘）连续 `maxRunsWithoutProgress` 次没有推进即标记阻塞；CI 修复按不同的失败 head 计数，review 按不同的 FAIL 结论计数。席位超过 `seatIdleTimeoutSeconds` 没有任何输出时中止并从会话文件恢复。阻塞项在 issue 关闭或执行 `retry` 前保持阻塞；`autoLand`、`autoPublishEvidence` 关闭时对应步骤等人工处理。
+- **两类状态机**：每个交付 issue 一个 `Item`（实现 → diff 审查 → 合入中转分支，不等 CI、不采证据），每个中转根（单 issue 或树根）一个 `Transit`（开中转 PR → CI 转绿 → 采证 → 落盘默认分支），每轮从 GitHub 读回推导阶段。确定性操作（生成 review 首行、合入中转分支、为缺少中转 PR 的仓库开 PR、自动回放过期 `run` 证据、发布证据包、`ghc land --tree`）由 daemon 直接执行，不消耗模型上下文。
+- **席位**：`deliver` 实现交付 PR，`review` 只审 diff，`ci_fix` 读中转 PR 的失败日志、为每个独立失败写修复 issue 并挂到中转根下（修复再走 `deliver`/`review` 合入中转分支），`acceptance` 在中转分支 HEAD 的只读检出上采证。
+- **有界收敛**：同一 head 上的同一步（席位、回放、发布、落盘）连续 `maxRunsWithoutProgress` 次没有推进即标记阻塞；review 按不同的 FAIL 结论计数，CI 修复按中转分支不同的失败 HEAD 计数，达到 `maxCiFixCycles` 交给人工。席位超过 `seatIdleTimeoutSeconds` 没有任何输出时中止并从会话文件恢复。阻塞项在 issue 关闭或执行 `retry` 前保持阻塞；`autoLand`、`autoPublishEvidence` 关闭时对应步骤等人工处理。
 - **独立 daemon**：通过 `tally-conductor` 前台运行或后台常驻，每个 agenda 同时只允许一个 daemon；`tally-launcher` 提供本机启动链接（`http://127.0.0.1:47591/<owner>/<repo>/issues/<N>`）与 GitHub App webhook，直接拉起 detached daemon。
 - **双 Harness（零凭据介入）**：
   - `omp`（默认 `omp --profile tally`）：通过 `omp --profile <name> --mode rpc` 直接作为子进程驱动，使用原生全默认 profile，不安装重插件、不读写凭据，便于后期自行在 profile 内定制。
   - `agy` / `oar:antigravity`：经 `@botiverse/oar` 连接本机 `agy acp`，零改动 `~/.gemini` 与本机默认设置，仅附加无凭据 loopback MCP URL。
-- **Prompt 模板定制**：角色模板位于 `assets/prompts/{deliver,review,integration}.md`，可通过配置 `routing.promptsDir` 或 `--prompts-dir` 覆盖单个或全部模板。
+- **Prompt 模板定制**：角色模板位于 `assets/prompts/{deliver,review,ci-fix,acceptance}.md`，可通过配置 `routing.promptsDir` 或 `--prompts-dir` 覆盖单个或全部模板。
 
 ## 配置文件（`~/.config/tally/conductor.yml`）
 

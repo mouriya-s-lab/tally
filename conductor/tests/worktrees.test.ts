@@ -13,7 +13,7 @@ function gitSync(cwd: string, ...args: string[]): string {
 }
 
 describe("bare-cache worktree manager", () => {
-	test("clones bare cache, creates missing tree buffer branch on remote, and guarantees origin/<targetBase> exists", async () => {
+	test("clones bare cache, creates the missing transit branch on remote, and guarantees origin/<targetBase> exists", async () => {
 		const remoteBare = join(tempRoot, "origin.git");
 		const seed = join(tempRoot, "seed");
 		mkdirSync(remoteBare, { recursive: true });

@@ -1,10 +1,8 @@
 import {
-	assessIntegration,
 	assessItem,
-	assessTreeClosure,
+	assessTransit,
 	evAttach,
 	evRun,
-	type IntegrationAssessment,
 	type ItemAssessment,
 	type LandOutcome,
 	landIssueTree,
@@ -23,7 +21,7 @@ import {
 	replayTargetEvidence,
 	type TallyGraph,
 	type TallyNodeSpec,
-	type TreeClosureAssessment,
+	type TransitAssessment,
 	type TreeLandOutcome,
 	type Verdict,
 } from "../../../skills/gh-contract/src/contract/index.ts";
@@ -31,10 +29,9 @@ import {
 export type TallyContractPort = {
 	loadGraph(rootRef: Ref): Promise<TallyGraph>;
 	assessItem(node: TallyNodeSpec, knownPr?: Ref | null): Promise<ItemAssessment>;
-	assessIntegration(node: TallyNodeSpec): Promise<IntegrationAssessment>;
-	assessTreeClosure(rootRef: Ref): Promise<TreeClosureAssessment>;
-	replayEvidence(ref: Ref, opts?: ReplayOptions): Promise<ReplayReport>;
-	publishEvidence(ref: Ref): Promise<PublishEvidenceResult>;
+	assessTransit(graph: TallyGraph): Promise<TransitAssessment>;
+	replayEvidence(target: Ref, opts?: ReplayOptions): Promise<ReplayReport>;
+	publishEvidence(target: Ref): Promise<PublishEvidenceResult>;
 	postVerdict(prRef: Ref, verdict: Verdict, body: string, design?: string | null): Promise<PostedVerdict>;
 	landPr(
 		prRef: Ref,
@@ -51,8 +48,7 @@ export function createLiveTallyContractPort(): TallyContractPort {
 	return {
 		loadGraph: loadTallyGraph,
 		assessItem,
-		assessIntegration,
-		assessTreeClosure,
+		assessTransit,
 		replayEvidence: replayTargetEvidence,
 		publishEvidence: publishTargetEvidence,
 		postVerdict: postReviewVerdict,

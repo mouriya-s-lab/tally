@@ -27,7 +27,8 @@ routing:
   default: omp:tally
   roles:
     review: agy
-    integration:
+    ci_fix: omp:fixer
+    acceptance:
       kind: omp
       profile: tally
   promptsDir: ~/custom-prompts
@@ -38,7 +39,14 @@ routing:
 		expect(parsed.value.maxConcurrentSeats).toBe(4);
 		expect(harnessForRole(parsed.value, "deliver")).toEqual({ kind: "omp", profile: "tally" });
 		expect(harnessForRole(parsed.value, "review")).toEqual({ kind: "oar", runtime: "antigravity" });
-		expect(harnessForRole(parsed.value, "integration")).toEqual({ kind: "omp", profile: "tally" });
+		expect(harnessForRole(parsed.value, "ci_fix")).toEqual({ kind: "omp", profile: "fixer" });
+		expect(harnessForRole(parsed.value, "acceptance")).toEqual({ kind: "omp", profile: "tally" });
+	});
+
+	test("rejects the retired integration role and unknown roles in routing", () => {
+		const retired = parsePolicyYaml("routing:\n  roles:\n    integration: omp\n");
+		expect(retired.ok).toBe(false);
+		if (!retired.ok) expect(retired.error).toContain("routing.roles.integration");
 	});
 
 	test("loads conductor.yml independently of omp-plugins.lock.json", async () => {
@@ -95,5 +103,22 @@ launcher:
 		expect(renderTemplate(custom, { issueKey: "acme/app#9", targetBase: "tree/acme-app-1" })).toBe("CUSTOM acme/app#9 tree/acme-app-1");
 		const fallbackReview = await loadPromptTemplate("review", overrideDir);
 		expect(fallbackReview).toContain("tally_verdict");
+	});
+
+	test("every seat role resolves to its own built-in template, with ci_fix reading ci-fix.md", async () => {
+		const ciFix = await loadPromptTemplate("ci_fix", null);
+		expect(ciFix).toContain("{{failedChecks}}");
+		expect(ciFix).toContain("{{head}}");
+		const acceptance = await loadPromptTemplate("acceptance", null);
+		expect(acceptance).toContain("{{recordIssueKey}}");
+		expect(acceptance).toContain("{{targetKey}}");
+		const deliver = await loadPromptTemplate("deliver", null);
+		expect(deliver).toContain("{{targetBase}}");
+
+		const overrideDir = join(tempRoot, "ci-fix-prompts");
+		mkdirSync(overrideDir, { recursive: true });
+		writeFileSync(join(overrideDir, "ci-fix.md"), "FIX {{head}}");
+		expect(renderTemplate(await loadPromptTemplate("ci_fix", overrideDir), { head: "acme/app@abc" })).toBe("FIX acme/app@abc");
+		expect(await loadPromptTemplate("acceptance", overrideDir)).toBe(acceptance);
 	});
 });

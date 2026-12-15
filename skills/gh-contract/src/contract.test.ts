@@ -3,23 +3,24 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, wri
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { type CheckResult, checkEvidence, describe as describeCheck, hasReplayedPrSubject, type OutcomeStatus, outcomeVerdict, type Proof, type StepStatus } from "./evidence/check.ts";
-import { integrationMerges } from "./evidence/publish.ts";
+import { integrationMerges, resolve, type ResolveDeps, transitMerge } from "./evidence/publish.ts";
 import { type EvidenceRecord, loadRecords, loadRecordsDetailed, missingQuotes } from "./evidence/record.ts";
 import { selectReplayCandidates } from "./evidence/replay.ts";
 import { packComplete, parsePack, renderPack, toPack } from "./evidence/render.ts";
 import { scanSecrets } from "./evidence/secrets.ts";
 import { clauseText } from "./fetch.ts";
 import { type GateHeader, gateEntries, headerFor, latestValid, parseHeader, renderHeader } from "./gate.ts";
-import type { Comment, IssueData, PrData, PrState } from "./github.ts";
+import type { Comment, IssueData, MergedPr, PrData, PrState } from "./github.ts";
 import { treeOf } from "./git.ts";
 import { codeRepo, type IssueBody, parseIssue, parseRoot, type TypedOutcome } from "./issue.ts";
-import { checkWaitDecision, type LandDeps, landOrder, landPipeline, landPipelineDetailed, type Pipeline, readbackTree, type ReadbackDeps, rebaseOnto, type RebaseOutcome } from "./land.ts";
-import { checkTree, summarizeDraftDir, summarizeDraftFile } from "./lint.ts";
-import { checkPrMergeReady } from "./merge.ts";
+import { checkWaitDecision, type LandDeps, landOrder, landPipeline, landPipelineDetailed, landTreeDetailed, type Pipeline, readbackTree, type ReadbackDeps, rebaseOnto, type RebaseOutcome } from "./land.ts";
+import { checkTree, summarizeDraftDir, summarizeDraftFile, summarizeIssue, summarizeTree } from "./lint.ts";
+import { checkPrMergeReady, type TreeDeps, treeStatus } from "./merge.ts";
 import { err, FACES, templateOf } from "./model.ts";
 import { splitJsonFlag } from "./output.ts";
 import { EMPTY_PATCH, localPatchId, localPatchIds, patchIdOfDiff, patchIdsOfDiff, stripDiffContext } from "./patch.ts";
 import { checkPlacement, checkTreePr } from "./pr.ts";
+import { UsageError } from "./proc.ts";
 import { type Ref, repoFromRemote } from "./ref.ts";
 import { defaultStep, requirementFor } from "./requirements.ts";
 
@@ -203,7 +204,7 @@ describe("issue contract", () => {
   test("a standalone issue must be e2e; a tree child never is, and only an owner may take the thinnest entry", () => {
     expect(errors(standard({ form: "集成" }))).toContain("不在 issue 树里的 issue 只能是 e2e（当前 集成）：没有总体验收接手");
     expect(errors(standard({ role: "owner", form: "最薄入口" }), true)).toEqual([]);
-    expect(errors(standard({ role: "owner", form: "e2e" }), true)).toEqual(["树内 child 不做 e2e：选 集成 或 最薄入口，功能 e2e 由总体验收 issue 在缓冲分支上做"]);
+    expect(errors(standard({ role: "owner", form: "e2e" }), true)).toEqual(["树内 child 不做 e2e：选 集成 或 最薄入口，功能 e2e 由总体验收 issue 在中转分支上做"]);
     expect(errors(standard({ role: "迁移", form: "最薄入口" }), true)).toEqual(["角色 迁移 的测试形态是 集成（当前 最薄入口）"]);
   });
 
@@ -323,6 +324,57 @@ describe("draft lint", () => {
     const res = await summarizeDraftFile(file, repo, true);
     expect(res.diagnostics.map((d) => d.message)).toEqual(["不写 Blocks：依赖只由下游 issue 的 Depends on 表达，发布时不回填上游"]);
     rmSync(dir, { recursive: true, force: true });
+  });
+});
+
+describe("lint of a single issue root", () => {
+  const at = (number: number): Ref => ({ repo, number });
+  const sub = (number: number) => ({ ref: at(number), state: "OPEN" as const, title: "fix" });
+  const NO_CODE = [
+    "类型：无代码变更",
+    SESSION,
+    "## 原始意图",
+    "x",
+    "## 现场",
+    "### 观察 1",
+    "- 入口：读 docs/a.md",
+    "- 看到：",
+    "  > 旧说法",
+    "- 本该：新说法",
+    "## 目标",
+    "x",
+    "## 范围",
+    "- docs/a.md",
+    "## 预期结果",
+    "- 结果 1：x",
+    "## 范围边界",
+    "x",
+  ].join("\n");
+
+  test("a standard or no-code issue with sub-issues lints as a standalone issue; only the tree template makes a root", () => {
+    for (const [text, kind] of [[standard(), "standard"], [NO_CODE, "no-code"]] as const) {
+      const res = summarizeIssue(issueData(text, { subIssues: [sub(8), sub(9)] }));
+      expect([res.subkind, res.checked[0], res.diagnostics]).toEqual([kind, "独立", []]);
+    }
+    const tree = summarizeIssue(issueData(rootText("根因扩散")));
+    expect([tree.subkind, tree.diagnostics]).toEqual(["root", []]);
+  });
+
+  test("a discovery child hanging under a single issue root lints as a child without looking at the parent's template", () => {
+    const res = summarizeIssue(issueData(standard({ role: "发现" }), { ref: at(8), parent: at(7) }));
+    expect([res.subkind, res.checked[0], res.diagnostics]).toEqual(["standard", "child 发现", []]);
+  });
+
+  test("lint --tree refuses a single issue root as not a tree root and still checks a real tree", async () => {
+    const single = issueData(standard(), { subIssues: [sub(8)] });
+    const refused = await summarizeTree(single.ref, { getIssue: async () => single });
+    expect(refused.diagnostics.map((d) => [d.severity, d.message.includes("不是树根")])).toEqual([["error", true]]);
+
+    const tree = issueData(rootText("根因扩散"), { subIssues: [sub(8)] });
+    const child = issueData(standard({ role: "owner" }), { ref: at(8), parent: at(7) });
+    const checked = await summarizeTree(tree.ref, { getIssue: async (r) => (r.number === 7 ? tree : child) });
+    expect(checked.checked).toContain("1 个 child 正文");
+    expect(checked.diagnostics.some((d) => d.message.includes("不是树根"))).toBe(false);
   });
 });
 
@@ -683,16 +735,16 @@ describe("evidence check", () => {
     const r = await check(standard({ outcomes: ["- 结果 1 [新]：a"] }), (b) => [recordFor(firstOutcome(b))]);
     expect(r.complete).toBe(true);
     const out = describeCheck(r, {
-      problems: [err("acme/app#12", "组合对象还没有合入缓冲分支的 PR")],
-      extraNextSteps: ["等待全部组合 child 合入缓冲分支后再运行 ghc ev check acme/app#7"],
+      problems: [err("acme/app#12", "组合对象还没有合入中转分支的 PR")],
+      extraNextSteps: ["等待全部组合 child 合入中转分支后再运行 ghc ev check acme/app#7"],
     });
     expect(out.split("\n")[0]).toContain("未通过（1/1 条结果齐全）");
-    expect(out).toContain("ERROR acme/app#12: 组合对象还没有合入缓冲分支的 PR");
+    expect(out).toContain("ERROR acme/app#12: 组合对象还没有合入中转分支的 PR");
     expect(out).toContain("未通过原因：");
     expect(out).toContain("下一步：");
   });
 
-  test("integration mode accepts a replayed PR squash-merge commit after buffer rebase and rejects missing or substring PR numbers", async () => {
+  test("integration mode accepts a replayed PR squash-merge commit after transit branch rebase and rejects missing or substring PR numbers", async () => {
     const { dir, first } = newRepo({ "a.txt": "1\n" });
     git(dir, "update-ref", "refs/remotes/origin/main", first);
     git(dir, "checkout", "-b", "tree/acme-app-1");
@@ -775,7 +827,7 @@ describe("evidence check", () => {
     }
   });
 
-  test("integrationMerges skips CLOSED composed children without a buffer PR and keeps failing OPEN ones", async () => {
+  test("integrationMerges skips CLOSED composed children without a transit PR and keeps failing OPEN ones", async () => {
     const text = integrationText(["acme/app#83", "acme/app#96", "acme/app#99"], "acme/app#83、acme/app#96、acme/app#99", "acme/app#83");
     const parsed = parseIssue(text, { repo, hasParent: true }).value;
     if (parsed?.kind !== "integration") throw new Error("expected integration body");
@@ -786,12 +838,12 @@ describe("evidence check", () => {
     ]);
     const res = await integrationMerges(parsed, {
       getIssue: async (r) => issues.get(r.number)!,
-      bufferMerge: async (child) =>
+      transitMerge: async (child) =>
         child.ref.number === 83
           ? { ref: { repo, number: 87 }, body: "Closes acme/app#83", headRefOid: HEAD, mergeCommit: H2, mergedAt: "2026-11-02T00:00:00Z" }
           : null,
-      treePrs: async (r, buffer) =>
-        r.name === repo.name && buffer === "tree/acme-app-82"
+      treePrs: async (r, transit) =>
+        r.name === repo.name && transit === "tree/acme-app-82"
           ? [{ ref: { repo, number: 90 }, body: "Tree acme/app#82", headRefOid: H2, mergeCommit: HEAD, mergedAt: "2026-11-03T00:00:00Z" }]
           : [],
     });
@@ -1174,6 +1226,142 @@ describe("code repo", () => {
     expect(codeRepo(body("- **Repo**: acme/lib"), repo)).toEqual({ owner: "acme", name: "lib" });
     expect(codeRepo(body("- **Design doc / source**: acme/lib#3"), repo)).toEqual(repo);
     expect(codeRepo("## 目标\nx", repo)).toEqual(repo);
+  });
+});
+
+describe("evidence target of a PR or an issue", () => {
+  const NO_CODE = ["# t", "类型：无代码变更", "## 现场", "> 旧说法", "## 目标", "x", "## 范围", "- docs/a.md", "## 预期结果", "- 结果 1：改说法", "## 范围边界", "x"].join("\n");
+  const DELIVERY = "Closes acme/app#7";
+  const TRANSIT_PR = "Tree acme/app#7\n\n## 摘要\nx\n\n## 关闭\nCloses acme/app#7";
+
+  const world = (pr: PrData | null, issues: readonly IssueData[]): ResolveDeps => ({
+    objectKind: async (ref) => (pr !== null && ref.number === pr.ref.number ? "PullRequest" : "Issue"),
+    getPr: async () => {
+      if (pr === null) throw new Error("no PR");
+      return pr;
+    },
+    getIssue: async (ref) => {
+      const found = issues.find((i) => i.ref.number === ref.number);
+      if (found === undefined) throw new Error(`no issue ${ref.number}`);
+      return found;
+    },
+  });
+
+  const refusal = async (p: Promise<unknown>): Promise<UsageError> => {
+    try {
+      await p;
+    } catch (e) {
+      if (e instanceof UsageError) return e;
+      throw e;
+    }
+    throw new Error("expected a UsageError");
+  };
+
+  const prRef: Ref = { repo, number: 77 };
+  const issueRef: Ref = { repo, number: 7 };
+
+  test("a delivery PR carries no evidence, whether it delivers a standard or a no-code issue", async () => {
+    for (const text of [standard(), NO_CODE]) {
+      const e = await refusal(resolve(prRef, world(prData({ body: DELIVERY }), [issueData(text)])));
+      expect(e.message).toContain("是交付 PR");
+      expect(e.nextSteps.join("\n")).toContain("中转 PR");
+      expect(e.nextSteps.join("\n")).toContain("总体验收 issue");
+    }
+  });
+
+  test("the transit PR of a single standard root is the evidence target, with the root as its issue even when fix sub-issues hang under it", async () => {
+    const fix = issueData(standard({ role: "发现" }), { ref: { repo, number: 8 }, parent: issueRef });
+    const root = issueData(standard(), { subIssues: [{ ref: fix.ref, state: "OPEN", title: fix.title }] });
+    const pr = prData({ body: TRANSIT_PR, headRefName: TRANSIT, baseRefName: "main" });
+    const t = await resolve(prRef, world(pr, [root, fix]));
+    if (t.kind !== "pr") throw new Error(`expected a PR target, got ${t.kind}`);
+    expect(t.pr.ref).toEqual(prRef);
+    expect(t.issue.ref).toEqual(issueRef);
+    expect(t.body.kind).toBe("standard");
+  });
+
+  test("the transit PR of a no-code root has no evidence to check or publish", async () => {
+    const pr = prData({ body: TRANSIT_PR, headRefName: TRANSIT, baseRefName: "main" });
+    const e = await refusal(resolve(prRef, world(pr, [issueData(NO_CODE)])));
+    expect(e.message).toContain("无代码变更");
+    expect(e.message).toContain("中转 PR");
+  });
+
+  test("the transit PR of a tree root sends evidence to the integration issue, however few sub-issues the tree has", async () => {
+    const pr = prData({ body: TRANSIT_PR, headRefName: TRANSIT, baseRefName: "main" });
+    const only = issueData("", { ref: { repo, number: 8 }, parent: issueRef });
+    for (const subIssues of [[], [{ ref: only.ref, state: "OPEN" as const, title: only.title }]]) {
+      const root = issueData(rootText("根因扩散"), { subIssues });
+      const e = await refusal(resolve(prRef, world(pr, [root, only])));
+      expect(e.message).toContain("中转 PR");
+      expect(e.nextSteps.join("\n")).toContain("总体验收 issue");
+    }
+  });
+
+  test("a PR whose first line declares neither a delivery nor a transit is refused", async () => {
+    const e = await refusal(resolve(prRef, world(prData({ body: "## 摘要\nx" }), [issueData(standard())])));
+    expect(e.message).toContain("正文第一行");
+  });
+
+  test("an issue target is checked as itself, except a no-code issue which has no evidence", async () => {
+    const t = await resolve(issueRef, world(null, [issueData(standard())]));
+    expect(t.kind).toBe("issue");
+    expect(t.issue.ref).toEqual(issueRef);
+    const e = await refusal(resolve(issueRef, world(null, [issueData(NO_CODE)])));
+    expect(e.message).toContain("无代码变更");
+  });
+});
+
+describe("transit merge of an issue", () => {
+  const merged = (number: number, body: string, mergedAt: string): MergedPr => ({ ref: { repo, number }, body, headRefOid: HEAD, mergeCommit: H2, mergedAt });
+  const lister = (prs: readonly MergedPr[]) => {
+    const calls: string[] = [];
+    return {
+      calls,
+      list: async (r: typeof repo, base: string): Promise<MergedPr[]> => {
+        calls.push(`${r.owner}/${r.name} ${base}`);
+        return [...prs];
+      },
+    };
+  };
+  const prs = [
+    merged(201, "Closes acme/app#7", "2026-11-02T00:00:00Z"),
+    merged(202, "Closes acme/app#7", "2026-11-04T00:00:00Z"),
+    merged(203, "Closes acme/app#8", "2026-11-05T00:00:00Z"),
+    merged(204, "Tree acme/app#7", "2026-11-06T00:00:00Z"),
+    merged(205, "Closes acme/app#5", "2026-11-03T00:00:00Z"),
+  ];
+
+  test("a top-level issue is looked up in its own transit branch, newest delivering PR first, ignoring PRs of other issues and transit PRs", async () => {
+    const l = lister(prs);
+    const found = await transitMerge(issueData(standard()), new Map(), l.list);
+    expect(found?.ref.number).toBe(202);
+    expect(l.calls).toEqual(["acme/app tree/acme-app-7"]);
+    const none = lister(prs.filter((p) => p.ref.number !== 201 && p.ref.number !== 202));
+    expect(await transitMerge(issueData(standard()), new Map(), none.list)).toBeNull();
+  });
+
+  test("a child is looked up in its parent's transit branch, and in the repo its code lives in", async () => {
+    const l = lister(prs);
+    const child = issueData(standard({ role: "发现" }), { ref: { repo, number: 5 }, parent: { repo, number: 1 } });
+    expect((await transitMerge(child, new Map(), l.list))?.ref.number).toBe(205);
+    expect(l.calls).toEqual(["acme/app tree/acme-app-1"]);
+
+    const elsewhere = lister([]);
+    const lib = issueData(standard({ context: ["- **Repo**: acme/lib", "- **Anchors**: `src/run.ts` 的 `run`"] }));
+    await transitMerge(lib, new Map(), elsewhere.list);
+    expect(elsewhere.calls).toEqual(["acme/lib tree/acme-app-7"]);
+  });
+
+  test("issues sharing a transit branch and code repo share one lookup", async () => {
+    const l = lister(prs);
+    const cache = new Map<string, MergedPr[]>();
+    const parent = { repo, number: 1 };
+    const five = issueData(standard({ role: "发现" }), { ref: { repo, number: 5 }, parent });
+    const seven = issueData(standard({ role: "发现" }), { ref: { repo, number: 7 }, parent });
+    expect((await transitMerge(five, cache, l.list))?.ref.number).toBe(205);
+    expect((await transitMerge(seven, cache, l.list))?.ref.number).toBe(202);
+    expect(l.calls).toEqual(["acme/app tree/acme-app-1"]);
   });
 });
 
@@ -1681,6 +1869,289 @@ describe("tree landing order", () => {
   });
 });
 
+describe("transit status of a single issue root", () => {
+  const lib = { owner: "acme", name: "lib" };
+  const TIP = "t".repeat(40);
+  const AGENT_CONFIG = standard({ faces: ["agent-config"], outcomes: ["- 结果 1 [新]：配置生效"] });
+  const CLI = standard({ faces: ["cli"], outcomes: ["- 结果 1 [新]：输出包含新字段"] });
+  const NO_CODE = ["# t", "类型：无代码变更", "## 现场", "> 旧说法", "## 目标", "x", "## 范围", "- docs/a.md", "## 预期结果", "- 结果 1：改说法", "## 范围边界", "x"].join("\n");
+  const GREEN = { checks: [{ name: "check", state: "success" as const }] };
+  const sameIssue = (a: Ref, b: Ref): boolean => a.number === b.number && a.repo.name === b.repo.name;
+
+  const sessionRecord = (o: TypedOutcome, head = HEAD): EvidenceRecord =>
+    recordFor(o, {
+      face: "agent-config",
+      step: "session",
+      capture: { kind: "attach" },
+      checkouts: [{ repo: "acme/app", path: "/w", head, patchId: null, cleanBefore: true, cleanAfter: true }],
+    });
+
+  const transitPr = (root: IssueData, subs: readonly IssueData[], over: Partial<PrData>): PrData => {
+    const closing = [root.ref, ...subs.filter((s) => s.state === "OPEN").map((s) => s.ref)];
+    return prData({
+      ref: { repo, number: 90 },
+      body: ["Tree acme/app#7", "", "## 摘要", "x", "## 关闭", ...closing.map((r) => `Closes ${r.repo.owner}/${r.repo.name}#${r.number}`)].join("\n"),
+      headRefName: TRANSIT,
+      baseRefName: "main",
+      closingIssues: closing,
+      ...over,
+    });
+  };
+
+  const mergedInto = (child: IssueData): MergedPr => ({
+    ref: { repo: codeRepo(child.body, child.ref.repo), number: 200 + child.ref.number },
+    body: `Closes acme/app#${child.ref.number}`,
+    headRefOid: HEAD,
+    mergeCommit: H2,
+    mergedAt: "2026-11-02T00:00:00Z",
+  });
+
+  const subIssue = (number: number, over: Partial<IssueData> = {}): IssueData =>
+    issueData("", { ref: { repo, number }, parent: { repo, number: 7 }, title: `fix ${number}`, ...over });
+
+  type Scenario = {
+    readonly text: string;
+    readonly subs?: readonly IssueData[];
+    readonly merged?: readonly number[];
+    readonly pr?: Partial<PrData> | null;
+    readonly records?: boolean;
+    readonly rootOver?: Partial<IssueData>;
+  };
+
+  const setup = (s: Scenario) => {
+    const subs = s.subs ?? [];
+    const root = issueData(s.text, { subIssues: subs.map((x) => ({ ref: x.ref, state: x.state, title: x.title })), ...s.rootOver });
+    const issues = [root, ...subs];
+    const pr = s.pr === null ? null : transitPr(root, subs, s.pr ?? {});
+    const calls = { checks: 0, prsFrom: [] as string[] };
+    const deps: TreeDeps = {
+      getIssue: async (ref) => {
+        const found = issues.find((i) => sameIssue(i.ref, ref));
+        if (found === undefined) throw new Error(`no issue ${ref.number}`);
+        return found;
+      },
+      getPr: async () => {
+        if (pr === null) throw new Error("no transit PR");
+        return pr;
+      },
+      prsFrom: async (r, head, state) => {
+        calls.prsFrom.push(`${r.name} ${head} ${state}`);
+        return state === "open" && pr !== null && r.name === pr.ref.repo.name ? [pr.ref] : [];
+      },
+      branchHead: async () => TIP,
+      branchPatchIds: async () => {
+        throw new Error("only a tree root compares pack heads with the branch");
+      },
+      transitMerge: async (child) => (s.merged?.includes(child.ref.number) ? mergedInto(child) : null),
+      integrationMerges: async () => {
+        throw new Error("only a tree root has an integration issue");
+      },
+      runCheck: async (t) => {
+        calls.checks += 1;
+        if (t.kind !== "pr" || t.body.kind !== "standard") throw new Error("expected a standard root judged on the transit PR");
+        const records = s.records === true ? [sessionRecord(firstOutcome(t.body))] : [];
+        const check = await checkEvidence(t.issue, t.body, records, { kind: "pr", pr: t.pr }, { patch: P1, base: null });
+        return { check, problems: [] };
+      },
+    };
+    return { root, pr, deps, calls };
+  };
+
+  const packComment = async (text: string, o: { head: string; patch: string }): Promise<Comment> => {
+    const body = standardBody(text);
+    const check = await checkEvidence(issueData(text), body, [sessionRecord(firstOutcome(body), o.head)], { kind: "pr", pr: prData({ headRefOid: o.head }) }, { patch: o.patch, base: null });
+    return comment(9, "2026-11-03T02:00:00Z", renderPack(toPack(check, "2026-11-03T02:00:00Z"), [], check));
+  };
+
+  const messages = (d: readonly { message: string }[]): string[] => d.map((x) => x.message);
+
+  test("a root whose own PR is not in the transit branch, and a missing transit PR, are reported and nothing else", async () => {
+    const unmerged = setup({ text: NO_CODE, merged: [], pr: GREEN });
+    const status = await treeStatus(unmerged.root.ref, unmerged.deps);
+    expect(status.blocking.map((p) => `${p.where} ${p.message}`)).toEqual(["acme/app#7 还没有合入 tree/acme-app-7 的 PR"]);
+
+    const noPr = setup({ text: NO_CODE, merged: [7], pr: null });
+    const missing = await treeStatus(noPr.root.ref, noPr.deps);
+    expect(missing.missingTreePrRepos).toEqual([repo]);
+    expect(missing.treePrs).toEqual([]);
+    expect(missing.blocking).toEqual([]);
+    expect(missing.waiting).toEqual([]);
+    expect(missing.problems.map((p) => p.severity)).toEqual(["error"]);
+  });
+
+  test("a failing check on the transit PR blocks and a pending one waits, before any evidence is judged", async () => {
+    const failing = setup({ text: AGENT_CONFIG, merged: [7], pr: { checks: [{ name: "check", state: "failure" }, { name: "evidence/x", state: "failure" }] } });
+    const failed = await treeStatus(failing.root.ref, failing.deps);
+    expect(messages(failed.blocking)).toEqual(["check：failure（先修复失败检查）"]);
+    expect(failed.waiting).toEqual([]);
+    expect(failing.calls.checks).toBe(0);
+
+    const pending = setup({ text: AGENT_CONFIG, merged: [7], pr: { checks: [{ name: "check", state: "pending" }] } });
+    const waiting = await treeStatus(pending.root.ref, pending.deps);
+    expect(messages(waiting.waiting)).toEqual(["check：pending（检查仍在运行，等待完成）"]);
+    expect(waiting.blocking).toEqual([]);
+    expect(pending.calls.checks).toBe(0);
+  });
+
+  test("a standard root needs its results proven on the transit PR: no records, or records without a pack, are not ready", async () => {
+    const bare = setup({ text: AGENT_CONFIG, merged: [7], pr: GREEN });
+    const noRecords = await treeStatus(bare.root.ref, bare.deps);
+    expect(noRecords.blocking).toHaveLength(1);
+    expect(noRecords.blocking[0]?.message).toContain("的证据在中转 PR 上不齐全");
+
+    const recorded = setup({ text: AGENT_CONFIG, merged: [7], pr: GREEN, records: true });
+    const noPack = await treeStatus(recorded.root.ref, recorded.deps);
+    expect(messages(noPack.blocking)).toEqual(["中转 PR 上没有证据包：先 ghc ev publish acme/app#90"]);
+  });
+
+  test("a pack on the transit PR taken for another patch does not cover the current one", async () => {
+    const stale = await packComment(AGENT_CONFIG, { head: H2, patch: P2 });
+    const s = setup({ text: AGENT_CONFIG, merged: [7], pr: { ...GREEN, comments: [stale] }, records: true });
+    const status = await treeStatus(s.root.ref, s.deps);
+    expect(status.blocking).toHaveLength(1);
+    expect(status.blocking[0]?.message).toContain("最新证据包与中转 PR 当前补丁不等");
+    expect(status.treePrs).toHaveLength(1);
+  });
+
+  test("a pack covers the current patch by its head or by its patch id, so a rebase of the transit branch keeps it valid", async () => {
+    for (const taken of [{ head: HEAD, patch: P1 }, { head: H2, patch: P1 }]) {
+      const pack = await packComment(AGENT_CONFIG, taken);
+      const s = setup({ text: AGENT_CONFIG, merged: [7], pr: { ...GREEN, comments: [pack] }, records: true });
+      const status = await treeStatus(s.root.ref, s.deps);
+      expect(status.problems).toEqual([]);
+      expect(status.treePrs).toEqual([{ repo, pr: { repo, number: 90 } }]);
+      expect(status.missingTreePrRepos).toEqual([]);
+    }
+  });
+
+  test("a standard root whose results the transit PR's test check proves needs no pack", async () => {
+    const proven = setup({ text: CLI, merged: [7], pr: { checks: [{ name: "test", state: "success" }] } });
+    expect((await treeStatus(proven.root.ref, proven.deps)).problems).toEqual([]);
+    expect(proven.calls.checks).toBe(1);
+  });
+
+  test("a no-code root needs no evidence at all", async () => {
+    const s = setup({ text: NO_CODE, merged: [7], pr: GREEN });
+    const status = await treeStatus(s.root.ref, s.deps);
+    expect(status.problems).toEqual([]);
+    expect(status.treePrs).toHaveLength(1);
+    expect(s.calls.checks).toBe(0);
+  });
+
+  test("an open sub-issue without a PR in the transit branch holds the root back, a closed one does not", async () => {
+    const open = subIssue(8);
+    const unmerged = setup({ text: NO_CODE, subs: [open], merged: [7], pr: GREEN });
+    const held = await treeStatus(unmerged.root.ref, unmerged.deps);
+    expect(held.blocking.map((p) => `${p.where} ${p.message}`)).toEqual(["acme/app#8 还没有合入 tree/acme-app-7 的 PR"]);
+
+    const merged = setup({ text: NO_CODE, subs: [open], merged: [7, 8], pr: GREEN });
+    expect((await treeStatus(merged.root.ref, merged.deps)).problems).toEqual([]);
+
+    const closed = setup({ text: NO_CODE, subs: [subIssue(8, { state: "CLOSED" })], merged: [7], pr: GREEN });
+    expect((await treeStatus(closed.root.ref, closed.deps)).problems).toEqual([]);
+  });
+
+  test("the transit repos start from the repo the root's code lives in", async () => {
+    const text = standard({ faces: ["cli"], outcomes: ["- 结果 1 [新]：输出包含新字段"], context: ["- **Repo**: acme/lib", "- **Anchors**: `src/run.ts` 的 `run`"] });
+    const s = setup({ text, merged: [7], pr: { ref: { repo: lib, number: 90 }, checks: [{ name: "test", state: "success" }] } });
+    const status = await treeStatus(s.root.ref, s.deps);
+    expect(status.problems).toEqual([]);
+    expect(status.repos).toEqual([lib]);
+    expect(status.treePrs).toEqual([{ repo: lib, pr: { repo: lib, number: 90 } }]);
+    expect(s.calls.prsFrom.every((c) => c.startsWith("lib "))).toBe(true);
+  });
+
+  test("a tree root keeps its own rules: sub-issues are required and so is the integration issue", async () => {
+    const empty = setup({ text: rootText("根因扩散"), pr: GREEN });
+    expect(messages((await treeStatus(empty.root.ref, empty.deps)).blocking)).toEqual(["树根没有 sub-issue"]);
+
+    const child = subIssue(8);
+    const noIntegration = setup({ text: rootText("根因扩散"), subs: [child], merged: [8], pr: GREEN });
+    expect(messages((await treeStatus(noIntegration.root.ref, noIntegration.deps)).problems)).toEqual(["树里没有总体验收 issue"]);
+  });
+
+  test("an issue under another issue, or a body outside the contract, is not a transit root", async () => {
+    const nested = setup({ text: standard(), rootOver: { parent: { repo, number: 1 } }, pr: GREEN });
+    expect(messages((await treeStatus(nested.root.ref, nested.deps)).blocking)).toEqual(["挂在 acme/app#1 下：只有顶层 issue 是中转根"]);
+
+    const broken = setup({ text: "没有模板", pr: GREEN });
+    expect(messages((await treeStatus(broken.root.ref, broken.deps)).blocking)).toEqual(["正文不合契约：先 ghc lint 修复"]);
+  });
+
+  describe("land --tree", () => {
+    type States = Record<number, readonly ("OPEN" | "CLOSED")[]>;
+
+    const landHarness = (states: States) => {
+      const calls = { merged: [] as string[], reads: [] as string[], sleeps: [] as number[], lines: [] as string[] };
+      const queues = new Map(Object.entries(states).map(([n, s]) => [Number(n), [...s]]));
+      let now = 0;
+      const deps: LandDeps = {
+        workspace: async () => ({ path: "/w", close: async () => {} }),
+        fetchRefs: async () => {},
+        revParse: async () => HEAD,
+        checkoutDetached: async () => {},
+        rebaseOnto: async () => ({ kind: "up-to-date", head: HEAD }),
+        localPatchId: async () => P1,
+        pushWithLease: async () => {},
+        waitChecks: async () => 0,
+        squashMerge: async (r, head) => {
+          calls.merged.push(`${r.number}@${head}`);
+          return { ok: true, output: "" };
+        },
+        prState: async () => ({ state: "MERGED", headRefOid: HEAD, baseRefName: "main", defaultBranch: "main" }),
+        issueState: async (r) => {
+          calls.reads.push(`${r.repo.name}#${r.number}`);
+          const queue = queues.get(r.number) ?? [];
+          const state = queue.length > 1 ? queue.shift() : queue[0];
+          if (state === undefined) throw new Error(`no scripted state for #${r.number}`);
+          return state;
+        },
+        now: () => now,
+        sleep: async (ms) => {
+          calls.sleeps.push(ms);
+          now += ms;
+        },
+        log: (line) => {
+          calls.lines.push(line);
+        },
+      };
+      return { calls, deps };
+    };
+
+    const options = { pollSeconds: 20, timeoutSeconds: 60 };
+
+    test("a single issue root without sub-issues lands its transit PR and waits for the root alone to read CLOSED", async () => {
+      const s = setup({ text: CLI, merged: [7], pr: { checks: [{ name: "test", state: "success" }] } });
+      const { calls, deps } = landHarness({ 7: ["OPEN", "CLOSED"] });
+      expect(await landTreeDetailed(s.root.ref, options, deps, s.deps)).toEqual({ kind: "merged", landedPrs: [{ repo, number: 90 }] });
+      expect(calls.merged).toEqual([`90@${HEAD}`]);
+      expect(calls.reads).toEqual(["app#7", "app#7"]);
+      expect(calls.sleeps).toEqual([20_000]);
+    });
+
+    test("a single issue root with a sub-issue reads both back, and one that never closes fails the landing", async () => {
+      const sub = subIssue(8);
+      const s = setup({ text: CLI, subs: [sub], merged: [7, 8], pr: { checks: [{ name: "test", state: "success" }] } });
+      const closing = landHarness({ 7: ["OPEN", "CLOSED"], 8: ["OPEN", "CLOSED"] });
+      expect((await landTreeDetailed(s.root.ref, options, closing.deps, s.deps)).kind).toBe("merged");
+      expect(closing.calls.reads).toEqual(["app#7", "app#8", "app#7", "app#8"]);
+
+      const stuck = landHarness({ 7: ["CLOSED"], 8: ["OPEN"] });
+      expect(await landTreeDetailed(s.root.ref, options, stuck.deps, s.deps)).toEqual({ kind: "readback_failed", detail: "仍未 CLOSED：acme/app#8" });
+      expect(stuck.calls.merged).toEqual([`90@${HEAD}`]);
+    });
+
+    test("a single issue root without a transit PR is not landed", async () => {
+      const s = setup({ text: CLI, merged: [7], pr: null });
+      const { calls, deps } = landHarness({ 7: ["CLOSED"] });
+      const outcome = await landTreeDetailed(s.root.ref, options, deps, s.deps);
+      expect(outcome.kind).toBe("not_merge_ready");
+      expect(calls.merged).toEqual([]);
+      expect(calls.reads).toEqual([]);
+    });
+  });
+});
+
 describe("ghc cli", () => {
   const run = (...args: string[]) => {
     const r = Bun.spawnSync([process.execPath, join(import.meta.dir, "main.ts"), ...args], { cwd: import.meta.dir });
@@ -1822,7 +2293,7 @@ describe("ghc cli", () => {
       [["scene", "commit", "--help"], "ghc scene commit <name>"],
       [["help", "gate", "header"], "ghc gate header <PR>"],
       [["template", "--help"], "ghc template --shape"],
-      [["land", "--help"], "ghc land <树根> --tree"],
+      [["land", "--help"], "ghc land <中转根> --tree"],
     ];
     for (const [args, expected] of cases) {
       const r = Bun.spawnSync([process.execPath, join(import.meta.dir, "main.ts"), ...args]);
@@ -1840,13 +2311,13 @@ describe("ghc cli", () => {
 
 describe("PR placement", () => {
   const ref = (number: number): Ref => ({ repo, number });
-  const issue = (number: number, o: { parent?: Ref; subs?: { n: number; state: "OPEN" | "CLOSED" }[] } = {}): IssueData => ({
+  const issue = (number: number, o: { parent?: Ref; body?: string; subs?: { n: number; state: "OPEN" | "CLOSED" }[] } = {}): IssueData => ({
     ref: ref(number),
     nodeId: "I",
     title: "t",
     state: "OPEN",
     stateReason: null,
-    body: "",
+    body: o.body ?? "",
     createdAt: "2026-11-01T00:00:00Z",
     bodyRev: "2026-11-01T00:00:00Z",
     url: "u",
@@ -1900,12 +2371,29 @@ describe("PR placement", () => {
     const root = issue(1, { subs: [{ n: 5, state: "OPEN" }, { n: 6, state: "CLOSED" }, { n: 9, state: "OPEN" }] });
     expect(checkTreePr(pr({ base: "main", head: "tree/acme-app-1", closing: [1, 5, 9] }), root)).toEqual([]);
     expect(msgs(checkTreePr(pr({ base: "main", head: "tree/acme-app-1", closing: [1, 5, 6] }), root))).toEqual([
-      "tree PR 没有关闭 acme/app#9：正文写一行 `Closes acme/app#9`",
-      "tree PR 关闭了树外或别的 repo 的 acme/app#6",
+      "中转 PR 没有关闭 acme/app#9：正文写一行 `Closes acme/app#9`",
+      "中转 PR 关闭了树外或别的 repo 的 acme/app#6",
     ]);
     expect(msgs(checkTreePr(pr({ base: "tree/acme-app-1", head: "work", closing: [] }), root))).toContain(
-      "tree PR 的 head 必须是缓冲分支 tree/acme-app-1，现在是 work",
+      "中转 PR 的 head 必须是中转分支 tree/acme-app-1，现在是 work",
     );
+  });
+
+  test("a tree root needs sub-issues, a single issue root does not, and a nested issue is neither", () => {
+    const treePr = pr({ base: "main", head: "tree/acme-app-1", closing: [1] });
+    expect(checkTreePr(treePr, issue(1, { body: standard() }))).toEqual([]);
+    expect(msgs(checkTreePr(treePr, issue(1, { body: rootText("根因扩散") })))).toEqual(["acme/app#1 是树根但没有 sub-issue"]);
+    expect(msgs(checkTreePr(treePr, issue(1, { body: standard(), parent: ref(9) })))).toEqual([
+      "acme/app#1 自身挂在 acme/app#9 下：嵌套树不经中转 PR 交付",
+    ]);
+  });
+
+  test("the root is closed by the transit PR of the repo its code lives in, not of the repo its issue lives in", () => {
+    const elsewhere = issue(1, { body: standard({ context: ["- **Repo**: acme/lib", "- **Anchors**: `src/run.ts` 的 `run`"] }) });
+    expect(checkTreePr(pr({ base: "main", head: "tree/acme-app-1", closing: [] }), elsewhere)).toEqual([]);
+    expect(msgs(checkTreePr(pr({ base: "main", head: "tree/acme-app-1", closing: [1] }), elsewhere))).toEqual([
+      "中转 PR 关闭了树外或别的 repo 的 acme/app#1",
+    ]);
   });
 });
 
@@ -1987,7 +2475,7 @@ describe("evidence equivalence, secret shift-left and replay", () => {
         pushWithLease: async () => {},
         waitChecks: async () => 0,
         squashMerge: async () => ({ ok: true, output: "" }),
-        prState: async () => ({ state: "MERGED", defaultBranch: "main" }),
+        prState: async () => ({ state: "MERGED", headRefOid: H2, baseRefName: "main", defaultBranch: "main" }),
         issueState: async () => "CLOSED",
         now: () => 0,
         sleep: async () => {},

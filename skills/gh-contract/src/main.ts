@@ -41,20 +41,23 @@ const HELP = `ghc — GitHub issue/PR 内容契约
   ghc ev run <issue> --result N[,M] --shows "<看点>" --quote "<输出原文>"... [--face F] [--kind 改|新|删|保持] [--step S]
              [--artifacts DIR] [--checkout PATH]... [--timeout SEC] [--json] -- <command>
   ghc ev attach <issue> --result N[,M] --shows "<看点>" [--face F] [--kind 改|新|删|保持] [--step S] [--checkout PATH]... [--json] <image|dir>...
-  ghc ev check <issue|PR> [--checkout PATH] [--json]
-                                              证据是否齐全（issue：对当前检出 HEAD；PR：对 PR HEAD）
-  ghc ev replay <issue|PR> [--stale-only] [--checkout PATH] [--timeout SEC] [--json]
+  ghc ev check <issue|中转 PR> [--checkout PATH] [--json]
+                                              证据是否齐全（issue：对当前检出 HEAD；中转 PR：对其 HEAD）
+  ghc ev replay <issue|中转 PR> [--stale-only] [--checkout PATH] [--timeout SEC] [--json]
                                               回放可重跑的过期 run 证据记录
-  ghc ev publish <PR|总体验收 issue> [--json] 发布证据包 comment
+  ghc ev publish <中转 PR|总体验收 issue> [--json]
+                                              发布证据包 comment（单 issue 根的中转 PR，或树的总体验收 issue）
   ghc gate header <PR> --result PASS|FAIL|FAIL@Gate1..6 [--design REF] [--json]
                                               review 结论 comment 的第一行（含当前 patch）
   ghc gate list <PR> [--json]                 列出 review 结论的 patch 与有效性，以及当前 patch
-  ghc merge-ready <PR> --issue <ref> [--head <sha>] [--json]
-  ghc merge-ready <树根> --tree [--json]
-  ghc land <PR> --issue <ref> [--checkout PATH] [--timeout SEC] [--json]
-                                              rebase 到 base、等检查、squash 合并
-  ghc land <树根> --tree [--timeout SEC] [--json]
-                                              逐 repo 合并 tree PR
+  ghc merge-ready <交付 PR> --issue <ref> [--head <sha>] [--json]
+                                              交付 PR 合入中转分支前的检查：OPEN、可合并、HEAD 固定、身份与落点、当前补丁 PASS；不等检查、不要证据
+  ghc merge-ready <中转根> --tree [--json]
+                                              中转根合入默认分支前的检查：交付 PR 与全部 sub-issue 已合入中转分支、中转 PR 检查通过、验收证据覆盖当前补丁
+  ghc land <交付 PR> --issue <ref> [--checkout PATH] [--timeout SEC] [--json]
+                                              rebase 到中转分支、不等检查、squash 合入中转分支（读回 MERGED）
+  ghc land <中转根> --tree [--timeout SEC] [--json]
+                                              等中转 PR 检查、核对验收证据、squash 合入默认分支，读回中转根与全部 sub-issue CLOSED
 
 <ref> 写 owner/repo#N 或 github.com 链接。退出码：0 通过，1 检查未通过，2 用法或环境错误（--json 输出统一 JSON 到 stdout）。`;
 
@@ -167,21 +170,21 @@ issue 的 --checkout 是现场包对比用的已有检出（可多个）；PR �
   ghc ev plan <issue> [--json]
   ghc ev run <issue> --result N[,M] --shows "<看点>" --quote "<输出原文>"... [--face F] [--kind 改|新|删|保持] [--step S] [--artifacts DIR] [--checkout PATH]... [--timeout SEC] [--json] -- <command>
   ghc ev attach <issue> --result N[,M] --shows "<看点>" [--face F] [--kind 改|新|删|保持] [--step S] [--checkout PATH]... [--json] <image|dir>...
-  ghc ev check <issue|PR> [--checkout PATH] [--json]
-  ghc ev replay <issue|PR> [--stale-only] [--checkout PATH] [--timeout SEC] [--json]
-  ghc ev publish <PR|总体验收 issue> [--json]`,
+  ghc ev check <issue|中转 PR> [--checkout PATH] [--json]
+  ghc ev replay <issue|中转 PR> [--stale-only] [--checkout PATH] [--timeout SEC] [--json]
+  ghc ev publish <中转 PR|总体验收 issue> [--json]`,
   "ev plan": `用法：ghc ev plan <issue> [--json]
 列出每条预期结果的类型、证明面、模板与步骤。`,
   "ev run": `用法：ghc ev run <issue> --result N[,M] --shows "<看点>" --quote "<输出原文>"... [--face F] [--kind 改|新|删|保持] [--step S] [--artifacts DIR] [--checkout PATH]... [--timeout SEC] [--json] -- <command>
 执行命令并保存证据记录；--quote 必须原样出现在输出里，多结果类型不同时分开采集或显式 --kind。`,
   "ev attach": `用法：ghc ev attach <issue> --result N[,M] --shows "<看点>" [--face F] [--kind 改|新|删|保持] [--step S] [--checkout PATH]... [--json] <image|dir>...
 把截图或媒体目录作为证据记录保存（gui 面常用 --step after）。`,
-  "ev check": `用法：ghc ev check <issue|PR> [--checkout PATH] [--json]
-检查证据是否齐全（issue 对当前检出 HEAD；PR 对 PR HEAD），逐条报告 linked / stale / invalid / missing。`,
-  "ev replay": `用法：ghc ev replay <issue|PR> [--stale-only] [--checkout PATH] [--timeout SEC] [--json]
+  "ev check": `用法：ghc ev check <issue|中转 PR> [--checkout PATH] [--json]
+检查证据是否齐全（issue 对当前检出 HEAD；中转 PR 对其 HEAD），逐条报告 linked / stale / invalid / missing。`,
+  "ev replay": `用法：ghc ev replay <issue|中转 PR> [--stale-only] [--checkout PATH] [--timeout SEC] [--json]
 按原采集顺序自动回放已过期且可重跑的 run 记录；attach 截图记录与结果措辞改动的项会留给人工重采。`,
-  "ev publish": `用法：ghc ev publish <PR|总体验收 issue> [--json]
-发布证据包 comment（或无代码 PR 检查结果）。`,
+  "ev publish": `用法：ghc ev publish <中转 PR|总体验收 issue> [--json]
+发布证据包 comment：单 issue 根的中转 PR，或树的总体验收 issue。`,
   gate: `用法：
   ghc gate header <PR> --result PASS|FAIL|FAIL@Gate1..6 [--design REF] [--json]
   ghc gate list <PR> [--json]`,
@@ -190,11 +193,15 @@ issue 的 --checkout 是现场包对比用的已有检出（可多个）；PR �
   "gate list": `用法：ghc gate list <PR> [--json]
 列出 PR 上全部 review 结论的有效性与当前 patch。`,
   "merge-ready": `用法：
-  ghc merge-ready <PR> --issue <ref> [--head <sha>] [--json]
-  ghc merge-ready <树根> --tree [--json]`,
+  ghc merge-ready <交付 PR> --issue <ref> [--head <sha>] [--json]
+  ghc merge-ready <中转根> --tree [--json]
+交付 PR：合入中转分支前的检查（OPEN、可合并、HEAD 固定、身份与落点、当前补丁 PASS），不等检查、不要证据。
+--tree：中转根合入默认分支前的检查（交付 PR 与全部 sub-issue 已合入中转分支、中转 PR 检查通过、验收证据覆盖当前补丁）。`,
   land: `用法：
-  ghc land <PR> --issue <ref> [--checkout PATH] [--timeout SEC] [--json]
-  ghc land <树根> --tree [--timeout SEC] [--json]`,
+  ghc land <交付 PR> --issue <ref> [--checkout PATH] [--timeout SEC] [--json]
+  ghc land <中转根> --tree [--timeout SEC] [--json]
+交付 PR：rebase 到中转分支、不等检查、squash 合入中转分支，读回 MERGED。
+--tree：等中转 PR 检查，核对验收证据（树：总体验收 issue；单 issue 根：中转 PR；no-code 根：无），squash 合入默认分支，读回中转根与全部 sub-issue CLOSED。`,
 };
 
 function helpTextFor(argv: readonly string[]): string | null {
@@ -373,7 +380,7 @@ async function main(argv: readonly string[], json: boolean): Promise<number> {
         case "check": {
           const f = parseFlags(rest, ["--checkout"], []);
           ensureMaxPositional(f, 1, "ev check");
-          return evCheck(parseRefArg(f.positional[0], "issue 或 PR"), { json, checkout: one(f, "--checkout") });
+          return evCheck(parseRefArg(f.positional[0], "issue 或中转 PR"), { json, checkout: one(f, "--checkout") });
         }
         case "replay": {
           const f = parseFlags(rest, ["--checkout", "--timeout"], ["--stale-only", "--all"]);
@@ -381,7 +388,7 @@ async function main(argv: readonly string[], json: boolean): Promise<number> {
           const t = one(f, "--timeout");
           const timeout = t === null ? null : Number(t);
           if (timeout !== null && (!Number.isFinite(timeout) || timeout <= 0)) throw new UsageError("--timeout 必须是正数秒");
-          return evReplay(parseRefArg(f.positional[0], "issue 或 PR"), {
+          return evReplay(parseRefArg(f.positional[0], "issue 或中转 PR"), {
             staleOnly: !f.bools.has("--all"),
             checkout: one(f, "--checkout"),
             timeoutSeconds: timeout,
@@ -391,7 +398,7 @@ async function main(argv: readonly string[], json: boolean): Promise<number> {
         case "publish": {
           const f = parseFlags(rest, [], []);
           ensureMaxPositional(f, 1, "ev publish");
-          return evPublish(parseRefArg(f.positional[0], "PR 或总体验收 issue"), { json });
+          return evPublish(parseRefArg(f.positional[0], "中转 PR 或总体验收 issue"), { json });
         }
         default:
           throw new UsageError(`未知的 ev 子命令「${sub ?? ""}」，可选：plan、run、attach、check、replay、publish`);
@@ -414,7 +421,7 @@ async function main(argv: readonly string[], json: boolean): Promise<number> {
           });
         }
         if (target.kind === "tree") {
-          throw new UsageError("tree PR 没有 review 结论：合并前提用 ghc merge-ready <树根> --tree");
+          throw new UsageError("中转 PR 没有 review 结论：合并前提用 ghc merge-ready <中转根> --tree");
         }
         const issue = await getIssue(target.issue);
         const { patchId: patch, patchIdU0: patchU0 } = await prPatchIds(pr.ref);
@@ -447,7 +454,7 @@ async function main(argv: readonly string[], json: boolean): Promise<number> {
         });
       }
       if (target.kind === "tree") {
-        throw new UsageError("tree PR 没有 review 结论：合并前提用 ghc merge-ready <树根> --tree");
+        throw new UsageError("中转 PR 没有 review 结论：合并前提用 ghc merge-ready <中转根> --tree");
       }
       const issue = await getIssue(target.issue);
       const { patchId: patch, patchIdU0: patchU0 } = await prPatchIds(pr.ref);
@@ -539,7 +546,7 @@ async function main(argv: readonly string[], json: boolean): Promise<number> {
       if (isTree && (one(f, "--issue") !== null || one(f, "--head") !== null)) {
         throw new UsageError("merge-ready --tree 不能与 --issue 或 --head 同时使用");
       }
-      const ref = parseRefArg(f.positional[0], "PR 或树根");
+      const ref = parseRefArg(f.positional[0], "交付 PR 或中转根");
       return mergeReadyCommand(ref, {
         tree: isTree,
         issue: isTree ? null : parseRefArg(one(f, "--issue") ?? undefined, "--issue"),
@@ -557,7 +564,7 @@ async function main(argv: readonly string[], json: boolean): Promise<number> {
       const raw = one(f, "--timeout");
       const timeoutSeconds = raw === null ? 1800 : Number(raw);
       if (!Number.isFinite(timeoutSeconds) || timeoutSeconds <= 0) throw new UsageError("--timeout 必须是正数秒");
-      const ref = parseRefArg(f.positional[0], "PR 或树根");
+      const ref = parseRefArg(f.positional[0], "交付 PR 或中转根");
       return landCommand(ref, {
         tree: isTree,
         issue: isTree ? null : parseRefArg(one(f, "--issue") ?? undefined, "--issue"),

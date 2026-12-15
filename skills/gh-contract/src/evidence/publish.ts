@@ -3,10 +3,10 @@
 import { resolve as resolvePath } from "node:path";
 import { getIssue, getPr, type IssueData, type MergedPr, mergedPrsFrom, mergedPrsInto, objectKind, type PrData, postComment } from "../github.ts";
 import { checkoutAt, defaultBranchRef } from "../git.ts";
-import { codeRepo, type IssueBody, parseIssue } from "../issue.ts";
+import { codeRepo, type IssueBody, isRootText, parseIssue } from "../issue.ts";
 import { type Diagnostic, err } from "../model.ts";
 import { writeJson } from "../output.ts";
-import { checkBody, checkIdentity, checkNoCode, checkPlacement, firstLine, type NoCodeReport } from "../pr.ts";
+import { checkIdentity, firstLine } from "../pr.ts";
 import { UsageError } from "../proc.ts";
 import { type Ref, type Repo, refKey, repoKey, sameRef, treeBranch } from "../ref.ts";
 import { type CheckResult, type ChildMerge, checkEvidence, describe, type Mode, outcomeVerdict } from "./check.ts";
@@ -36,54 +36,80 @@ function parsedBody(issue: IssueData): IssueBody {
   return p.value;
 }
 
-export async function resolve(ref: Ref): Promise<Target> {
-  if ((await objectKind(ref)) === "PullRequest") {
-    const pr = await getPr(ref);
+export type ResolveDeps = {
+  readonly objectKind: (ref: Ref) => Promise<"Issue" | "PullRequest">;
+  readonly getPr: (ref: Ref) => Promise<PrData>;
+  readonly getIssue: (ref: Ref) => Promise<IssueData>;
+};
+
+const noEvidence = (ref: Ref, what: string): UsageError =>
+  new UsageError(`${refKey(ref)} ${what}：无代码变更没有证据可检查或发布`, {
+    nextSteps: ["无代码变更的 PR 用 ghc lint 与 ghc merge-ready 检查"],
+  });
+
+export async function resolve(ref: Ref, deps: ResolveDeps = { objectKind, getPr, getIssue }): Promise<Target> {
+  if ((await deps.objectKind(ref)) === "PullRequest") {
+    const pr = await deps.getPr(ref);
     const target = checkIdentity(pr, null).target;
     if (target === null) {
-      throw new UsageError(`${refKey(ref)} 正文第一行没有 Closes：先修正 PR 身份`, {
-        nextSteps: [`在 PR 正文第一行添加 Closes owner/repo#N 后运行 ghc lint ${refKey(ref)}`],
+      throw new UsageError(`${refKey(ref)} 正文第一行没有 Closes 或 Tree：先修正 PR 身份`, {
+        nextSteps: [`在 PR 正文第一行添加 Closes owner/repo#N（交付 PR）或 Tree owner/repo#N（中转 PR）后运行 ghc lint ${refKey(ref)}`],
       });
     }
-    if (target.kind === "tree") {
-      throw new UsageError(`${refKey(ref)} 是 tree PR：证据在总体验收 issue 上发布`, {
-        nextSteps: [`在 ${refKey(target.root)} 下的总体验收 issue 上运行 ghc ev check / ghc ev publish`],
+    if (target.kind === "issue") {
+      throw new UsageError(`${refKey(ref)} 是交付 PR：交付 PR 不采证据，证据在中转阶段采集`, {
+        nextSteps: [
+          "单个 issue 的证据在它的中转 PR 上：ghc ev check / ghc ev publish <中转 PR>",
+          "树的证据在总体验收 issue 上：ghc ev check / ghc ev publish <总体验收 issue>",
+        ],
       });
     }
-    const issue = await getIssue(target.issue);
-    return { kind: "pr", pr, issue, body: parsedBody(issue) };
+    const root = await deps.getIssue(target.root);
+    if (isRootText(root.body)) {
+      throw new UsageError(`${refKey(ref)} 是树 ${refKey(root.ref)} 的中转 PR：证据在总体验收 issue 上发布`, {
+        nextSteps: [`在 ${refKey(root.ref)} 下的总体验收 issue 上运行 ghc ev check / ghc ev publish`],
+      });
+    }
+    const body = parsedBody(root);
+    if (body.kind === "no-code") throw noEvidence(ref, `是无代码变更 issue ${refKey(root.ref)} 的中转 PR`);
+    return { kind: "pr", pr, issue: root, body };
   }
-  const issue = await getIssue(ref);
-  return { kind: "issue", issue, body: parsedBody(issue) };
+  const issue = await deps.getIssue(ref);
+  const body = parsedBody(issue);
+  if (body.kind === "no-code") throw noEvidence(ref, "是无代码变更 issue");
+  return { kind: "issue", issue, body };
 }
 
-/** The newest PR merged into the tree's buffer branch of the child's code repo that delivers `child`, if any. */
-export async function bufferMerge(child: IssueData, cache: Map<string, MergedPr[]>): Promise<MergedPr | null> {
-  if (child.parent === null) return null;
-  const branch = treeBranch(child.parent);
-  const repo = codeRepo(child.body, child.ref.repo);
+/** The newest PR merged into the transit branch of `issue`'s code repo that delivers `issue`, if any. */
+export async function transitMerge(
+  issue: IssueData,
+  cache: Map<string, MergedPr[]>,
+  mergedInto: (repo: Repo, base: string) => Promise<MergedPr[]> = mergedPrsInto,
+): Promise<MergedPr | null> {
+  const branch = treeBranch(issue.parent ?? issue.ref);
+  const repo = codeRepo(issue.body, issue.ref.repo);
   const key = `${repoKey(repo)} ${branch}`;
   let prs = cache.get(key);
   if (prs === undefined) {
-    prs = await mergedPrsInto(repo, branch);
+    prs = await mergedInto(repo, branch);
     cache.set(key, prs);
   }
   const mine = prs.filter((p) => {
     const t = firstLine(p.body, p.ref);
-    return t?.kind === "issue" && sameRef(t.issue, child.ref);
+    return t?.kind === "issue" && sameRef(t.issue, issue.ref);
   });
   return mine.sort((a, b) => (a.mergedAt < b.mergedAt ? 1 : -1))[0] ?? null;
 }
 
 export type IntegrationMergeDeps = {
   readonly getIssue: (ref: Ref) => Promise<IssueData>;
-  readonly bufferMerge: (child: IssueData, cache: Map<string, MergedPr[]>) => Promise<MergedPr | null>;
-  readonly treePrs: (repo: Repo, buffer: string) => Promise<readonly MergedPr[]>;
+  readonly transitMerge: (child: IssueData, cache: Map<string, MergedPr[]>) => Promise<MergedPr | null>;
+  readonly treePrs: (repo: Repo, transit: string) => Promise<readonly MergedPr[]>;
 };
 
 export async function integrationMerges(
   body: Extract<IssueBody, { kind: "integration" }>,
-  deps: IntegrationMergeDeps = { getIssue, bufferMerge, treePrs: mergedPrsFrom },
+  deps: IntegrationMergeDeps = { getIssue, transitMerge, treePrs: mergedPrsFrom },
 ): Promise<{ merges: ChildMerge[]; problems: Diagnostic[] }> {
   const merges: ChildMerge[] = [];
   const problems: Diagnostic[] = [];
@@ -91,17 +117,17 @@ export async function integrationMerges(
   const treePrCache = new Map<string, readonly MergedPr[]>();
   for (const c of body.composed) {
     const issue = await deps.getIssue(c);
-    const m = await deps.bufferMerge(issue, cache);
+    const m = await deps.transitMerge(issue, cache);
     if (m === null || issue.parent === null) {
       if (issue.state === "CLOSED") continue;
-      problems.push(err(refKey(c), "组合对象还没有合入缓冲分支的 PR：总体验收要在全部 child 合入缓冲分支后进行"));
+      problems.push(err(refKey(c), "组合对象还没有合入中转分支的 PR：总体验收要在全部 child 合入中转分支后进行"));
       continue;
     }
-    const buffer = treeBranch(issue.parent);
-    const key = `${repoKey(m.ref.repo)} ${buffer}`;
+    const transit = treeBranch(issue.parent);
+    const key = `${repoKey(m.ref.repo)} ${transit}`;
     let treePrs = treePrCache.get(key);
     if (treePrs === undefined) {
-      treePrs = await deps.treePrs(m.ref.repo, buffer);
+      treePrs = await deps.treePrs(m.ref.repo, transit);
       treePrCache.set(key, treePrs);
     }
     const landings = treePrs.map((t) => ({ tip: t.headRefOid, mergeCommit: t.mergeCommit }));
@@ -124,19 +150,14 @@ async function modeFor(t: Target, body: Runnable, checkoutPath?: string | null):
   return { mode: { kind: "local", checkout, baseRef }, problems: [] };
 }
 
-/** The remote branch an issue's PR will merge into: a tree child's buffer branch, else the checkout's origin default branch. */
+/** The remote branch an issue's PR will merge into: a tree child's transit branch, else the checkout's origin default branch. */
 export async function baseRefFor(path: string, root: Ref | null): Promise<string> {
   return root === null ? defaultBranchRef(path) : `origin/${treeBranch(root)}`;
 }
 
 export async function runCheck(t: Target, opts: { readonly checkout?: string | null } = {}): Promise<{ check: CheckResult; problems: Diagnostic[] }> {
   const body = t.body;
-  if (body.kind === "no-code") {
-    const prHint = t.kind === "pr" ? refKey(t.pr.ref) : "<PR>";
-    throw new UsageError(`${refKey(t.issue.ref)} 是无代码变更 issue：用 ghc lint ${prHint} 检查`, {
-      nextSteps: [`运行 ghc lint ${prHint} 或 ghc ev publish ${prHint}`],
-    });
-  }
+  if (body.kind === "no-code") throw noEvidence(t.issue.ref, "是无代码变更 issue");
   const { mode, problems } = await modeFor(t, body, opts.checkout);
   const loaded = await loadRecordsDetailed(t.issue.ref);
   const records = loaded.records.map((x) => x.record);
@@ -157,7 +178,7 @@ function checkSummaryFields(t: Target, check: CheckResult, problems: readonly Di
   const nextSteps = [
     ...new Set([
       ...check.nextActions,
-      ...(problemErrors.length > 0 ? [`等待全部组合 child 合入缓冲分支后再运行 ghc ev check ${refKey(t.issue.ref)}`] : []),
+      ...(problemErrors.length > 0 ? [`等待全部组合 child 合入中转分支后再运行 ghc ev check ${refKey(t.issue.ref)}`] : []),
     ]),
   ];
   const ok = check.complete && problemErrors.length === 0;
@@ -200,7 +221,7 @@ export async function evCheck(ref: Ref, opts: CheckOptions = {}): Promise<number
     return ok ? 0 : 1;
   }
   const extraNextSteps = problems.some((p) => p.severity === "error")
-    ? [`等待全部组合 child 合入缓冲分支后再运行 ghc ev check ${refKey(t.issue.ref)}`]
+    ? [`等待全部组合 child 合入中转分支后再运行 ghc ev check ${refKey(t.issue.ref)}`]
     : [];
   process.stdout.write(`${describe(check, { problems, extraNextSteps })}\n`);
   return ok ? 0 : 1;
@@ -225,77 +246,24 @@ async function details(t: Target, check: CheckResult): Promise<RecordDetail[]> {
   return out.sort((a, b) => (a.record.startedAt < b.record.startedAt ? -1 : 1));
 }
 
-function renderNoCode(issue: IssueData, pr: PrData, report: NoCodeReport, d: readonly Diagnostic[], generatedAt: string): string {
-  const ok = d.every((x) => x.severity !== "error");
-  const badLinks = report.links.filter((l) => !l.ok);
-  const resultDiags = d.filter((x) => x.where === "pr-body" && x.message.startsWith("结果 "));
-  const lines = [
-    "## 无代码变更检查",
-    "",
-    `> 由 \`ghc\` 生成 · issue ${refKey(issue.ref)} · HEAD \`${pr.headRefOid}\` · ${ok ? "通过" : "未通过"} · 生成于 ${generatedAt}`,
-    "",
-    "| 检查 | 结果 |",
-    "|---|---|",
-    `| diff 文件 | ${report.outside.length === 0 ? `${pr.files.length} 个文件，全部在 issue 范围内` : `超出范围：${report.outside.join("、")}`} |`,
-    `| 范围内未改动 | ${report.untouched.length === 0 ? "无" : report.untouched.join("、")} |`,
-    `| 链接与锚点 | ${badLinks.length === 0 ? `${report.links.length} 个，全部可解析` : `${badLinks.length}/${report.links.length} 个无法解析`} |`,
-    `| 预期结果对应 | ${resultDiags.length === 0 ? "每条结果都有要点" : resultDiags.map((x) => x.message).join("；")} |`,
-  ];
-  const errors = d.filter((x) => x.severity === "error");
-  if (errors.length > 0) lines.push("", ...errors.map((e) => `- ${e.where}：${e.message}`));
-  return `${lines.join("\n")}\n`;
-}
-
 export type PublishOptions = {
   readonly json?: boolean;
 };
 
-export async function evPublish(ref: Ref, opts: PublishOptions = {}): Promise<number> {
+/** The target an evidence pack is posted on: a single issue's transit PR, or a tree's acceptance issue. */
+export async function resolvePublishTarget(ref: Ref): Promise<Target> {
   const t = await resolve(ref);
-  const generatedAt = new Date().toISOString();
-  if (t.body.kind === "no-code") {
-    if (t.kind !== "pr") {
-      throw new UsageError("无代码变更 issue 的检查发在它的 PR 上：ghc ev publish <PR>", {
-        nextSteps: ["使用对应的 PR 引用运行 ghc ev publish <owner/repo#N>"],
-      });
-    }
-    const identity = checkIdentity(t.pr, t.issue.ref);
-    const nc = await checkNoCode(t.pr, t.body);
-    const d = [...identity.diagnostics, ...checkPlacement(t.pr, t.issue), ...checkBody(t.pr, t.body), ...nc.diagnostics];
-    const errors = d.filter((x) => x.severity === "error");
-    const warns = d.filter((x) => x.severity === "warn");
-    const ok = errors.length === 0;
-    const url = await postComment(t.pr.ref, renderNoCode(t.issue, t.pr, nc.report, d, generatedAt));
-    const reasons = errors.map((e) => `${e.where}: ${e.message}`);
-    const warnings = warns.map((w) => `${w.where}: ${w.message}`);
-    const nextSteps = ok ? [] : [`修复上述错误后重新运行 ghc ev publish ${refKey(t.pr.ref)}`];
-    const summary = ok
-      ? `已发布无代码变更检查结果（通过，${warns.length} 条警告）：${url}`
-      : `已发布无代码变更检查结果（未通过，${errors.length} 个错误，${warns.length} 条警告）：${url}`;
-    if (opts.json) {
-      writeJson({
-        ok,
-        command: "ev publish",
-        status: ok ? (warnings.length > 0 ? "warn" : "pass") : "fail",
-        target: { kind: "pr", ref: refKey(t.pr.ref), issue: refKey(t.issue.ref) },
-        summary,
-        reasons,
-        warnings,
-        nextSteps,
-        data: { kind: "no-code", published: true, skipped: false, url, report: nc.report, diagnostics: d },
-      });
-      return ok ? 0 : 1;
-    }
-    process.stdout.write(`${url}\n`);
-    process.stderr.write(`ghc ev publish: ${summary}\n`);
-    for (const w of warnings) process.stderr.write(`  WARN  ${w}\n`);
-    if (!ok) {
-      process.stderr.write("  未通过原因：\n");
-      for (const r of reasons) process.stderr.write(`    - ${r}\n`);
-      for (const s of nextSteps) process.stderr.write(`  下一步：${s}\n`);
-    }
-    return ok ? 0 : 1;
+  if (t.kind === "issue" && t.body.kind !== "integration") {
+    throw new UsageError(`${refKey(ref)} 的证据包发在中转 PR 上，不发在 issue 上`, {
+      nextSteps: ["运行 ghc ev publish <中转 PR>；树的总体验收 issue 才直接发布在 issue 上"],
+    });
   }
+  return t;
+}
+
+export async function evPublish(ref: Ref, opts: PublishOptions = {}): Promise<number> {
+  const t = await resolvePublishTarget(ref);
+  const generatedAt = new Date().toISOString();
   const { check, problems } = await runCheck(t);
   const { ok, targetRef, reasons, warnings, nextSteps } = checkSummaryFields(t, check, problems);
   if (t.kind === "pr" && ok && check.outcomes.every((x) => x.proof.kind === "test")) {

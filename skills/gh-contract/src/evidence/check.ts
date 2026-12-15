@@ -12,7 +12,7 @@ import type { EvidenceRecord } from "./record.ts";
 
 export type Mode =
   | { readonly kind: "pr"; readonly pr: PrData }
-  /** `baseRef`: the remote branch the issue's PR will merge into (a tree child's buffer branch, else the default branch). */
+  /** `baseRef`: the remote branch the issue's PR will merge into (a tree child's transit branch, else the default branch). */
   | { readonly kind: "local"; readonly checkout: Checkout; readonly baseRef: string }
   | { readonly kind: "integration"; readonly merges: readonly ChildMerge[] };
 

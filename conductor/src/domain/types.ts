@@ -4,7 +4,7 @@ export type Millis = number;
 
 export type Result<T, E> = { readonly ok: true; readonly value: T } | { readonly ok: false; readonly error: E };
 
-export type SeatRole = "deliver" | "review" | "integration";
+export type SeatRole = "deliver" | "review" | "ci_fix" | "acceptance";
 
 export type HarnessSpec =
 	| { readonly kind: "omp"; readonly profile: string; readonly model?: string; readonly effort?: string }
@@ -38,37 +38,34 @@ export type ItemStage =
 	| { readonly kind: "pending_deps"; readonly waitingOn: readonly string[] }
 	| { readonly kind: "implementing"; readonly prKey: string | null; readonly reason: string }
 	| { readonly kind: "publishing"; readonly prKey: string; readonly reasons: readonly string[] }
-	| { readonly kind: "waiting_ci"; readonly prKey: string; readonly pendingChecks: readonly string[] }
-	| { readonly kind: "replaying_evidence"; readonly prKey: string; readonly runnableCount: number }
+	| { readonly kind: "reviewing"; readonly prKey: string; readonly mode: "full" | "incremental"; readonly cycle: number }
+	| { readonly kind: "waiting_mergeable"; readonly prKey: string }
+	| { readonly kind: "landing"; readonly prKey: string }
+	| { readonly kind: "merged_to_transit"; readonly mergeCommit: string; readonly prNumber: number }
+	| { readonly kind: "done" }
+	| { readonly kind: "awaiting_human"; readonly reason: string }
+	| { readonly kind: "blocked"; readonly reason: string };
+
+export type TransitStage =
+	| { readonly kind: "waiting_items"; readonly unmerged: readonly string[] }
+	| { readonly kind: "opening_transit_prs"; readonly missingRepos: readonly Repo[] }
+	| { readonly kind: "waiting_ci"; readonly reasons: readonly string[] }
+	| {
+			readonly kind: "fixing_ci";
+			readonly head: string;
+			readonly failedChecks: readonly string[];
+			readonly prs: readonly string[];
+			readonly cycle: number;
+	  }
+	| { readonly kind: "replaying_evidence"; readonly target: string; readonly runnableCount: number }
 	| {
 			readonly kind: "collecting_evidence";
-			readonly prKey: string;
+			readonly target: string;
 			readonly reasons: readonly string[];
 			readonly nextActions: readonly string[];
 	  }
-	| { readonly kind: "publishing_evidence"; readonly prKey: string; readonly reason: string }
-	| { readonly kind: "reviewing"; readonly prKey: string; readonly mode: "full" | "incremental"; readonly cycle: number }
-	| { readonly kind: "landing"; readonly prKey: string }
-	| { readonly kind: "merged_to_buffer"; readonly mergeCommit: string; readonly prNumber: number }
-	| { readonly kind: "done" }
-	| { readonly kind: "awaiting_human"; readonly reason: string }
-	| { readonly kind: "blocked"; readonly reason: string };
-
-export type IntegrationStage =
-	| { readonly kind: "waiting_children"; readonly unmergedChildren: readonly string[] }
-	| { readonly kind: "replaying_evidence"; readonly runnableCount: number }
-	| { readonly kind: "collecting_evidence"; readonly reasons: readonly string[]; readonly nextActions: readonly string[] }
-	| { readonly kind: "publishing_evidence" }
-	| { readonly kind: "published"; readonly packUrl: string }
-	| { readonly kind: "done" }
-	| { readonly kind: "awaiting_human"; readonly reason: string }
-	| { readonly kind: "blocked"; readonly reason: string };
-
-export type ClosureStage =
-	| { readonly kind: "waiting_items" }
-	| { readonly kind: "opening_tree_prs"; readonly missingRepos: readonly Repo[] }
-	| { readonly kind: "waiting_tree_prs"; readonly reasons: readonly string[] }
-	| { readonly kind: "landing_tree"; readonly treePrs: readonly string[] }
+	| { readonly kind: "publishing_evidence"; readonly target: string; readonly reason: string }
+	| { readonly kind: "landing"; readonly treePrs: readonly string[] }
 	| { readonly kind: "done" }
 	| { readonly kind: "awaiting_human"; readonly reason: string }
 	| { readonly kind: "blocked"; readonly reason: string };
@@ -83,28 +80,21 @@ export type ItemRecord = {
 	readonly revision: number;
 	readonly reviewCycles: number;
 	readonly lastFailVerdict: string | null;
+	readonly runs: RunMark | null;
+	readonly lastError: string | null;
+	readonly lastSessionId: string | null;
+	readonly updatedAt: Millis;
+};
+
+export type TransitRecord = {
+	readonly key: string;
+	readonly stage: TransitStage;
+	readonly revision: number;
 	readonly ciFixCycles: number;
 	readonly lastFailedHead: string | null;
 	readonly runs: RunMark | null;
 	readonly lastError: string | null;
 	readonly lastSessionId: string | null;
-	readonly updatedAt: Millis;
-};
-
-export type IntegrationRecord = {
-	readonly key: string;
-	readonly stage: IntegrationStage;
-	readonly revision: number;
-	readonly runs: RunMark | null;
-	readonly lastError: string | null;
-	readonly lastSessionId: string | null;
-	readonly updatedAt: Millis;
-};
-
-export type ClosureRecord = {
-	readonly stage: ClosureStage;
-	readonly runs: RunMark | null;
-	readonly lastError: string | null;
 	readonly updatedAt: Millis;
 };
 
@@ -122,14 +112,13 @@ export type ActiveSeat = {
 export type AgendaStatus = "running" | "completed" | "blocked" | "stopped";
 
 export type AgendaState = {
-	readonly version: 2;
+	readonly version: 3;
 	readonly agendaId: string;
 	readonly rootKey: string;
 	readonly status: AgendaStatus;
 	readonly graphErrors: readonly string[];
 	readonly items: Readonly<Record<string, ItemRecord>>;
-	readonly integration: IntegrationRecord | null;
-	readonly closure: ClosureRecord | null;
+	readonly transit: TransitRecord;
 	readonly activeSeats: Readonly<Record<string, ActiveSeat>>;
 	readonly createdAt: Millis;
 	readonly updatedAt: Millis;
@@ -148,25 +137,23 @@ export type ConductorEffect =
 			readonly kind: "replay_evidence";
 			readonly targetKey: string;
 			readonly ref: Ref;
-			readonly isIntegration: boolean;
 			readonly mark: string;
 	  }
 	| {
 			readonly kind: "publish_evidence";
 			readonly targetKey: string;
 			readonly ref: Ref;
-			readonly isIntegration: boolean;
 			readonly mark: string;
 	  }
 	| { readonly kind: "land_pr"; readonly targetKey: string; readonly prRef: Ref; readonly issueRef: Ref; readonly mark: string }
 	| {
-			readonly kind: "open_tree_prs";
+			readonly kind: "open_transit_prs";
 			readonly targetKey: string;
 			readonly rootRef: Ref;
 			readonly repos: readonly Repo[];
 			readonly mark: string;
 	  }
-	| { readonly kind: "land_tree"; readonly targetKey: string; readonly rootRef: Ref; readonly mark: string };
+	| { readonly kind: "land_transit"; readonly targetKey: string; readonly rootRef: Ref; readonly mark: string };
 
 export type SeatResult =
 	| { readonly kind: "handed_off"; readonly submittedPr: Ref | null; readonly sessionId: string | null }

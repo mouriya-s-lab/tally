@@ -1,15 +1,21 @@
 import { describe, expect, test } from "bun:test";
-import type { CheckResult } from "../evidence/check.ts";
+import type { CheckResult, Proof, StepStatus } from "../evidence/check.ts";
+import { transitMerge } from "../evidence/publish.ts";
 import type { EvidenceRecord } from "../evidence/record.ts";
 import { renderPack, toPack } from "../evidence/render.ts";
 import { renderHeader } from "../gate.ts";
-import type { Comment, IssueData, PrData } from "../github.ts";
-import { parseIssue } from "../issue.ts";
-import { classifyChecks, classifyEvidence, classifyItem, classifyReview, prPackStatus } from "./probe.ts";
-import type { PrSnapshot, TallyNodeSpec } from "./protocol.ts";
+import type { Comment, IssueData, MergedPr, PrData } from "../github.ts";
+import { parseIssue, type TypedOutcome } from "../issue.ts";
+import type { TreeDeps } from "../merge.ts";
+import type { PatchIds } from "../patch.ts";
+import { type Ref, type Repo, refKey, sameRepo, treeBranch } from "../ref.ts";
+import { assessItem, assessTransit, classifyChecks, classifyItem, classifyReview, type ItemDeps, loadTallyGraph } from "./probe.ts";
+import type { PrSnapshot, TallyGraph, TallyNodeSpec } from "./protocol.ts";
 
 const repo = { owner: "acme", name: "app" };
+const libRepo = { owner: "acme", name: "lib" };
 const ref = { repo, number: 7 };
+const TRANSIT = treeBranch(ref);
 const P1 = "1".repeat(40);
 const P2 = "2".repeat(40);
 const U1 = "9".repeat(40);
@@ -24,7 +30,7 @@ const node: TallyNodeSpec = {
   kind: "standard",
   parent: null,
   codeRepo: repo,
-  targetBase: "main",
+  targetBase: TRANSIT,
   dependsOn: [],
   composed: [],
   faces: ["cli"],
@@ -42,32 +48,75 @@ const prSnap = (over: Partial<PrSnapshot> = {}): PrSnapshot => ({
   headRefName: "issue-7",
   headRefOid: H1,
   headTreeOid: "c".repeat(40),
-  baseRefName: "main",
+  baseRefName: TRANSIT,
   mergeable: "MERGEABLE",
   checks: [{ name: "test", state: "success" }],
   nonEvChecksState: "success",
   pendingChecks: [],
   failedChecks: [],
   hasTestCheck: true,
-  fingerprint: { head: H1, treeOid: "c".repeat(40), patchId: P1, patchIdU0: U1, base: "main", issueRev: node.bodyRev },
+  fingerprint: { head: H1, treeOid: "c".repeat(40), patchId: P1, patchIdU0: U1, base: TRANSIT, issueRev: node.bodyRev },
   lintErrors: [],
   ...over,
 });
 
-const dummyIssue = (): IssueData => ({
-  ref,
-  nodeId: "I_1",
-  title: "demo",
+const SESSION = "Session：omp 01a2426c-b9b9-732e-a936-0f577e60011f";
+
+const issueText = (child: boolean, codeRepoKey = "acme/app"): string =>
+  [
+    ...(child ? ["角色：发现"] : []),
+    "场景：工具行为",
+    SESSION,
+    "",
+    ...(child ? ["## 必须先读", "- acme/app#7 原始意图与现场", ""] : ["## 原始意图", "x", ""]),
+    "## 现场",
+    "### 观察 1",
+    "- 入口：x",
+    "- 看到：`a`",
+    "- 本该：b",
+    "",
+    "## 目标",
+    "x",
+    "",
+    "## 上下文",
+    `- **Repo**: ${codeRepoKey}`,
+    "- **Anchors**: a.ts",
+    "",
+    "## 原因",
+    "x",
+    "",
+    "## 预期结果",
+    "- 结果 1 [新]：输出 ok",
+    "",
+    "## 范围边界",
+    "- **不应残留**: 无",
+    "- **不在范围**: 无",
+    "",
+    "## 影响范围",
+    "- cli",
+    "",
+    "## 测试形态",
+    child ? "集成" : "e2e",
+    "",
+  ].join("\n");
+
+const issueData = (number: number, over: Partial<IssueData> = {}): IssueData => ({
+  ref: { repo, number },
+  nodeId: `I_${number}`,
+  title: `demo ${number}`,
   state: "OPEN",
   stateReason: null,
   body: "",
   createdAt: "2026-11-01T00:00:00Z",
   bodyRev: node.bodyRev,
-  url: node.url,
+  url: `https://github.com/acme/app/issues/${number}`,
   parent: null,
   subIssues: [],
   comments: [],
+  ...over,
 });
+
+const dummyIssue = (): IssueData => issueData(7);
 
 const dummyPr = (comments: readonly Comment[]): PrData => ({
   ref: { repo, number: 12 },
@@ -142,19 +191,229 @@ describe("direct-import tally contract classifiers", () => {
     expect(failed.kind).toBe("failed");
     if (failed.kind === "failed") expect(failed.gate).toBe(2);
   });
+});
 
-  test("classifyEvidence routes replayable run records vs unpushed local HEAD vs satisfied test proof", () => {
-    const issue = dummyIssue();
-    const body = parseIssue(
-      "场景：工具行为\nSession：omp 01a2426c-b9b9-732e-a936-0f577e60011f\n\n## 原始意图\nx\n\n## 现场\n### 观察 1\n- 入口：x\n- 看到：`a`\n- 本该：b\n\n## 目标\nx\n\n## 上下文\n- **Repo**: acme/app\n- **Anchors**: a.ts\n\n## 原因\nx\n\n## 预期结果\n- 结果 1 [新]：输出 ok\n\n## 范围边界\n- **不应残留**: 无\n- **不在范围**: 无\n\n## 影响范围\n- cli\n\n## 测试形态\ne2e\n",
-      { repo, hasParent: false },
-    ).value!;
-    if (body.kind !== "standard") throw new Error("expected standard");
-    const outcome = body.outcomes[0]!;
-    const runRecord: EvidenceRecord = {
+describe("delivery item classification against the transit branch", () => {
+  const passed = { kind: "passed", verdictUrl: "u", patch: P1 } as const;
+
+  test("a delivery PR with red or pending CI is ready to land once reviewed and mergeable", () => {
+    const red = prSnap({
+      checks: [{ name: "test", state: "failure" }],
+      nonEvChecksState: "failure",
+      failedChecks: ["test"],
+    });
+    const pending = prSnap({
+      checks: [{ name: "test", state: "pending" }],
+      nonEvChecksState: "pending",
+      pendingChecks: ["test"],
+    });
+    for (const pr of [red, pending]) {
+      expect(classifyItem({ issueState: "OPEN", transitMerged: null, pr, review: passed })).toEqual({ kind: "ready_to_land", pr });
+    }
+  });
+
+  test("mergeable still computing waits after review, but never hides a missing review or a conflict", () => {
+    const unknown = prSnap({ mergeable: "UNKNOWN" });
+    expect(classifyItem({ issueState: "OPEN", transitMerged: null, pr: unknown, review: passed })).toEqual({
+      kind: "waiting_mergeable",
+      pr: unknown,
+    });
+    expect(classifyItem({ issueState: "OPEN", transitMerged: null, pr: unknown, review: { kind: "missing", reason: "x" } }).kind).toBe(
+      "needs_review",
+    );
+    expect(classifyItem({ issueState: "OPEN", transitMerged: null, pr: prSnap({ mergeable: "CONFLICTING" }), review: passed }).kind).toBe(
+      "needs_implementation",
+    );
+  });
+
+  test("a delivery already merged into the transit branch is terminal for the item, an open issue stays open", () => {
+    const transitMerged = { mergeCommit: "e".repeat(40), prNumber: 12, mergedAt: "2026-11-05T00:00:00Z" };
+    expect(classifyItem({ issueState: "OPEN", transitMerged, pr: prSnap(), review: passed })).toEqual({
+      kind: "merged_to_transit",
+      ...transitMerged,
+    });
+    expect(classifyItem({ issueState: "CLOSED", transitMerged, pr: null, review: null })).toEqual({ kind: "closed" });
+  });
+
+  test("lint errors and a failed review hold the PR back before mergeability is considered", () => {
+    expect(classifyItem({ issueState: "OPEN", transitMerged: null, pr: prSnap({ lintErrors: ["pr: base"] }), review: passed })).toMatchObject({
+      kind: "needs_publish",
+      reasons: ["pr: base"],
+    });
+    const failed = { kind: "failed", verdictText: "FAIL", verdictUrl: "u", gate: 2, verdict: { kind: "fail", gate: 2 } } as const;
+    expect(classifyItem({ issueState: "OPEN", transitMerged: null, pr: prSnap({ mergeable: "UNKNOWN" }), review: failed }).kind).toBe(
+      "review_failed",
+    );
+  });
+});
+
+describe("assessItem reads a delivery against its own transit branch", () => {
+  const prBody = "Closes acme/app#7\n\n## 摘要\nx\n\n## 实现说明\nx\n";
+  const verdict = (issue: IssueData): Comment =>
+    comment(
+      9,
+      renderHeader({ verdict: { kind: "pass" }, patch: P1, patchU0: U1, head: H1, base: TRANSIT, issueRev: issue.bodyRev, design: null }),
+    );
+  const deliveryPr = (issue: IssueData, over: Partial<PrData> = {}): PrData => ({
+    ...dummyPr([verdict(issue)]),
+    body: prBody,
+    baseRefName: TRANSIT,
+    ...over,
+  });
+  const depsFor = (issue: IssueData, pr: PrData | null, merged: readonly MergedPr[] = []): ItemDeps => ({
+    getIssue: async () => issue,
+    getPr: async () => {
+      if (pr === null) throw new Error("no PR in fixture");
+      return pr;
+    },
+    findOpenPr: async () => pr?.ref ?? null,
+    transitMerge: (i, cache) => transitMerge(i, cache, async (_repo, base) => (base === TRANSIT ? [...merged] : [])),
+    patchIds: async () => ({ patchId: P1, patchIdU0: U1 }),
+  });
+
+  test("a red-CI delivery PR on a top-level issue reaches ready_to_land without any evidence lookup", async () => {
+    const issue = issueData(7, { body: issueText(false) });
+    const pr = deliveryPr(issue, { checks: [{ name: "test", state: "failure" }] });
+    const res = await assessItem(node, null, depsFor(issue, pr));
+    expect(res.kind).toBe("ready_to_land");
+    if (res.kind === "ready_to_land") {
+      expect(res.pr.lintErrors).toEqual([]);
+      expect(res.pr.failedChecks).toEqual(["test"]);
+    }
+  });
+
+  test("a top-level issue whose PR merged into its own transit branch is merged_to_transit", async () => {
+    const issue = issueData(7, { body: issueText(false) });
+    const merged: MergedPr = {
+      ref: { repo, number: 12 },
+      body: prBody,
+      headRefOid: H1,
+      mergeCommit: "e".repeat(40),
+      mergedAt: "2026-11-05T00:00:00Z",
+    };
+    expect(await assessItem(node, null, depsFor(issue, null, [merged]))).toEqual({
+      kind: "merged_to_transit",
+      mergeCommit: merged.mergeCommit,
+      prNumber: 12,
+      mergedAt: merged.mergedAt,
+    });
+  });
+
+  test("a delivery PR based on the default branch instead of the transit branch needs publishing fixes", async () => {
+    const issue = issueData(7, { body: issueText(false) });
+    const res = await assessItem(node, null, depsFor(issue, deliveryPr(issue, { baseRefName: "main" })));
+    expect(res.kind).toBe("needs_publish");
+    if (res.kind === "needs_publish") expect(res.reasons.join("\n")).toContain(TRANSIT);
+  });
+});
+
+describe("loadTallyGraph shapes a transit around its root", () => {
+  const child = (number: number, codeRepoKey = "acme/app"): IssueData =>
+    issueData(number, { body: issueText(true, codeRepoKey), parent: ref });
+  const asSub = (issue: IssueData) => ({ ref: issue.ref, state: issue.state, title: issue.title });
+  const loader = (issues: readonly IssueData[]) => async (r: Ref): Promise<IssueData> => {
+    const found = issues.find((i) => i.ref.number === r.number && i.ref.repo.name === r.repo.name);
+    if (found === undefined) throw new Error(`no fixture for ${r.number}`);
+    return found;
+  };
+
+  test("a single-issue root with sub-issues is not a tree: nodes are the root then every sub-issue", async () => {
+    const fixA = child(21);
+    const fixB: IssueData = { ...child(22, "acme/lib"), ref: { repo: libRepo, number: 22 } };
+    const root = issueData(7, { body: issueText(false), subIssues: [asSub(fixA), asSub(fixB)] });
+    const graph = await loadTallyGraph(ref, { getIssue: loader([root, fixA, fixB]) });
+    expect(graph.isTree).toBe(false);
+    expect(graph.transitBranch).toBe("tree/acme-app-7");
+    expect(graph.nodes.map((n) => n.key)).toEqual(["acme/app#7", "acme/app#21", "acme/lib#22"]);
+    expect(graph.nodes.map((n) => n.targetBase)).toEqual(["tree/acme-app-7", "tree/acme-app-7", "tree/acme-app-7"]);
+    expect(graph.integrationNode).toBeNull();
+    expect(graph.repos).toEqual([repo, libRepo]);
+    expect(graph.lintErrors).toEqual([]);
+  });
+
+  test("a single issue without sub-issues still has a transit branch of its own and itself as the only node", async () => {
+    const root = issueData(7, { body: issueText(false) });
+    const graph = await loadTallyGraph(ref, { getIssue: loader([root]) });
+    expect(graph.transitBranch).toBe("tree/acme-app-7");
+    expect(graph.nodes.map((n) => [n.key, n.targetBase])).toEqual([["acme/app#7", "tree/acme-app-7"]]);
+    expect(graph.lintErrors).toEqual([]);
+  });
+
+  test("a tree root contributes its sub-issues only and is recognised by its template, not by having children", async () => {
+    const fixA = child(21);
+    const root = issueData(7, { body: "树形：发现成组\n", subIssues: [asSub(fixA)] });
+    const graph = await loadTallyGraph(ref, { getIssue: loader([root, fixA]) });
+    expect(graph.isTree).toBe(true);
+    expect(graph.transitBranch).toBe("tree/acme-app-7");
+    expect(graph.nodes.map((n) => [n.key, n.targetBase])).toEqual([["acme/app#21", "tree/acme-app-7"]]);
+    expect(graph.repos).toEqual([repo]);
+  });
+
+  test("a root nested under another issue is not a valid transit root", async () => {
+    const parent: Ref = { repo, number: 3 };
+    const root = issueData(7, { body: issueText(false), parent });
+    const graph = await loadTallyGraph(ref, { getIssue: loader([root]) });
+    expect(graph.lintErrors.join("\n")).toContain("acme/app#7 挂在 acme/app#3 下");
+  });
+
+  test("a malformed sub-issue body of a single-issue root is reported by the graph", async () => {
+    const bad = issueData(21, { body: "not a template", parent: ref });
+    const root = issueData(7, { body: issueText(false), subIssues: [asSub(bad)] });
+    const graph = await loadTallyGraph(ref, { getIssue: loader([root, bad]) });
+    expect(graph.lintErrors.some((e) => e.startsWith("acme/app#21 "))).toBe(true);
+  });
+});
+
+describe("assessTransit judges a transit from its items to the landing", () => {
+  const TIP = "f".repeat(40);
+  const HL = "e".repeat(40);
+  const NO_CODE = [
+    "# t",
+    "类型：无代码变更",
+    "## 现场",
+    "> 旧说法",
+    "## 目标",
+    "x",
+    "## 范围",
+    "- docs/a.md",
+    "## 预期结果",
+    "- 结果 1：改说法",
+    "## 范围边界",
+    "x",
+  ].join("\n");
+  const TREE_ROOT = "树形：发现成组\n";
+  const ACCEPTANCE = [
+    "类型：总体验收",
+    SESSION,
+    "## 目标",
+    "x",
+    "## 组合对象",
+    "- acme/app#8",
+    "## 影响范围",
+    "- gui",
+    "## 预期结果",
+    "- 结果 1 [新]；经由 acme/app#8：提交后可读",
+    "## 依赖关系",
+    "- Depends on: acme/app#8",
+  ].join("\n");
+  const GREEN = { checks: [{ name: "check", state: "success" as const }] };
+  const STANDARD = issueText(false);
+
+  const sub = (number: number, over: Partial<IssueData> = {}): IssueData => issueData(number, { parent: ref, ...over });
+
+  const outcomeOf = (text: string, hasParent = false): TypedOutcome => {
+    const body = parseIssue(text, { repo, hasParent }).value;
+    if (body === null || body.kind === "no-code") throw new Error("fixture body has no typed outcomes");
+    const outcome = body.outcomes[0];
+    if (outcome === undefined) throw new Error("fixture body has no outcome");
+    return outcome;
+  };
+
+  const proofsFor = (outcome: TypedOutcome) => {
+    const record: EvidenceRecord = {
       id: "r1",
       issue: "acme/app#7",
-      results: [{ id: 1, digest: outcome.digest }],
+      results: [{ id: outcome.id, digest: outcome.digest }],
       face: "cli",
       kind: "新",
       step: "run",
@@ -162,106 +421,368 @@ describe("direct-import tally contract classifiers", () => {
       capture: { kind: "run", command: "echo ok", shell: "/bin/sh", cwd: "/tmp", completion: { kind: "exited", code: 0 }, stdoutLines: 1, stderrLines: 0, quotes: ["ok"] },
       startedAt: "2026-11-02T00:00:00Z",
       endedAt: "2026-11-02T00:00:01Z",
-      checkouts: [{ repo: "acme/app", path: "/tmp", head: H1, patchId: P1, cleanBefore: true, cleanAfter: true }],
+      checkouts: [{ repo: "acme/app", path: "/tmp", head: H2, patchId: P2, cleanBefore: true, cleanAfter: true }],
       attachments: [],
     };
-    const replayCheck: CheckResult = {
-      issue,
-      modeKind: "pr",
-      testState: "absent",
-      declaredFaces: ["cli"],
-      expectedOutcomeCount: 1,
-      skippedOutcomes: [],
-      recordsLoaded: 1,
-      outcomes: [
-        {
-          outcome,
-          face: "cli",
-          kind: "新",
-          proof: {
-            kind: "records",
-            steps: [
-              {
-                rule: { step: "run", needsImage: false },
-                status: {
-                  kind: "stale",
-                  reason: "code changed",
-                  staleReason: { kind: "code_changed_replayable", fromHead: H1, toHead: H2, changedFiles: ["a.ts"] },
-                  record: runRecord,
-                },
-              },
-            ],
-            orderProblem: null,
-          },
-        },
-      ],
-      unseenFaces: [],
-      complete: false,
-      reasons: ["stale"],
-      warnings: [],
-      nextActions: [],
-      patch: P2,
-      heads: [{ repo, head: H2, patchId: P2 }],
-      base: "d".repeat(40),
+    const records = (status: StepStatus): Proof => ({ kind: "records", steps: [{ rule: { step: "run", needsImage: false }, status }], orderProblem: null });
+    return {
+      linked: records({ kind: "linked", record }),
+      missing: records({ kind: "missing" }),
+      replayable: records({
+        kind: "stale",
+        reason: "code changed",
+        staleReason: { kind: "code_changed_replayable", fromHead: H1, toHead: H2, changedFiles: ["a.ts"] },
+        record,
+      }),
+      byTest: { kind: "test", state: "success" } satisfies Proof,
     };
-    const ev = classifyEvidence(replayCheck);
-    expect(ev.kind).toBe("replayable");
+  };
 
-    const item = classifyItem({
-      node,
-      issueState: "OPEN",
-      bufferMerged: null,
-      pr: prSnap(),
-      evidence: { kind: "satisfied", viaTestOnly: true, check: { ...replayCheck, complete: true } },
-      pack: { kind: "missing" },
-      review: { kind: "passed", verdictUrl: "u", patch: P1 },
-    });
-    expect(item.kind).toBe("ready_to_land");
+  const checkOf = (outcome: TypedOutcome, proof: Proof, over: Partial<CheckResult> = {}): CheckResult => ({
+    issue: issueData(7),
+    modeKind: "pr",
+    testState: "success",
+    declaredFaces: ["cli"],
+    expectedOutcomeCount: 1,
+    skippedOutcomes: [],
+    recordsLoaded: 1,
+    outcomes: [{ outcome, face: "cli", kind: "新", proof }],
+    unseenFaces: [],
+    complete: true,
+    reasons: [],
+    warnings: [],
+    nextActions: [],
+    patch: P2,
+    heads: [{ repo, head: H2, patchId: P2 }],
+    base: "d".repeat(40),
+    ...over,
+  });
 
-    const linkedCheck: CheckResult = {
-      ...replayCheck,
-      complete: true,
-      reasons: [],
-      outcomes: [
-        {
-          outcome,
-          face: "cli",
-          kind: "新",
-          proof: {
-            kind: "records",
-            steps: [{ rule: { step: "run", needsImage: false }, status: { kind: "linked", record: runRecord } }],
-            orderProblem: null,
-          },
-        },
-      ],
+  const packComment = (id: number, check: CheckResult): Comment => comment(id, renderPack(toPack(check, "2026-11-04T00:00:00Z"), [], check));
+
+  const transitPr = (root: IssueData, subs: readonly IssueData[], prRepo: Repo, over: Partial<PrData> = {}): PrData => {
+    const closing = [
+      ...(sameRepo(root.ref.repo, prRepo) ? [root.ref] : []),
+      ...subs.filter((s) => s.state === "OPEN" && sameRepo(s.ref.repo, prRepo)).map((s) => s.ref),
+    ];
+    return {
+      ref: { repo: prRepo, number: 90 },
+      title: "transit",
+      state: "OPEN",
+      isDraft: false,
+      body: [`Tree ${refKey(root.ref)}`, "", "## 摘要", "x", "## 关闭", ...closing.map((r) => `Closes ${refKey(r)}`)].join("\n"),
+      url: "https://github.com/acme/app/pull/90",
+      headRefOid: H1,
+      headRefName: TRANSIT,
+      headRepo: prRepo,
+      baseRefName: "main",
+      baseRefOid: "d".repeat(40),
+      mergeable: "MERGEABLE",
+      defaultBranch: "main",
+      checks: [],
+      closingIssues: closing,
+      files: [],
+      commits: [],
+      comments: [],
+      ...over,
     };
-    const packBody = renderPack(toPack(linkedCheck, "2026-11-04T00:00:00Z"), [], linkedCheck);
-    expect(prPackStatus([], linkedCheck, P2, U1)).toEqual({ kind: "missing" });
-    expect(prPackStatus([comment(3, packBody)], linkedCheck, P2, U1).kind).toBe("current");
-    expect(prPackStatus([comment(3, packBody)], linkedCheck, P1, U1).kind).toBe("outdated");
-    const u0Check: CheckResult = { ...linkedCheck, heads: [{ repo, head: H2, patchId: P2, patchIdU0: U1 }] };
-    const u0Body = renderPack(toPack(u0Check, "2026-11-04T00:00:00Z"), [], u0Check);
-    expect(prPackStatus([comment(4, u0Body)], u0Check, P1, U1).kind).toBe("current");
+  };
 
-    const unpublished = classifyItem({
-      node,
-      issueState: "OPEN",
-      bufferMerged: null,
-      pr: prSnap(),
-      evidence: { kind: "satisfied", viaTestOnly: false, check: linkedCheck },
-      pack: prPackStatus([], linkedCheck, P2, U1),
-      review: { kind: "passed", verdictUrl: "u", patch: P1 },
+  type Scenario = {
+    readonly root: IssueData;
+    readonly subs?: readonly IssueData[];
+    readonly merged?: readonly number[];
+    readonly pr?: Partial<PrData> | null;
+    readonly libPr?: Partial<PrData>;
+    readonly check?: CheckResult;
+    readonly tipPatch?: PatchIds;
+  };
+
+  const setup = (s: Scenario) => {
+    const subs = s.subs ?? [];
+    const root: IssueData = { ...s.root, subIssues: subs.map((x) => ({ ref: x.ref, state: x.state, title: x.title })) };
+    const issues = [root, ...subs];
+    const prs = [
+      ...(s.pr === null ? [] : [transitPr(root, subs, repo, s.pr ?? {})]),
+      ...(s.libPr === undefined ? [] : [transitPr(root, subs, libRepo, { ref: { repo: libRepo, number: 91 }, headRefOid: HL, ...s.libPr })]),
+    ];
+    const judged: string[] = [];
+    const deps: TreeDeps = {
+      getIssue: async (r) => {
+        const found = issues.find((i) => refKey(i.ref) === refKey(r));
+        if (found === undefined) throw new Error(`no issue fixture for ${refKey(r)}`);
+        return found;
+      },
+      getPr: async (r) => {
+        const found = prs.find((p) => refKey(p.ref) === refKey(r));
+        if (found === undefined) throw new Error(`no PR fixture for ${refKey(r)}`);
+        return found;
+      },
+      prsFrom: async (r, _head, state) => (state === "open" ? prs.filter((p) => sameRepo(p.ref.repo, r)).map((p) => p.ref) : []),
+      branchHead: async () => TIP,
+      branchPatchIds: async () => {
+        if (s.tipPatch === undefined) throw new Error("a pack taken on the transit tip is never compared by patch");
+        return s.tipPatch;
+      },
+      transitMerge: async (child) =>
+        s.merged?.includes(child.ref.number) === true
+          ? { ref: { repo: child.ref.repo, number: 200 + child.ref.number }, body: `Closes ${refKey(child.ref)}`, headRefOid: H1, mergeCommit: H2, mergedAt: "2026-11-02T00:00:00Z" }
+          : null,
+      integrationMerges: async () => ({ problems: [] }),
+      runCheck: async (t) => {
+        judged.push(t.kind === "pr" ? `pr ${refKey(t.pr.ref)}` : `issue ${refKey(t.issue.ref)}`);
+        if (s.check === undefined) throw new Error("evidence must not be judged in this scenario");
+        return { check: s.check, problems: [] };
+      },
+    };
+    const graph: TallyGraph = {
+      root: root.ref,
+      rootKey: refKey(root.ref),
+      rootTitle: root.title,
+      rootState: root.state,
+      isTree: root.body.startsWith("树形"),
+      transitBranch: TRANSIT,
+      repos: [repo],
+      nodes: [],
+      integrationNode: null,
+      lintErrors: [],
+    };
+    return { graph, deps, judged };
+  };
+
+  const assess = async (s: Scenario) => {
+    const fixture = setup(s);
+    return { res: await assessTransit(fixture.graph, fixture.deps), judged: fixture.judged };
+  };
+
+  const appPr: Ref = { repo, number: 90 };
+
+  test("a root and every open sub-issue must be merged into the transit branch first; closed sub-issues and the acceptance issue are not deliveries", async () => {
+    const unmergedRoot = await assess({ root: issueData(7, { body: NO_CODE }), merged: [], pr: GREEN });
+    expect(unmergedRoot.res).toEqual({ kind: "waiting_items", unmerged: ["acme/app#7"] });
+
+    const unmergedFix = await assess({
+      root: issueData(7, { body: NO_CODE }),
+      subs: [sub(8), sub(9, { state: "CLOSED" })],
+      merged: [7],
+      pr: GREEN,
     });
-    expect(unpublished.kind).toBe("needs_evidence_publish");
-    const published = classifyItem({
-      node,
-      issueState: "OPEN",
-      bufferMerged: null,
-      pr: prSnap(),
-      evidence: { kind: "satisfied", viaTestOnly: false, check: linkedCheck },
-      pack: prPackStatus([comment(3, packBody)], linkedCheck, P2, U1),
-      review: { kind: "missing", reason: "尚未 review" },
+    expect(unmergedFix.res).toEqual({ kind: "waiting_items", unmerged: ["acme/app#8"] });
+
+    const tree = await assess({
+      root: issueData(7, { body: TREE_ROOT }),
+      subs: [sub(8), sub(9, { body: ACCEPTANCE })],
+      merged: [],
+      pr: GREEN,
     });
-    expect(published.kind).toBe("needs_review");
+    expect(tree.res).toEqual({ kind: "waiting_items", unmerged: ["acme/app#8"] });
+    expect(tree.judged).toEqual([]);
+  });
+
+  test("a root whose items are all merged but have no transit PR yet needs one opened", async () => {
+    const { res } = await assess({ root: issueData(7, { body: NO_CODE }), merged: [7], pr: null });
+    expect(res).toEqual({ kind: "needs_transit_prs", missingRepos: [repo] });
+  });
+
+  test("a failing check on the transit PR is ci_failed with the failing head, and evidence is not judged while CI is red", async () => {
+    const { res, judged } = await assess({
+      root: issueData(7, { body: STANDARD }),
+      merged: [7],
+      check: checkOf(outcomeOf(STANDARD), proofsFor(outcomeOf(STANDARD)).linked),
+      pr: {
+        checks: [
+          { name: "check", state: "failure" },
+          { name: "lint", state: "pending" },
+          { name: "evidence/pack", state: "failure" },
+        ],
+      },
+    });
+    expect(res).toEqual({ kind: "ci_failed", head: `acme/app@${H1}`, failedChecks: ["check"], prs: [appPr] });
+    expect(judged).toEqual([]);
+  });
+
+  test("ci_failed lists every failing transit PR head sorted, whatever order the repos are visited in", async () => {
+    const lib: IssueData = { ...issueData(22, { body: issueText(true, "acme/lib"), parent: ref }), ref: { repo: libRepo, number: 22 } };
+    const { res } = await assess({
+      root: issueData(7, { body: NO_CODE }),
+      subs: [lib],
+      merged: [7, 22],
+      pr: { checks: [{ name: "test", state: "failure" }] },
+      libPr: { checks: [{ name: "test", state: "failure" }, { name: "lint", state: "failure" }] },
+    });
+    expect(res.kind).toBe("ci_failed");
+    if (res.kind !== "ci_failed") return;
+    expect(res.head).toBe(`acme/app@${H1},acme/lib@${HL}`);
+    expect(res.failedChecks).toEqual(["test", "lint"]);
+    expect(res.prs).toHaveLength(2);
+  });
+
+  test("pending checks wait, and a pending check never hides evidence work only once CI is green", async () => {
+    const { res, judged } = await assess({
+      root: issueData(7, { body: NO_CODE }),
+      merged: [7],
+      pr: { checks: [{ name: "check", state: "pending" }, { name: "evidence/pack", state: "failure" }] },
+    });
+    expect(res.kind).toBe("waiting_ci");
+    if (res.kind === "waiting_ci") expect(res.reasons.join("\n")).toContain("check");
+    expect(judged).toEqual([]);
+  });
+
+  test("a standard root whose pack on the transit PR was taken for another patch needs it published again, judged once on the transit PR", async () => {
+    const outcome = outcomeOf(STANDARD);
+    const current = checkOf(outcome, proofsFor(outcome).linked);
+    const taken = checkOf(outcome, proofsFor(outcome).linked, { patch: P1, heads: [{ repo, head: H1, patchId: P1 }] });
+    const { res, judged } = await assess({
+      root: issueData(7, { body: STANDARD }),
+      merged: [7],
+      check: current,
+      pr: { ...GREEN, comments: [packComment(5, taken)] },
+    });
+    expect(res).toMatchObject({ kind: "needs_evidence_publish", target: appPr });
+    expect(judged).toEqual(["pr acme/app#90"]);
+
+    const none = await assess({ root: issueData(7, { body: STANDARD }), merged: [7], check: current, pr: GREEN });
+    expect(none.res).toMatchObject({ kind: "needs_evidence_publish", target: appPr });
+  });
+
+  test("a standard root with stale or missing records needs evidence on the transit PR: replayable when a stale run can be replayed", async () => {
+    const outcome = outcomeOf(STANDARD);
+    const proofs = proofsFor(outcome);
+    const replayable = await assess({
+      root: issueData(7, { body: STANDARD }),
+      merged: [7],
+      check: checkOf(outcome, proofs.replayable, { complete: false, reasons: ["stale"] }),
+      pr: GREEN,
+    });
+    expect(replayable.res).toMatchObject({ kind: "evidence_replayable", target: appPr, runnableCount: 1, manualCount: 0 });
+
+    const missing = await assess({
+      root: issueData(7, { body: STANDARD }),
+      merged: [7],
+      check: checkOf(outcome, proofs.missing, { complete: false, reasons: ["no record"], nextActions: ["ghc ev run"] }),
+      pr: GREEN,
+    });
+    expect(missing.res).toMatchObject({ kind: "needs_evidence", target: appPr, reasons: ["no record"], nextActions: ["ghc ev run"] });
+  });
+
+  test("a standard root is ready once its results are proven: by the test check alone, or by a pack covering the current patch", async () => {
+    const outcome = outcomeOf(STANDARD);
+    const proofs = proofsFor(outcome);
+    const ready = { kind: "ready_to_land", treePrs: [{ repo, pr: appPr }], repos: [repo] } as const;
+
+    const byTest = await assess({ root: issueData(7, { body: STANDARD }), merged: [7], check: checkOf(outcome, proofs.byTest), pr: GREEN });
+    expect(byTest.res).toEqual(ready);
+
+    const current = checkOf(outcome, proofs.linked);
+    const covered = await assess({
+      root: issueData(7, { body: STANDARD }),
+      merged: [7],
+      check: current,
+      pr: { ...GREEN, comments: [packComment(5, current)] },
+    });
+    expect(covered.res).toEqual(ready);
+  });
+
+  test("a no-code root is ready as soon as CI is green and never has evidence judged", async () => {
+    const { res, judged } = await assess({ root: issueData(7, { body: NO_CODE }), merged: [7], pr: GREEN });
+    expect(res).toEqual({ kind: "ready_to_land", treePrs: [{ repo, pr: appPr }], repos: [repo] });
+    expect(judged).toEqual([]);
+  });
+
+  test("a transit PR GitHub is still computing waits, and one with a merge conflict is blocked", async () => {
+    const computing = await assess({ root: issueData(7, { body: NO_CODE }), merged: [7], pr: { ...GREEN, mergeable: "UNKNOWN" } });
+    expect(computing.res.kind).toBe("waiting_ci");
+
+    const conflicting = await assess({ root: issueData(7, { body: NO_CODE }), merged: [7], pr: { ...GREEN, mergeable: "CONFLICTING" } });
+    expect(conflicting.res.kind).toBe("blocked");
+    if (conflicting.res.kind === "blocked") expect(conflicting.res.problems.length).toBeGreaterThan(0);
+  });
+
+  test("a root and all its sub-issues closed is closed without reading any PR", async () => {
+    const { res } = await assess({ root: issueData(7, { body: NO_CODE, state: "CLOSED" }), subs: [sub(8, { state: "CLOSED" })], pr: null });
+    expect(res).toEqual({ kind: "closed" });
+  });
+
+  test("a tree takes its evidence on the acceptance issue, and a current published pack there needs no judgement", async () => {
+    const outcome = outcomeOf(ACCEPTANCE, true);
+    const proofs = proofsFor(outcome);
+    const treeRoot = issueData(7, { body: TREE_ROOT });
+    const acceptance = (comments: readonly Comment[] = []) => sub(9, { body: ACCEPTANCE, comments });
+    const target: Ref = { repo, number: 9 };
+
+    const unpublished = await assess({
+      root: treeRoot,
+      subs: [sub(8), acceptance()],
+      merged: [8],
+      check: checkOf(outcome, proofs.linked, { modeKind: "integration", heads: [{ repo, head: TIP, patchId: P2 }] }),
+      pr: GREEN,
+    });
+    expect(unpublished.res).toMatchObject({ kind: "needs_evidence_publish", target });
+    expect(unpublished.judged).toEqual(["issue acme/app#9"]);
+
+    const incomplete = await assess({
+      root: treeRoot,
+      subs: [sub(8), acceptance()],
+      merged: [8],
+      check: checkOf(outcome, proofs.missing, { modeKind: "integration", complete: false, reasons: ["no record"] }),
+      pr: GREEN,
+    });
+    expect(incomplete.res).toMatchObject({ kind: "needs_evidence", target });
+
+    const taken = checkOf(outcome, proofs.linked, { modeKind: "integration", heads: [{ repo, head: TIP, patchId: P2 }] });
+    const published = await assess({
+      root: treeRoot,
+      subs: [sub(8), acceptance([packComment(3, taken)])],
+      merged: [8],
+      pr: GREEN,
+    });
+    expect(published.res).toEqual({ kind: "ready_to_land", treePrs: [{ repo, pr: appPr }], repos: [repo] });
+    expect(published.judged).toEqual([]);
+  });
+
+  test("a tree whose published pack predates a fix merged later returns to evidence collection on the acceptance issue instead of blocking", async () => {
+    const outcome = outcomeOf(ACCEPTANCE, true);
+    const proofs = proofsFor(outcome);
+    const target: Ref = { repo, number: 9 };
+    const tipPatch: PatchIds = { patchId: P1, patchIdU0: U1 };
+    const oldPack = packComment(3, checkOf(outcome, proofs.linked, { modeKind: "integration", heads: [{ repo, head: H2, patchId: P2 }] }));
+    const afterFix = (check: CheckResult) =>
+      assess({
+        root: issueData(7, { body: TREE_ROOT }),
+        subs: [sub(8), sub(10), sub(9, { body: ACCEPTANCE, comments: [oldPack] })],
+        merged: [8, 10],
+        check,
+        tipPatch,
+        pr: GREEN,
+      });
+
+    const oldRecords = await afterFix(checkOf(outcome, proofs.linked, { modeKind: "integration", heads: [{ repo, head: H2, patchId: P2 }] }));
+    expect(oldRecords.res).toMatchObject({ kind: "needs_evidence", target });
+    if (oldRecords.res.kind === "needs_evidence") {
+      expect(oldRecords.res.reasons.join("\n")).toContain("当前补丁不等");
+      expect(oldRecords.res.nextActions.join("\n")).toContain("ghc ev publish acme/app#9");
+    }
+    expect(oldRecords.judged).toEqual(["issue acme/app#9"]);
+
+    const retaken = await afterFix(checkOf(outcome, proofs.linked, { modeKind: "integration", heads: [{ repo, head: TIP, patchId: P1 }] }));
+    expect(retaken.res).toMatchObject({ kind: "needs_evidence_publish", target });
+
+    const stale = await afterFix(checkOf(outcome, proofs.replayable, { modeKind: "integration", complete: false, reasons: ["stale"] }));
+    expect(stale.res).toMatchObject({ kind: "evidence_replayable", target, runnableCount: 1 });
+  });
+
+  test("a published pack taken on another head of the transit branch still covers it when the patch is the same", async () => {
+    const outcome = outcomeOf(ACCEPTANCE, true);
+    const proofs = proofsFor(outcome);
+    const taken = checkOf(outcome, proofs.linked, { modeKind: "integration", heads: [{ repo, head: H2, patchId: P1 }] });
+    const { res, judged } = await assess({
+      root: issueData(7, { body: TREE_ROOT }),
+      subs: [sub(8), sub(9, { body: ACCEPTANCE, comments: [packComment(3, taken)] })],
+      merged: [8],
+      tipPatch: { patchId: P1, patchIdU0: U1 },
+      pr: GREEN,
+    });
+    expect(res).toEqual({ kind: "ready_to_land", treePrs: [{ repo, pr: appPr }], repos: [repo] });
+    expect(judged).toEqual([]);
   });
 });

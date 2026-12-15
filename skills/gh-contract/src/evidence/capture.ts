@@ -35,7 +35,7 @@ type Target = {
   readonly kind: Kind;
   readonly step: Step;
   readonly shows: string;
-  /** The tree root whose buffer branch is the target base; null for an independent or integration issue. */
+  /** The transit root whose transit branch is the target base; null for an independent or integration issue. */
   readonly root: Ref | null;
   readonly expectedRepo: Repo | null;
 };

@@ -111,9 +111,10 @@ const ALL_DEFINITIONS: Readonly<Record<SeatToolName, SeatToolDefinition>> = {
 };
 
 const ROLE_TOOLS: Readonly<Record<SeatRole, readonly SeatToolName[]>> = {
-	deliver: ["tally_seat", "tally_submit", "tally_record_evidence", "tally_ask", "tally_escalate"],
+	deliver: ["tally_seat", "tally_submit", "tally_ask", "tally_escalate"],
 	review: ["tally_seat", "tally_verdict", "tally_ask", "tally_escalate"],
-	integration: ["tally_seat", "tally_submit", "tally_record_evidence", "tally_ask", "tally_escalate"],
+	ci_fix: ["tally_seat", "tally_submit", "tally_ask", "tally_escalate"],
+	acceptance: ["tally_seat", "tally_submit", "tally_record_evidence", "tally_ask", "tally_escalate"],
 };
 
 export function seatToolDefinitions(role: SeatRole): readonly SeatToolDefinition[] {

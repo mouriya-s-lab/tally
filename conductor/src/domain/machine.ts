@@ -151,6 +151,7 @@ function isTransitAction(stage: TransitStage): boolean {
 			return true;
 		case "waiting_items":
 		case "waiting_ci":
+		case "waiting_merge_queue":
 		case "replaying_evidence":
 		case "done":
 		case "awaiting_human":
@@ -265,6 +266,9 @@ export function reconcileTransit(rec: TransitRecord, assessment: TransitAssessme
 		case "waiting_ci":
 			next = { kind: "waiting_ci", reasons: assessment.reasons };
 			break;
+		case "waiting_merge_queue":
+			next = { kind: "waiting_merge_queue", prs: assessment.prs.map((p) => `${refKey(p.pr)} (${p.mode}:${p.state})`) };
+			break;
 		case "ci_failed":
 			if (assessment.head !== lastFailedHead) {
 				ciFixCycles += 1;
@@ -329,11 +333,14 @@ export function reconcileTransit(rec: TransitRecord, assessment: TransitAssessme
 	}
 
 	const changed = !sameJson(rec.stage, next);
+	const queued = next.kind === "waiting_merge_queue";
 	return {
 		...rec,
 		stage: next,
 		ciFixCycles,
 		lastFailedHead,
+		runs: queued ? null : rec.runs,
+		lastError: queued ? null : rec.lastError,
 		revision: changed ? rec.revision + 1 : rec.revision,
 		updatedAt: changed ? now : rec.updatedAt,
 	};
@@ -484,6 +491,7 @@ export function planEffects(
 				break;
 			case "waiting_items":
 			case "waiting_ci":
+			case "waiting_merge_queue":
 			case "fixing_ci":
 			case "collecting_evidence":
 			case "done":
@@ -568,6 +576,7 @@ export function planEffects(
 			case "waiting_items":
 			case "opening_transit_prs":
 			case "waiting_ci":
+			case "waiting_merge_queue":
 			case "replaying_evidence":
 			case "publishing_evidence":
 			case "landing":
@@ -592,6 +601,9 @@ export function deriveAgendaStatus(
 	if (Object.values(state.items).every(isSettled) && state.transit.stage.kind === "done") return "completed";
 	if (inflight.size > 0) return "running";
 	if (planEffects(state, graph, policy, inflight).length > 0) return "running";
-	const waiting = Object.values(state.items).some((i) => i.stage.kind === "waiting_mergeable") || state.transit.stage.kind === "waiting_ci";
+	const waiting =
+		Object.values(state.items).some((i) => i.stage.kind === "waiting_mergeable") ||
+		state.transit.stage.kind === "waiting_ci" ||
+		state.transit.stage.kind === "waiting_merge_queue";
 	return waiting ? "running" : "blocked";
 }

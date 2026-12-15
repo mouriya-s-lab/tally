@@ -38,7 +38,10 @@ export type TallyContractPort = {
 		issueRef: Ref,
 		opts?: { readonly checkout?: string | null; readonly pollSeconds?: number; readonly timeoutSeconds?: number },
 	): Promise<LandOutcome>;
-	landTree(rootRef: Ref, opts?: { readonly pollSeconds?: number; readonly timeoutSeconds?: number }): Promise<TreeLandOutcome>;
+	landTree(
+		rootRef: Ref,
+		opts?: { readonly pollSeconds?: number; readonly timeoutSeconds?: number; readonly enqueueOnly?: boolean },
+	): Promise<TreeLandOutcome>;
 	openTreePrs(rootRef: Ref, repos: readonly Repo[]): Promise<readonly OpenedTreePr[]>;
 	recordRunEvidence: typeof evRun;
 	recordAttachEvidence: typeof evAttach;

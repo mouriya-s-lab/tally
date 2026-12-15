@@ -118,6 +118,7 @@ function transitStage(v: unknown, path: string): TransitStage {
 		"collecting_evidence",
 		"publishing_evidence",
 		"landing",
+		"waiting_merge_queue",
 		"done",
 		"awaiting_human",
 		"blocked",
@@ -150,6 +151,8 @@ function transitStage(v: unknown, path: string): TransitStage {
 			return { kind, target: str(r.target, `${path}.target`), reason: str(r.reason, `${path}.reason`) };
 		case "landing":
 			return { kind, treePrs: strings(r.treePrs, `${path}.treePrs`) };
+		case "waiting_merge_queue":
+			return { kind, prs: strings(r.prs, `${path}.prs`) };
 		case "done":
 			return { kind };
 		case "awaiting_human":

@@ -66,6 +66,7 @@ export type TransitStage =
 	  }
 	| { readonly kind: "publishing_evidence"; readonly target: string; readonly reason: string }
 	| { readonly kind: "landing"; readonly treePrs: readonly string[] }
+	| { readonly kind: "waiting_merge_queue"; readonly prs: readonly string[] }
 	| { readonly kind: "done" }
 	| { readonly kind: "awaiting_human"; readonly reason: string }
 	| { readonly kind: "blocked"; readonly reason: string };

@@ -322,6 +322,75 @@ describe("transit closure", () => {
 		expect(state.transit.lastSessionId).toBe("sess");
 		expect(planEffects(state, graph, policy, none)).toEqual([]);
 	});
+
+	test("waiting_merge_queue clears landing runs and lastError, plans no effects, and keeps the agenda running", () => {
+		const ready: TransitAssessment = { kind: "ready_to_land", treePrs: [{ repo, pr: ref(30) }], repos: [repo] };
+		let state = step(settleItems(initAgenda("t", tree, 0)), ready, 1);
+		const [land] = planEffects(state, tree, DEFAULT_POLICY, none);
+		expect(land?.kind).toBe("land_transit");
+		state = applyResult(state, { kind: "action_finished", targetKey: treeKey, mark: land!.mark, note: "transient error" }, 2);
+		expect(state.transit.runs).toEqual({ mark: land!.mark, count: 1 });
+		expect(state.transit.lastError).toBe("transient error");
+
+		const queued: TransitAssessment = {
+			kind: "waiting_merge_queue",
+			prs: [
+				{ pr: ref(30), mode: "native", state: "QUEUED" },
+				{ pr: { repo: { owner: "acme", name: "lib" }, number: 31 }, mode: "label", state: "processing" },
+			],
+		};
+		state = step(state, queued, 3);
+		expect(state.transit.stage).toEqual({
+			kind: "waiting_merge_queue",
+			prs: ["acme/app#30 (native:QUEUED)", "acme/lib#31 (label:processing)"],
+		});
+		expect(state.transit.runs).toBeNull();
+		expect(state.transit.lastError).toBeNull();
+		expect(planEffects(state, tree, DEFAULT_POLICY, none)).toEqual([]);
+		expect(deriveAgendaStatus(state, tree, DEFAULT_POLICY, none)).toBe("running");
+
+		const rev = state.transit.revision;
+		state = step(state, queued, 4);
+		expect(state.transit.revision).toBe(rev);
+		expect(state.transit.updatedAt).toBe(3);
+	});
+
+	test("repeated enqueue -> waiting_merge_queue -> eviction -> fix -> re-enqueue cycles never trip maxRunsWithoutProgress on landing", () => {
+		const policy = { ...DEFAULT_POLICY, maxRunsWithoutProgress: 2, maxCiFixCycles: 10 };
+		const ready: TransitAssessment = { kind: "ready_to_land", treePrs: [{ repo, pr: ref(30) }], repos: [repo] };
+		const queued: TransitAssessment = { kind: "waiting_merge_queue", prs: [{ pr: ref(30), mode: "label", state: "ready" }] };
+		let state = settleItems(initAgenda("t", tree, 0));
+
+		for (let cycle = 1; cycle <= 4; cycle += 1) {
+			state = step(state, ready, cycle * 10, policy);
+			expect(state.transit.stage).toEqual({ kind: "landing", treePrs: ["acme/app#30"] });
+			const [land] = planEffects(state, tree, policy, none);
+			expect(land?.kind).toBe("land_transit");
+			state = applyResult(state, { kind: "action_finished", targetKey: treeKey, mark: land!.mark, note: null }, cycle * 10 + 1);
+
+			state = step(state, queued, cycle * 10 + 2, policy);
+			expect(state.transit.stage.kind).toBe("waiting_merge_queue");
+			expect(state.transit.runs).toBeNull();
+			expect(state.transit.lastError).toBeNull();
+
+			const sha = String(cycle).padStart(40, "0");
+			state = step(state, ciFailed(`acme/app@${sha}`), cycle * 10 + 3, policy);
+			expect(state.transit.stage.kind).toBe("fixing_ci");
+			state = step(state, { kind: "waiting_ci", reasons: ["acme/app#30 test：pending"] }, cycle * 10 + 4, policy);
+			expect(state.transit.stage.kind).toBe("waiting_ci");
+		}
+
+		state = step(state, ready, 99, policy);
+		expect(state.transit.stage).toEqual({ kind: "landing", treePrs: ["acme/app#30"] });
+		expect(planEffects(state, tree, policy, none).map((e) => e.kind)).toEqual(["land_transit"]);
+
+		for (let fail = 0; fail < 2; fail += 1) {
+			const [land] = planEffects(state, tree, policy, none);
+			state = applyResult(state, { kind: "action_finished", targetKey: treeKey, mark: land!.mark, note: "merge refused" }, 100 + fail);
+			state = step(state, ready, 110 + fail, policy);
+		}
+		expect(state.transit.stage.kind).toBe("blocked");
+	});
 });
 
 describe("transit CI repair", () => {

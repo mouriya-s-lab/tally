@@ -1220,7 +1220,7 @@ describe("evidence pack", () => {
 });
 
 describe("code repo", () => {
-  test("the 上下文 Repo field names the repo whose buffer receives the PR; without it the issue's repo does", () => {
+  test("the 上下文 Repo field names the repo whose transit branch receives the PR; without it the issue's repo does", () => {
     const body = (repoLine: string) => `## 目标\nx\n\n## 上下文\n\n${repoLine}\n- **Conventions**: x\n\n## 原因\nx`;
     expect(codeRepo(body("- **Repo**: `acme/lib`（PR 开在这里）"), repo)).toEqual({ owner: "acme", name: "lib" });
     expect(codeRepo(body("- **Repo**: acme/lib"), repo)).toEqual({ owner: "acme", name: "lib" });

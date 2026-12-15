@@ -5,7 +5,7 @@ description: 实现与交付 issue 的场景路由：先 ghc fetch 核对实时�
 
 # delivering-issues：issue 交付路由
 
-管会话把 issue 推进到「交付 PR 已合入中转分支」的执行流程；中转分支的 CI 转绿、采证与落盘默认分支是下一步，由 `../landing-transit/SKILL.md` 负责（由 `conductor/` 独立 seat 驱动时，按 seat prompt 调用工具并遵守 `writing-pr`/`review-pr`/`gh-contract`，不自行 `ghc land`）。
+管会话把 issue 推进到「交付 PR 已合入中转分支」的执行流程；中转分支的队列事务收口（开中转 PR 入队取锁、CI 转绿、采证与提交落盘默认分支）是下一步，由 `../landing-transit/SKILL.md` 负责（由 `conductor/` 独立 seat 驱动时，按 seat prompt 调用工具并遵守 `writing-pr`/`review-pr`/`gh-contract`，不自行 `ghc land`）。
 
 先执行 `ghc fetch <issue> --checkout <检出>` 读正文、comment、契约引用、`intent.md` 与现场包（`scene/drift/` 报「一致」的文件直接采信作者调研结论，「变了/已删」按 diff 处理；推理不清读 `Session` 日志）。按实时状态只读命中的 1 份：
 

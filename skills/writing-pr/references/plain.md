@@ -32,4 +32,4 @@ ghc land <PR>
 
 - 创建时**不要**加 `--label ghc`。
 - 合并前可按需运行 `ghc merge-ready <PR>`（无需 `--issue`），仅核对 `OPEN` 与 `MERGEABLE`。
-- 运行 `ghc land <PR>`（无需 `--issue`）跳过全部契约检查，仅托管合并：指向默认分支时按仓库配置自动经 GitHub 原生 Merge Queue、`mouriya-devops/merge-queue` 标签队列或直接 rebase + squash 落盘；指向非默认分支时直接 rebase + squash。
+- 运行 `ghc land <PR>`（无需 `--issue`）跳过全部契约检查，仅托管合并：指向默认分支时按仓库配置自动经 GitHub 原生 Merge Queue、`mouriya-devops/merge-queue` 标签队列（不带 `merge-queue: preparing`，直接打 `merge-queue: ready` 自动提交）或直接 rebase + squash 落盘；指向非默认分支时直接 rebase + squash。

@@ -4,7 +4,7 @@
 
 1. **立项（Issue / Issue 树）**：在真实会话中调查现状、保留现场包与原始意图，按场景与责任单元拆分成可独立交付的 issue 或 issue 树，在写作期收口关键契约决策，保持独立任务解耦并有界收敛。
 2. **逐个交付 PR（Delivery PR）**：以 GitHub 与 git 的实际状态为准按依赖推进；每个 issue 的交付 PR 合入它的中转分支（单个 issue 用自己的，树内 child 用树根的），只经与实现上下文隔离的只读 diff 审查（仅审 diff、紧扣原 issue 功能要求，不查 diff 外既有代码、不提主观挑刺），取得绑定补丁的 `PASS` 后经 `ghc land` 合入中转分支，不等 CI、不采证据。
-3. **中转分支收口（Transit）**：中转 PR 负责把中转分支上的 CI 修到全绿（红灯一律以修复 issue 与交付 PR 修掉），再在中转分支 HEAD 上按证明分层验收——可测试面由随交付 PR 提交并经中转 PR `test` 检查的行为测试证明，外部观察面与树的总体验收由 `ghc ev` 记录证明——全部完成后经 `ghc land --tree` 交由仓库合并队列（GitHub 原生 Merge Queue、`mouriya-devops/merge-queue` 标签队列或直接落盘回退）完成最终步 rebase、等待检查与 squash 落盘默认分支并读回关闭；最终步 rebase 保持零上下文补丁 `u0` 不变且检查通过时不重复采证。
+3. **中转分支收口（Transit）**：合并队列作为默认分支的串行事务锁，从收口起步即生效。中转根的交付 PR 全部合入中转分支、开出中转 PR 的那一刻，即在标签驱动合并队列（`mouriya-devops/merge-queue`）仓库打上 `merge-queue: preparing` + `merge-queue: ready` 入队排队（同一时间仅一个中转 PR 持有 `merge-queue: processing` 事务锁，后续中转 PR 被动等待，避免在过期默认分支上浪费修复与采证）；轮到出队时，队列自动挂上 `merge-queue: processing` 并自动 rebase 到最新默认分支、触发新 HEAD 检查，在事务锁内把 CI 修到全绿（红灯一律以修复 issue 与交付 PR 修掉，修 CI 与推送均不释放锁、不退队，也不提前合并）并按证明分层验收——可测试面由随交付 PR 提交并经中转 PR `test` 检查的行为测试证明，外部观察面与树的总体验收由 `ghc ev` 记录证明——全部完成后经 `ghc land --tree` 提交事务（移除 `merge-queue: preparing`）交由队列完成最终校验、squash 落盘默认分支、读回关闭并自动出队 rebase 下一个中转 PR；若持有锁期间默认分支未变动，或最终步 rebase 保持零上下文补丁 `u0` 不变且检查通过，直接落盘不重复采证（GitHub 原生 Merge Queue 或未配置队列的仓库在 `ghc land --tree` 阶段入队或执行最终步 rebase 与落盘）。
 
 本仓库统一维护这套工作流的三个部分：
 
@@ -21,7 +21,7 @@
 | [`delivering-issues`](skills/delivering-issues/SKILL.md) | 交付路由 → `triage`（无代码关闭）、`pr`（中转分支、实现、只审 diff、合入中转分支）、`contract-gap` |
 | [`writing-pr`](skills/writing-pr/SKILL.md) | PR 路由 → `code`（带 `ghc` 标签的可执行场景代码 PR，可测试面随 PR 测试）、`no-code`（带 `ghc` 标签的无代码变更 PR）、`plain`（未打 `ghc` 标签的普通 PR，无证据要求，经 `ghc land` 托管合并） |
 | [`review-pr`](skills/review-pr/SKILL.md) | 交付 PR 只读 diff 审查路由（紧扣 issue 功能要求、禁止挑刺）→ `code`（首次审查）、`no-code`、`delta`（增量复核、止损与合入中转分支） |
-| [`landing-transit`](skills/landing-transit/SKILL.md) | 中转分支收口路由 → 中转 PR、`ci`（CI 转绿）、`evidence`（`gui`/`iac`/`agent-config`/回退与总体验收采证）、`ghc land --tree`（合并队列落盘） |
+| [`landing-transit`](skills/landing-transit/SKILL.md) | 中转分支收口路由 → 开中转 PR 与事务入队、`ci`（锁内 CI 转绿）、`evidence`（锁内 `gui`/`iac`/`agent-config`/回退与总体验收采证）、`ghc land --tree`（提交事务并落盘） |
 | [`gh-contract`](skills/gh-contract/SKILL.md) | 隐藏工具 skill：`ghc` CLI 抓取、issue 与普通 PR 模板、lint、证据采集/回放、review 结论首行、合并前提与落盘（带 `ghc` 标签全量校验，未打标签仅托管合并） |
 | [`gh-attachment`](skills/gh-attachment/SKILL.md) | 上传图片与视频为 GitHub 附件，`ghc ev` 经它上传证据截图 |
 

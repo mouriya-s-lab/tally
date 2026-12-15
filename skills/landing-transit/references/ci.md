@@ -1,6 +1,6 @@
 # 中转分支 CI 转绿
 
-判据：中转 PR 在中转分支当前 HEAD 上的非 `evidence/` 检查全部 success。等检查用阻塞式 `gh pr checks <中转 PR> --watch`，不写 `sleep` 轮询。若中转 PR 在最终步落盘（合并队列或直接 rebase）后因检查失败退队，此时 `tree/*` 已在最新默认分支之上，直接按本节修绿；修绿后仅当补丁 `u0` 因修复发生变化时，才回到 [evidence.md](evidence.md) 补采/回放过期证据。
+判据：中转 PR 在中转分支当前 HEAD 上的非 `evidence/` 检查全部 success。在标签驱动合并队列仓库，本步在拿到 `merge-queue: processing` 事务锁且自动 rebase 到最新默认分支后执行；持有 `merge-queue: processing` + `merge-queue: preparing` 期间，CI 失败或经修复交付 PR 推进分支（`synchronize`）均不释放锁、不退队。等检查用阻塞式 `gh pr checks <中转 PR> --watch`，不写 `sleep` 轮询。若中转 PR 在提交落盘后因最终步 rebase 检查失败退队，此时 `tree/*` 已在最新默认分支之上，标签队列仓库重新拿到事务锁后直接按本节修绿；修绿后仅当补丁 `u0` 因修复发生变化时，才回到 [evidence.md](evidence.md) 补采/回放过期证据。
 
 ## 1. 读失败并在本地复现
 

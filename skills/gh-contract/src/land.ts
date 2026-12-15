@@ -557,7 +557,25 @@ async function verifyDirectTransitPr(
 }
 
 export async function landTreeDetailed(root: Ref, o: TreeLandOptions, deps: LandDeps = LAND_DEPS, tree: TreeDeps = TREE_DEPS): Promise<TreeLandOutcome> {
-  const status = await treeStatus(root, tree);
+  let status = await treeStatus(root, tree);
+  if (
+    deps.prMergeable !== undefined &&
+    status.problems.some((p) => p.severity === "error") &&
+    status.blocking.length === 0 &&
+    status.missingTreePrRepos.length === 0 &&
+    status.waiting.length > 0 &&
+    status.waiting.every((p) => p.message.startsWith("mergeable = UNKNOWN"))
+  ) {
+    for (const step of status.treePrs) {
+      await waitMergeable(step.pr, o.pollSeconds, {
+        now: deps.now,
+        sleep: deps.sleep,
+        log: deps.log,
+        prMergeable: deps.prMergeable,
+      });
+    }
+    status = await treeStatus(root, tree);
+  }
   if (!reportStage("merge-ready", status.problems, deps.log)) {
     return { kind: "not_merge_ready", diagnostics: status.problems };
   }

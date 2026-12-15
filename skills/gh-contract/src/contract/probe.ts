@@ -429,10 +429,21 @@ async function treeEvidence(issue: IssueData, body: IntegrationBody, status: Tre
   };
 }
 
+const EVICTED_MARKER = /<!--\s*merge-queue:evicted\s+head=([0-9a-f]{40})\b/i;
+
+function latestEvictedHead(comments: readonly Comment[]): string | null {
+  for (let i = comments.length - 1; i >= 0; i -= 1) {
+    const match = EVICTED_MARKER.exec(comments[i]!.body);
+    if (match?.[1] !== undefined) return match[1].toLowerCase();
+  }
+  return null;
+}
+
 function latestCommentExcerpt(comments: readonly Comment[]): string {
   const last = comments.at(-1);
   if (last === undefined) return "";
-  const text = last.body.replace(/\s+/g, " ").trim();
+  const stripped = last.body.replace(/<!--[\s\S]*?-->/g, "").replace(/\s+/g, " ").trim();
+  const text = stripped === "" ? last.body.replace(/\s+/g, " ").trim() : stripped;
   if (text === "") return "";
   return text.length > 200 ? `${text.slice(0, 200)}...` : text;
 }
@@ -443,6 +454,10 @@ export function prMergeQueueState(pr: PrData): PrMergeQueueState {
   }
   const labels = pr.labels ?? [];
   if (labels.includes(MERGE_QUEUE_LABELS.actionRequired)) {
+    const evictedHead = latestEvictedHead(pr.comments);
+    if (evictedHead !== null && evictedHead !== pr.headRefOid.toLowerCase()) {
+      return { kind: "idle" };
+    }
     const excerpt = latestCommentExcerpt(pr.comments);
     const detail = excerpt === "" ? `${refKey(pr.ref)} 带有 ${MERGE_QUEUE_LABELS.actionRequired} 标签` : excerpt;
     return { kind: "evicted", detail };

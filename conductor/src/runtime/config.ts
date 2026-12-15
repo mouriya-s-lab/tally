@@ -1,8 +1,9 @@
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
+import { parseRepo, repoKey } from "../../../skills/gh-contract/src/contract/index.ts";
 import { DEFAULT_POLICY, parsePolicyObject } from "../domain/dsl.ts";
-import type { ConductorPolicy, Result } from "../domain/types.ts";
+import { type AgendaLaunch, type ConductorPolicy, EMPTY_LAUNCH, type Result } from "../domain/types.ts";
 
 export type LauncherConfig = {
 	readonly linkPort: number;
@@ -18,6 +19,7 @@ export type ConductorConfig = {
 	readonly dataDir: string;
 	readonly policy: ConductorPolicy;
 	readonly launcher: LauncherConfig;
+	readonly launchDefaults: AgendaLaunch;
 };
 
 export const DEFAULT_CONFIG_PATH = join(homedir(), ".config", "tally", "conductor.yml");
@@ -94,6 +96,51 @@ function parseLauncherConfig(raw: unknown): Result<LauncherConfig, string> {
 	};
 }
 
+const ENV_KEY = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+function parseLaunchDefaults(rec: Readonly<Record<string, unknown>>, configPath: string): Result<AgendaLaunch, string> {
+	let workspace: string | null = null;
+	if (rec.workspace !== undefined && rec.workspace !== null) {
+		if (typeof rec.workspace !== "string" || rec.workspace.trim() === "") {
+			return { ok: false, error: "workspace must be a nonempty string" };
+		}
+		workspace = expandPath(rec.workspace.trim());
+	}
+	const repos: Record<string, string> = {};
+	if (rec.repos !== undefined && rec.repos !== null) {
+		if (typeof rec.repos !== "object" || Array.isArray(rec.repos)) {
+			return { ok: false, error: "repos must be a mapping of owner/repo to directory path" };
+		}
+		for (const [k, v] of Object.entries(rec.repos as Record<string, unknown>)) {
+			const parsed = parseRepo(k);
+			if (parsed === null) return { ok: false, error: `repos.${k}: expected owner/repo` };
+			if (typeof v !== "string" || v.trim() === "") return { ok: false, error: `repos.${k} must be a nonempty string` };
+			repos[repoKey(parsed)] = expandPath(v.trim());
+		}
+	}
+	const env: Record<string, string> = {};
+	if (rec.env !== undefined && rec.env !== null) {
+		if (typeof rec.env !== "object" || Array.isArray(rec.env)) {
+			return { ok: false, error: "env must be a mapping of KEY to string" };
+		}
+		for (const [k, v] of Object.entries(rec.env as Record<string, unknown>)) {
+			if (!ENV_KEY.test(k)) return { ok: false, error: `env.${k}: invalid environment variable name` };
+			if (typeof v !== "string") return { ok: false, error: `env.${k} must be a string` };
+			env[k] = v;
+		}
+	}
+	return {
+		ok: true,
+		value: {
+			...EMPTY_LAUNCH,
+			configPath,
+			workspace,
+			repos,
+			env,
+		},
+	};
+}
+
 export async function loadConductorConfig(overridePath?: string | null): Promise<Result<ConductorConfig, string>> {
 	const configPath = overridePath
 		? expandPath(overridePath)
@@ -125,6 +172,8 @@ export async function loadConductorConfig(overridePath?: string | null): Promise
 	const resolvedPromptsDir = policy.value.routing.promptsDir !== null ? expandPath(policy.value.routing.promptsDir) : null;
 	const launcher = parseLauncherConfig(rec.launcher);
 	if (!launcher.ok) return { ok: false, error: `${configPath}: ${launcher.error}` };
+	const launchDefaults = parseLaunchDefaults(rec, configPath);
+	if (!launchDefaults.ok) return { ok: false, error: `${configPath}: ${launchDefaults.error}` };
 	return {
 		ok: true,
 		value: {
@@ -132,6 +181,7 @@ export async function loadConductorConfig(overridePath?: string | null): Promise
 			dataDir,
 			policy: { ...policy.value, routing: { ...policy.value.routing, promptsDir: resolvedPromptsDir } },
 			launcher: launcher.value,
+			launchDefaults: launchDefaults.value,
 		},
 	};
 }

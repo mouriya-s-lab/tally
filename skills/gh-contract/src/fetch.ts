@@ -283,6 +283,7 @@ async function sessionLog(ref: SessionRef): Promise<string | null> {
   switch (ref.harness) {
     case "omp": {
       const root = join(homedir(), ".omp", "agent", "sessions");
+      if (!existsSync(root)) return null;
       for await (const hit of new Bun.Glob(`*/*_${ref.id}.jsonl`).scan({ cwd: root, absolute: true })) return hit;
       return null;
     }
@@ -292,11 +293,13 @@ async function sessionLog(ref: SessionRef): Promise<string | null> {
     }
     case "claude": {
       const root = join(homedir(), ".claude", "projects");
+      if (!existsSync(root)) return null;
       for await (const hit of new Bun.Glob(`*/${ref.id}.jsonl`).scan({ cwd: root, absolute: true })) return hit;
       return null;
     }
     case "codex": {
       const root = join(homedir(), ".codex", "sessions");
+      if (!existsSync(root)) return null;
       for await (const hit of new Bun.Glob(`**/*${ref.id}.jsonl`).scan({ cwd: root, absolute: true })) return hit;
       return null;
     }

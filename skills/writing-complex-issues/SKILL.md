@@ -24,9 +24,9 @@ description: 复杂立项与 Issue 树路由：先区分多独立专题规划、
 2. **依赖只写行为后置**：`Depends on` 仅指向已交付行为的后置条件；共享测试环境排期与同文件修改由交付期分批处理，不写进依赖图。
 3. **写作期只收口目标级与契约级分叉**：会改变操作员观察结果或迫使另一单元同步改动的分叉必须在树根裁决（单元内部命名/结构留给 PR）；可查事实当场查实，操作员独有业务/授权取舍一次问清，追溯不到既有承诺的进口目标不立 child。
 4. **草稿期离线检查 + 单轮阻塞核对**：草稿目录放 `root.md` 与 `<名字>.md`（草稿间用 `{名字}` 互引，现场包与原始意图只在 `root.md` 写）。跑 `ghc lint --dir <目录> --repo <owner/repo>` 退出 0 后，发布前对照原始意图做**最多 1 轮阻塞级核对**（只拦任务独立性被破坏、跨单元契约未闭合或冲突、现场站不住、结果存在硬洞四类问题；措辞与微调不返工）。
-5. **按序发布即收尾**：
-   1. `gh issue create` 创建树根（范围不含 child 编号，发布后不回填）；
+5. **按序发布即收尾**（树内全部受管 issue 创建时必须带 `--label ghc`；未打 `ghc` 标签的 issue 会被 `ghc` 跳过所有契约检查）：
+   1. `gh issue create --label ghc` 创建树根（范围不含 child 编号，发布后不回填）；
    2. 有新裁决条款时在树根发 append-only 决策 comment（条款首行标 `§N`，替换草稿中的 `决策 <comment-id>`）；
-   3. 按上游到下游依次创建 children，每建一个把其余草稿的 `{名字}` 替换为真实 `owner/repo#N`；
-   4. 创建总体验收 issue；
+   3. 按上游到下游依次以 `gh issue create --label ghc` 创建 children，每建一个把其余草稿的 `{名字}` 替换为真实 `owner/repo#N`；
+   4. 以 `gh issue create --label ghc` 创建总体验收 issue；
    5. 按 `../writing-issue/references/amend.md` 挂接全部 sub-issue，跑 `ghc lint <树根> --tree` 退出 0 即完成并回报结果（后续实质修订走 `amend.md`）。

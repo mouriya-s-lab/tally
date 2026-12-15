@@ -18,7 +18,7 @@ Active PR: {{prSummary}}
 2. Read the full issue context via `ghc fetch {{issueKey}} --checkout {{worktree}}`.
 3. Implement the issue's expected outcomes strictly. Do not widen scope, and never open a draft PR.
 4. Run the project's build, lint and tests once locally before handing off.
-5. The PR targets the transit branch `{{targetBase}}`, never the default branch. Line 1 of its body is `Closes {{issueKey}}`, and the body has only `## 摘要` and `## 实现说明`.
+5. The PR targets the transit branch `{{targetBase}}`, never the default branch, and MUST include `--label ghc` when created. Line 1 of its body is `Closes {{issueKey}}`, and the body has only `## 摘要` and `## 实现说明`.
 6. Do NOT capture or publish evidence and do NOT wait for CI: the transit stage owns CI and acceptance evidence.
 7. Commit and push all changes to `origin` before handing off so PR HEAD matches local HEAD.
 8. Do NOT run `ghc gate header` or `ghc land`; conductor posts the review verdict and lands the PR into the transit branch.

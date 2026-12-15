@@ -5,7 +5,7 @@ description: 交付 PR 独立只读 diff 审查与合入中转分支路由：先
 
 # review-pr：交付 PR 的 diff 审查与合入
 
-由不继承实现上下文的只读审者执行。先运行 `ghc fetch <PR>`（PR diff 已落盘为本地 `diff.patch`；仅在需要查阅 diff hunk 直接引用的符号定义或调用上下文时才加 `--checkout <检出>`），确认 `ghc lint <PR>` 已过；中转 PR 不单审（CI 与证据由 `../landing-transit/SKILL.md` 负责）。按场景只读命中的 1 份：
+由不继承实现上下文的只读审者执行，仅面向带 `ghc` 标签的受管交付 PR（未打 `ghc` 标签的普通 PR 跳过全部 `ghc` 契约检查，直接经 `ghc land <PR>` 托管合并）。先运行 `ghc fetch <PR>`（PR diff 已落盘为本地 `diff.patch`；仅在需要查阅 diff hunk 直接引用的符号定义或调用上下文时才加 `--checkout <检出>`），确认 `ghc lint <PR>` 已过；中转 PR 不单审（CI 与证据由 `../landing-transit/SKILL.md` 负责）。按场景只读命中的 1 份：
 
 | 审查场景 | 细则 |
 |---|---|

@@ -19,5 +19,6 @@ description: 实现与交付 issue 的场景路由：先 ghc fetch 核对实时�
 ## 共用底线
 
 - **权威状态在 GitHub 与 git**：本地计划只作索引，压缩或换会话后重新按实时状态校准；接手旧分支前确认原会话已结束，推送被拒不强推。
+- **标签准入**：本流程面向带 `ghc` 标签的受管 issue 与交付 PR（交付 PR 创建时必须带 `--label ghc`）；未打 `ghc` 标签的普通 PR 跳过全部 `ghc` 契约检查、无证据要求，直接走 `../writing-pr/references/plain.md` 并经 `ghc land <PR>` 托管合并。
 - **两段分工**：交付 PR 阶段只管实现与 diff 审查，不采证据、不等 CI、不发证据包；CI 转绿与采证只在中转分支上做一次。落盘只经 `ghc land`；`PASS` 后暴露的任何新缺陷一律另开新 issue 和 PR。
 - **不为可查的事停下**：能查的自查，设计缺口按 [contract-gap.md](references/contract-gap.md) 裁定记录；仅当缺操作员独有业务/授权事实且无保底不扩权方案，或遇外部 owner/认证/权限/网络/所有权冲突阻塞时停下报告。

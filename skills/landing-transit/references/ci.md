@@ -12,7 +12,7 @@
 
 1. 按失败原因分组：同一个原因导致的多条失败合成一个 issue，不同原因分开。
 2. 用 `ghc template --role <角色> --scene <场景>` 起草（现场写中转 PR、失败检查名、HEAD `owner/repo@<sha>` 与日志原行；原因写到责任单元，不写「CI 环境不同」）：
-   - 单个 issue 的中转根：角色 `发现`，`ghc lint --file <草稿> --repo <owner/repo>` 退出 0 后创建，按 `../../writing-issue/references/amend.md` 挂为中转根的 sub-issue，`ghc lint <修复 issue>` 退出 0。
+   - 单个 issue 的中转根：角色 `发现`，`ghc lint --file <草稿> --repo <owner/repo>` 退出 0 后带 `--label ghc` 创建，按 `../../writing-issue/references/amend.md` 挂为中转根的 sub-issue，`ghc lint <修复 issue>` 退出 0。
    - 树根：按 `../../delivering-issues/references/triage.md`「中途拆分」挂树（角色取树形允许的角色，补进总体验收的 `Depends on`、组合对象与相关结果的「经由」），`ghc lint <树根> --tree` 退出 0。
 3. 把 `Closes <修复 issue>` 补进中转 PR 正文，`ghc lint <中转 PR>`。
 4. 修复 issue 按 `../../delivering-issues/references/pr.md` 走交付 PR → diff 审查 → `ghc land` 合入中转分支；合入后回到第 1 节读新 HEAD 的检查。

@@ -24,7 +24,7 @@
 ## 4. 交付闭环（base = 中转分支）
 
 1. 整合后在 issue 分支跑一次构建、lint 与行为测试套件（途中疑点只跑单点探针）。
-2. 按 `../../writing-pr/SKILL.md` 开交付 PR 并 `ghc lint <PR>`。PR 自身的 CI 检查无论红绿都不是本阶段的门槛，不等它、不为它停下。
+2. 按 `../../writing-pr/SKILL.md` 开交付 PR（必须带 `--label ghc`）并 `ghc lint <PR>`。PR 自身的 CI 检查无论红绿都不是本阶段的门槛，不等它、不为它停下。
 3. 按 `../../review-pr/SKILL.md` 走独立只读 diff 审查（review 期间不向该分支推送）；收到发现逐条查证一次修完，驳回项写依据与命令输出。
 4. 取得有效 `PASS` 后只经 `ghc land <PR> --issue <issue>` 合入中转分支并读回 MERGED（issue 在中转 PR 合入默认分支时关闭）。
 5. 同一中转根的交付 PR 全部合入后，转 `../../landing-transit/SKILL.md`。设计修正同样以交付 PR 合入中转分支（见 [contract-gap.md](contract-gap.md)）。

@@ -24,4 +24,4 @@ description: 起草或修订单个 GitHub issue 的场景路由：按 5 种可�
 3. **现场**：亲自取证写经过不写评价（入口写基准提交 `owner/repo@<sha>` 与环境），后续每段都能指回观察，指不回去的删掉；复现不出来的 bug 不立 issue，操作员说法与观察不符时按观察写并在会话告知。
 4. **目标与原因**：目标写现场哪件事不再发生或变成什么；原因写到责任单元的状态、规则、不变量或缺失能力（不写改法），外部 owner 状态写依赖或请求 owner、不在消费侧另立副本。
 5. **预期结果**：标 `[改|新|删|保持]` 写能被证伪的表现（不写验证步骤）；仅作用于部分路径时补 `[保持]`；裁决了状态空间或错误分类时逐个写 variant；承接上游结果注明「承接 `owner/repo#K` 结果 N」。
-6. **校验发布**：`ghc lint --file <草稿> --repo <owner/repo>` 退出 0 → `gh issue create --repo <owner/repo> --title "<中文标题>" --body-file <草稿>` → `ghc lint <issue>` 退出 0 即收尾（跨 repo 必须拆分；issue 开在声明被改对象的 repo）。
+6. **校验发布**：`ghc lint --file <草稿> --repo <owner/repo>` 退出 0 → `gh issue create --repo <owner/repo> --label ghc --title "<中文标题>" --body-file <草稿>` → `ghc lint <issue>` 退出 0 即收尾（跨 repo 必须拆分；issue 开在声明被改对象的 repo；受管 issue 必须打 `--label ghc`，未打 `ghc` 标签的 issue 会被 `ghc` 跳过所有契约检查）。

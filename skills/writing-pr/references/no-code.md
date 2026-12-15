@@ -26,4 +26,4 @@ Closes <owner>/<repo>#<N>
 - <删除或收窄的内容及原因；无则写「无」>
 ```
 
-发布：`git push -u origin <branch>` → `gh pr create --base <中转分支>` → `ghc lint <PR>`（同时核对文件范围、相对链接与 `（结果 N）` 标注）。`FAIL` 重试时同步更新正文并发重试评论（写 `## 重试意图`，再按 `做了什么 / 调整思路 / 增加 / 减少` 概括变化）。
+发布：`git push -u origin <branch>` → `gh pr create --base <中转分支> --label ghc` → `ghc lint <PR>`（同时核对文件范围、相对链接与 `（结果 N）` 标注）。`FAIL` 重试时同步更新正文并发重试评论（写 `## 重试意图`，再按 `做了什么 / 调整思路 / 增加 / 减少` 概括变化）。

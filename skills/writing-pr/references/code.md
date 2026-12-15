@@ -30,7 +30,7 @@ Closes <owner>/<repo>#<N>
 
 ```bash
 git push -u origin <branch>
-gh pr create --repo <owner>/<repo> --base <中转分支> --title "<中文标题>" --body-file <body-file>
+gh pr create --repo <owner>/<repo> --base <中转分支> --label ghc --title "<中文标题>" --body-file <body-file>
 ghc lint <PR>
 ```
 

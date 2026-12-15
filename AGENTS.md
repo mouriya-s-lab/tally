@@ -2,7 +2,7 @@
 
 `tally` 是一个可信的 GitHub issue–PR 工作流程，把从立项、实现、证明、独立审查到落盘默认分支的完整交付链路做成可核验、可恢复、有界收敛的工程闭环。本仓库维护这套工作流的三个部分：
 
-1. **路由与场景 Skill（`skills/`）**：5 个流程路由 skill（`writing-issue`、`writing-complex-issues`、`delivering-issues`、`writing-pr`、`review-pr`）各自在 `references/` 下按场景拆出 1 跳自足细则，加上 `gh-contract` 与 `gh-attachment` 两个工具 skill。
+1. **路由与场景 Skill（`skills/`）**：6 个流程路由 skill（`writing-issue`、`writing-complex-issues`、`delivering-issues`、`writing-pr`、`review-pr`、`landing-transit`）各自在 `references/` 下按场景拆出 1 跳自足细则，加上 `gh-contract` 与 `gh-attachment` 两个工具 skill。
 2. **确定性核验 CLI（`ghc`）**：位于 `skills/gh-contract/`，负责模板、结构检查、现场包、证据、补丁绑定与落盘读回。
 3. **专属状态机处理器（`conductor/`）**：面向 `tally` 工作流的独立 daemon issue 处理器，直接 import `skills/gh-contract/src/contract/`（详见 [conductor/README.md](conductor/README.md)）。
 

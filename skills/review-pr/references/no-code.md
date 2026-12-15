@@ -1,6 +1,6 @@
 # 无代码变更 PR 只读审查
 
-不套代码测试或 `ghc ev` 证据包条款；`ghc lint <PR>` 已校验的文件范围清单、相对链接与 `（结果 N）` 标注不复核。只读核对 5 项：
+不套代码测试条款，不看证据与 CI；`ghc lint <PR>` 已校验的文件范围清单、相对链接与 `（结果 N）` 标注不复核。只读核对 5 项：
 
 1. **要点概括语义**：每条写清规则、边界、概念或流程的语义变化；「优化措辞」类空泛要点视同缺失。
 2. **与 diff 属实**：无虚报、无漏报实质语义改动。
@@ -8,4 +8,4 @@
 4. **关联文档一致**：对照 issue 预期结果与关联文档，无口径冲突。
 5. **边界与约束**：未超 issue 范围边界，未把应由编译器/测试约束的代码实现细节写进文档。
 
-发结论首行 `ghc gate header <PR> --result <PASS|FAIL>`：`PASS` 后只经 `ghc land <PR> --issue <issue>` 落盘并读回关闭；`FAIL` 后走 [delta.md](delta.md)。
+发结论首行 `ghc gate header <PR> --result <PASS|FAIL>`：`PASS` 后只经 `ghc land <PR> --issue <issue>` 合入中转分支并读回 MERGED；`FAIL` 后走 [delta.md](delta.md)。

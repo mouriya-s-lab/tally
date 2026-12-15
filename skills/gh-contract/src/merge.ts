@@ -128,13 +128,14 @@ export type PackCoverage =
   | { readonly kind: "patch_differs"; readonly repo: Repo; readonly packed: PatchId | null; readonly current: PatchId };
 
 export async function packCoverage(heads: readonly PackHead[], repo: Repo, tip: string, branchPatchIds: TreeDeps["branchPatchIds"]): Promise<PackCoverage> {
-  const packed = heads.find((h) => sameRepo(h.repo, repo));
-  if (packed === undefined) return { kind: "no_checkout", repo };
-  if (packed.head === tip) return { kind: "covered" };
+  const matched = heads.filter((h) => sameRepo(h.repo, repo));
+  if (matched.length === 0) return { kind: "no_checkout", repo };
+  if (matched.some((h) => h.head === tip)) return { kind: "covered" };
   const current = await branchPatchIds(repo, tip);
-  const patchMatches =
-    (packed.patchId !== null && packed.patchId === current.patchId) || (packed.patchIdU0 != null && packed.patchIdU0 === current.patchIdU0);
-  return patchMatches ? { kind: "covered" } : { kind: "patch_differs", repo, packed: packed.patchId, current: current.patchId };
+  const patchMatches = matched.some(
+    (h) => (h.patchId !== null && h.patchId === current.patchId) || (h.patchIdU0 != null && h.patchIdU0 === current.patchIdU0),
+  );
+  return patchMatches ? { kind: "covered" } : { kind: "patch_differs", repo, packed: matched.at(-1)!.patchId, current: current.patchId };
 }
 
 export function packCoverageProblem(coverage: PackCoverage, transit: string): Diagnostic | null {
@@ -164,15 +165,22 @@ export function transitPackProblems(pr: PrData, body: StandardBody, check: Check
   if (!packComplete(latest.pack)) d.push(err(where, `最新证据包不齐全：${latest.url}`));
   if (latest.pack.outcomesRev !== outcomesDigest(body.outcomes)) d.push(err(where, `最新证据包采集之后预期结果的文字改过：${latest.url}`));
   const current = check.heads[0];
-  const packed = current === undefined ? undefined : latest.pack.heads.find((h) => sameRepo(h.repo, current.repo));
+  const matched = current === undefined ? [] : latest.pack.heads.filter((h) => sameRepo(h.repo, current.repo));
   const covers =
     current !== undefined &&
-    packed !== undefined &&
-    (packed.head === current.head ||
-      (packed.patchId !== null && packed.patchId === current.patchId) ||
-      (packed.patchIdU0 != null && packed.patchIdU0 === current.patchIdU0));
+    matched.some(
+      (h) =>
+        h.head === current.head ||
+        (h.patchId !== null && h.patchId === current.patchId) ||
+        (h.patchIdU0 != null && h.patchIdU0 === current.patchIdU0),
+    );
   if (!covers) {
-    d.push(err(where, `最新证据包与中转 PR 当前补丁不等（证据包 patch ${shortPatch(packed?.patchId)}，当前 ${shortPatch(current?.patchId)}）：在中转分支 HEAD 的检出上重采再 ghc ev publish ${where}`));
+    d.push(
+      err(
+        where,
+        `最新证据包与中转 PR 当前补丁不等（证据包 patch ${shortPatch(matched.at(-1)?.patchId)}，当前 ${shortPatch(current?.patchId)}）：在中转分支 HEAD 的检出上重采再 ghc ev publish ${where}`,
+      ),
+    );
   }
   return d;
 }
@@ -189,7 +197,11 @@ async function transitAcceptanceProblems(pr: PrData, root: IssueData, body: Stan
   return d;
 }
 
-export async function treeStatus(rootRef: Ref, deps: TreeDeps = TREE_DEPS): Promise<TreeStatus> {
+export type TreeStatusOptions = {
+  readonly deferEvidence?: boolean;
+};
+
+export async function treeStatus(rootRef: Ref, deps: TreeDeps = TREE_DEPS, opts: TreeStatusOptions = {}): Promise<TreeStatus> {
   const root = await deps.getIssue(rootRef);
   const rootKey = refKey(root.ref);
   const notRoot = (message: string): TreeStatus => {
@@ -230,10 +242,12 @@ export async function treeStatus(rootRef: Ref, deps: TreeDeps = TREE_DEPS): Prom
       return pack === null ? [] : [{ pack, url: c.url }];
     });
     const latest = packs.at(-1);
-    if (latest === undefined) d.push(err(refKey(s.ref), "总体验收 issue 上没有证据包：先 ghc ev publish 该 issue"));
-    else {
-      if (!packComplete(latest.pack)) d.push(err(refKey(s.ref), `最新证据包不齐全：${latest.url}`));
-      if (latest.pack.outcomesRev !== outcomesDigest(p.value.outcomes)) d.push(err(refKey(s.ref), `最新证据包采集之后预期结果的文字改过：${latest.url}`));
+    if (!opts.deferEvidence) {
+      if (latest === undefined) d.push(err(refKey(s.ref), "总体验收 issue 上没有证据包：先 ghc ev publish 该 issue"));
+      else {
+        if (!packComplete(latest.pack)) d.push(err(refKey(s.ref), `最新证据包不齐全：${latest.url}`));
+        if (latest.pack.outcomesRev !== outcomesDigest(p.value.outcomes)) d.push(err(refKey(s.ref), `最新证据包采集之后预期结果的文字改过：${latest.url}`));
+      }
     }
     integration = { data, heads: latest?.pack.heads ?? null, composed: p.value.composed };
   }
@@ -256,7 +270,7 @@ export async function treeStatus(rootRef: Ref, deps: TreeDeps = TREE_DEPS): Prom
       continue;
     }
     transitTips.push({ repo, head: tip });
-    if (integration?.heads != null) {
+    if (!opts.deferEvidence && integration?.heads != null) {
       const gap = packCoverageProblem(await packCoverage(integration.heads, repo, tip, deps.branchPatchIds), transit);
       if (gap !== null) d.push(gap);
     }
@@ -291,7 +305,9 @@ export async function treeStatus(rootRef: Ref, deps: TreeDeps = TREE_DEPS): Prom
           d.push(err(refKey(r), `${c.name}：${c.state}（先修复失败检查）`));
         }
       }
-      if (acceptanceBody !== null && checksGreen && sameRepo(repo, rootRepo)) d.push(...(await transitAcceptanceProblems(pr, root, acceptanceBody, deps)));
+      if (!opts.deferEvidence && acceptanceBody !== null && checksGreen && sameRepo(repo, rootRepo)) {
+        d.push(...(await transitAcceptanceProblems(pr, root, acceptanceBody, deps)));
+      }
       treePrs.push({ repo, pr: r });
     }
   }

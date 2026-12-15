@@ -84,10 +84,16 @@ export type ItemAssessment =
   | { readonly kind: "waiting_mergeable"; readonly pr: PrSnapshot }
   | { readonly kind: "ready_to_land"; readonly pr: PrSnapshot };
 
+export type PrMergeQueueState =
+  | { readonly kind: "in_queue"; readonly mode: "native" | "label"; readonly state: string }
+  | { readonly kind: "evicted"; readonly detail: string }
+  | { readonly kind: "idle" };
+
 export type TransitAssessment =
   | { readonly kind: "closed" }
   | { readonly kind: "waiting_items"; readonly unmerged: readonly string[] }
   | { readonly kind: "needs_transit_prs"; readonly missingRepos: readonly Repo[] }
+  | { readonly kind: "waiting_merge_queue"; readonly prs: readonly { readonly pr: Ref; readonly mode: "native" | "label"; readonly state: string }[] }
   | { readonly kind: "waiting_ci"; readonly reasons: readonly string[] }
   | { readonly kind: "ci_failed"; readonly head: string; readonly failedChecks: readonly string[]; readonly prs: readonly Ref[] }
   | { readonly kind: "evidence_replayable"; readonly target: Ref; readonly runnableCount: number; readonly manualCount: number; readonly check: CheckResult }

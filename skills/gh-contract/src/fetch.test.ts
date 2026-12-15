@@ -19,12 +19,24 @@ const git = (dir: string, ...args: string[]): Promise<string> =>
 const rev = async (dir: string, r = "HEAD"): Promise<string> => (await git(dir, "rev-parse", r)).trim();
 const page = (nodes: readonly unknown[]) => ({ pageInfo: { hasNextPage: false, endCursor: null }, nodes });
 
-function fakeGh(name: string, data: unknown): string {
+function fakeGh(name: string, data: unknown, opts: { readonly diffOutput?: string; readonly diffExit?: number } = {}): string {
   const bin = join(root, name);
   mkdirSync(bin, { recursive: true });
+  const diffBranch =
+    opts.diffExit !== undefined && opts.diffExit !== 0
+      ? `if [ "$1" = pr ] && [ "$2" = diff ]; then echo "diff failed" >&2; exit ${opts.diffExit}; fi`
+      : [
+          `if [ "$1" = pr ] && [ "$2" = diff ]; then`,
+          "cat <<'DIFF_EOF'",
+          opts.diffOutput ?? "diff --git a/feature.txt b/feature.txt\n--- /dev/null\n+++ b/feature.txt\n@@ -0,0 +1 @@\n+feature\n",
+          "DIFF_EOF",
+          "exit 0",
+          "fi",
+        ].join("\n");
   const script = [
     "#!/bin/sh",
     `if [ "$1" = repo ] && [ "$2" = clone ]; then exec git clone -q --no-tags "${upstream}" "$4"; fi`,
+    diffBranch,
     "cat <<'EOF'",
     JSON.stringify({ data }),
     "EOF",
@@ -100,6 +112,7 @@ beforeAll(async () => {
     repository: {
       issueOrPullRequest: { __typename: "PullRequest" },
       pullRequest: {
+        id: "PR_7",
         title: "feature",
         state: "OPEN",
         isDraft: false,
@@ -110,6 +123,10 @@ beforeAll(async () => {
         baseRefName: "main",
         baseRefOid: baseOid,
         mergeable: "MERGEABLE",
+        isMergeQueueEnabled: false,
+        isInMergeQueue: false,
+        mergeQueueEntry: null,
+        autoMergeRequest: null,
         headRepository: { name: "app", owner: { login: "acme" } },
         repository: { defaultBranchRef: { name: "main" } },
         author: { login: "t" },
@@ -225,7 +242,64 @@ describe("ghc fetch --checkout", () => {
 
     const plainPr = ghcFetch(prBin, dir, "acme/app#7", "--json");
     expect(plainPr.code).toBe(0);
-    expect(field(obj(field(obj(JSON.parse(plainPr.stdout), "fetch --json"), "data"), "data"), "checkout")).toBeNull();
+    const plainData = obj(field(obj(JSON.parse(plainPr.stdout), "fetch --json"), "data"), "data");
+    expect(field(plainData, "checkout")).toBeNull();
+    const diffFile = field(plainData, "diffFile");
+    expect(typeof diffFile).toBe("string");
+    expect(readFileSync(diffFile as string, "utf8")).toContain("+feature");
     expect(await snapshot(dir)).toEqual(before);
+  });
+
+  test("PR fetch saves diff.patch and gracefully records a note when gh pr diff fails", () => {
+    const failingDiffBin = fakeGh(
+      "gh-pr-diff-fail",
+      {
+        repository: {
+          issueOrPullRequest: { __typename: "PullRequest" },
+          pullRequest: {
+            id: "PR_7",
+            title: "feature",
+            state: "OPEN",
+            isDraft: false,
+            body: "feature",
+            url: "https://github.com/acme/app/pull/7",
+            headRefOid: prHead,
+            headRefName: "feature",
+            baseRefName: "main",
+            baseRefOid: prHead,
+            mergeable: "MERGEABLE",
+            isMergeQueueEnabled: false,
+            isInMergeQueue: false,
+            mergeQueueEntry: null,
+            autoMergeRequest: null,
+            headRepository: { name: "app", owner: { login: "acme" } },
+            repository: { defaultBranchRef: { name: "main" } },
+            author: { login: "t" },
+            labels: page([]),
+            assignees: page([]),
+            reviewRequests: page([]),
+            commits: page([{ commit: { oid: prHead, tree: { oid: "0".repeat(40) }, statusCheckRollup: null } }]),
+            closingIssuesReferences: page([]),
+            files: page([{ path: "feature.txt" }]),
+            comments: page([]),
+            reviews: page([]),
+            reviewThreads: page([]),
+            timelineItems: page([]),
+          },
+        },
+      },
+      { diffExit: 1 },
+    );
+
+    const r = ghcFetch(failingDiffBin, root, "acme/app#7", "--json");
+    expect(r.code).toBe(0);
+    const parsed = obj(JSON.parse(r.stdout), "fetch --json");
+    const data = obj(field(parsed, "data"), "data");
+    expect(field(data, "diffFile")).toBeNull();
+    expect(field(data, "notes")).toEqual(["无法抓取 PR diff：diff failed"]);
+
+    const issueRes = ghcFetch(issueBin, root, "acme/app#3", "--json");
+    expect(issueRes.code).toBe(0);
+    expect(field(obj(field(obj(JSON.parse(issueRes.stdout), "fetch --json"), "data"), "data"), "diffFile")).toBeNull();
   });
 });

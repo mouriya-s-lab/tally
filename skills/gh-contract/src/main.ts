@@ -25,7 +25,7 @@ const HELP = `ghc — GitHub issue/PR 内容契约
 
   ghc fetch <ref> [--out DIR] [--checkout PATH]... [--json]
                                               完整抓取 issue/PR 到本地（默认 /tmp/ghc/<owner>-<repo>-<N>）；
-                                              issue 还取回原始意图、现场包（解包并对比检出的差异）和 Session 日志位置
+                                              PR 同步保存 diff.patch，issue 还取回原始意图、现场包（解包并对比检出的差异）和 Session 日志位置
   ghc scene create <name> --repo owner/repo [--json]
                                               新建现场包暂存区（调查时用）
   ghc scene commit <name> <path>... [--json]  把调查用到的文件/目录存入暂存区（同仓库同路径后者覆盖）
@@ -57,7 +57,7 @@ const HELP = `ghc — GitHub issue/PR 内容契约
   ghc land <交付 PR> --issue <ref> [--checkout PATH] [--timeout SEC] [--json]
                                               rebase 到中转分支、不等检查、squash 合入中转分支（读回 MERGED）
   ghc land <中转根> --tree [--timeout SEC] [--json]
-                                              等中转 PR 检查、核对验收证据、squash 合入默认分支，读回中转根与全部 sub-issue CLOSED
+                                              核对中转根合并前提后，交由仓库 merge queue（原生 / 标签队列）或直接末步 rebase+等检查+squash 合入默认分支，读回中转根与全部 sub-issue CLOSED
 
 <ref> 写 owner/repo#N 或 github.com 链接。退出码：0 通过，1 检查未通过，2 用法或环境错误（--json 输出统一 JSON 到 stdout）。`;
 
@@ -144,7 +144,7 @@ function templateSpec(f: Flags): TemplateSpec {
 
 const SUBCOMMAND_HELP: Readonly<Record<string, string>> = {
   fetch: `用法：ghc fetch <ref> [--out DIR] [--checkout PATH]... [--json]
-完整抓取 issue/PR 到本地（默认 /tmp/ghc/<owner>-<repo>-<N>）；issue 还写出原始意图 intent.md、展开现场包与 drift、列出 Session 日志。
+完整抓取 issue/PR 到本地（默认 /tmp/ghc/<owner>-<repo>-<N>）；PR 同步写出 diff.patch，issue 还写出原始意图 intent.md、展开现场包与 drift、列出 Session 日志。
 issue 的 --checkout 是现场包对比用的已有检出（可多个）；PR 只接受一个 --checkout：路径不存在时克隆该仓库，已有检出须属于同一仓库且已跟踪文件无未提交改动，随后抓取 PR head 与 base，HEAD 切到 PR head（游离），origin/<base> 同步到 base。`,
   scene: `用法：
   ghc scene create <name> --repo owner/repo [--json]
@@ -201,7 +201,7 @@ issue 的 --checkout 是现场包对比用的已有检出（可多个）；PR �
   ghc land <交付 PR> --issue <ref> [--checkout PATH] [--timeout SEC] [--json]
   ghc land <中转根> --tree [--timeout SEC] [--json]
 交付 PR：rebase 到中转分支、不等检查、squash 合入中转分支，读回 MERGED。
---tree：等中转 PR 检查，核对验收证据（树：总体验收 issue；单 issue 根：中转 PR；no-code 根：无），squash 合入默认分支，读回中转根与全部 sub-issue CLOSED。`,
+--tree：核对合并前提与验收证据后，交由仓库 merge queue（原生 merge queue / merge-queue 标签队列）入队等待合入，无队列时执行末步 rebase（u0 不变时不重采证据）、等检查与 squash 合入默认分支，最后读回中转根与全部 sub-issue CLOSED。`,
 };
 
 function helpTextFor(argv: readonly string[]): string | null {
@@ -273,7 +273,7 @@ async function main(argv: readonly string[], json: boolean): Promise<number> {
       const summary =
         report.kind === "Issue"
           ? `已抓取 ${report.ref} (Issue) 到 ${report.dir}：body.md、${report.comments} 条 comment、${report.timeline} 条 timeline、${attOk}/${report.attachments.length} 个附件、${refOk}/${report.contractRefs.length} 条契约引用`
-          : `已抓取 ${report.ref} (PullRequest) 到 ${report.dir}：body.md、${report.comments} 条 comment、${report.reviews} 条 review、${report.reviewThreads} 条 thread、${report.timeline} 条 timeline、${attOk}/${report.attachments.length} 个附件${report.checkout === null ? "" : `；检出 ${report.checkout.path} 位于 PR head ${report.checkout.head}，base ${report.checkout.base}`}`;
+          : `已抓取 ${report.ref} (PullRequest) 到 ${report.dir}：body.md${report.diffFile === null ? "" : "、diff.patch"}、${report.comments} 条 comment、${report.reviews} 条 review、${report.reviewThreads} 条 thread、${report.timeline} 条 timeline、${attOk}/${report.attachments.length} 个附件${report.checkout === null ? "" : `；检出 ${report.checkout.path} 位于 PR head ${report.checkout.head}，base ${report.checkout.base}`}`;
       const nextSteps =
         warnings.length > 0
           ? [`检查失败的附件/引用详情（${join(report.dir, "payload.json")}）后可重跑 ghc fetch ${report.ref}`]

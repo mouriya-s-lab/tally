@@ -104,4 +104,11 @@ describe("tree PR body", () => {
     expect(closedBy(renderTreePrBody(root, await treePrLines(root, lib, [], async () => null)))).toEqual([root.ref]);
     expect(closedBy(renderTreePrBody(root, await treePrLines(root, repo, [], async () => null)))).toEqual([]);
   });
+
+  test("checkTreePr remains valid after rebase changes headRefOid while preserving branch and Closes lines", async () => {
+    const root = issue(1, { title: "Ship search", body: "## 目标\nx" });
+    const body = renderTreePrBody(root, await treePrLines(root, repo, [], async () => null));
+    const rebasedPr: PrData = { ...treePr(body, "tree/acme-app-1"), headRefOid: "e".repeat(40) };
+    expect(checkTreePr(rebasedPr, root)).toEqual([]);
+  });
 });

@@ -350,6 +350,7 @@ export type FetchReport = {
   readonly dir: string;
   readonly kind: "Issue" | "PullRequest";
   readonly ref: string;
+  readonly diffFile: string | null;
   readonly comments: number;
   readonly reviews: number;
   readonly reviewThreads: number;
@@ -370,13 +371,14 @@ export async function fetchWithReport(ref: Ref, outDir: string | null, checkoutP
   let core: IssueData | PrData;
   let extras: Record<string, unknown>;
   const texts: string[] = [];
+  let diffFile: string | null = null;
   let reviewsCount = 0;
   let threadsCount = 0;
   let contractRefs: { ref: string; file: string | null; error: string | null }[] = [];
   let intent: IntentReport | null = null;
   let scene: SceneReport | null = null;
   let sessions: SessionReport[] = [];
-  let notes: readonly string[] = [];
+  const notes: string[] = [];
   let checkout: ReviewCheckout | null = null;
   if (kind === "Issue") {
     const checkouts = await resolveCheckouts(checkoutPaths);
@@ -386,7 +388,7 @@ export async function fetchWithReport(ref: Ref, outDir: string | null, checkoutP
     contractRefs = await expandRefs(issue, join(dir, "refs"));
     extras.contractRefs = contractRefs;
     const walked = await metaChain(issue);
-    notes = walked.notes;
+    notes.push(...walked.notes);
     intent = await writeIntent(walked.chain, dir);
     const held = walked.chain.find((h) => h.meta.scene !== null);
     if (held?.meta.scene) scene = await fetchScene({ bundle: held.meta.scene, from: held.from, dir, checkouts });
@@ -396,6 +398,14 @@ export async function fetchWithReport(ref: Ref, outDir: string | null, checkoutP
     const pr = await getPr(ref);
     core = pr;
     extras = await prExtras(ref);
+    const diffRes = await run(["gh", "pr", "diff", String(ref.number), "--repo", repoKey(ref.repo), "--color", "never"]);
+    if (diffRes.code === 0) {
+      diffFile = join(dir, "diff.patch");
+      await Bun.write(diffFile, diffRes.stdout);
+    } else {
+      const detail = diffRes.stderr.trim() || diffRes.stdout.trim() || `exit ${diffRes.code}`;
+      notes.push(`无法抓取 PR diff：${detail}`);
+    }
     const reviews = arr(extras.reviews, "reviews").map((r) => str(field(obj(r, "review"), "body"), "review.body"));
     const threads = arr(extras.reviewThreads, "threads");
     reviewsCount = reviews.length;
@@ -417,6 +427,7 @@ export async function fetchWithReport(ref: Ref, outDir: string | null, checkoutP
     dir,
     kind,
     ref: refKey(ref),
+    diffFile,
     comments: core.comments.length,
     reviews: reviewsCount,
     reviewThreads: threadsCount,

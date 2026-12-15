@@ -95,15 +95,31 @@ export async function patchIdsOfDiff(diff: string): Promise<PatchIds> {
   return { patchId, patchIdU0 };
 }
 
-export async function localPatchId(path: string, baseRef: string, head = "HEAD"): Promise<PatchId> {
+async function localDiff(path: string, baseRef: string, head: string): Promise<string> {
   const base = (await runOk(["git", "-C", path, "merge-base", baseRef, head])).trim();
-  return patchIdOfDiff(await runOk(["git", "-C", path, "diff", "--no-ext-diff", "--no-color", `${base}..${head}`]));
+  return runOk([
+    "git",
+    "-C",
+    path,
+    "-c",
+    "diff.algorithm=myers",
+    "-c",
+    "diff.renames=false",
+    "-c",
+    "diff.noprefix=false",
+    "diff",
+    "--no-ext-diff",
+    "--no-color",
+    `${base}..${head}`,
+  ]);
+}
+
+export async function localPatchId(path: string, baseRef: string, head = "HEAD"): Promise<PatchId> {
+  return patchIdOfDiff(await localDiff(path, baseRef, head));
 }
 
 export async function localPatchIds(path: string, baseRef: string, head = "HEAD"): Promise<PatchIds> {
-  const base = (await runOk(["git", "-C", path, "merge-base", baseRef, head])).trim();
-  const diff = await runOk(["git", "-C", path, "diff", "--no-ext-diff", "--no-color", `${base}..${head}`]);
-  return patchIdsOfDiff(diff);
+  return patchIdsOfDiff(await localDiff(path, baseRef, head));
 }
 
 export async function prPatchId(pr: Ref): Promise<PatchId> {

@@ -2,6 +2,7 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { checkoutPatch } from "./evidence/capture.ts";
 import { type CheckResult, checkEvidence, describe as describeCheck, hasReplayedPrSubject, type OutcomeStatus, outcomeVerdict, type Proof, type StepStatus } from "./evidence/check.ts";
 import { integrationMerges, resolve, type ResolveDeps, transitMerge } from "./evidence/publish.ts";
 import { type EvidenceRecord, loadRecords, loadRecordsDetailed, missingQuotes } from "./evidence/record.ts";
@@ -10,12 +11,12 @@ import { packComplete, parsePack, renderPack, toPack } from "./evidence/render.t
 import { scanSecrets } from "./evidence/secrets.ts";
 import { clauseText } from "./fetch.ts";
 import { type GateHeader, gateEntries, headerFor, latestValid, parseHeader, renderHeader } from "./gate.ts";
-import type { Comment, IssueData, MergedPr, PrData, PrState } from "./github.ts";
+import { type Comment, type IssueData, MERGE_QUEUE_LABELS, type MergedPr, type PrData, type PrQueueSnapshot, type PrState, repoMergeQueueMode, resetMergeQueueModeCache } from "./github.ts";
 import { treeOf } from "./git.ts";
 import { codeRepo, type IssueBody, parseIssue, parseRoot, type TypedOutcome } from "./issue.ts";
-import { checkWaitDecision, type LandDeps, landOrder, landPipeline, landPipelineDetailed, landTreeDetailed, type Pipeline, readbackTree, type ReadbackDeps, rebaseOnto, type RebaseOutcome } from "./land.ts";
+import { checkWaitDecision, type LandDeps, landOrder, landPipeline, landPipelineDetailed, landTreeDetailed, type Pipeline, readbackTree, type ReadbackDeps, rebaseOnto, type RebaseOutcome, waitMergeable } from "./land.ts";
 import { checkTree, summarizeDraftDir, summarizeDraftFile, summarizeIssue, summarizeTree } from "./lint.ts";
-import { checkPrMergeReady, type TreeDeps, treeStatus } from "./merge.ts";
+import { checkPrMergeReady, packCoverage, transitPackProblems, type TreeDeps, treeStatus } from "./merge.ts";
 import { err, FACES, templateOf } from "./model.ts";
 import { splitJsonFlag } from "./output.ts";
 import { EMPTY_PATCH, localPatchId, localPatchIds, patchIdOfDiff, patchIdsOfDiff, stripDiffContext } from "./patch.ts";
@@ -511,6 +512,70 @@ describe("patch identity", () => {
     expect(git(dir, "status", "--porcelain")).toBe("");
     expect(git(dir, "rev-list", "--count", "--merges", "HEAD")).toBe("0");
     expect(git(dir, "rev-list", "--count", "HEAD")).toBe("2");
+  });
+
+  test("localPatchId and localPatchIds ignore user git diff config overrides", async () => {
+    const content = Array.from({ length: 12 }, (_, i) => `line-${i}`).join("\n") + "\n";
+    const { dir } = newRepo({ "orig.txt": content });
+    git(dir, "checkout", "-b", "work");
+    rmSync(join(dir, "orig.txt"));
+    writeFileSync(join(dir, "moved.txt"), content.replace("line-5", "line-5-edited"));
+    git(dir, "add", "-A");
+    git(dir, "commit", "-m", "move and edit");
+    const baseline = await localPatchIds(dir, "main");
+    const baselineSingle = await localPatchId(dir, "main");
+    expect(baselineSingle).toBe(baseline.patchId);
+
+    git(dir, "config", "diff.algorithm", "histogram");
+    git(dir, "config", "diff.renames", "copies");
+    git(dir, "config", "diff.noprefix", "true");
+
+    const withConfig = await localPatchIds(dir, "main");
+    const withConfigSingle = await localPatchId(dir, "main");
+    expect(withConfig).toEqual(baseline);
+    expect(withConfigSingle).toBe(baseline.patchId);
+  });
+
+  test("checkoutPatch refreshes origin base ref before computing patchId and falls back with warning when offline", async () => {
+    const bare = join(root, `bare-${Math.random().toString(36).slice(2, 8)}.git`);
+    mkdirSync(bare, { recursive: true });
+    git(bare, "init", "--bare", "-b", "main");
+    const seedDir = join(root, `seed-${Math.random().toString(36).slice(2, 8)}`);
+    mkdirSync(seedDir, { recursive: true });
+    git(seedDir, "init", "-b", "main");
+    commit(seedDir, { "a.txt": "base\n", "b.txt": "b1\n" });
+    git(seedDir, "remote", "add", "origin", bare);
+    git(seedDir, "push", "-u", "origin", "main");
+
+    const workDir = join(root, `work-${Math.random().toString(36).slice(2, 8)}`);
+    Bun.spawnSync(["git", "clone", "-q", bare, workDir]);
+    git(workDir, "config", "user.email", "t@example.com");
+    git(workDir, "config", "user.name", "t");
+    git(workDir, "checkout", "-b", "feat");
+    commit(workDir, { "a.txt": "feat\n" });
+
+    commit(seedDir, { "b.txt": "b2\n" });
+    git(seedDir, "push", "origin", "main");
+    const remoteMainTip = git(seedDir, "rev-parse", "HEAD");
+    expect(git(workDir, "rev-parse", "origin/main")).not.toBe(remoteMainTip);
+
+    const refreshed = await checkoutPatch(workDir, null);
+    expect(refreshed.warning).toBeNull();
+    expect(refreshed.patchId).not.toBeNull();
+    expect(refreshed.patchIdU0).not.toBeNull();
+    expect(git(workDir, "rev-parse", "origin/main")).toBe(remoteMainTip);
+
+    git(workDir, "remote", "set-url", "origin", join(root, "nonexistent-remote.git"));
+    const offline = await checkoutPatch(workDir, null);
+    expect(offline.warning).toContain("刷新远端基准分支 origin/main 失败");
+    expect(offline.patchId).toBe(refreshed.patchId);
+    expect(offline.patchIdU0).toBe(refreshed.patchIdU0);
+
+    git(workDir, "update-ref", "-d", "refs/remotes/origin/main");
+    const missing = await checkoutPatch(workDir, null);
+    expect(missing.patchId).toBeNull();
+    expect(missing.patchIdU0).toBeNull();
+    expect(missing.warning).toContain("缺少远端基准分支 origin/main");
   });
 });
 
@@ -2148,6 +2213,375 @@ describe("transit status of a single issue root", () => {
       expect(outcome.kind).toBe("not_merge_ready");
       expect(calls.merged).toEqual([]);
       expect(calls.reads).toEqual([]);
+    });
+
+    test("direct mode does not re-run evidence check after rebase and polls mergeable out of UNKNOWN", async () => {
+      const s = setup({ text: CLI, merged: [7], pr: { checks: [{ name: "test", state: "success" }] } });
+      const baseHarness = landHarness({ 7: ["CLOSED"] });
+      const mergeableStates: PrData["mergeable"][] = ["UNKNOWN", "MERGEABLE"];
+      let mergeableCalls = 0;
+      const deps: LandDeps = {
+        ...baseHarness.deps,
+        queueMode: async () => "direct",
+        rebaseOnto: async () => ({
+          kind: "rebased",
+          oldHead: HEAD,
+          newHead: H2,
+          oldPatch: P1,
+          newPatch: P2,
+          oldPatchU0: "9".repeat(40),
+          newPatchU0: "9".repeat(40),
+        }),
+        prMergeable: async () => {
+          mergeableCalls += 1;
+          return mergeableStates.length > 1 ? mergeableStates.shift()! : mergeableStates[0]!;
+        },
+      };
+      const outcome = await landTreeDetailed(s.root.ref, options, deps, s.deps);
+      expect(outcome).toEqual({ kind: "merged", landedPrs: [{ repo, number: 90 }] });
+      expect(s.calls.checks).toBe(1);
+      expect(mergeableCalls).toBe(2);
+      expect(baseHarness.calls.merged).toEqual([`90@${H2}`]);
+      expect(baseHarness.calls.sleeps).toEqual([20_000]);
+    });
+
+    test("native merge queue enqueues, supports enqueueOnly, polls until merged, and handles eviction/closed/timeout", async () => {
+      const s = setup({ text: CLI, merged: [7], pr: { nodeId: "PR_90", checks: [{ name: "test", state: "success" }] } });
+      const enqueued: string[] = [];
+      const h1 = landHarness({ 7: ["CLOSED"] });
+      const enqueueOnlyOutcome = await landTreeDetailed(
+        s.root.ref,
+        { ...options, enqueueOnly: true },
+        {
+          ...h1.deps,
+          queueMode: async () => "native",
+          enqueueNative: async (id, head) => {
+            enqueued.push(`${id}@${head}`);
+            return { ok: true, output: "QUEUED" };
+          },
+        },
+        s.deps,
+      );
+      expect(enqueueOnlyOutcome).toEqual({
+        kind: "queued",
+        queuedPrs: [{ pr: { repo, number: 90 }, mode: "native" }],
+        landedPrs: [],
+      });
+      expect(enqueued).toEqual([`PR_90@${HEAD}`]);
+
+      const snapshots: PrQueueSnapshot[] = [
+        { state: "OPEN", headRefOid: HEAD, mergeable: "MERGEABLE", isInMergeQueue: true, mergeQueueState: "QUEUED", labels: [], latestComment: null },
+        { state: "MERGED", headRefOid: HEAD, mergeable: "MERGEABLE", isInMergeQueue: false, mergeQueueState: null, labels: [], latestComment: null },
+      ];
+      const h2 = landHarness({ 7: ["CLOSED"] });
+      const mergedOutcome = await landTreeDetailed(
+        s.root.ref,
+        options,
+        {
+          ...h2.deps,
+          queueMode: async () => "native",
+          enqueueNative: async () => ({ ok: true, output: "QUEUED" }),
+          prQueueSnapshot: async () => (snapshots.length > 1 ? snapshots.shift()! : snapshots[0]!),
+        },
+        s.deps,
+      );
+      expect(mergedOutcome).toEqual({ kind: "merged", landedPrs: [{ repo, number: 90 }] });
+      expect(h2.calls.sleeps).toEqual([20_000]);
+
+      const h3 = landHarness({ 7: ["CLOSED"] });
+      const evictedOutcome = await landTreeDetailed(
+        s.root.ref,
+        options,
+        {
+          ...h3.deps,
+          queueMode: async () => "native",
+          enqueueNative: async () => ({ ok: true, output: "QUEUED" }),
+          prQueueSnapshot: async () => ({
+            state: "OPEN",
+            headRefOid: HEAD,
+            mergeable: "CONFLICTING",
+            isInMergeQueue: false,
+            mergeQueueState: null,
+            labels: [],
+            latestComment: comment(1, "2026-11-03T00:00:00Z", "CI failed in merge queue"),
+          }),
+        },
+        s.deps,
+      );
+      expect(evictedOutcome).toMatchObject({
+        kind: "pr_blocked",
+        pr: { repo, number: 90 },
+        outcome: { kind: "queue_evicted" },
+      });
+      if (evictedOutcome.kind === "pr_blocked" && evictedOutcome.outcome.kind === "queue_evicted") {
+        expect(evictedOutcome.outcome.detail).toContain("CI failed in merge queue");
+      }
+
+      const h4 = landHarness({ 7: ["CLOSED"] });
+      const closedOutcome = await landTreeDetailed(
+        s.root.ref,
+        options,
+        {
+          ...h4.deps,
+          queueMode: async () => "native",
+          enqueueNative: async () => ({ ok: true, output: "QUEUED" }),
+          prQueueSnapshot: async () => ({
+            state: "CLOSED",
+            headRefOid: HEAD,
+            mergeable: "MERGEABLE",
+            isInMergeQueue: false,
+            mergeQueueState: null,
+            labels: [],
+            latestComment: null,
+          }),
+        },
+        s.deps,
+      );
+      expect(closedOutcome).toMatchObject({ kind: "pr_blocked", outcome: { kind: "merge_refused" } });
+
+      const h5 = landHarness({ 7: ["CLOSED"] });
+      const timeoutOutcome = await landTreeDetailed(
+        s.root.ref,
+        options,
+        {
+          ...h5.deps,
+          queueMode: async () => "native",
+          enqueueNative: async () => ({ ok: true, output: "QUEUED" }),
+          prQueueSnapshot: async () => ({
+            state: "OPEN",
+            headRefOid: HEAD,
+            mergeable: "MERGEABLE",
+            isInMergeQueue: true,
+            mergeQueueState: "QUEUED",
+            labels: [],
+            latestComment: null,
+          }),
+        },
+        s.deps,
+      );
+      expect(timeoutOutcome).toMatchObject({ kind: "pr_blocked", outcome: { kind: "checks_failed" } });
+    });
+
+    test("label merge queue swaps action-required to ready, supports enqueueOnly, polls until merged, and detects eviction", async () => {
+      const s = setup({
+        text: CLI,
+        merged: [7],
+        pr: { labels: [MERGE_QUEUE_LABELS.actionRequired], checks: [{ name: "test", state: "success" }] },
+      });
+      const labelOps: string[] = [];
+      const h1 = landHarness({ 7: ["CLOSED"] });
+      const queued = await landTreeDetailed(
+        s.root.ref,
+        { ...options, enqueueOnly: true },
+        {
+          ...h1.deps,
+          queueMode: async () => "label",
+          removeLabel: async (_ref, label) => {
+            labelOps.push(`-${label}`);
+          },
+          addLabel: async (_ref, label) => {
+            labelOps.push(`+${label}`);
+          },
+        },
+        s.deps,
+      );
+      expect(queued).toEqual({
+        kind: "queued",
+        queuedPrs: [{ pr: { repo, number: 90 }, mode: "label" }],
+        landedPrs: [],
+      });
+      expect(labelOps).toEqual([`-${MERGE_QUEUE_LABELS.actionRequired}`, `+${MERGE_QUEUE_LABELS.ready}`]);
+
+      const snapshots: PrQueueSnapshot[] = [
+        { state: "OPEN", headRefOid: HEAD, mergeable: "MERGEABLE", isInMergeQueue: false, mergeQueueState: null, labels: [MERGE_QUEUE_LABELS.processing], latestComment: null },
+        { state: "MERGED", headRefOid: HEAD, mergeable: "MERGEABLE", isInMergeQueue: false, mergeQueueState: null, labels: [], latestComment: null },
+      ];
+      const h2 = landHarness({ 7: ["CLOSED"] });
+      const merged = await landTreeDetailed(
+        s.root.ref,
+        options,
+        {
+          ...h2.deps,
+          queueMode: async () => "label",
+          removeLabel: async () => {},
+          addLabel: async () => {},
+          prQueueSnapshot: async () => (snapshots.length > 1 ? snapshots.shift()! : snapshots[0]!),
+        },
+        s.deps,
+      );
+      expect(merged).toEqual({ kind: "merged", landedPrs: [{ repo, number: 90 }] });
+
+      const h3 = landHarness({ 7: ["CLOSED"] });
+      const evictedByLabel = await landTreeDetailed(
+        s.root.ref,
+        options,
+        {
+          ...h3.deps,
+          queueMode: async () => "label",
+          removeLabel: async () => {},
+          addLabel: async () => {},
+          prQueueSnapshot: async () => ({
+            state: "OPEN",
+            headRefOid: HEAD,
+            mergeable: "CONFLICTING",
+            isInMergeQueue: false,
+            mergeQueueState: null,
+            labels: [MERGE_QUEUE_LABELS.actionRequired],
+            latestComment: comment(2, "2026-11-03T00:00:00Z", "Merge conflict with main"),
+          }),
+        },
+        s.deps,
+      );
+      expect(evictedByLabel).toMatchObject({ kind: "pr_blocked", outcome: { kind: "queue_evicted" } });
+      if (evictedByLabel.kind === "pr_blocked" && evictedByLabel.outcome.kind === "queue_evicted") {
+        expect(evictedByLabel.outcome.detail).toContain("Merge conflict with main");
+      }
+
+      const h4 = landHarness({ 7: ["CLOSED"] });
+      const evictedByMissingLabels = await landTreeDetailed(
+        s.root.ref,
+        options,
+        {
+          ...h4.deps,
+          queueMode: async () => "label",
+          removeLabel: async () => {},
+          addLabel: async () => {},
+          prQueueSnapshot: async () => ({
+            state: "OPEN",
+            headRefOid: HEAD,
+            mergeable: "MERGEABLE",
+            isInMergeQueue: false,
+            mergeQueueState: null,
+            labels: [],
+            latestComment: comment(3, "2026-11-03T00:00:00Z", "Dequeued by bot"),
+          }),
+        },
+        s.deps,
+      );
+      expect(evictedByMissingLabels).toMatchObject({ kind: "pr_blocked", outcome: { kind: "queue_evicted" } });
+    });
+  });
+
+  describe("multi-head pack coverage, repoMergeQueueMode, and waitMergeable", () => {
+    test("packCoverage checks all entries for the same repo rather than only the first", async () => {
+      const u0 = "9".repeat(40);
+      const heads = [
+        { repo, head: "0".repeat(40), patchId: P2, patchIdU0: "8".repeat(40) },
+        { repo, head: HEAD, patchId: P1, patchIdU0: u0 },
+      ];
+      expect(await packCoverage(heads, repo, HEAD, async () => ({ patchId: P2, patchIdU0: "7".repeat(40) }))).toEqual({
+        kind: "covered",
+      });
+      expect(await packCoverage(heads, repo, H2, async () => ({ patchId: P1, patchIdU0: "7".repeat(40) }))).toEqual({
+        kind: "covered",
+      });
+      expect(await packCoverage(heads, repo, H2, async () => ({ patchId: "3".repeat(40), patchIdU0: u0 }))).toEqual({
+        kind: "covered",
+      });
+      expect(await packCoverage(heads, repo, H2, async () => ({ patchId: "3".repeat(40), patchIdU0: "4".repeat(40) }))).toEqual({
+        kind: "patch_differs",
+        repo,
+        packed: P1,
+        current: "3".repeat(40),
+      });
+    });
+
+    test("transitPackProblems accepts a pack containing multiple heads for the same repo when any entry matches", async () => {
+      const body = standardBody(AGENT_CONFIG);
+      const outcome = firstOutcome(body);
+      const recOld = sessionRecord(outcome, H2);
+      const recNew = sessionRecord(outcome, HEAD);
+      const check = await checkEvidence(issueData(AGENT_CONFIG), body, [recNew], { kind: "pr", pr: prData({ headRefOid: HEAD }) }, { patch: P1, base: null });
+      const pack = toPack(check, "2026-11-03T02:00:00Z");
+      const multiHeadPack = {
+        ...pack,
+        heads: [
+          { repo, head: H2, patchId: P2 },
+          { repo, head: HEAD, patchId: P1 },
+        ],
+      };
+      const pr = prData({
+        headRefOid: HEAD,
+        comments: [comment(9, "2026-11-03T02:00:00Z", renderPack(multiHeadPack, [], check))],
+      });
+      expect(transitPackProblems(pr, body, check)).toEqual([]);
+      expect(recOld.checkouts[0]?.head).toBe(H2);
+    });
+
+    test("repoMergeQueueMode detects native, label (cached), and direct modes", async () => {
+      resetMergeQueueModeCache();
+      let calls = 0;
+      const labelDeps = {
+        allowAutoMerge: async () => {
+          calls += 1;
+          return true;
+        },
+        hasLabel: async () => true,
+      };
+      expect(await repoMergeQueueMode(repo, prData({ isMergeQueueEnabled: true }), labelDeps)).toBe("native");
+      expect(calls).toBe(0);
+
+      expect(await repoMergeQueueMode(repo, prData({ isMergeQueueEnabled: false }), labelDeps)).toBe("label");
+      expect(await repoMergeQueueMode(repo, prData({ isMergeQueueEnabled: false }), labelDeps)).toBe("label");
+      expect(calls).toBe(1);
+
+      resetMergeQueueModeCache();
+      expect(
+        await repoMergeQueueMode(repo, prData({ isMergeQueueEnabled: false }), {
+          allowAutoMerge: async () => true,
+          hasLabel: async () => false,
+        }),
+      ).toBe("direct");
+
+      resetMergeQueueModeCache();
+      expect(
+        await repoMergeQueueMode(repo, prData({ isMergeQueueEnabled: false }), {
+          allowAutoMerge: async () => false,
+          hasLabel: async () => true,
+        }),
+      ).toBe("direct");
+      resetMergeQueueModeCache();
+    });
+
+    test("waitMergeable polls while UNKNOWN and returns MERGEABLE, CONFLICTING, or UNKNOWN on timeout", async () => {
+      let now = 0;
+      const sleeps: number[] = [];
+      const states: PrData["mergeable"][] = ["UNKNOWN", "UNKNOWN", "MERGEABLE"];
+      const settled = await waitMergeable(
+        { repo, number: 90 },
+        20,
+        {
+          prMergeable: async () => (states.length > 1 ? states.shift()! : states[0]!),
+          now: () => now,
+          sleep: async (ms) => {
+            sleeps.push(ms);
+            now += ms;
+          },
+          log: () => {},
+        },
+        60,
+      );
+      expect(settled).toBe("MERGEABLE");
+      expect(sleeps).toEqual([20_000, 20_000]);
+
+      now = 0;
+      const timeoutSleeps: number[] = [];
+      const timedOut = await waitMergeable(
+        { repo, number: 90 },
+        20,
+        {
+          prMergeable: async () => "UNKNOWN",
+          now: () => now,
+          sleep: async (ms) => {
+            timeoutSleeps.push(ms);
+            now += ms;
+          },
+          log: () => {},
+        },
+        60,
+      );
+      expect(timedOut).toBe("UNKNOWN");
+      expect(timeoutSleeps).toEqual([20_000, 20_000, 20_000]);
     });
   });
 });

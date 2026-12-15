@@ -1,7 +1,27 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { getIssue, getPr, type IssueData, type PrChecks, type PrData, prChecks, type PrState, prState, squashMerge } from "./github.ts";
+import {
+  addLabel,
+  type Comment,
+  enqueueNativeMergeQueue,
+  getIssue,
+  getPr,
+  type IssueData,
+  MERGE_QUEUE_LABELS,
+  type MergeQueueMode,
+  type PrChecks,
+  type PrData,
+  prChecks,
+  prMergeable,
+  type PrQueueSnapshot,
+  prQueueSnapshot,
+  type PrState,
+  prState,
+  removeLabel,
+  repoMergeQueueMode,
+  squashMerge,
+} from "./github.ts";
 import {
   checkoutAt,
   checkoutBranch,
@@ -17,10 +37,11 @@ import {
 } from "./git.ts";
 import { codeRepo } from "./issue.ts";
 import { formatDiagnostic } from "./lint.ts";
-import { prMergeReady, TREE_DEPS, type TreeDeps, treeMergeReady, treeStatus } from "./merge.ts";
-import type { Diagnostic } from "./model.ts";
+import { prMergeReady, TREE_DEPS, type TreeDeps, treeStatus } from "./merge.ts";
+import { type Diagnostic, err } from "./model.ts";
 import { type CommandStatus, type JsonEnvelope, writeJson } from "./output.ts";
 import { localPatchId, localPatchIds, type PatchId } from "./patch.ts";
+import { checkTreePr } from "./pr.ts";
 import { run, runOk, UsageError } from "./proc.ts";
 import { type Ref, refKey, type Repo, repoKey, sameRepo } from "./ref.ts";
 
@@ -56,6 +77,8 @@ export type RebaseOutcome =
 
 export type LandOutcome =
   | { readonly kind: "merged"; readonly head: string; readonly rebased: boolean; readonly patchId: PatchId }
+  | { readonly kind: "queued"; readonly head: string; readonly mode: "native" | "label" }
+  | { readonly kind: "queue_evicted"; readonly detail: string }
   | { readonly kind: "conflict"; readonly files: readonly string[] }
   | { readonly kind: "patch_changed"; readonly oldPatch: PatchId; readonly newPatch: PatchId; readonly newHead: string }
   | { readonly kind: "checks_failed"; readonly detail: string }
@@ -200,11 +223,10 @@ export type Pipeline = {
   readonly pollSeconds: number;
   readonly timeoutSeconds: number;
   readonly checks: "await" | "skip";
-  readonly verify: (head: string) => Promise<readonly Diagnostic[]>;
+  readonly verify: (head: string, mergeable?: PrData["mergeable"]) => Promise<readonly Diagnostic[]>;
   readonly readback: (state: PrState) => Promise<{ readonly ok: boolean; readonly detail: string }>;
 };
 
-/** Every effect `landPipeline` has outside its decisions, so the decisions run without a network or a checkout. */
 export type LandDeps = {
   readonly workspace: (pr: PrData, checkout: string | null) => Promise<Workspace>;
   readonly fetchRefs: (path: string, remote: string, refs: readonly string[]) => Promise<void>;
@@ -220,6 +242,12 @@ export type LandDeps = {
   readonly now: () => number;
   readonly sleep: (ms: number) => Promise<void>;
   readonly log: (line: string) => void;
+  readonly queueMode?: (repo: Repo, pr: PrData) => Promise<MergeQueueMode>;
+  readonly enqueueNative?: (prNodeId: string, expectedHeadOid: string) => Promise<{ readonly ok: boolean; readonly output: string }>;
+  readonly addLabel?: (ref: Ref, label: string) => Promise<void>;
+  readonly removeLabel?: (ref: Ref, label: string) => Promise<void>;
+  readonly prQueueSnapshot?: (ref: Ref) => Promise<PrQueueSnapshot>;
+  readonly prMergeable?: (ref: Ref) => Promise<PrData["mergeable"]>;
 };
 
 const LAND_DEPS: LandDeps = {
@@ -237,7 +265,36 @@ const LAND_DEPS: LandDeps = {
   now: () => Date.now(),
   sleep: (ms) => Bun.sleep(ms),
   log: (line) => void process.stdout.write(line),
+  queueMode: repoMergeQueueMode,
+  enqueueNative: enqueueNativeMergeQueue,
+  addLabel,
+  removeLabel,
+  prQueueSnapshot,
+  prMergeable,
 };
+
+export async function waitMergeable(
+  ref: Ref,
+  pollSeconds: number,
+  deps: Pick<LandDeps, "now" | "sleep" | "log"> & { readonly prMergeable: (ref: Ref) => Promise<PrData["mergeable"]> },
+  maxWaitSeconds = 60,
+): Promise<PrData["mergeable"]> {
+  const deadline = deps.now() + maxWaitSeconds * 1000;
+  let reported = false;
+  let stagnant = 0;
+  for (;;) {
+    const state = await deps.prMergeable(ref);
+    if (state !== "UNKNOWN") return state;
+    const before = deps.now();
+    if (before >= deadline || stagnant >= 60) return "UNKNOWN";
+    if (!reported) {
+      deps.log(`mergeable\t等待 GitHub 计算 ${refKey(ref)} 可合并性（最多 ${maxWaitSeconds}s）\n`);
+      reported = true;
+    }
+    await deps.sleep(pollSeconds * 1000);
+    stagnant = deps.now() <= before ? stagnant + 1 : 0;
+  }
+}
 
 /** The issue reads and clock a readback needs, so it runs without a network. */
 export type ReadbackDeps = Pick<LandDeps, "issueState" | "now" | "sleep" | "log">;
@@ -309,7 +366,16 @@ export async function landPipelineDetailed(p: Pipeline, deps: LandDeps = LAND_DE
         step("checks", "不等待：交付 PR 只经 diff 审查合入中转分支，检查由中转 PR 负责");
         break;
     }
-    const problems = await p.verify(current);
+    const settledMergeable =
+      deps.prMergeable === undefined
+        ? undefined
+        : await waitMergeable(p.ref, p.pollSeconds, {
+            now: deps.now,
+            sleep: deps.sleep,
+            log: deps.log,
+            prMergeable: deps.prMergeable,
+          });
+    const problems = await p.verify(current, settledMergeable);
     if (!reportStage("merge-ready", problems, deps.log)) return { kind: "not_merge_ready", diagnostics: problems };
     const merge = await deps.squashMerge(p.ref, current);
     if (!merge.ok) {
@@ -380,18 +446,115 @@ export async function landPr(ref: Ref, o: LandOptions, deps: LandDeps = LAND_DEP
   return (await landPrDetailed(ref, o, deps)).kind === "merged" ? 0 : 1;
 }
 
-export type TreeLandOptions = { readonly pollSeconds: number; readonly timeoutSeconds: number };
+export type TreeLandOptions = {
+  readonly pollSeconds: number;
+  readonly timeoutSeconds: number;
+  readonly enqueueOnly?: boolean;
+};
 
-/** The order transit PRs are landed in: every other repo first, the root repo last. */
 export function landOrder<T extends { readonly repo: Repo }>(steps: readonly T[], root: Repo): readonly T[] {
   return [...steps.filter((s) => !sameRepo(s.repo, root)), ...steps.filter((s) => sameRepo(s.repo, root))];
 }
 
 export type TreeLandOutcome =
   | { readonly kind: "merged"; readonly landedPrs: readonly Ref[] }
+  | {
+      readonly kind: "queued";
+      readonly queuedPrs: readonly { readonly pr: Ref; readonly mode: "native" | "label" }[];
+      readonly landedPrs: readonly Ref[];
+    }
   | { readonly kind: "not_merge_ready"; readonly diagnostics: readonly Diagnostic[] }
   | { readonly kind: "pr_blocked"; readonly pr: Ref; readonly outcome: Exclude<LandOutcome, { readonly kind: "merged" }> }
   | { readonly kind: "readback_failed"; readonly detail: string };
+
+function commentExcerpt(comment: Comment | null): string {
+  if (comment === null) return "";
+  const text = comment.body.replace(/\s+/g, " ").trim();
+  if (text === "") return "";
+  return text.length > 200 ? `${text.slice(0, 200)}...` : text;
+}
+
+function evictionDetail(prRef: Ref, snap: PrQueueSnapshot): string {
+  const excerpt = commentExcerpt(snap.latestComment);
+  const base = `${refKey(prRef)} 已被移出 merge queue`;
+  return excerpt === "" ? base : `${base}：${excerpt}`;
+}
+
+type QueueWaitOutcome =
+  | { readonly kind: "merged" }
+  | { readonly kind: "blocked"; readonly outcome: Exclude<LandOutcome, { readonly kind: "merged" }> };
+
+async function pollMergeQueue(
+  prRef: Ref,
+  mode: "native" | "label",
+  o: TreeLandOptions,
+  deps: LandDeps,
+): Promise<QueueWaitOutcome> {
+  const snapshotOf = deps.prQueueSnapshot ?? prQueueSnapshot;
+  const deadline = deps.now() + o.timeoutSeconds * 1000;
+  let reported = false;
+  let stagnant = 0;
+  for (;;) {
+    const snap = await snapshotOf(prRef);
+    if (snap.state === "MERGED") {
+      deps.log(`merge-queue\t${refKey(prRef)} 已由 ${mode} merge queue 合入\n`);
+      return { kind: "merged" };
+    }
+    if (snap.state === "CLOSED") {
+      const detail = `${refKey(prRef)} 在 merge queue 等待期间已关闭（CLOSED）`;
+      deps.log(`merge-queue\t${detail}\n`);
+      return { kind: "blocked", outcome: { kind: "merge_refused", detail } };
+    }
+    const evicted =
+      mode === "native"
+        ? !snap.isInMergeQueue
+        : snap.labels.includes(MERGE_QUEUE_LABELS.actionRequired) ||
+          (!snap.labels.includes(MERGE_QUEUE_LABELS.ready) && !snap.labels.includes(MERGE_QUEUE_LABELS.processing));
+    if (evicted) {
+      const detail = evictionDetail(prRef, snap);
+      deps.log(`merge-queue\t${detail}\n`);
+      return { kind: "blocked", outcome: { kind: "queue_evicted", detail } };
+    }
+    const before = deps.now();
+    if (before >= deadline || stagnant >= 60) {
+      const detail = `${refKey(prRef)} 在 ${mode} merge queue 中等待超时（${o.timeoutSeconds}s）`;
+      deps.log(`merge-queue\t${detail}\n`);
+      return { kind: "blocked", outcome: { kind: "checks_failed", detail } };
+    }
+    if (!reported) {
+      const stateText =
+        mode === "native"
+          ? (snap.mergeQueueState ?? "QUEUED")
+          : snap.labels.includes(MERGE_QUEUE_LABELS.processing)
+            ? "processing"
+            : "ready";
+      deps.log(`merge-queue\t等待 ${refKey(prRef)} 经 ${mode} merge queue 合入（${stateText}，最多 ${o.timeoutSeconds}s）\n`);
+      reported = true;
+    }
+    await deps.sleep(o.pollSeconds * 1000);
+    stagnant = deps.now() <= before ? stagnant + 1 : 0;
+  }
+}
+
+async function verifyDirectTransitPr(
+  prRef: Ref,
+  root: IssueData,
+  settled: PrData["mergeable"] | undefined,
+  tree: TreeDeps,
+): Promise<readonly Diagnostic[]> {
+  const fresh = await tree.getPr(prRef);
+  const d: Diagnostic[] = [];
+  if (fresh.state !== "OPEN") d.push(err(refKey(prRef), `PR 状态是 ${fresh.state}（必须为 OPEN）`));
+  const mergeable = fresh.mergeable === "UNKNOWN" && settled !== undefined ? settled : fresh.mergeable;
+  if (mergeable === "CONFLICTING") d.push(err(refKey(prRef), "mergeable = CONFLICTING（存在合并冲突，先解决冲突）"));
+  else if (mergeable !== "MERGEABLE") d.push(err(refKey(prRef), `mergeable = ${mergeable}（GitHub 仍在计算可合并性，稍后重试）`));
+  for (const c of fresh.checks) {
+    if (c.name.startsWith("evidence/")) continue;
+    if (c.state !== "success") d.push(err(refKey(prRef), `${c.name}：${c.state}（先修复失败检查）`));
+  }
+  d.push(...checkTreePr(fresh, root).map((x) => ({ ...x, where: `${refKey(prRef)} ${x.where}` })));
+  return d;
+}
 
 export async function landTreeDetailed(root: Ref, o: TreeLandOptions, deps: LandDeps = LAND_DEPS, tree: TreeDeps = TREE_DEPS): Promise<TreeLandOutcome> {
   const status = await treeStatus(root, tree);
@@ -415,20 +578,65 @@ export async function landTreeDetailed(root: Ref, o: TreeLandOptions, deps: Land
       deps.log(`pr\t${detail}\n`);
       return { kind: "pr_blocked", pr: step.pr, outcome: { kind: "merge_refused", detail } };
     }
-    const outcome = await landPipelineDetailed({
-      ref: step.pr,
-      pr,
-      base: pr.defaultBranch,
-      headRef: pr.headRefName,
-      checkout: null,
-      pollSeconds: o.pollSeconds,
-      timeoutSeconds: o.timeoutSeconds,
-      checks: "await",
-      verify: () => treeMergeReady(root, tree),
-      readback: async () => ({ ok: true, detail: "MERGED" }),
-    }, deps);
-    if (outcome.kind !== "merged") return { kind: "pr_blocked", pr: step.pr, outcome };
-    landedPrs.push(step.pr);
+    const mode: MergeQueueMode = deps.queueMode ? await deps.queueMode(step.repo, pr) : "direct";
+    switch (mode) {
+      case "native": {
+        if (!pr.isInMergeQueue) {
+          const enqueue = deps.enqueueNative ?? enqueueNativeMergeQueue;
+          const res = await enqueue(pr.nodeId ?? "", pr.headRefOid);
+          if (!res.ok) {
+            deps.log(`merge-queue\t${refKey(step.pr)} 入队失败：${res.output}\n`);
+            return { kind: "pr_blocked", pr: step.pr, outcome: { kind: "merge_refused", detail: res.output } };
+          }
+          deps.log(`merge-queue\t${refKey(step.pr)} 已加入原生 merge queue（${res.output}）\n`);
+        } else {
+          deps.log(`merge-queue\t${refKey(step.pr)} 已在原生 merge queue 中（${pr.mergeQueueEntryState ?? "QUEUED"}）\n`);
+        }
+        if (o.enqueueOnly) {
+          return { kind: "queued", queuedPrs: [{ pr: step.pr, mode: "native" }], landedPrs };
+        }
+        const waited = await pollMergeQueue(step.pr, "native", o, deps);
+        if (waited.kind === "blocked") return { kind: "pr_blocked", pr: step.pr, outcome: waited.outcome };
+        landedPrs.push(step.pr);
+        break;
+      }
+      case "label": {
+        const labels = pr.labels ?? [];
+        if (labels.includes(MERGE_QUEUE_LABELS.actionRequired)) {
+          await (deps.removeLabel ?? removeLabel)(step.pr, MERGE_QUEUE_LABELS.actionRequired);
+        }
+        if (!labels.includes(MERGE_QUEUE_LABELS.ready) && !labels.includes(MERGE_QUEUE_LABELS.processing)) {
+          await (deps.addLabel ?? addLabel)(step.pr, MERGE_QUEUE_LABELS.ready);
+          deps.log(`merge-queue\t${refKey(step.pr)} 已打标 ${MERGE_QUEUE_LABELS.ready} 进入标签 merge queue\n`);
+        } else {
+          deps.log(`merge-queue\t${refKey(step.pr)} 已在标签 merge queue 中\n`);
+        }
+        if (o.enqueueOnly) {
+          return { kind: "queued", queuedPrs: [{ pr: step.pr, mode: "label" }], landedPrs };
+        }
+        const waited = await pollMergeQueue(step.pr, "label", o, deps);
+        if (waited.kind === "blocked") return { kind: "pr_blocked", pr: step.pr, outcome: waited.outcome };
+        landedPrs.push(step.pr);
+        break;
+      }
+      case "direct": {
+        const outcome = await landPipelineDetailed({
+          ref: step.pr,
+          pr,
+          base: pr.defaultBranch,
+          headRef: pr.headRefName,
+          checkout: null,
+          pollSeconds: o.pollSeconds,
+          timeoutSeconds: o.timeoutSeconds,
+          checks: "await",
+          verify: (_head, settled) => verifyDirectTransitPr(step.pr, status.root, settled, tree),
+          readback: async () => ({ ok: true, detail: "MERGED" }),
+        }, deps);
+        if (outcome.kind !== "merged") return { kind: "pr_blocked", pr: step.pr, outcome };
+        landedPrs.push(step.pr);
+        break;
+      }
+    }
   }
   const issues = [status.root.ref, ...status.root.subIssues.map((s) => s.ref)];
   const readback = await readbackTree(issues, o.pollSeconds, o.timeoutSeconds, deps);
@@ -438,6 +646,64 @@ export async function landTreeDetailed(root: Ref, o: TreeLandOptions, deps: Land
 
 export async function landTree(root: Ref, o: TreeLandOptions, deps: LandDeps = LAND_DEPS, tree: TreeDeps = TREE_DEPS): Promise<number> {
   return (await landTreeDetailed(root, o, deps, tree)).kind === "merged" ? 0 : 1;
+}
+
+function describeLandOutcome(outcome: Exclude<LandOutcome, { readonly kind: "merged" }>): string {
+  switch (outcome.kind) {
+    case "queued":
+      return `已加入 ${outcome.mode} merge queue（HEAD ${short(outcome.head)}）`;
+    case "queue_evicted":
+      return outcome.detail;
+    case "conflict":
+      return `rebase 冲突（${outcome.files.join(", ")}）`;
+    case "patch_changed":
+      return `rebase 后 patch 从 ${short(outcome.oldPatch)} 变为 ${short(outcome.newPatch)}，需复核`;
+    case "checks_failed":
+      return outcome.detail;
+    case "not_merge_ready":
+      return outcome.diagnostics.map(formatDiagnostic)[0] ?? "不满足合并前提";
+    case "merge_refused":
+      return outcome.detail;
+    case "readback_failed":
+      return outcome.detail;
+  }
+}
+
+function summarizeTreeOutcome(targetRef: string, outcome: TreeLandOutcome, lastStage: string | undefined): {
+  readonly ok: boolean;
+  readonly summary: string;
+  readonly reasons: readonly string[];
+} {
+  switch (outcome.kind) {
+    case "merged":
+      return { ok: true, summary: `LANDED ${targetRef} (tree)：${lastStage ?? "完成"}`, reasons: [] };
+    case "queued": {
+      const desc = outcome.queuedPrs.map((q) => `${refKey(q.pr)} (${q.mode})`).join(", ");
+      return { ok: false, summary: `QUEUED ${targetRef} (tree)：${desc}`, reasons: [`已入队等待合入：${desc}`] };
+    }
+    case "not_merge_ready": {
+      const reasons = outcome.diagnostics.filter((d) => d.severity === "error").map(formatDiagnostic);
+      return { ok: false, summary: `BLOCKED ${targetRef} (tree)：${reasons[0] ?? "不满足合并前提"}`, reasons };
+    }
+    case "pr_blocked": {
+      const detail = describeLandOutcome(outcome.outcome);
+      return { ok: false, summary: `BLOCKED ${targetRef} (tree)：${refKey(outcome.pr)} ${detail}`, reasons: [`${refKey(outcome.pr)} ${detail}`] };
+    }
+    case "readback_failed":
+      return { ok: false, summary: `BLOCKED ${targetRef} (tree)：${outcome.detail}`, reasons: [outcome.detail] };
+  }
+}
+
+function summarizePrOutcome(targetRef: string, outcome: LandOutcome, lastStage: string | undefined): {
+  readonly ok: boolean;
+  readonly summary: string;
+  readonly reasons: readonly string[];
+} {
+  if (outcome.kind === "merged") {
+    return { ok: true, summary: `LANDED ${targetRef}：${lastStage ?? "完成"}`, reasons: [] };
+  }
+  const detail = describeLandOutcome(outcome);
+  return { ok: false, summary: `BLOCKED ${targetRef}：${detail}`, reasons: [detail] };
 }
 
 export async function landCommand(
@@ -460,9 +726,9 @@ export async function landCommand(
       if (!opts.json) process.stdout.write(line);
     },
   };
-  const code = opts.tree
-    ? await landTree(ref, { pollSeconds: opts.pollSeconds, timeoutSeconds: opts.timeoutSeconds }, deps)
-    : await landPr(
+  const outcome: TreeLandOutcome | LandOutcome = opts.tree
+    ? await landTreeDetailed(ref, { pollSeconds: opts.pollSeconds, timeoutSeconds: opts.timeoutSeconds }, deps)
+    : await landPrDetailed(
         ref,
         {
           issue: opts.issue as Ref,
@@ -475,13 +741,14 @@ export async function landCommand(
   const warnings = events.filter((e) => e.startsWith("WARN "));
   const errors = events.filter((e) => e.startsWith("ERROR "));
   const lastStage = [...events].reverse().find((e) => !e.startsWith("WARN ") && !e.startsWith("ERROR ") && !e.startsWith("冲突\t"));
-  const ok = code === 0;
-  const status: CommandStatus = ok ? (warnings.length > 0 ? "warn" : "pass") : "fail";
   const targetRef = refKey(ref);
-  const summary = ok
-    ? `LANDED ${targetRef}${opts.tree ? " (tree)" : ""}：${lastStage ?? "完成"}`
-    : `BLOCKED ${targetRef}${opts.tree ? " (tree)" : ""}：${errors[0] ?? lastStage ?? "落盘未完成"}`;
-  const reasons = ok ? [] : errors.length > 0 ? errors : lastStage !== undefined ? [lastStage] : ["落盘未完成"];
+  const reported = opts.tree
+    ? summarizeTreeOutcome(targetRef, outcome as TreeLandOutcome, lastStage)
+    : summarizePrOutcome(targetRef, outcome as LandOutcome, lastStage);
+  const ok = reported.ok;
+  const code = ok ? 0 : 1;
+  const status: CommandStatus = ok ? (warnings.length > 0 ? "warn" : "pass") : "fail";
+  const reasons = ok ? [] : errors.length > 0 ? errors : reported.reasons;
   const nextSteps = ok ? [] : ["根据上述阶段输出处理阻塞项后重跑 ghc land"];
   if (opts.json) {
     const envelope: JsonEnvelope = {
@@ -493,16 +760,16 @@ export async function landCommand(
         ref: targetRef,
         ...(opts.issue ? { issue: refKey(opts.issue) } : {}),
       },
-      summary,
+      summary: reported.summary,
       reasons,
       warnings,
       nextSteps,
-      data: { events },
+      data: { events, outcome },
     };
     writeJson(envelope);
     return code;
   }
-  process.stdout.write(`${summary}\n`);
+  process.stdout.write(`${reported.summary}\n`);
   for (const s of nextSteps) process.stdout.write(`下一步：${s}\n`);
   return code;
 }

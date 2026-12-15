@@ -4,12 +4,12 @@ import { transitMerge } from "../evidence/publish.ts";
 import type { EvidenceRecord } from "../evidence/record.ts";
 import { renderPack, toPack } from "../evidence/render.ts";
 import { renderHeader } from "../gate.ts";
-import type { Comment, IssueData, MergedPr, PrData } from "../github.ts";
+import { type Comment, type IssueData, MERGE_QUEUE_LABELS, type MergedPr, type PrData } from "../github.ts";
 import { parseIssue, type TypedOutcome } from "../issue.ts";
 import type { TreeDeps } from "../merge.ts";
 import type { PatchIds } from "../patch.ts";
 import { type Ref, type Repo, refKey, sameRepo, treeBranch } from "../ref.ts";
-import { assessItem, assessTransit, classifyChecks, classifyItem, classifyReview, type ItemDeps, loadTallyGraph } from "./probe.ts";
+import { assessItem, assessTransit, classifyChecks, classifyItem, classifyReview, type ItemDeps, loadTallyGraph, prMergeQueueState } from "./probe.ts";
 import type { PrSnapshot, TallyGraph, TallyNodeSpec } from "./protocol.ts";
 
 const repo = { owner: "acme", name: "app" };
@@ -784,5 +784,125 @@ describe("assessTransit judges a transit from its items to the landing", () => {
     });
     expect(res).toEqual({ kind: "ready_to_land", treePrs: [{ repo, pr: appPr }], repos: [repo] });
     expect(judged).toEqual([]);
+  });
+
+  test("prMergeQueueState classifies native queue, label queue, evicted, and idle states", () => {
+    expect(prMergeQueueState(dummyPr([]))).toEqual({ kind: "idle" });
+    expect(prMergeQueueState({ ...dummyPr([]), isInMergeQueue: true, mergeQueueEntryState: "AWAITING_CHECKS" })).toEqual({
+      kind: "in_queue",
+      mode: "native",
+      state: "AWAITING_CHECKS",
+    });
+    expect(prMergeQueueState({ ...dummyPr([]), labels: [MERGE_QUEUE_LABELS.ready] })).toEqual({
+      kind: "in_queue",
+      mode: "label",
+      state: "ready",
+    });
+    expect(prMergeQueueState({ ...dummyPr([]), labels: [MERGE_QUEUE_LABELS.ready, MERGE_QUEUE_LABELS.processing] })).toEqual({
+      kind: "in_queue",
+      mode: "label",
+      state: "processing",
+    });
+    expect(
+      prMergeQueueState({
+        ...dummyPr([comment(1, "Rebase conflict on main")]),
+        labels: [MERGE_QUEUE_LABELS.actionRequired],
+      }),
+    ).toEqual({
+      kind: "evicted",
+      detail: "Rebase conflict on main",
+    });
+  });
+
+  test("an open transit PR in native or label merge queue returns waiting_merge_queue immediately before CI or evidence checks", async () => {
+    const native = await assess({
+      root: issueData(7, { body: STANDARD }),
+      merged: [7],
+      pr: {
+        isInMergeQueue: true,
+        mergeQueueEntryState: "QUEUED",
+        checks: [{ name: "test", state: "failure" }],
+      },
+    });
+    expect(native.res).toEqual({
+      kind: "waiting_merge_queue",
+      prs: [{ pr: appPr, mode: "native", state: "QUEUED" }],
+    });
+    expect(native.judged).toEqual([]);
+
+    const labelReady = await assess({
+      root: issueData(7, { body: STANDARD }),
+      merged: [7],
+      pr: {
+        labels: [MERGE_QUEUE_LABELS.ready],
+        checks: [{ name: "test", state: "pending" }],
+      },
+    });
+    expect(labelReady.res).toEqual({
+      kind: "waiting_merge_queue",
+      prs: [{ pr: appPr, mode: "label", state: "ready" }],
+    });
+    expect(labelReady.judged).toEqual([]);
+
+    const labelProcessing = await assess({
+      root: issueData(7, { body: STANDARD }),
+      merged: [7],
+      pr: {
+        labels: [MERGE_QUEUE_LABELS.processing],
+        ...GREEN,
+      },
+    });
+    expect(labelProcessing.res).toEqual({
+      kind: "waiting_merge_queue",
+      prs: [{ pr: appPr, mode: "label", state: "processing" }],
+    });
+    expect(labelProcessing.judged).toEqual([]);
+  });
+
+  test("an evicted transit PR routes failing CI to ci_failed, conflicts or green eviction to blocked, and never to ready_to_land", async () => {
+    const evictedCiFail = await assess({
+      root: issueData(7, { body: NO_CODE }),
+      merged: [7],
+      pr: {
+        labels: [MERGE_QUEUE_LABELS.actionRequired],
+        checks: [{ name: "test", state: "failure" }],
+        comments: [comment(1, "CI failed after queue rebase")],
+      },
+    });
+    expect(evictedCiFail.res).toEqual({
+      kind: "ci_failed",
+      head: `acme/app@${H1}`,
+      failedChecks: ["test"],
+      prs: [appPr],
+    });
+
+    const evictedConflict = await assess({
+      root: issueData(7, { body: NO_CODE }),
+      merged: [7],
+      pr: {
+        labels: [MERGE_QUEUE_LABELS.actionRequired],
+        mergeable: "CONFLICTING",
+        ...GREEN,
+        comments: [comment(2, "Conflict with main")],
+      },
+    });
+    expect(evictedConflict.res.kind).toBe("blocked");
+    if (evictedConflict.res.kind === "blocked") {
+      expect(evictedConflict.res.problems[0]?.message).toContain("Conflict with main");
+    }
+
+    const evictedGreen = await assess({
+      root: issueData(7, { body: NO_CODE }),
+      merged: [7],
+      pr: {
+        labels: [MERGE_QUEUE_LABELS.actionRequired],
+        ...GREEN,
+        comments: [comment(3, "Required status check missing")],
+      },
+    });
+    expect(evictedGreen.res.kind).toBe("blocked");
+    if (evictedGreen.res.kind === "blocked") {
+      expect(evictedGreen.res.problems[0]?.message).toContain("Required status check missing");
+    }
   });
 });

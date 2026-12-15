@@ -11,6 +11,7 @@ import {
   getIssue,
   getPr,
   type IssueData,
+  MERGE_QUEUE_LABELS,
   type MergedPr,
   type PrData,
   postComment,
@@ -20,7 +21,7 @@ import { type LandOutcome, landPrDetailed, type TreeLandOutcome, landTreeDetaile
 import { checkTree } from "../lint.ts";
 import { packCoverage, packCoverageProblem, TREE_DEPS, type TreeDeps, type TreeStatus, transitPackProblems, treeStatus } from "../merge.ts";
 import { type OpenedTreePr, openTreePrs } from "../tree-pr.ts";
-import { type Diagnostic, proofOf } from "../model.ts";
+import { type Diagnostic, err, proofOf } from "../model.ts";
 import { type PatchId, type PatchIds, prPatchIds } from "../patch.ts";
 import { checkBody, checkIdentity, checkNoCode, checkPlacement, firstLine } from "../pr.ts";
 import { ghJson } from "../proc.ts";
@@ -30,6 +31,7 @@ import type {
   ChecksSummary,
   ItemAssessment,
   PostedVerdict,
+  PrMergeQueueState,
   PrSnapshot,
   PublishEvidenceResult,
   ReviewAssessment,
@@ -427,6 +429,31 @@ async function treeEvidence(issue: IssueData, body: IntegrationBody, status: Tre
   };
 }
 
+function latestCommentExcerpt(comments: readonly Comment[]): string {
+  const last = comments.at(-1);
+  if (last === undefined) return "";
+  const text = last.body.replace(/\s+/g, " ").trim();
+  if (text === "") return "";
+  return text.length > 200 ? `${text.slice(0, 200)}...` : text;
+}
+
+export function prMergeQueueState(pr: PrData): PrMergeQueueState {
+  if (pr.isInMergeQueue === true) {
+    return { kind: "in_queue", mode: "native", state: pr.mergeQueueEntryState ?? "QUEUED" };
+  }
+  const labels = pr.labels ?? [];
+  if (labels.includes(MERGE_QUEUE_LABELS.actionRequired)) {
+    const excerpt = latestCommentExcerpt(pr.comments);
+    const detail = excerpt === "" ? `${refKey(pr.ref)} 带有 ${MERGE_QUEUE_LABELS.actionRequired} 标签` : excerpt;
+    return { kind: "evicted", detail };
+  }
+  const hasProcessing = labels.includes(MERGE_QUEUE_LABELS.processing);
+  if (hasProcessing || labels.includes(MERGE_QUEUE_LABELS.ready)) {
+    return { kind: "in_queue", mode: "label", state: hasProcessing ? "processing" : "ready" };
+  }
+  return { kind: "idle" };
+}
+
 async function rootEvidence(root: IssueData, treePrs: TreeStatus["treePrs"], deps: TreeDeps): Promise<TransitAssessment | null> {
   const body = parseIssue(root.body, { repo: root.ref.repo, hasParent: false }).value;
   if (body?.kind !== "standard") return null;
@@ -434,11 +461,13 @@ async function rootEvidence(root: IssueData, treePrs: TreeStatus["treePrs"], dep
   const transit = treePrs.find((t) => sameRepo(t.repo, rootRepo));
   if (transit === undefined) return null;
   const pr = await deps.getPr(transit.pr);
-  const { check } = await deps.runCheck({ kind: "pr", pr, issue: root, body });
+  const { check, problems } = await deps.runCheck({ kind: "pr", pr, issue: root, body });
   if (!check.complete) return evidenceGap(pr.ref, check);
+  const errorProblems = problems.filter((p) => p.severity === "error");
+  if (errorProblems.length > 0) return { kind: "blocked", problems: errorProblems };
   if (!check.outcomes.some((x) => x.proof.kind === "records")) return null;
-  const problems = transitPackProblems(pr, body, check);
-  return problems.length === 0 ? null : { kind: "needs_evidence_publish", target: pr.ref, reason: problems.map((p) => p.message).join("；") };
+  const packProblems = transitPackProblems(pr, body, check);
+  return packProblems.length === 0 ? null : { kind: "needs_evidence_publish", target: pr.ref, reason: packProblems.map((p) => p.message).join("；") };
 }
 
 export async function assessTransit(graph: TallyGraph, deps: TreeDeps = TREE_DEPS): Promise<TransitAssessment> {
@@ -463,10 +492,17 @@ export async function assessTransit(graph: TallyGraph, deps: TreeDeps = TREE_DEP
   }
   if (unmerged.length > 0) return { kind: "waiting_items", unmerged };
 
-  const status = await treeStatus(graph.root, d);
+  const status = await treeStatus(graph.root, d, { deferEvidence: true });
   if (status.missingTreePrRepos.length > 0) return { kind: "needs_transit_prs", missingRepos: status.missingTreePrRepos };
 
-  const checked = (await Promise.all(status.treePrs.map((t) => d.getPr(t.pr)))).map((pr) => ({ pr, ...classifyChecks(pr.checks) }));
+  const openPrs = await Promise.all(status.treePrs.map((t) => d.getPr(t.pr)));
+  const mqStates = openPrs.map((pr) => ({ pr, mq: prMergeQueueState(pr) }));
+  const inQueue = mqStates.flatMap((x) =>
+    x.mq.kind === "in_queue" ? [{ pr: x.pr.ref, mode: x.mq.mode, state: x.mq.state }] : [],
+  );
+  if (inQueue.length > 0) return { kind: "waiting_merge_queue", prs: inQueue };
+
+  const checked = openPrs.map((pr) => ({ pr, ...classifyChecks(pr.checks) }));
   const failing = checked.filter((c) => c.failedChecks.length > 0);
   if (failing.length > 0) {
     return {
@@ -479,8 +515,25 @@ export async function assessTransit(graph: TallyGraph, deps: TreeDeps = TREE_DEP
       prs: failing.map((c) => c.pr.ref),
     };
   }
+
+  const evicted = mqStates.flatMap((x) => (x.mq.kind === "evicted" ? [{ pr: x.pr, detail: x.mq.detail }] : []));
+  const evictedConflicting = evicted.filter((x) => x.pr.mergeable === "CONFLICTING");
+  if (evictedConflicting.length > 0) {
+    return {
+      kind: "blocked",
+      problems: evictedConflicting.map((x) => err(refKey(x.pr.ref), `merge queue 移出且存在合并冲突：${x.detail}`)),
+    };
+  }
+
   const pending = checked.flatMap((c) => c.pendingChecks.map((name) => `${refKey(c.pr.ref)} ${name}：pending`));
   if (pending.length > 0) return { kind: "waiting_ci", reasons: pending };
+
+  if (evicted.length > 0) {
+    return {
+      kind: "blocked",
+      problems: evicted.map((x) => err(refKey(x.pr.ref), `merge queue 已移出：${x.detail}`)),
+    };
+  }
 
   const acceptance = acceptances[0];
   const evidence = isTree
@@ -583,11 +636,12 @@ export async function landItemPr(
 
 export async function landIssueTree(
   rootRef: Ref,
-  opts: { readonly pollSeconds?: number; readonly timeoutSeconds?: number } = {},
+  opts: { readonly pollSeconds?: number; readonly timeoutSeconds?: number; readonly enqueueOnly?: boolean } = {},
 ): Promise<TreeLandOutcome> {
   return landTreeDetailed(rootRef, {
     pollSeconds: opts.pollSeconds ?? 20,
     timeoutSeconds: opts.timeoutSeconds ?? 1800,
+    ...(opts.enqueueOnly !== undefined ? { enqueueOnly: opts.enqueueOnly } : {}),
   });
 }
 

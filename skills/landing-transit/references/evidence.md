@@ -1,0 +1,40 @@
+# 中转分支采证
+
+CI 转绿之后，在每个涉及 repo 中转分支当前 HEAD 的干净检出上采证。验收目标按中转根区分：
+
+| 中转根 | 记录采在 | 检查与发布 |
+|---|---|---|
+| 树根 | 总体验收 issue | `ghc ev check <总体验收 issue>` → `ghc ev publish <总体验收 issue>` |
+| 单个可执行场景 issue | 中转根 issue | `ghc ev check <中转 PR>` → `ghc ev publish <中转 PR>` |
+| 单个无代码变更 issue | 不采证 | 直接落盘 |
+
+## 证明分层
+
+- **单个 issue**：可测试面（`cli`/`service`/`library`/`data`）的结果由交付 PR 随附、已经 diff 审查的行为测试证明，中转 PR 的 `test` 检查 success 即成立；外部面（`gui`/`iac`/`agent-config`）每面至少 1 条结果经 `ghc ev` 观察；仓库没有 `test` 检查时全部结果都要 `ghc ev` 记录。全部结果都由 `test` 证明时 `ghc ev publish <中转 PR>` 不发包，直接落盘。
+- **树**：总体验收的每条结果都经 `ghc ev` 观察组合系统，`test` 检查不能替代。
+
+按实际涉及的面顺读对应细则：
+
+| 证明面 / 场景 | 细则 |
+|---|---|
+| `gui`（Web / Tern / TUI 截图） | [face-gui.md](face-gui.md) |
+| `iac`（有序 `preview → apply → readback`） | [face-iac.md](face-iac.md) |
+| `agent-config`（真实加载中转分支配置的会话） | [face-agent-config.md](face-agent-config.md) |
+| 无 `test` 仓库 或 树总体验收 | [face-fallback.md](face-fallback.md) |
+
+## 采证纪律
+
+1. **检出与计划**：每个涉及 repo 检出中转分支当前 HEAD，工作区干净；`ghc ev plan <中转根 issue | 总体验收 issue>` 确认每条结果的模板与步骤。
+2. **对照现场，按型采证**（对照 issue `## 现场`）：`[改]` 原入口同输入新读数；`[新]` 新入口及全部 variant；`[删]` 原入口拒绝/缺席且「不应残留」查不到；`[保持]` 路径上保持原样。一次合并多条用 `--result N,M`，但不同类型需分开采或显式 `--kind`；多面 issue 加 `--face`。
+3. **`--shows` 与 `--quote`**：`--shows` 写具体读数或画面区域（不写「功能正常」）；`ghc ev run` 的 `--quote` 必须原样出现在输出里，且 **`ghc ev run` 会当场扫描疑似凭据，命中直接拒存退出 2**（换成不打印凭据的命令重采）。
+4. **证据边界**：经真实入口观察，不交一次性取证脚本/mock/stub/构建与 lint 输出；不手写输出。观察不到时分清原因：仅观察方式不对则直接换入口重采；结果本身不成立或本层无入口转 `../../delivering-issues/references/contract-gap.md`。
+5. **HEAD 变动后的复用与回放**：`ghc ev check` 支持 L0/L1/L2 等价（相同 tree、`patch-id`/`patch-id -U0` 等价或仅改文档不失效）。中转分支 HEAD 前移（新的修复合入、落盘 rebase）后先跑 **`ghc ev replay <目标> --stale-only`** 自动按序重跑过期 `run` 记录，仅人工补采 `attach` 截图或措辞已改的项，再重新发布。
+
+## 发布
+
+```bash
+ghc ev check <目标>     # 退出码 0 才发布
+ghc ev publish <目标>   # 目标：单个 issue 用中转 PR，树用总体验收 issue
+```
+
+发布后回 `../SKILL.md` 落盘。

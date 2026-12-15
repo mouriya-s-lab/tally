@@ -37,6 +37,7 @@ const TRANSIT_STAGES: Record<TransitStage["kind"], TransitStage> = {
 	},
 	publishing_evidence: { kind: "publishing_evidence", target: "acme/app#30", reason: "证据包缺失" },
 	landing: { kind: "landing", treePrs: ["acme/app#30"] },
+	waiting_merge_queue: { kind: "waiting_merge_queue", prs: ["acme/app#30 (native:QUEUED)", "acme/lib#31 (label:processing)"] },
 	done: { kind: "done" },
 	awaiting_human: { kind: "awaiting_human", reason: "3 个不同 HEAD 仍红" },
 	blocked: { kind: "blocked", reason: "no progress" },

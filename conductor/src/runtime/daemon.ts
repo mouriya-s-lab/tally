@@ -71,7 +71,10 @@ function refuse(error: string): () => Promise<Result<string, string>> {
 function describeLand(outcome: LandOutcome): string | null {
 	switch (outcome.kind) {
 		case "merged":
+		case "queued":
 			return null;
+		case "queue_evicted":
+			return `merge queue 移出：${outcome.detail}`;
 		case "conflict":
 			return `rebase 冲突：${outcome.files.join(", ")}`;
 		case "patch_changed":
@@ -89,6 +92,7 @@ function describeLand(outcome: LandOutcome): string | null {
 function describeTransitLand(outcome: TreeLandOutcome): string | null {
 	switch (outcome.kind) {
 		case "merged":
+		case "queued":
 			return null;
 		case "not_merge_ready":
 			return `中转分支不满足合并前提：${outcome.diagnostics.map((d) => `${d.where}: ${d.message}`).join("；")}`;
@@ -473,12 +477,18 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 					await emit("transit_prs_opened", opened.map((o) => o.url).join(", "), effect.targetKey);
 					return done(null);
 				}
-				case "land_transit":
-					return done(
-						describeTransitLand(
-							await contract.landTree(effect.rootRef, { pollSeconds: policy.ciPollSeconds, timeoutSeconds: policy.landTimeoutSeconds }),
-						),
-					);
+				case "land_transit": {
+					const outcome = await contract.landTree(effect.rootRef, {
+						pollSeconds: policy.ciPollSeconds,
+						timeoutSeconds: policy.landTimeoutSeconds,
+						enqueueOnly: true,
+					});
+					if (outcome.kind === "queued") {
+						await emit("transit_queued", outcome.queuedPrs.map((q) => `${refKey(q.pr)} (${q.mode})`).join(", "), effect.targetKey);
+						return done(null);
+					}
+					return done(describeTransitLand(outcome));
+				}
 			}
 		};
 

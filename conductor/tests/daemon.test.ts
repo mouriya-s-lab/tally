@@ -293,6 +293,39 @@ describe("agenda daemon with real git, store, seat host and an omp rpc peer", ()
 		expect(trace).toEqual(["open 1 acme/app", "land transit pending=0"]);
 	}, 60_000);
 
+	test("land_transit passes enqueueOnly, emits transit_queued on queued outcome, waits in waiting_merge_queue, and completes", async () => {
+		const r = rig("transit-merge-queue", "submit");
+		const tree = treeGraph([child(2)], null);
+		const landOpts: Array<Parameters<TallyContractPort["landTree"]>[1]> = [];
+		let queuedPolls = 0;
+		let enqueued = false;
+		const port = contract({
+			loadGraph: async () => tree,
+			assessItem: async () => merged(r),
+			assessTransit: async (): Promise<TransitAssessment> => {
+				if (!enqueued) return { kind: "ready_to_land", treePrs: [{ repo, pr: ref(30) }], repos: [repo] };
+				queuedPolls += 1;
+				if (queuedPolls <= 2) {
+					return { kind: "waiting_merge_queue", prs: [{ pr: ref(30), mode: "label", state: queuedPolls === 1 ? "ready" : "processing" }] };
+				}
+				return { kind: "closed" };
+			},
+			landTree: async (_rootRef, opts) => {
+				landOpts.push(opts);
+				enqueued = true;
+				return { kind: "queued", queuedPrs: [{ pr: ref(30), mode: "label" }], landedPrs: [] };
+			},
+		});
+		const result = await run(r, tree.root, port);
+		expect(result.exitCode).toBe(0);
+		expect(result.state.status).toBe("completed");
+		expect(landOpts).toEqual([{ pollSeconds: policy.ciPollSeconds, timeoutSeconds: policy.landTimeoutSeconds, enqueueOnly: true }]);
+		expect(queuedPolls).toBe(3);
+		const queuedEvent = result.events.find((e) => e.kind === "transit_queued");
+		expect(queuedEvent?.target).toBe("transit:acme/app#1");
+		expect(queuedEvent?.detail).toBe("acme/app#30 (label)");
+	}, 60_000);
+
 	test("acceptance evidence for a tree is recorded on the acceptance issue inside a read-only checkout of the transit branch", async () => {
 		const r = rig("acceptance-tree", "acceptance_evidence");
 		const transitSha = r.pushBranch("tree/acme-app-1", "transit.txt");

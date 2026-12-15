@@ -39,28 +39,12 @@ export function checkIdentity(pr: PrData, expected: Ref | null): { target: PrTar
   return { target, diagnostics: d };
 }
 
-/**
- * Where a PR that delivers `issue` must merge. A child of a tree merges into the tree's buffer branch, where GitHub
- * records no closing reference; a standalone issue merges into the default branch and GitHub must record exactly it.
- */
 export function checkPlacement(pr: PrData, issue: IssueData): Diagnostic[] {
-  const d: Diagnostic[] = [];
-  if (issue.parent !== null) {
-    const buffer = treeBranch(issue.parent);
-    if (pr.baseRefName !== buffer) d.push(err("pr", `${refKey(issue.ref)} 属于 ${refKey(issue.parent)} 的树：PR 的 base 必须是缓冲分支 ${buffer}，现在是 ${pr.baseRefName}`));
-    return d;
-  }
-  if (pr.defaultBranch === "") {
-    d.push(err("pr", `仓库 ${repoKey(pr.ref.repo)} 没有默认分支，无法校验独立 issue PR 的合入分支`));
-  } else if (pr.baseRefName !== pr.defaultBranch) {
-    d.push(err("pr", `独立 issue 的 PR 合入默认分支 ${pr.defaultBranch}，现在 base 是 ${pr.baseRefName}`));
-  }
-  if (pr.closingIssues.length !== 1) {
-    d.push(err("closingIssuesReferences", `PR 关闭 ${pr.closingIssues.length} 个 issue（${pr.closingIssues.map(refKey).join(", ") || "无"}），必须恰好一个`));
-  } else if (!sameRef(pr.closingIssues[0] as Ref, issue.ref)) {
-    d.push(err("closingIssuesReferences", `GitHub 记录关闭 ${refKey(pr.closingIssues[0] as Ref)}，与正文第一行 ${refKey(issue.ref)} 不一致`));
-  }
-  return d;
+  const owner = issue.parent ?? issue.ref;
+  const transit = treeBranch(owner);
+  if (pr.baseRefName === transit) return [];
+  const whose = issue.parent === null ? "自身的" : `所属 ${refKey(owner)} 的`;
+  return [err("pr", `${refKey(issue.ref)} 的 PR 必须合入${whose}中转分支 ${transit}，现在 base 是 ${pr.baseRefName}`)];
 }
 
 /**

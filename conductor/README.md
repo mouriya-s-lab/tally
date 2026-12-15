@@ -8,7 +8,8 @@
 - **两类状态机**：每个交付 issue 一个 `Item`（实现 → diff 审查 → 合入中转分支，不等 CI、不采证据），每个中转根（单 issue 或树根）一个 `Transit`（开中转 PR 并开启队列事务 → 轮到持有事务锁并自动 rebase → 锁内 CI 转绿 → 锁内采证 → `ghc land --tree` 提交事务落盘默认分支），每轮从 GitHub 读回推导阶段。在标签队列（`mouriya-devops/merge-queue`）仓库，daemon 为缺少中转 PR 的仓库自动开 PR（`openTreePrs`）或为未入队中转 PR 开启事务（`beginTransitTransaction`）时原子打上 `merge-queue: preparing` + `merge-queue: ready`，随即进入 `waiting_merge_queue` 被动等待出队；队列自动挂上 `merge-queue: processing` 并 rebase 到最新默认分支后，daemon 在事务锁内依次推进 `ci_fix` 与 `acceptance`（遇 rebase 冲突则保留锁并标 `blocked` 待原分支解冲突），验收就绪后执行 `ghc land --tree` 移除 `merge-queue: preparing` 提交事务并再次进入 `waiting_merge_queue` 等待队列校验、squash 落盘与自动推进下一个排队 PR（持有锁期间默认分支未变动或最终步 rebase 保持 `u0` 不变时不重复采证；原生 Merge Queue 或无队列仓库在 `ghc land --tree` 阶段入队或直接落盘；退队或补丁变化时回到 `ci_fix` 并仅补采过期证据）。全部确定性操作（生成 review 首行、合入中转分支、开中转 PR 与开启队列事务、自动回放过期 `run` 证据、发布证据包、`ghc land --tree` 提交事务/落盘）由 daemon 直接执行，不消耗模型上下文。
 - **席位**：`deliver` 实现交付 PR，`review` 只审 diff 并紧扣原 issue 功能要求（不查 diff 外既有代码、不提非功能挑刺），`ci_fix` 读中转 PR 的失败日志、为每个独立失败写修复 issue 并挂到中转根下（修复再走 `deliver`/`review` 合入中转分支），`acceptance` 在中转分支 HEAD 的只读检出上采证。
 - **有界收敛**：同一 head 上的同一步（席位、回放、发布、落盘）连续 `maxRunsWithoutProgress` 次没有推进即标记阻塞；review 按不同的 FAIL 结论计数，CI 修复按中转分支不同的失败 HEAD 计数，达到 `maxCiFixCycles` 交给人工。席位超过 `seatIdleTimeoutSeconds` 没有任何输出时中止并从会话文件恢复。阻塞项在 issue 关闭或执行 `retry` 前保持阻塞；`autoLand`、`autoPublishEvidence` 关闭时对应步骤等人工处理。
-- **独立 daemon**：通过 `tally-conductor` 前台运行或后台常驻，每个 agenda 同时只允许一个 daemon；`tally-launcher` 提供本机启动链接（`http://127.0.0.1:47591/<owner>/<repo>/issues/<N>`）与 GitHub App webhook，直接拉起 detached daemon。
+- **独立 daemon 与暂停恢复**：通过 `tally-conductor` 前台运行或后台常驻，按 issue 树为单位在 `<dataDir>/agendas/<agendaId>/` 独立持久化启动参数与状态机进度；`pause`（单树或 `--all`）优雅暂停并可在超时或 `--force` 下强杀 daemon 及全部席位子进程树，清理临时 worktree 后保存 `paused` 状态；`resume`（单树或 `--all --max-parallel N`）从持久化状态机进度恢复；一棵树完成后（`completed`）永久删除该树的全部持久化记录、worktree 与 session 目录。`tally-launcher` 提供本机启动链接（`http://127.0.0.1:47591/<owner>/<repo>/issues/<N>`）与 GitHub App webhook（webhook 不会唤醒已 `paused` 的树）。
+- **跨仓库工作目录与隐藏元信息**：除 CLI 参数（`--workspace`、`--env`、`--harness`、`--prompts-dir`）与 `conductor.yml` 默认值外，支持在 issue 正文中用隐藏 HTML 注释 `<!-- tally-conductor ... -->` 声明 `workspace`、`repos`、`env`、`harness`、`promptsDir`（`ghc lint` 自动忽略）。指定 `workspace` 后，每个席位在独立 worktree 父目录内安全软链兄弟仓库与根级 `AGENTS.md`/`TODO.md`；多仓树 `ci_fix` 自动切入失败 PR 所在仓库，`acceptance` 自动准备全部中转分支 companion checkout 并一并传入证据采集。
 - **双 Harness（零凭据介入与 `wt` 隔离）**：
   - `omp`（默认 `omp --profile tally`）：通过 `omp --profile <name> --mode rpc` 直接作为子进程驱动，使用原生全默认 profile，不安装重插件、不读写凭据，便于后期自行在 profile 内定制。无论席位是交付还是只读，每次新开会话都强制在非 bare 主检出上经 `omp` 内置 `/wt <branch>` 进入隔离工作树（`OMP_WORKTREE_DIR` 指向该 agenda 的工作树目录），会话重连（`reopen`）直接在已迁入的工作树内恢复而不重复 `/wt`。
   - `agy` / `oar:antigravity`：经 `@botiverse/oar` 连接本机 `agy acp`，零改动 `~/.gemini` 与本机默认设置，仅附加无凭据 loopback MCP URL；其工作树由 `conductor` 使用与 `omp` 相同的 `wt` 隔离机制手动管理（检测到 `ovnfs` 时优先 `ovnfs new/rm`，否则调用 `omp worktree add` 执行 copy-on-write 克隆与 `post-checkout` 钩子）。
@@ -55,16 +56,22 @@ cd conductor && bun install
 # 前台运行或后台启动独立 daemon；--once 只对照 GitHub 推导一次并保存状态
 bun src/runtime/cli.ts run owner/repo#123
 bun src/runtime/cli.ts run owner/repo#123 --once --json
-bun src/runtime/cli.ts start owner/repo#123 --harness agy
+bun src/runtime/cli.ts start owner/repo#123 --workspace /path/to/workspace --harness omp:tally
 
-# 已停止的 agenda：清除阻塞与重试计数后重新启动
+# 暂停（单树或全部；--force 立即强杀进程树）与恢复（支持 --max-parallel）
+bun src/runtime/cli.ts pause owner/repo#123
+bun src/runtime/cli.ts pause --all --force
+bun src/runtime/cli.ts resume owner/repo#123
+bun src/runtime/cli.ts resume --all --max-parallel 2
+
+# 已停止/暂停的 agenda：清除阻塞与重试计数后重新启动
 bun src/runtime/cli.ts retry owner/repo#123
 
 # 查看、停止与读日志
 bun src/runtime/cli.ts ls
 bun src/runtime/cli.ts status owner/repo#123
 bun src/runtime/cli.ts logs owner/repo#123
-bun src/runtime/cli.ts stop owner/repo#123
+bun src/runtime/cli.ts stop owner/repo#123 --force
 
 # 安装与管理本机 LaunchAgent 启动器（macOS）
 bun src/launcher/cli.ts install

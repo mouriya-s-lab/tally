@@ -1,9 +1,11 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { createHmac } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
+import { initPendingAgenda, pauseAgenda } from "../src/domain/machine.ts";
 import { LAUNCHER_ORIGIN, resolveTarget } from "../src/launcher/link.ts";
-import { serveLauncher } from "../src/launcher/server.ts";
+import { createDaemonLauncher, serveLauncher } from "../src/launcher/server.ts";
 import { serveWebhook } from "../src/launcher/webhook.ts";
+import { saveAgendaState } from "../src/runtime/store.ts";
 import { repo } from "./fixtures.ts";
 
 const tempRoot = mkdtempSync("/tmp/tally-conductor-launcher-");
@@ -90,5 +92,12 @@ describe("launcher", () => {
 		} finally {
 			await webhook.close();
 		}
+	});
+
+	test("webhook launcher does not wake a paused agenda", async () => {
+		const dataDir = `${tempRoot}/paused-webhook`;
+		await saveAgendaState(dataDir, pauseAgenda(initPendingAgenda("acme__app__9", "acme/app#9", 10), 20));
+		const launch = createDaemonLauncher(dataDir, undefined, { respectPaused: true });
+		expect(await launch({ issue: { repo, number: 9 }, reference: "acme/app#9" })).toEqual({ kind: "paused" });
 	});
 });

@@ -253,6 +253,7 @@ export type RunOptions = CaptureOptions & {
   readonly artifacts: string | null;
   readonly timeoutSeconds: number | null;
   readonly cwd?: string;
+  readonly env?: Readonly<Record<string, string>>;
   readonly json?: boolean;
 };
 
@@ -276,7 +277,13 @@ export async function evRun(o: RunOptions, deps: CaptureDeps = LIVE_CAPTURE): Pr
   const cwd = o.cwd === undefined ? process.cwd() : resolve(o.cwd);
   const command = o.argv.length === 1 ? (o.argv[0] as string) : o.argv.map((a) => (/^[\w@%+=:,./-]+$/.test(a) ? a : `'${a.replace(/'/g, "'\\''")}'`)).join(" ");
   const startedAt = new Date().toISOString();
-  const proc = Bun.spawn([shell, "-c", command], { cwd, stdin: "inherit", stdout: "pipe", stderr: "pipe" });
+  const proc = Bun.spawn([shell, "-c", command], {
+    cwd,
+    ...(o.env !== undefined ? { env: { ...process.env, ...o.env } } : {}),
+    stdin: "inherit",
+    stdout: "pipe",
+    stderr: "pipe",
+  });
   const tee = async (stream: ReadableStream<Uint8Array>, file: string, sink: NodeJS.WriteStream | null): Promise<number> => {
     const out = createWriteStream(join(dir, file));
     let lines = 0;

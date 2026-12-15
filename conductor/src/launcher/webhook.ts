@@ -113,7 +113,7 @@ export async function serveWebhook(options: WebhookOptions): Promise<WebhookList
 			delivery,
 			reference: decision.target.reference,
 			outcome: launched.kind,
-			detail: launched.kind === "failed" ? launched.error : `pid=${launched.pid}`,
+			detail: launched.kind === "failed" ? launched.error : launched.kind === "paused" ? "agenda is paused" : `pid=${launched.pid}`,
 		});
 	};
 

@@ -2,10 +2,12 @@
 import { mkdir, open } from "node:fs/promises";
 import { dirname } from "node:path";
 import { fileURLToPath } from "node:url";
-import { parseRef, refKey } from "../../../skills/gh-contract/src/contract/index.ts";
+import { parseRef, type Ref, refKey } from "../../../skills/gh-contract/src/contract/index.ts";
 import { parseHarnessSpec } from "../domain/dsl.ts";
-import { retryAgenda } from "../domain/machine.ts";
-import type { ConductorPolicy } from "../domain/types.ts";
+import { mergeAgendaLaunch } from "../domain/issue-meta.ts";
+import { pauseAgenda, retryAgenda } from "../domain/machine.ts";
+import { type AgendaLaunch, type AgendaState, type ConductorPolicy, EMPTY_LAUNCH, type HarnessSpec } from "../domain/types.ts";
+import { isProcessAlive, killProcessTree, signalProcess } from "../ports/flock.ts";
 import { createSeatHost } from "../ports/seat-host.ts";
 import { createLiveTallyContractPort } from "../ports/tally-contract.ts";
 import { createWorktreeManager } from "../ports/worktrees.ts";
@@ -15,41 +17,59 @@ import {
 	acquireAgendaLock,
 	agendaIdForRef,
 	agendaLockHolder,
+	appendAgendaEvent,
 	daemonLogPath,
 	listAgendas,
 	loadAgendaState,
 	readAgendaEvents,
 	saveAgendaState,
+	worktreeAgendaDir,
 } from "./store.ts";
 
 const HELP = `tally-conductor — standalone daemon issue processor for tally
 
 Usage:
-  tally-conductor run <owner/repo#N> [--config PATH] [--harness omp|omp:<profile>|agy|oar:<rt>] [--prompts-dir DIR] [--once] [--json]
-  tally-conductor start <owner/repo#N> [--config PATH] [--harness omp|omp:<profile>|agy|oar:<rt>] [--prompts-dir DIR] [--json]
+  tally-conductor run <owner/repo#N> [--config PATH] [--harness omp|omp:<profile>|agy|oar:<rt>] [--prompts-dir DIR] [--workspace DIR] [--env K=V] [--once] [--json]
+  tally-conductor start <owner/repo#N> [--config PATH] [--harness omp|omp:<profile>|agy|oar:<rt>] [--prompts-dir DIR] [--workspace DIR] [--env K=V] [--json]
+  tally-conductor pause [<owner/repo#N>] [--all] [--force] [--grace-ms N] [--config PATH] [--json]
+  tally-conductor resume [<owner/repo#N>] [--all] [--max-parallel N] [--config PATH] [--json]
   tally-conductor retry <owner/repo#N> [--config PATH] [--json]
   tally-conductor status <owner/repo#N> [--config PATH] [--json]
   tally-conductor ls [--config PATH] [--json]
-  tally-conductor stop <owner/repo#N> [--config PATH]
+  tally-conductor stop [<owner/repo#N>] [--all] [--force] [--grace-ms N] [--config PATH] [--json]
   tally-conductor logs <owner/repo#N> [--tail N] [--config PATH]
   tally-conductor config [--config PATH] [--json]
 
+  pause          gracefully pause running agenda(s) and force-kill all processes after grace timeout (or immediately with --force)
+  resume         restart paused or interrupted agenda(s) from persisted per-tree state and launch config
   run --once     reconcile against GitHub once and save state (--json prints it); no seats or actions
-  retry          clear blocked stages and retry budgets of a stopped agenda, then start its daemon`;
+  retry          clear blocked stages and retry budgets of a stopped/paused agenda, then start its daemon`;
+
+const ENV_KEY = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
 type ParsedArgs = {
 	readonly positional: string[];
 	readonly values: Map<string, string>;
+	readonly env: Record<string, string>;
 	readonly bools: Set<string>;
 };
 
 function parseArgs(argv: readonly string[]): ParsedArgs {
-	const valued = new Set(["--config", "--harness", "--prompts-dir", "--tail"]);
-	const bools = new Set(["--once", "--json", "--help", "-h"]);
-	const out: ParsedArgs = { positional: [], values: new Map(), bools: new Set() };
+	const valued = new Set(["--config", "--harness", "--prompts-dir", "--workspace", "--tail", "--grace-ms", "--max-parallel"]);
+	const bools = new Set(["--once", "--json", "--all", "--force", "--help", "-h"]);
+	const out: ParsedArgs = { positional: [], values: new Map(), env: {}, bools: new Set() };
 	for (let i = 0; i < argv.length; i += 1) {
 		const arg = argv[i]!;
-		if (valued.has(arg)) {
+		if (arg === "--env") {
+			const pair = argv[i + 1];
+			if (pair === undefined) throw new Error("--env requires KEY=VALUE");
+			const eq = pair.indexOf("=");
+			if (eq <= 0) throw new Error(`--env requires KEY=VALUE, got: ${pair}`);
+			const key = pair.slice(0, eq);
+			if (!ENV_KEY.test(key)) throw new Error(`Invalid environment variable name: ${key}`);
+			out.env[key] = pair.slice(eq + 1);
+			i += 1;
+		} else if (valued.has(arg)) {
 			const val = argv[i + 1];
 			if (val === undefined) throw new Error(`${arg} requires a value`);
 			out.values.set(arg, val);
@@ -65,19 +85,56 @@ function parseArgs(argv: readonly string[]): ParsedArgs {
 	return out;
 }
 
-function applyPolicyOverrides(policy: ConductorPolicy, args: ParsedArgs): ConductorPolicy {
-	let routing = policy.routing;
+function formatHarnessArg(spec: HarnessSpec): string {
+	return spec.kind === "omp" ? `omp:${spec.profile}` : `oar:${spec.runtime}`;
+}
+
+export function launchToCliArgs(launch: AgendaLaunch): readonly string[] {
+	const args: string[] = [];
+	if (launch.harness !== null) args.push("--harness", formatHarnessArg(launch.harness));
+	if (launch.promptsDir !== null) args.push("--prompts-dir", launch.promptsDir);
+	if (launch.workspace !== null) args.push("--workspace", launch.workspace);
+	for (const [k, v] of Object.entries(launch.env)) args.push("--env", `${k}=${v}`);
+	return args;
+}
+
+function extractCliLaunch(args: ParsedArgs): AgendaLaunch {
+	let harness: HarnessSpec | null = null;
 	const harnessArg = args.values.get("--harness");
 	if (harnessArg !== undefined) {
 		const parsed = parseHarnessSpec(harnessArg, "--harness");
 		if (!parsed.ok) throw new Error(parsed.error);
-		routing = { ...routing, defaultHarness: parsed.value };
+		harness = parsed.value;
 	}
 	const promptsArg = args.values.get("--prompts-dir");
-	if (promptsArg !== undefined) {
-		routing = { ...routing, promptsDir: expandPath(promptsArg) };
-	}
-	return { ...policy, routing };
+	const workspaceArg = args.values.get("--workspace");
+	const configArg = args.values.get("--config");
+	return {
+		configPath: configArg !== undefined ? expandPath(configArg) : null,
+		harness,
+		promptsDir: promptsArg !== undefined ? expandPath(promptsArg) : null,
+		workspace: workspaceArg !== undefined ? expandPath(workspaceArg) : null,
+		repos: {},
+		env: { ...args.env },
+	};
+}
+
+function applyPolicyOverrides(policy: ConductorPolicy, launch: AgendaLaunch): ConductorPolicy {
+	return {
+		...policy,
+		routing: {
+			...policy.routing,
+			...(launch.harness !== null ? { defaultHarness: launch.harness } : {}),
+			...(launch.promptsDir !== null ? { promptsDir: launch.promptsDir } : {}),
+		},
+	};
+}
+
+function parsePositiveInt(raw: string | undefined, name: string, fallback: number): number {
+	if (raw === undefined) return fallback;
+	const n = Number(raw);
+	if (!Number.isInteger(n) || n < 0) throw new Error(`${name} must be a non-negative integer`);
+	return n;
 }
 
 export async function spawnDetachedConductor(options: {
@@ -85,6 +142,8 @@ export async function spawnDetachedConductor(options: {
 	readonly dataDir: string;
 	readonly configPath?: string;
 	readonly extraArgs?: readonly string[];
+	readonly cliEntry?: string;
+	readonly waitForLockMs?: number;
 }): Promise<
 	| { readonly kind: "started"; readonly pid: number; readonly logPath: string }
 	| { readonly kind: "existing"; readonly pid: number; readonly logPath: string }
@@ -99,7 +158,7 @@ export async function spawnDetachedConductor(options: {
 	const logPath = daemonLogPath(options.dataDir, agendaId);
 	await mkdir(dirname(logPath), { recursive: true, mode: 0o700 });
 	const logFile = await open(logPath, "a", 0o600);
-	const cliEntry = fileURLToPath(import.meta.url);
+	const cliEntry = options.cliEntry ?? fileURLToPath(import.meta.url);
 	const argv = [
 		process.execPath,
 		cliEntry,
@@ -108,18 +167,200 @@ export async function spawnDetachedConductor(options: {
 		...(options.configPath ? ["--config", options.configPath] : []),
 		...(options.extraArgs ?? []),
 	];
+	let child: Bun.Subprocess<"ignore", number, number>;
 	try {
-		const child = Bun.spawn(argv, {
+		child = Bun.spawn(argv, {
 			stdin: "ignore",
 			stdout: logFile.fd,
 			stderr: logFile.fd,
 			detached: true,
 		});
 		child.unref();
-		return { kind: "started", pid: child.pid, logPath };
 	} finally {
 		await logFile.close();
 	}
+
+	const waitMs = options.waitForLockMs ?? 5_000;
+	if (waitMs > 0) {
+		const deadline = Date.now() + waitMs;
+		while (Date.now() < deadline) {
+			const holder = await agendaLockHolder(options.dataDir, agendaId);
+			if (holder !== null) {
+				return { kind: "started", pid: holder.pid, logPath: holder.logPath };
+			}
+			if (child.exitCode !== null) {
+				if (child.exitCode !== 0) {
+					throw new Error(`Daemon for ${refKey(ref)} exited with code ${child.exitCode}; inspect ${logPath}`);
+				}
+				break;
+			}
+			await Bun.sleep(25);
+		}
+	}
+	return { kind: "started", pid: child.pid, logPath };
+}
+
+export type HaltOutcome =
+	| { readonly kind: "paused" | "stopped"; readonly rootKey: string; readonly pid: number | null; readonly forced: boolean }
+	| { readonly kind: "already"; readonly status: "paused" | "stopped"; readonly rootKey: string }
+	| { readonly kind: "not_found"; readonly rootKey: string };
+
+async function waitProcessesDead(dataDir: string, agendaId: string, pids: readonly number[], timeoutMs: number): Promise<boolean> {
+	const deadline = Date.now() + timeoutMs;
+	for (;;) {
+		const holder = await agendaLockHolder(dataDir, agendaId);
+		const anyAlive = pids.some(isProcessAlive);
+		if (holder === null && !anyAlive) return true;
+		if (Date.now() >= deadline) return false;
+		await Bun.sleep(25);
+	}
+}
+
+export async function haltAgenda(options: {
+	readonly dataDir: string;
+	readonly ref: Ref;
+	readonly mode: "pause" | "stop";
+	readonly force: boolean;
+	readonly graceMs: number;
+}): Promise<HaltOutcome> {
+	const rootKey = refKey(options.ref);
+	const agendaId = agendaIdForRef(options.ref);
+	const holder = await agendaLockHolder(options.dataDir, agendaId);
+	const before = await loadAgendaState(options.dataDir, agendaId);
+	const beforeState = before.ok ? before.value : null;
+
+	if (holder === null && beforeState === null) {
+		return { kind: "not_found", rootKey };
+	}
+	const targetStatus = options.mode === "pause" ? "paused" : "stopped";
+	if (holder === null && beforeState !== null && beforeState.status === targetStatus) {
+		return { kind: "already", status: targetStatus, rootKey };
+	}
+
+	const childPids =
+		beforeState === null
+			? []
+			: Object.values(beforeState.activeSeats)
+					.map((s) => s.pid)
+					.filter((pid): pid is number => pid !== null && pid > 0);
+	const trackedPids = [...(holder !== null && holder.pid > 0 ? [holder.pid] : []), ...childPids];
+	let forced = false;
+
+	if (holder !== null && holder.pid > 0) {
+		if (!options.force) {
+			signalProcess(holder.pid, options.mode === "pause" ? "SIGUSR1" : "SIGTERM");
+			const exited = await waitProcessesDead(options.dataDir, agendaId, trackedPids, options.graceMs);
+			if (!exited) {
+				forced = true;
+				const latest = await loadAgendaState(options.dataDir, agendaId);
+				const latestChildPids =
+					latest.ok && latest.value !== null
+						? Object.values(latest.value.activeSeats)
+								.map((s) => s.pid)
+								.filter((pid): pid is number => pid !== null && pid > 0)
+						: [];
+				const allChildren = [...new Set([...childPids, ...latestChildPids])];
+				killProcessTree({ pid: holder.pid, pgid: holder.pgid, childPids: allChildren }, "SIGKILL");
+				await waitProcessesDead(options.dataDir, agendaId, [holder.pid, ...allChildren], 5_000);
+			}
+		} else {
+			forced = true;
+			killProcessTree({ pid: holder.pid, pgid: holder.pgid, childPids }, "SIGKILL");
+			await waitProcessesDead(options.dataDir, agendaId, trackedPids, 5_000);
+		}
+	} else if (childPids.length > 0) {
+		forced = true;
+		for (const pid of childPids) signalProcess(pid, "SIGKILL");
+		await waitProcessesDead(options.dataDir, agendaId, childPids, 3_000);
+	}
+
+	const lock = await acquireAgendaLock(options.dataDir, agendaId, rootKey);
+	if (lock.ok) {
+		try {
+			const worktrees = createWorktreeManager(`${options.dataDir}/repos`);
+			await worktrees.discardStale(worktreeAgendaDir(options.dataDir, agendaId));
+			const loaded = await loadAgendaState(options.dataDir, agendaId);
+			if (loaded.ok && loaded.value !== null && loaded.value.status !== targetStatus) {
+				const now = Date.now();
+				const next: AgendaState =
+					options.mode === "pause"
+						? pauseAgenda(loaded.value, now)
+						: { ...loaded.value, status: "stopped", activeSeats: {}, updatedAt: now };
+				await saveAgendaState(options.dataDir, next);
+				await appendAgendaEvent(options.dataDir, agendaId, {
+					kind: options.mode === "pause" ? "daemon_paused" : "daemon_stopped",
+					detail: forced ? `force-killed all processes and marked ${targetStatus}` : `marked ${targetStatus}`,
+				});
+			}
+		} finally {
+			await lock.value.release();
+		}
+	}
+
+	return { kind: targetStatus, rootKey, pid: holder?.pid ?? null, forced };
+}
+
+export type ResumeOutcome =
+	| { readonly kind: "resumed"; readonly rootKey: string; readonly pid: number; readonly logPath: string }
+	| { readonly kind: "existing"; readonly rootKey: string; readonly pid: number; readonly logPath: string }
+	| { readonly kind: "deferred"; readonly rootKey: string; readonly reason: string }
+	| { readonly kind: "skipped"; readonly rootKey: string; readonly reason: string };
+
+export async function resumeAgendas(options: {
+	readonly dataDir: string;
+	readonly target: Ref | null;
+	readonly maxParallel: number | null;
+	readonly configPathOverride?: string;
+	readonly spawn?: typeof spawnDetachedConductor;
+}): Promise<readonly ResumeOutcome[]> {
+	const spawn = options.spawn ?? spawnDetachedConductor;
+
+	const startOne = async (ref: Ref, state: AgendaState): Promise<ResumeOutcome> => {
+		const rootKey = refKey(ref);
+		if (state.status === "blocked") {
+			return { kind: "skipped", rootKey, reason: "agenda is blocked; run tally-conductor retry" };
+		}
+		const started = await spawn({
+			reference: rootKey,
+			dataDir: options.dataDir,
+			configPath: options.configPathOverride ?? state.launch.configPath ?? undefined,
+			extraArgs: launchToCliArgs(state.launch),
+		});
+		return started.kind === "existing"
+			? { kind: "existing", rootKey, pid: started.pid, logPath: started.logPath }
+			: { kind: "resumed", rootKey, pid: started.pid, logPath: started.logPath };
+	};
+
+	if (options.target !== null) {
+		const agendaId = agendaIdForRef(options.target);
+		const rootKey = refKey(options.target);
+		const loaded = await loadAgendaState(options.dataDir, agendaId);
+		if (!loaded.ok) return [{ kind: "skipped", rootKey, reason: `unreadable state: ${loaded.error}` }];
+		if (loaded.value === null) return [{ kind: "skipped", rootKey, reason: "no persisted state found" }];
+		return [await startOne(options.target, loaded.value)];
+	}
+
+	const all = await listAgendas(options.dataDir);
+	let aliveCount = all.filter((a) => a.daemonAlive).length;
+	const candidates = all.filter((a) => a.status === "paused" || (a.status === "running" && !a.daemonAlive));
+	const out: ResumeOutcome[] = [];
+	for (const summary of candidates) {
+		const ref = parseRef(summary.rootKey);
+		if (ref === null) continue;
+		if (options.maxParallel !== null && aliveCount >= options.maxParallel) {
+			out.push({ kind: "deferred", rootKey: summary.rootKey, reason: `max-parallel=${options.maxParallel} reached` });
+			continue;
+		}
+		const loaded = await loadAgendaState(options.dataDir, summary.agendaId);
+		if (!loaded.ok || loaded.value === null) {
+			out.push({ kind: "skipped", rootKey: summary.rootKey, reason: loaded.ok ? "missing state" : loaded.error });
+			continue;
+		}
+		const res = await startOne(ref, loaded.value);
+		if (res.kind === "resumed") aliveCount += 1;
+		out.push(res);
+	}
+	return out;
 }
 
 async function main(): Promise<number> {
@@ -140,13 +381,16 @@ async function main(): Promise<number> {
 
 	switch (cmd) {
 		case "config": {
-			const policy = applyPolicyOverrides(config.policy, args);
-			if (json) process.stdout.write(`${JSON.stringify({ ...config, policy }, null, 2)}\n`);
+			const cliLaunch = extractCliLaunch(args);
+			const effectiveLaunch = mergeAgendaLaunch(config.launchDefaults, cliLaunch);
+			const policy = applyPolicyOverrides(config.policy, effectiveLaunch);
+			if (json) process.stdout.write(`${JSON.stringify({ ...config, policy, launchDefaults: effectiveLaunch }, null, 2)}\n`);
 			else {
 				process.stdout.write(`configPath: ${config.configPath}\n`);
 				process.stdout.write(`dataDir: ${config.dataDir}\n`);
 				process.stdout.write(`defaultHarness: ${JSON.stringify(policy.routing.defaultHarness)}\n`);
 				process.stdout.write(`promptsDir: ${policy.routing.promptsDir ?? "(built-in)"}\n`);
+				process.stdout.write(`workspace: ${effectiveLaunch.workspace ?? "(none)"}\n`);
 			}
 			return 0;
 		}
@@ -161,7 +405,10 @@ async function main(): Promise<number> {
 				return 0;
 			}
 			for (const a of list) {
-				process.stdout.write(`${a.rootKey}\tstatus=${a.status}\tpid=${a.pid ?? "-"}\titems=${a.itemCount}\tseats=${a.activeSeatCount}\n`);
+				const st = a.status === "running" && !a.daemonAlive ? "running(dead)" : a.status;
+				process.stdout.write(
+					`${a.rootKey}\tstatus=${st}\tpid=${a.pid ?? "-"}\titems=${a.itemCount}\tseats=${a.activeSeatCount}${a.workspace ? `\tworkspace=${a.workspace}` : ""}\n`,
+				);
 			}
 			return 0;
 		}
@@ -173,22 +420,26 @@ async function main(): Promise<number> {
 				return 2;
 			}
 			const agendaId = agendaIdForRef(ref);
-			const loaded = await loadAgendaState(config.dataDir, agendaId);
-			if (!loaded.ok) {
-				process.stderr.write(`Unreadable state for ${refKey(ref)}: ${loaded.error}\n`);
+			const stateLoaded = await loadAgendaState(config.dataDir, agendaId);
+			if (!stateLoaded.ok) {
+				process.stderr.write(`Unreadable state for ${refKey(ref)}: ${stateLoaded.error}\n`);
 				return 1;
 			}
-			const state = loaded.value;
+			const state = stateLoaded.value;
 			if (state === null) {
 				process.stderr.write(`No state found for ${refKey(ref)}\n`);
 				return 1;
 			}
 			const holder = await agendaLockHolder(config.dataDir, agendaId);
 			if (json) {
-				process.stdout.write(`${JSON.stringify({ state, daemon: { pid: holder?.pid ?? null, alive: holder !== null } }, null, 2)}\n`);
+				process.stdout.write(
+					`${JSON.stringify({ state, daemon: { pid: holder?.pid ?? null, pgid: holder?.pgid ?? null, alive: holder !== null } }, null, 2)}\n`,
+				);
 				return 0;
 			}
-			process.stdout.write(`${state.rootKey} (${state.status}) daemon=${holder !== null ? `pid:${holder.pid}` : "stopped"}\n`);
+			process.stdout.write(
+				`${state.rootKey} (${state.status}) daemon=${holder !== null ? `pid:${holder.pid}` : "stopped"}${state.launch.workspace ? ` workspace=${state.launch.workspace}` : ""}\n`,
+			);
 			for (const error of state.graphErrors) process.stdout.write(`  issue lint: ${error}\n`);
 			const detail = (stage: { readonly kind: string; readonly reason?: string }, lastError: string | null): string =>
 				`${stage.kind}${stage.reason !== undefined ? `: ${stage.reason}` : lastError !== null ? ` (last: ${lastError})` : ""}`;
@@ -214,21 +465,88 @@ async function main(): Promise<number> {
 			}
 			return 0;
 		}
+		case "pause":
 		case "stop": {
+			const mode = cmd;
 			const refArg = args.positional[1];
-			const ref = refArg ? parseRef(refArg) : null;
-			if (ref === null) {
-				process.stderr.write("tally-conductor stop requires <owner/repo#N>\n");
-				return 2;
+			const allFlag = args.bools.has("--all") || refArg === undefined;
+			const force = args.bools.has("--force");
+			const graceMs = parsePositiveInt(args.values.get("--grace-ms"), "--grace-ms", 5_000);
+			const targets: Ref[] = [];
+			if (!allFlag && refArg !== undefined) {
+				const ref = parseRef(refArg);
+				if (ref === null) {
+					process.stderr.write(`tally-conductor ${mode} requires valid <owner/repo#N> or --all\n`);
+					return 2;
+				}
+				targets.push(ref);
+			} else {
+				const summaries = await listAgendas(config.dataDir);
+				for (const s of summaries) {
+					if (s.daemonAlive || s.status === "running") {
+						const ref = parseRef(s.rootKey);
+						if (ref !== null) targets.push(ref);
+					}
+				}
 			}
-			const holder = await agendaLockHolder(config.dataDir, agendaIdForRef(ref));
-			if (holder === null || holder.pid <= 0) {
-				process.stdout.write(`${refKey(ref)} is not running.\n`);
+			const outcomes = await Promise.all(targets.map((ref) => haltAgenda({ dataDir: config.dataDir, ref, mode, force, graceMs })));
+			if (json) {
+				process.stdout.write(`${JSON.stringify(outcomes, null, 2)}\n`);
 				return 0;
 			}
-			process.kill(holder.pid, "SIGTERM");
-			process.stdout.write(`Sent SIGTERM to ${refKey(ref)} daemon (PID ${holder.pid}).\n`);
+			if (outcomes.length === 0) {
+				process.stdout.write(`No running agendas to ${mode}.\n`);
+				return 0;
+			}
+			for (const o of outcomes) {
+				if (o.kind === "not_found") process.stdout.write(`${o.rootKey}: not found.\n`);
+				else if (o.kind === "already") process.stdout.write(`${o.rootKey}: already ${o.status}.\n`);
+				else {
+					process.stdout.write(
+						`${o.rootKey}: ${o.kind}${o.pid !== null ? ` (was PID ${o.pid})` : ""}${o.forced ? " [force-killed]" : ""}.\n`,
+					);
+				}
+			}
 			return 0;
+		}
+		case "resume": {
+			const refArg = args.positional[1];
+			const allFlag = args.bools.has("--all") || refArg === undefined;
+			let target: Ref | null = null;
+			if (!allFlag && refArg !== undefined) {
+				target = parseRef(refArg);
+				if (target === null) {
+					process.stderr.write("tally-conductor resume requires valid <owner/repo#N> or --all\n");
+					return 2;
+				}
+			}
+			const rawMax = args.values.get("--max-parallel");
+			const maxParallel = rawMax !== undefined ? parsePositiveInt(rawMax, "--max-parallel", 0) : null;
+			const outcomes = await resumeAgendas({
+				dataDir: config.dataDir,
+				target,
+				maxParallel: maxParallel !== null && maxParallel > 0 ? maxParallel : null,
+				configPathOverride: args.values.get("--config"),
+			});
+			if (json) {
+				process.stdout.write(`${JSON.stringify(outcomes, null, 2)}\n`);
+				return outcomes.some((o) => o.kind === "skipped") && target !== null ? 1 : 0;
+			}
+			if (outcomes.length === 0) {
+				process.stdout.write("No paused or interrupted agendas to resume.\n");
+				return 0;
+			}
+			let hasSingleSkip = false;
+			for (const o of outcomes) {
+				if (o.kind === "resumed") process.stdout.write(`Resumed ${o.rootKey} (PID ${o.pid}, log: ${o.logPath})\n`);
+				else if (o.kind === "existing") process.stdout.write(`${o.rootKey} already running (PID ${o.pid}, log: ${o.logPath})\n`);
+				else if (o.kind === "deferred") process.stdout.write(`Deferred ${o.rootKey}: ${o.reason}\n`);
+				else {
+					if (target !== null) hasSingleSkip = true;
+					process.stderr.write(`Skipped ${o.rootKey}: ${o.reason}\n`);
+				}
+			}
+			return hasSingleSkip ? 1 : 0;
 		}
 		case "retry": {
 			const refArg = args.positional[1];
@@ -240,19 +558,24 @@ async function main(): Promise<number> {
 			const agendaId = agendaIdForRef(ref);
 			const lock = await acquireAgendaLock(config.dataDir, agendaId, refKey(ref));
 			if (!lock.ok) {
-				process.stderr.write(`${refKey(ref)} daemon is running (PID ${lock.error.holder?.pid ?? "?"}); stop it before retry.\n`);
+				process.stderr.write(`${refKey(ref)} daemon is running (PID ${lock.error.holder?.pid ?? "?"}); stop or pause it before retry.\n`);
 				return 1;
 			}
+			let savedLaunch: AgendaLaunch = EMPTY_LAUNCH;
 			try {
-				const loaded = await loadAgendaState(config.dataDir, agendaId);
-				if (loaded.ok && loaded.value !== null) await saveAgendaState(config.dataDir, retryAgenda(loaded.value, Date.now()));
+				const stateLoaded = await loadAgendaState(config.dataDir, agendaId);
+				if (stateLoaded.ok && stateLoaded.value !== null) {
+					savedLaunch = stateLoaded.value.launch;
+					await saveAgendaState(config.dataDir, retryAgenda(stateLoaded.value, Date.now()));
+				}
 			} finally {
 				await lock.value.release();
 			}
 			const started = await spawnDetachedConductor({
 				reference: refKey(ref),
 				dataDir: config.dataDir,
-				configPath: args.values.get("--config"),
+				configPath: args.values.get("--config") ?? savedLaunch.configPath ?? undefined,
+				extraArgs: launchToCliArgs(savedLaunch),
 			});
 			if (json) process.stdout.write(`${JSON.stringify(started, null, 2)}\n`);
 			else
@@ -266,14 +589,12 @@ async function main(): Promise<number> {
 				process.stderr.write("tally-conductor start requires <owner/repo#N>\n");
 				return 2;
 			}
-			const extraArgs: string[] = [];
-			if (args.values.has("--harness")) extraArgs.push("--harness", args.values.get("--harness")!);
-			if (args.values.has("--prompts-dir")) extraArgs.push("--prompts-dir", args.values.get("--prompts-dir")!);
+			const cliLaunch = extractCliLaunch(args);
 			const started = await spawnDetachedConductor({
 				reference: refKey(ref),
 				dataDir: config.dataDir,
 				configPath: args.values.get("--config"),
-				extraArgs,
+				extraArgs: launchToCliArgs(cliLaunch),
 			});
 			if (json) process.stdout.write(`${JSON.stringify(started, null, 2)}\n`);
 			else if (started.kind === "existing") {
@@ -290,7 +611,9 @@ async function main(): Promise<number> {
 				process.stderr.write("tally-conductor run requires <owner/repo#N>\n");
 				return 2;
 			}
-			const policy = applyPolicyOverrides(config.policy, args);
+			const cliLaunch = extractCliLaunch(args);
+			const effectiveLaunch = mergeAgendaLaunch(config.launchDefaults, cliLaunch);
+			const policy = applyPolicyOverrides(config.policy, effectiveLaunch);
 			const worktrees = createWorktreeManager(`${config.dataDir}/repos`);
 			const seatHost = createSeatHost({ dataDir: config.dataDir, worktrees, idleTimeoutMs: policy.seatIdleTimeoutSeconds * 1000 });
 			const contract = createLiveTallyContractPort();
@@ -300,6 +623,8 @@ async function main(): Promise<number> {
 				policy,
 				contract,
 				seatHost,
+				launch: cliLaunch,
+				configLaunch: config.launchDefaults,
 				once: args.bools.has("--once"),
 				...(json ? { log: (line: string) => process.stderr.write(`${line}\n`) } : {}),
 			});

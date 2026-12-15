@@ -2,6 +2,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { spawnDetachedConductor } from "../runtime/cli.ts";
+import { agendaIdForRef, loadAgendaState } from "../runtime/store.ts";
 import { isUserNavigation, LAUNCHER_PORT, type LaunchTarget, resolveTarget } from "./link.ts";
 
 export type DaemonLauncher = (
@@ -9,6 +10,7 @@ export type DaemonLauncher = (
 ) => Promise<
 	| { readonly kind: "started"; readonly pid: number; readonly logPath: string }
 	| { readonly kind: "existing"; readonly pid: number; readonly logPath: string }
+	| { readonly kind: "paused" }
 	| { readonly kind: "failed"; readonly error: string }
 >;
 
@@ -25,18 +27,23 @@ export type LinkServer = {
 	close(): Promise<void>;
 };
 
-export function createDaemonLauncher(dataDir: string, configPath?: string): DaemonLauncher {
+export function createDaemonLauncher(dataDir: string, configPath?: string, options?: { readonly respectPaused?: boolean }): DaemonLauncher {
 	const inflight = new Map<string, ReturnType<DaemonLauncher>>();
+	const respectPaused = options?.respectPaused ?? false;
 	return (target) => {
 		const prev = inflight.get(target.reference);
 		if (prev !== undefined) return prev;
-		const run = spawnDetachedConductor({
-			reference: target.reference,
-			dataDir,
-			...(configPath !== undefined ? { configPath } : {}),
-		})
-			.then((res) => res)
-			.catch((error) => ({ kind: "failed" as const, error: error instanceof Error ? error.message : String(error) }));
+		const run: ReturnType<DaemonLauncher> = (async () => {
+			if (respectPaused) {
+				const loaded = await loadAgendaState(dataDir, agendaIdForRef(target.issue));
+				if (loaded.ok && loaded.value?.status === "paused") return { kind: "paused" as const };
+			}
+			return spawnDetachedConductor({
+				reference: target.reference,
+				dataDir,
+				...(configPath !== undefined ? { configPath } : {}),
+			});
+		})().catch((error) => ({ kind: "failed" as const, error: error instanceof Error ? error.message : String(error) }));
 		inflight.set(target.reference, run);
 		void run.finally(() => {
 			if (inflight.get(target.reference) === run) inflight.delete(target.reference);
@@ -95,6 +102,9 @@ export async function serveLauncher(options: LinkServerOptions): Promise<LinkSer
 				} else if (launched.kind === "existing") {
 					title = "existing";
 					body = `<p>Daemon for <code>${escapeHtml(reference)}</code> is already running (PID ${launched.pid}).</p><p>Log: <code>${escapeHtml(launched.logPath)}</code></p>`;
+				} else if (launched.kind === "paused") {
+					title = "paused";
+					body = `<p>Agenda <code>${escapeHtml(reference)}</code> is paused. Run <code>tally-conductor resume ${escapeHtml(reference)}</code> to resume.</p>`;
 				} else {
 					status = 502;
 					title = "failed";

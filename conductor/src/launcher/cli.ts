@@ -57,18 +57,19 @@ async function main(): Promise<number> {
 			const log = (entry: Readonly<Record<string, unknown>>): void => {
 				process.stdout.write(`${JSON.stringify(entry)}\n`);
 			};
-			const launch = createDaemonLauncher(config.dataDir, configOverride ?? undefined);
+			const linkLaunch = createDaemonLauncher(config.dataDir, configOverride ?? undefined, { respectPaused: false });
+			const webhookLaunch = createDaemonLauncher(config.dataDir, configOverride ?? undefined, { respectPaused: true });
 			const linkServer = await serveLauncher({
 				port: config.launcher.linkPort,
 				dataDir: config.dataDir,
 				...(configOverride ? { configPath: configOverride } : {}),
-				launch,
+				launch: linkLaunch,
 				log,
 			});
 			const webhook = await serveWebhook({
 				host: config.launcher.webhookHost,
 				port: config.launcher.webhookPort,
-				launch,
+				launch: webhookLaunch,
 				registration: () => readAppCredentials(),
 				settings: async () => {
 					const fresh = await loadConductorConfig(configOverride);

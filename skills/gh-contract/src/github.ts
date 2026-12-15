@@ -489,7 +489,6 @@ export async function repoDatabaseId(repo: Repo): Promise<number> {
 }
 
 export type RepoMergeQueueDeps = {
-  readonly allowAutoMerge: (repo: Repo) => Promise<boolean>;
   readonly hasLabel: (repo: Repo, label: string) => Promise<boolean>;
 };
 
@@ -500,10 +499,6 @@ export function resetMergeQueueModeCache(): void {
 }
 
 const defaultRepoMergeQueueDeps: RepoMergeQueueDeps = {
-  allowAutoMerge: async (repo) => {
-    const res = obj(await ghJson(["api", `repos/${repoKey(repo)}`, "--jq", "{allowAutoMerge: (.allow_auto_merge // false)}"]), "repo");
-    return bool(field(res, "allowAutoMerge"), "repo.allow_auto_merge");
-  },
   hasLabel: async (repo, label) => {
     const r = await run(["gh", "api", `repos/${repoKey(repo)}/labels/${encodeURIComponent(label)}`]);
     if (r.code === 0) return true;
@@ -522,9 +517,10 @@ export async function repoMergeQueueMode(
   const key = repoKey(repo);
   const cached = mergeQueueModeCache.get(key);
   if (cached !== undefined) return cached;
-  const autoMerge = await deps.allowAutoMerge(repo);
   const mode: Exclude<MergeQueueMode, "native"> =
-    autoMerge && (await deps.hasLabel(repo, MERGE_QUEUE_LABELS.ready)) ? "label" : "direct";
+    (await deps.hasLabel(repo, MERGE_QUEUE_LABELS.ready)) && (await deps.hasLabel(repo, MERGE_QUEUE_LABELS.processing))
+      ? "label"
+      : "direct";
   mergeQueueModeCache.set(key, mode);
   return mode;
 }

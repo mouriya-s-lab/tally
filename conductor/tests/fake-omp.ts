@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
-import { appendFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { appendFileSync, mkdirSync, realpathSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 
 export type FakeRole = "deliver" | "review" | "ci_fix" | "acceptance";
 export type FakeLogEntry = {
@@ -9,6 +9,7 @@ export type FakeLogEntry = {
 	readonly cwd: string;
 	readonly head: string;
 	readonly argv: readonly string[];
+	readonly wtCommands: readonly string[];
 	readonly brief: string;
 	readonly prompt: string;
 	readonly plan: "calls" | "stall";
@@ -22,6 +23,58 @@ function git(cwd: string, ...args: string[]): string {
 	const r = Bun.spawnSync(["git", "-C", cwd, ...args]);
 	if (r.exitCode !== 0) throw new Error(`git ${args.join(" ")}: ${r.stderr.toString()}`);
 	return r.stdout.toString().trim();
+}
+
+function runWorktreeAddCli(argv: readonly string[]): number {
+	let repoCwd = process.cwd();
+	let branchFlag: "-b" | "-B" | null = null;
+	let branchName: string | null = null;
+	let detach = false;
+	const positionals: string[] = [];
+	for (let i = 2; i < argv.length; i += 1) {
+		const token = argv[i]!;
+		if (token === "-C" || token === "--cwd") {
+			repoCwd = argv[++i] ?? repoCwd;
+		} else if (token === "-b" || token === "--branch") {
+			branchFlag = "-b";
+			branchName = argv[++i] ?? null;
+		} else if (token === "-B" || token === "--force-branch") {
+			branchFlag = "-B";
+			branchName = argv[++i] ?? null;
+		} else if (token === "-d" || token === "--detach") {
+			detach = true;
+		} else if (token === "-q" || token === "--quiet") {
+		} else if (token === "--") {
+			positionals.push(...argv.slice(i + 1));
+			break;
+		} else {
+			positionals.push(token);
+		}
+	}
+	const wtPath = positionals[0];
+	const commit = positionals[1] ?? "HEAD";
+	if (wtPath === undefined) {
+		process.stderr.write("Error: Missing required argument: path\n");
+		return 1;
+	}
+	mkdirSync(dirname(wtPath), { recursive: true });
+	const gitArgs = ["worktree", "add", "--quiet"];
+	if (branchFlag !== null && branchName !== null) gitArgs.push(branchFlag, branchName);
+	else if (detach) gitArgs.push("--detach");
+	gitArgs.push(wtPath, commit);
+	const res = Bun.spawnSync(["git", "-C", repoCwd, ...gitArgs]);
+	if (res.exitCode !== 0) {
+		process.stderr.write(res.stderr);
+		return res.exitCode;
+	}
+	const wtLog = process.env.FAKE_OMP_WT_LOG;
+	if (wtLog !== undefined && wtLog !== "") {
+		appendFileSync(
+			wtLog,
+			`${JSON.stringify({ argv, cwd: repoCwd, wtPath: realpathSync(wtPath), commit, branchFlag, branchName, detach, ompWorktreeDir: process.env.OMP_WORKTREE_DIR ?? null })}\n`,
+		);
+	}
+	return 0;
 }
 
 function plan(scenario: FakeScenario, role: FakeRole, cwd: string, argv: readonly string[]): FakePlan {
@@ -53,9 +106,13 @@ function plan(scenario: FakeScenario, role: FakeRole, cwd: string, argv: readonl
 }
 
 if (import.meta.main) {
+	const argv = process.argv.slice(2);
+	if ((argv[0] === "worktree" || argv[0] === "wt") && argv[1] === "add") {
+		process.exit(runWorktreeAddCli(argv));
+	}
+
 	const scenario = (process.env.FAKE_OMP_SCENARIO ?? "submit") as FakeScenario;
 	const logPath = process.env.FAKE_OMP_LOG ?? join(process.cwd(), "fake-omp.log");
-	const argv = process.argv.slice(2);
 	const sessionDir = argv[argv.indexOf("--session-dir") + 1] ?? process.cwd();
 	const sessionFile = join(sessionDir, `fake-${process.pid}.jsonl`);
 	writeFileSync(sessionFile, "");
@@ -63,6 +120,8 @@ if (import.meta.main) {
 		process.stdout.write(`${JSON.stringify(frame)}\n`);
 	};
 	const toolResults = new Map<string, () => void>();
+	const wtCommands: string[] = [];
+	let currentCwd = realpathSync(process.cwd());
 	let brief: string | null = null;
 	let pendingPrompt: string | null = null;
 	let nextTool = 0;
@@ -76,13 +135,49 @@ if (import.meta.main) {
 					? "acceptance"
 					: "deliver";
 
+	const handleBuiltinWt = (id: string, branch: string): void => {
+		const wtBase = process.env.OMP_WORKTREE_DIR;
+		if (wtBase === undefined || wtBase === "") {
+			write({ type: "command_output", text: "Worktree creation failed: OMP_WORKTREE_DIR is not set" });
+			write({ id, type: "response", command: "prompt", success: true, data: { agentInvoked: false } });
+			return;
+		}
+		try {
+			mkdirSync(wtBase, { recursive: true });
+			const slug = branch.replace(/[^A-Za-z0-9._-]+/g, "-");
+			const targetPath = join(wtBase, `${slug}-${process.pid}`);
+			git(currentCwd, "worktree", "add", "-b", branch, "--quiet", targetPath, "HEAD");
+			const realWt = realpathSync(targetPath);
+			process.chdir(realWt);
+			currentCwd = realWt;
+			wtCommands.push(branch);
+			write({
+				type: "command_output",
+				text: `Moved to worktree ${realWt} on branch ${branch} (cloned via apfs, started from clean HEAD).`,
+			});
+		} catch (error) {
+			write({ type: "command_output", text: `Worktree creation failed: ${error instanceof Error ? error.message : String(error)}` });
+		}
+		write({ id, type: "response", command: "prompt", success: true, data: { agentInvoked: false } });
+	};
+
 	const runPrompt = async (id: string, text: string): Promise<void> => {
 		brief ??= text;
 		const role = roleOf(brief);
-		const cwd = process.cwd();
+		const cwd = currentCwd;
 		const head = git(cwd, "rev-parse", "HEAD");
 		const next = plan(scenario, role, cwd, argv);
-		const entry: FakeLogEntry = { pid: process.pid, role, cwd, head, argv, brief, prompt: text, plan: next.kind };
+		const entry: FakeLogEntry = {
+			pid: process.pid,
+			role,
+			cwd,
+			head,
+			argv,
+			wtCommands: [...wtCommands],
+			brief,
+			prompt: text,
+			plan: next.kind,
+		};
 		appendFileSync(logPath, `${JSON.stringify(entry)}\n`);
 		if (next.kind === "stall") return;
 		for (const call of next.calls) {
@@ -120,11 +215,17 @@ if (import.meta.main) {
 				case "get_state":
 					write({ id, type: "response", command: "get_state", success: true, data: { sessionId: `fake-${process.pid}`, sessionFile } });
 					break;
-				case "prompt":
+				case "prompt": {
+					const text = String(msg.message ?? "");
+					if (text.startsWith("/wt ")) {
+						handleBuiltinWt(id, text.slice(4).trim());
+						break;
+					}
 					write({ id, type: "response", command: "prompt", success: true });
 					pendingPrompt = id;
-					void runPrompt(id, String(msg.message ?? ""));
+					void runPrompt(id, text);
 					break;
+				}
 				case "host_tool_result":
 					toolResults.get(id)?.();
 					break;

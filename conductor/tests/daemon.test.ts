@@ -2,6 +2,14 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import {
+	type AvailableInstallation,
+	createRuntimeRegistry,
+	type Event,
+	type Runtime,
+	type Session,
+	type SessionOptions,
+} from "@botiverse/oar";
+import {
 	type ItemAssessment,
 	refKey,
 	type TallyGraph,
@@ -41,14 +49,17 @@ type Rig = {
 	readonly dir: string;
 	readonly remote: string;
 	readonly seed: string;
+	readonly primaryRepo: string;
 	readonly dataDir: string;
 	readonly worktrees: WorktreeManager;
 	readonly mainSha: string;
 	readonly ompBin: string;
+	readonly wtLog: string;
 	branchSha(branch: string): string | null;
 	pushBranch(branch: string, file: string): string;
 	entries(): readonly FakeLogEntry[];
-	seatHost(ompBin?: string, idleTimeoutMs?: number): SeatHost;
+	wtAdds(): readonly Readonly<Record<string, unknown>>[];
+	seatHost(ompBin?: string, idleTimeoutMs?: number, oarRegistry?: ReturnType<typeof createRuntimeRegistry>): SeatHost;
 };
 
 function rig(name: string, scenario: FakeScenario): Rig {
@@ -56,8 +67,10 @@ function rig(name: string, scenario: FakeScenario): Rig {
 	const remote = join(dir, "origin.git");
 	const seed = join(dir, "seed");
 	const reposDir = join(dir, "repos");
+	const primaryRepo = join(reposDir, "acme__app");
 	const dataDir = join(dir, "data");
 	const log = join(dir, "fake-omp.log");
+	const wtLog = join(dir, "fake-omp-wt.log");
 	mkdirSync(remote, { recursive: true });
 	mkdirSync(seed, { recursive: true });
 	git(remote, "init", "--quiet", "--bare", "-b", "main");
@@ -68,20 +81,24 @@ function rig(name: string, scenario: FakeScenario): Rig {
 	git(seed, "remote", "add", "origin", remote);
 	git(seed, "push", "--quiet", "origin", "main");
 	mkdirSync(reposDir, { recursive: true });
-	git(dir, "clone", "--quiet", "--bare", remote, join(reposDir, "acme__app.git"));
+	git(dir, "clone", "--quiet", remote, primaryRepo);
 	const ompBin = join(dir, "omp");
-	const exports = Object.entries({ ...identity, FAKE_OMP_SCENARIO: scenario, FAKE_OMP_LOG: log }).map(([k, v]) => `export ${k}='${v}'`);
+	const exports = Object.entries({ ...identity, FAKE_OMP_SCENARIO: scenario, FAKE_OMP_LOG: log, FAKE_OMP_WT_LOG: wtLog }).map(
+		([k, v]) => `export ${k}='${v}'`,
+	);
 	writeFileSync(ompBin, ["#!/bin/sh", ...exports, `exec bun '${FAKE_OMP}' "$@"`, ""].join("\n"));
 	chmodSync(ompBin, 0o755);
-	const worktrees = createWorktreeManager(reposDir);
+	const worktrees = createWorktreeManager(reposDir, { ompBin, ovnfsBin: null });
 	return {
 		dir,
 		remote,
 		seed,
+		primaryRepo,
 		dataDir,
 		worktrees,
 		mainSha: git(remote, "rev-parse", "main"),
 		ompBin,
+		wtLog,
 		branchSha(branch) {
 			const r = Bun.spawnSync(["git", "-C", remote, "rev-parse", "--verify", "--quiet", `refs/heads/${branch}`]);
 			return r.exitCode === 0 ? r.stdout.toString().trim() : null;
@@ -101,8 +118,22 @@ function rig(name: string, scenario: FakeScenario): Rig {
 				.filter((line) => line !== "")
 				.map((line) => JSON.parse(line) as FakeLogEntry);
 		},
-		seatHost(bin = ompBin, idleTimeoutMs = 30_000) {
-			return createSeatHost({ dataDir, worktrees, idleTimeoutMs, ompBin: bin, abortGraceMs: 500 });
+		wtAdds() {
+			if (!existsSync(wtLog)) return [];
+			return readFileSync(wtLog, "utf8")
+				.split("\n")
+				.filter((line) => line !== "")
+				.map((line) => JSON.parse(line) as Readonly<Record<string, unknown>>);
+		},
+		seatHost(bin = ompBin, idleTimeoutMs = 30_000, oarRegistry?: ReturnType<typeof createRuntimeRegistry>) {
+			return createSeatHost({
+				dataDir,
+				worktrees,
+				idleTimeoutMs,
+				ompBin: bin,
+				...(oarRegistry !== undefined ? { oarRegistry } : {}),
+				abortGraceMs: 500,
+			});
 		},
 	};
 }
@@ -173,9 +204,16 @@ describe("agenda daemon with real git, store, seat host and an omp rpc peer", ()
 		expect([deliver?.role, review?.role]).toEqual(["deliver", "review"]);
 		expect(deliver?.head).toBe(r.mainSha);
 		expect(deliver?.brief).toContain(transitBranch);
+		expect(deliver?.wtCommands).toEqual([branch]);
 		expect(review?.head).toBe(r.branchSha(branch) ?? "");
+		expect(review?.wtCommands).toHaveLength(1);
+		expect(review?.wtCommands[0]).toMatch(/^tally-wt\/seat-/);
 		expect(r.branchSha(transitBranch)).toBe(r.mainSha);
-		for (const entry of r.entries()) expect(entry.brief).toContain(`\`${entry.cwd}\``);
+		for (const entry of r.entries()) {
+			expect(entry.brief).toContain(`\`${entry.cwd}\``);
+			expect(entry.cwd).not.toBe(r.primaryRepo);
+			expect(entry.cwd.startsWith(join(r.dataDir, "worktrees", agendaIdForRef(spec.ref)))).toBe(true);
+		}
 	}, 60_000);
 
 	test("a deliver seat that never moves its issue forward is launched at most maxRunsWithoutProgress times", async () => {
@@ -388,6 +426,8 @@ describe("agenda daemon with real git, store, seat host and an omp rpc peer", ()
 		const [seat] = r.entries();
 		expect(seat?.role).toBe("acceptance");
 		expect(seat?.head).toBe(transitSha);
+		expect(seat?.wtCommands).toHaveLength(1);
+		expect(seat?.wtCommands[0]).toMatch(/^tally-wt\/seat-/);
 		expect(seat?.brief).toContain("acme/app#4");
 		expect(recorded).toEqual([{ issue: "acme/app#4", cwd: seat?.cwd ?? "", checkouts: [seat?.cwd ?? ""] }]);
 	}, 60_000);
@@ -432,6 +472,8 @@ describe("agenda daemon with real git, store, seat host and an omp rpc peer", ()
 		const [seat] = r.entries();
 		expect(seat?.role).toBe("ci_fix");
 		expect(seat?.head).toBe(transitSha);
+		expect(seat?.wtCommands).toHaveLength(1);
+		expect(seat?.wtCommands[0]).toMatch(/^tally-wt\/seat-/);
 		for (const fragment of [head, "check", "lint", "acme/app#30", transitBranch]) expect(seat?.brief).toContain(fragment);
 	}, 60_000);
 
@@ -539,8 +581,130 @@ describe("seat supervision", () => {
 		const [stalled, resumed] = r.entries();
 		expect(stalled?.plan).toBe("stall");
 		expect(stalled?.argv).not.toContain("--resume");
+		expect(stalled?.wtCommands).toEqual([branch]);
 		const sessionDir = join(r.dataDir, "sessions", "acme__app__7");
 		expect(resumed?.argv.slice(resumed.argv.indexOf("--resume"))).toEqual(["--resume", join(sessionDir, `fake-${stalled?.pid}.jsonl`)]);
+		expect(resumed?.wtCommands).toEqual([]);
+		expect(resumed?.cwd).toBe(stalled?.cwd);
+	}, 60_000);
+
+	test("an agy (oar:antigravity) seat isolates its worktree via omp worktree add and cleans it up on finish", async () => {
+		const r = rig("agy-wt-isolation", "submit");
+		const observed: { cwd: string | null; mcpUrl: string | null; branch: string | null } = { cwd: null, mcpUrl: null, branch: null };
+
+		const fakeRuntime = {
+			id: "antigravity",
+			execution: "in_process",
+			placement: "inherit",
+			withPlacement() {
+				return fakeRuntime;
+			},
+			brand: { name: "Antigravity" },
+			installation: async () => ({ kind: "available", binary: "agy", version: "1.0.0", details: {} }),
+			session: async (_inst: AvailableInstallation, opts: SessionOptions) => {
+				type Recorded = ReturnType<Session["records"]>[number];
+				observed.cwd = opts.cwd;
+				const firstMcp = opts.mcpServers?.[0];
+				observed.mcpUrl = firstMcp !== undefined && "type" in firstMcp && firstMcp.type === "http" ? firstMcp.url : null;
+				observed.branch = git(opts.cwd, "symbolic-ref", "--short", "HEAD");
+				const eventListeners = new Set<(event: Event) => void>();
+				const rawListeners = new Set<(record: Recorded) => void>();
+				const recorded: Recorded[] = [];
+				let seq = 0;
+				const pushRaw = (record: Recorded) => {
+					recorded.push(record);
+					for (const listener of rawListeners) listener(record);
+				};
+				const fakeSession = {
+					id: "agy-sess-1",
+					placement: null,
+					records: () => [...recorded],
+					async prompt() {
+						const promptSeq = ++seq;
+						if (observed.mcpUrl !== null) {
+							await fetch(observed.mcpUrl, {
+								method: "POST",
+								headers: { "content-type": "application/json" },
+								body: JSON.stringify({
+									jsonrpc: "2.0",
+									id: 1,
+									method: "tools/call",
+									params: { name: "tally_submit", arguments: { summary: "agy-done" } },
+								}),
+							});
+						}
+						queueMicrotask(() => {
+							const endSeq = ++seq;
+							const endRecord = {
+								seq: endSeq,
+								sessionId: "agy-sess-1",
+								agentPath: [],
+								receivedAt: Date.now(),
+								kind: "frame",
+								body: { type: "turn/completed", native: null, events: [{ kind: "turn_ended", outcome: { kind: "completed" } }] },
+							} as unknown as Recorded;
+							pushRaw(endRecord);
+						});
+						return { kind: "accepted", seq: promptSeq, requestId: "req-1", request: { id: "req-1" } };
+					},
+					async queue() {
+						return { kind: "accepted", seq: ++seq, requestId: "req-q", request: { id: "req-q" } };
+					},
+					async abort() {
+						return { kind: "accepted" };
+					},
+					events(listener: (event: Event) => void) {
+						eventListeners.add(listener);
+						return () => {
+							eventListeners.delete(listener);
+						};
+					},
+					rawEvents(listener: (record: Recorded) => void) {
+						for (const rec of recorded) listener(rec);
+						rawListeners.add(listener);
+						return () => {
+							rawListeners.delete(listener);
+						};
+					},
+					async dispose() {
+						eventListeners.clear();
+						rawListeners.clear();
+					},
+				} as unknown as Session;
+				return fakeSession;
+			},
+		} as unknown as Runtime;
+
+		const registry = createRuntimeRegistry([fakeRuntime]);
+		const host = r.seatHost(r.ompBin, 30_000, registry);
+		const finished = Promise.withResolvers<SeatOutcome>();
+		const launched = await host.launch(
+			{
+				agendaId: "acme__app__7",
+				targetKey: spec.key,
+				role: "deliver",
+				revision: 1,
+				harness: { kind: "oar", runtime: "antigravity" },
+				worktreeSpec: { kind: "branch", repo, targetBase: "main", branchName: branch },
+				brief: (worktree) => `# Tally Deliver Seat\n\nWorktree: \`${worktree}\``,
+				seatContext: async () => "{}",
+				onVerdict: async () => ({ ok: false, error: "deliver" }),
+				onRecordEvidence: async () => ({ ok: false, error: "unused" }),
+			},
+			(_seat: ActiveSeat, outcome) => finished.resolve(outcome),
+		);
+		expect(launched.ok).toBe(true);
+		const outcome = await finished.promise;
+		await host.dispose();
+
+		expect(outcome.kind).toBe("handed_off");
+		expect(observed.cwd).not.toBeNull();
+		expect(observed.cwd).not.toBe(r.primaryRepo);
+		expect(observed.branch).toBe(branch);
+		expect(existsSync(observed.cwd!)).toBe(false);
+		expect(r.wtAdds()).toHaveLength(1);
+		expect(r.wtAdds()[0]?.branchName).toBe(branch);
+		expect(r.wtAdds()[0]?.ompWorktreeDir).toBe(join(r.dataDir, "worktrees", "acme__app__7"));
 	}, 60_000);
 });
 

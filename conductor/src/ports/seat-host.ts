@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { rm } from "node:fs/promises";
+import { access } from "node:fs/promises";
 import { join } from "node:path";
 import type { RuntimeRegistry } from "@botiverse/oar";
 import { DEFAULT_RECOVERY, planRecovery, type RecoveryPolicy, type SeatFailure, ZERO_COUNTS } from "../domain/recovery.ts";
@@ -8,7 +8,7 @@ import { type ConductorMcpServer, startConductorMcpServer } from "./mcp-server.t
 import { type OarSeatSession, openOarSeatSession } from "./oar-host.ts";
 import { type OmpRpcSession, openOmpRpcSession } from "./omp-rpc-host.ts";
 import type { SeatHandoff, SeatToolHandlers } from "./seat-tools.ts";
-import type { PreparedWorktree, WorktreeManager, WorktreeSpec } from "./worktrees.ts";
+import type { PreparedWorktree, WorktreeIsolation, WorktreeManager, WorktreeSpec } from "./worktrees.ts";
 
 export type EvidenceInput = Parameters<SeatToolHandlers["recordEvidence"]>[0];
 
@@ -62,6 +62,12 @@ type UnifiedSession = {
 	dispose(): Promise<void>;
 };
 
+type OpenedSeat = {
+	readonly worktree: PreparedWorktree;
+	readonly session: UnifiedSession;
+	readonly cleanupMcp: () => Promise<void>;
+};
+
 function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
 	if (ms <= 0 || signal.aborted) return Promise.resolve();
 	const done = Promise.withResolvers<void>();
@@ -77,6 +83,14 @@ function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
 	return done.promise;
 }
 
+async function fileExists(path: string | null): Promise<boolean> {
+	if (path === null) return false;
+	return access(path).then(
+		() => true,
+		() => false,
+	);
+}
+
 export function createSeatHost(options: SeatHostOptions): SeatHost {
 	const now = options.now ?? Date.now;
 	const recovery = options.recovery ?? DEFAULT_RECOVERY;
@@ -86,28 +100,55 @@ export function createSeatHost(options: SeatHostOptions): SeatHost {
 	let mcpPromise: Promise<ConductorMcpServer> | null = null;
 	let disposed = false;
 
-	const openUnifiedSession = async (
+	const openSeat = async (
 		req: SeatLaunchRequest,
-		worktree: PreparedWorktree,
+		seatId: string,
+		worktreeBase: string,
 		sessionDir: string,
 		handlers: SeatToolHandlers,
-	): Promise<Result<{ readonly session: UnifiedSession; readonly cleanupMcp: () => Promise<void> }, string>> => {
+	): Promise<Result<OpenedSeat, string>> => {
 		if (req.harness.kind === "omp") {
 			const harness = req.harness;
-			const open = (resume: string | null): Promise<Result<OmpRpcSession, string>> =>
-				openOmpRpcSession({
+			const wtBranch = req.worktreeSpec.kind === "branch" ? req.worktreeSpec.branchName : `tally-wt/${seatId}`;
+			const started = await options.worktrees.withPrimaryCheckout(req.worktreeSpec, wtBranch, async (primary) => {
+				const first = await openOmpRpcSession({
 					harness,
 					role: req.role,
-					cwd: worktree.path,
+					cwd: primary.repoRoot,
 					sessionDir,
 					handlers,
+					worktree: { kind: "enter_wt", branch: primary.branch, worktreeDir: worktreeBase },
 					...(options.ompBin !== undefined ? { ompBin: options.ompBin } : {}),
-					resume,
 					now,
 				});
-			const first = await open(null);
-			if (!first.ok) return first;
-			let current: OmpRpcSession | null = first.value;
+				if (!first.ok) return first;
+				const relocated = first.value.worktree();
+				if (relocated === null) {
+					await first.value.dispose();
+					return { ok: false, error: "omp session did not relocate into a built-in /wt worktree" };
+				}
+				const isolation: WorktreeIsolation =
+					relocated.backend.kind === "ovnfs"
+						? {
+								kind: "ovnfs",
+								checkout: relocated.backend.checkout,
+								command: await options.worktrees.resolveOvnfsCommand(worktreeBase, relocated.backend.checkout),
+							}
+						: { kind: "omp_git" };
+				const worktree: PreparedWorktree = {
+					repoRoot: primary.repoRoot,
+					path: relocated.path,
+					head: primary.head,
+					baseRef: primary.baseRef,
+					localBranch: relocated.backend.kind === "git" ? relocated.branch : null,
+					isolation,
+				};
+				return { ok: true, value: { first: first.value, worktree } };
+			});
+			if (!started.ok) return started;
+
+			let current: OmpRpcSession | null = started.value.first;
+			const worktree = started.value.worktree;
 			const session: UnifiedSession = {
 				sessionId: () => current?.sessionId() ?? null,
 				lastEventAt: () => current?.telemetry().lastEventAt ?? now(),
@@ -120,10 +161,20 @@ export function createSeatHost(options: SeatHostOptions): SeatHost {
 					await current?.abort();
 				},
 				async reopen() {
-					const resume = current?.sessionFile() ?? null;
+					const rawResume = current?.sessionFile() ?? null;
 					await current?.dispose();
 					current = null;
-					const next = await open(resume);
+					const resume = (await fileExists(rawResume)) ? rawResume : null;
+					const next = await openOmpRpcSession({
+						harness,
+						role: req.role,
+						cwd: worktree.path,
+						sessionDir,
+						handlers,
+						worktree: { kind: "resumed", worktreeDir: worktreeBase, resume },
+						...(options.ompBin !== undefined ? { ompBin: options.ompBin } : {}),
+						now,
+					});
 					if (!next.ok) return next;
 					current = next.value;
 					return { ok: true, value: null };
@@ -133,8 +184,13 @@ export function createSeatHost(options: SeatHostOptions): SeatHost {
 					current = null;
 				},
 			};
-			return { ok: true, value: { session, cleanupMcp: async () => {} } };
+			return { ok: true, value: { worktree, session, cleanupMcp: async () => {} } };
 		}
+
+		const worktreePath = join(worktreeBase, seatId);
+		const prepared = await options.worktrees.prepare(worktreePath, req.worktreeSpec, { worktreeDir: worktreeBase });
+		if (!prepared.ok) return prepared;
+		const worktree = prepared.value;
 
 		mcpPromise ??= startConductorMcpServer();
 		const mcp = await mcpPromise;
@@ -149,6 +205,7 @@ export function createSeatHost(options: SeatHostOptions): SeatHost {
 		});
 		if (!opened.ok) {
 			mcp.unregister(reg.id);
+			await options.worktrees.release(worktree).catch(() => {});
 			return opened;
 		}
 		const oar: OarSeatSession = opened.value;
@@ -163,7 +220,7 @@ export function createSeatHost(options: SeatHostOptions): SeatHost {
 			reopen: () => oar.reopen(),
 			dispose: () => oar.dispose(),
 		};
-		return { ok: true, value: { session, cleanupMcp: async () => mcp.unregister(reg.id) } };
+		return { ok: true, value: { worktree, session, cleanupMcp: async () => mcp.unregister(reg.id) } };
 	};
 
 	const watchedPrompt = async (session: UnifiedSession, text: string, signal: AbortSignal): Promise<SeatFailure | null> => {
@@ -189,13 +246,11 @@ export function createSeatHost(options: SeatHostOptions): SeatHost {
 		async launch(req, onDone) {
 			if (disposed) return { ok: false, error: "Seat host has shut down" };
 			const seatId = `seat-${randomUUID().slice(0, 10)}`;
-			const worktreePath = join(options.dataDir, "worktrees", req.agendaId, seatId);
+			const worktreeBase = join(options.dataDir, "worktrees", req.agendaId);
 			const sessionDir = join(options.dataDir, "sessions", req.agendaId);
-			const prepared = await options.worktrees.prepare(worktreePath, req.worktreeSpec);
-			if (!prepared.ok) return prepared;
-			const worktree = prepared.value;
 
 			let handoff: SeatHandoff | null = null;
+			let resolvedWorktree: PreparedWorktree | null = null;
 			const handlers: SeatToolHandlers = {
 				async seat() {
 					return { ok: true, value: await req.seatContext() };
@@ -212,7 +267,10 @@ export function createSeatHost(options: SeatHostOptions): SeatHost {
 					handoff = { kind: "verdict", verdict: input.verdict, body: input.body, design: input.design };
 					return { ok: true, value: posted.value };
 				},
-				recordEvidence: (input) => req.onRecordEvidence(input, worktree.path),
+				recordEvidence: (input) =>
+					resolvedWorktree === null
+						? Promise.resolve({ ok: false, error: "Worktree has not been initialized" })
+						: req.onRecordEvidence(input, resolvedWorktree.path),
 				async ask(input) {
 					return {
 						ok: true,
@@ -226,12 +284,11 @@ export function createSeatHost(options: SeatHostOptions): SeatHost {
 				},
 			};
 
-			const opened = await openUnifiedSession(req, worktree, sessionDir, handlers);
-			if (!opened.ok) {
-				await options.worktrees.release(worktree);
-				return opened;
-			}
-			const { session, cleanupMcp } = opened.value;
+			const opened = await openSeat(req, seatId, worktreeBase, sessionDir, handlers);
+			if (!opened.ok) return opened;
+			const { worktree, session, cleanupMcp } = opened.value;
+			resolvedWorktree = worktree;
+
 			const seat: ActiveSeat = {
 				seatId,
 				targetKey: req.targetKey,
@@ -309,7 +366,7 @@ export function createSeatHost(options: SeatHostOptions): SeatHost {
 		},
 
 		async discardStale(agendaId) {
-			await rm(join(options.dataDir, "worktrees", agendaId), { recursive: true, force: true });
+			await options.worktrees.discardStale(join(options.dataDir, "worktrees", agendaId));
 		},
 
 		async cancelAll(reason = "conductor shutting down") {

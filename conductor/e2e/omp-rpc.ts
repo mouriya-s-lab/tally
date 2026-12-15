@@ -1,5 +1,5 @@
 #!/usr/bin/env bun
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { type OmpHarnessSpec, type OmpRpcSession, type OmpTurnOutcome, openOmpRpcSession } from "../src/ports/omp-rpc-host.ts";
 import type { SeatToolHandlers } from "../src/ports/seat-tools.ts";
@@ -12,8 +12,29 @@ const model = modelAt === -1 ? undefined : args[modelAt + 1];
 const turnTimeoutMs = 240_000;
 const harness: OmpHarnessSpec = { kind: "omp", profile: "tally", ...(model !== undefined ? { model } : {}) };
 
-const dir = mkdtempSync("/tmp/tally-omp-e2e-");
+const dir = realpathSync(mkdtempSync("/tmp/tally-omp-e2e-"));
+const repo = join(dir, "repo");
 const sessionDir = join(dir, "sessions");
+const worktreeDir = join(dir, "worktrees");
+mkdirSync(repo, { recursive: true });
+const gitEnv = {
+	...process.env,
+	GIT_AUTHOR_NAME: "e2e",
+	GIT_AUTHOR_EMAIL: "e2e@example.com",
+	GIT_COMMITTER_NAME: "e2e",
+	GIT_COMMITTER_EMAIL: "e2e@example.com",
+};
+const git = (cwd: string, ...gitArgs: string[]): string => {
+	const r = Bun.spawnSync(["git", "-C", cwd, ...gitArgs], { env: gitEnv });
+	if (r.exitCode !== 0) throw new Error(`git ${gitArgs.join(" ")}: ${r.stderr.toString()}`);
+	return r.stdout.toString().trim();
+};
+git(repo, "init", "-b", "main");
+writeFileSync(join(repo, "README.md"), "e2e\n");
+git(repo, "add", "-A");
+git(repo, "-c", "commit.gpgsign=false", "commit", "-m", "init");
+git(repo, "checkout", "--detach", "HEAD");
+
 const submitted: string[] = [];
 const refuse = async (): Promise<{ readonly ok: false; readonly error: string }> => ({ ok: false, error: "not part of this e2e" });
 const handlers: SeatToolHandlers = {
@@ -34,40 +55,61 @@ const record = (step: string, ok: boolean, detail: string): boolean => {
 	return ok;
 };
 
-const open = async (resume: string | null): Promise<OmpRpcSession | null> => {
-	const opened = await openOmpRpcSession({ harness, role: "deliver", cwd: dir, sessionDir, handlers, resume, startupTimeoutMs: 120_000 });
-	if (!opened.ok) {
-		record(resume === null ? "open" : "resume", false, opened.error);
-		return null;
-	}
-	return opened.value;
-};
-
 const withDeadline = async (turn: Promise<OmpTurnOutcome>): Promise<OmpTurnOutcome | "timeout"> =>
 	Promise.race([turn, Bun.sleep(turnTimeoutMs).then(() => "timeout" as const)]);
 
 async function main(): Promise<boolean> {
-	const first = await open(null);
-	if (first === null) return false;
+	const opened = await openOmpRpcSession({
+		harness,
+		role: "deliver",
+		cwd: repo,
+		sessionDir,
+		handlers,
+		worktree: { kind: "enter_wt", branch: "tally/e2e-wt", worktreeDir },
+		startupTimeoutMs: 120_000,
+	});
+	if (!opened.ok) return record("open", false, opened.error);
+	const first: OmpRpcSession = opened.value;
+	const wt = first.worktree();
 	try {
 		const sessionId = first.sessionId();
 		const sessionFile = first.sessionFile();
-		if (!record("open", sessionId !== null && sessionFile !== null, `sessionId=${sessionId} sessionFile=${sessionFile}`)) return false;
+		if (
+			!record(
+				"open",
+				sessionId !== null && sessionFile !== null && wt !== null && wt.path !== repo,
+				`sessionId=${sessionId} sessionFile=${sessionFile} worktree=${wt?.path ?? "none"}`,
+			) ||
+			wt === null
+		) {
+			return false;
+		}
 		const turn = await withDeadline(first.prompt('Call the tally_submit tool exactly once with summary "e2e-ok". Do nothing else.'));
 		const outcome = turn === "timeout" ? "timeout" : turn.kind === "failed" ? `failed: ${JSON.stringify(turn.failure)}` : turn.kind;
 		if (!record("host tool turn", outcome === "completed" && submitted.includes("e2e-ok"), `outcome=${outcome} submitted=${JSON.stringify(submitted)}`)) {
 			return false;
 		}
 		await first.dispose();
-		const second = await open(sessionFile);
-		if (second === null) return false;
+		const resumed = await openOmpRpcSession({
+			harness,
+			role: "deliver",
+			cwd: wt.path,
+			sessionDir,
+			handlers,
+			worktree: { kind: "resumed", worktreeDir, resume: sessionFile !== null && existsSync(sessionFile) ? sessionFile : null },
+			startupTimeoutMs: 120_000,
+		});
+		if (!resumed.ok) return record("resume", false, resumed.error);
 		try {
-			return record("resume", second.sessionId() === sessionId, `resumed sessionId=${second.sessionId()} expected=${sessionId}`);
+			return record("resume", resumed.value.sessionId() === sessionId, `resumed sessionId=${resumed.value.sessionId()} expected=${sessionId}`);
 		} finally {
-			await second.dispose();
+			await resumed.value.dispose();
 		}
 	} finally {
 		await first.dispose();
+		if (wt !== null) {
+			Bun.spawnSync(["git", "-C", repo, "worktree", "remove", "--force", wt.path]);
+		}
 	}
 }
 

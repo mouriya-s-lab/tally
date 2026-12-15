@@ -905,4 +905,68 @@ describe("assessTransit judges a transit from its items to the landing", () => {
       expect(evictedGreen.res.problems[0]?.message).toContain("Required status check missing");
     }
   });
+
+  test("eviction marker matching current HEAD stays evicted, while a new HEAD supersedes stale action-required into ready_to_land", async () => {
+    const markerForH1 = `<!-- merge-queue:evicted head=${H1} reason=checks_failed -->\nCI failed after rebase`;
+    expect(
+      prMergeQueueState({
+        ...dummyPr([comment(1, markerForH1)]),
+        headRefOid: H1,
+        labels: [MERGE_QUEUE_LABELS.actionRequired],
+      }),
+    ).toEqual({
+      kind: "evicted",
+      detail: "CI failed after rebase",
+    });
+
+    expect(
+      prMergeQueueState({
+        ...dummyPr([comment(1, markerForH1)]),
+        headRefOid: H2,
+        labels: [MERGE_QUEUE_LABELS.actionRequired],
+      }),
+    ).toEqual({ kind: "idle" });
+
+    expect(
+      prMergeQueueState({
+        ...dummyPr([
+          comment(1, `<!-- merge-queue:evicted head=${H1} reason=checks_failed -->\nold`),
+          comment(2, `<!-- merge-queue:evicted head=${H2} reason=conflict -->\nnew conflict`),
+        ]),
+        headRefOid: H2,
+        labels: [MERGE_QUEUE_LABELS.actionRequired],
+      }),
+    ).toEqual({
+      kind: "evicted",
+      detail: "new conflict",
+    });
+
+    const sameHeadBlocked = await assess({
+      root: issueData(7, { body: NO_CODE }),
+      merged: [7],
+      pr: {
+        headRefOid: H1,
+        labels: [MERGE_QUEUE_LABELS.actionRequired],
+        ...GREEN,
+        comments: [comment(1, markerForH1)],
+      },
+    });
+    expect(sameHeadBlocked.res.kind).toBe("blocked");
+
+    const supersededReady = await assess({
+      root: issueData(7, { body: NO_CODE }),
+      merged: [7],
+      pr: {
+        headRefOid: H2,
+        labels: [MERGE_QUEUE_LABELS.actionRequired],
+        ...GREEN,
+        comments: [comment(1, markerForH1)],
+      },
+    });
+    expect(supersededReady.res).toEqual({
+      kind: "ready_to_land",
+      treePrs: [{ repo, pr: appPr }],
+      repos: [repo],
+    });
+  });
 });

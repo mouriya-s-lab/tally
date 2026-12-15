@@ -2460,6 +2460,57 @@ describe("transit status of a single issue root", () => {
       );
       expect(evictedByMissingLabels).toMatchObject({ kind: "pr_blocked", outcome: { kind: "queue_evicted" } });
     });
+
+    test("landTreeDetailed polls initial mergeable = UNKNOWN and retries treeStatus before failing", async () => {
+      const s = setup({ text: CLI, merged: [7], pr: { checks: [{ name: "test", state: "success" }] } });
+      let prReads = 0;
+      const treeWithInitialUnknown: TreeDeps = {
+        ...s.deps,
+        getPr: async (r) => {
+          prReads += 1;
+          const base = await s.deps.getPr(r);
+          return prReads === 1 ? { ...base, mergeable: "UNKNOWN" } : { ...base, mergeable: "MERGEABLE" };
+        },
+      };
+      const baseHarness = landHarness({ 7: ["CLOSED"] });
+      const mergeableStates: PrData["mergeable"][] = ["UNKNOWN", "MERGEABLE"];
+      const outcome = await landTreeDetailed(
+        s.root.ref,
+        { ...options, enqueueOnly: true },
+        {
+          ...baseHarness.deps,
+          queueMode: async () => "label",
+          addLabel: async () => {},
+          removeLabel: async () => {},
+          prMergeable: async () => (mergeableStates.length > 1 ? mergeableStates.shift()! : mergeableStates[0]!),
+        },
+        treeWithInitialUnknown,
+      );
+      expect(outcome).toEqual({
+        kind: "queued",
+        queuedPrs: [{ pr: { repo, number: 90 }, mode: "label" }],
+        landedPrs: [],
+      });
+      expect(baseHarness.calls.sleeps).toEqual([20_000]);
+
+      const stillUnknownHarness = landHarness({ 7: ["CLOSED"] });
+      const treeAlwaysUnknown: TreeDeps = {
+        ...s.deps,
+        getPr: async (r) => ({ ...(await s.deps.getPr(r)), mergeable: "UNKNOWN" }),
+      };
+      const blocked = await landTreeDetailed(
+        s.root.ref,
+        options,
+        {
+          ...stillUnknownHarness.deps,
+          queueMode: async () => "label",
+          prMergeable: async () => "UNKNOWN",
+        },
+        treeAlwaysUnknown,
+      );
+      expect(blocked.kind).toBe("not_merge_ready");
+      expect(stillUnknownHarness.calls.sleeps).toEqual([20_000, 20_000, 20_000]);
+    });
   });
 
   describe("multi-head pack coverage, repoMergeQueueMode, and waitMergeable", () => {

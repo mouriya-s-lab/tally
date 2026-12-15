@@ -55,12 +55,8 @@ function summarizeText(node: Node, hasParent: boolean, isRoot: boolean): LintSum
   return { kind: "issue", ref: node.label, subkind: kind, checked, diagnostics: [...parsed.diagnostics] };
 }
 
-function summarizeIssue(issue: IssueData): LintSummary {
-  return summarizeText(
-    { ref: issue.ref, repo: issue.ref.repo, label: refKey(issue.ref), text: issue.body },
-    issue.parent !== null,
-    issue.subIssues.length > 0 || isRootText(issue.body),
-  );
+export function summarizeIssue(issue: IssueData): LintSummary {
+  return summarizeText({ ref: issue.ref, repo: issue.ref.repo, label: refKey(issue.ref), text: issue.body }, issue.parent !== null, isRootText(issue.body));
 }
 
 export async function lintPr(ref: Ref): Promise<Diagnostic[]> {
@@ -86,21 +82,21 @@ async function summarizePr(ref: Ref): Promise<LintSummary> {
       kind: "pr",
       ref: key,
       subkind: "tree",
-      checked: ["PR 身份", "缓冲分支与默认分支", "Closes 树内未关闭 issue"],
+      checked: ["PR 身份", "中转分支与默认分支", "Closes 中转根与未关闭 sub-issue"],
       diagnostics: [...id.diagnostics, ...checkTreePr(pr, root)],
     };
   }
   const issue = await getIssue(id.target.issue);
   const parsed = parseIssue(issue.body, { repo: issue.ref.repo, hasParent: issue.parent !== null });
   const d = [...id.diagnostics, ...checkPlacement(pr, issue)];
-  const checked = ["PR 身份与 draft", "目标分支与关闭关系"];
+  const checked = ["PR 身份与 draft", "目标分支是所属中转分支"];
   if (parsed.value === null) {
     const inferredKind = issueKindOf(parseDoc(issue.body)).kind;
     if (inferredKind === "standard" || inferredKind === "no-code") {
       d.push(...checkBody(pr, { kind: inferredKind, outcomes: [], scope: { faces: [], packReason: null }, form: "e2e", contractRefs: [], deps: { dependsOn: [] }, paths: [] } as IssueBody));
       checked.push("PR 正文段落（issue 正文有错误，按推断类型检查）");
     }
-    d.push(err(refKey(issue.ref), "关闭的 issue 正文不合契约，先修 issue（ghc lint 该 issue）"));
+    d.push(err(refKey(issue.ref), "交付的 issue 正文不合契约，先修 issue（ghc lint 该 issue）"));
     return { kind: "pr", ref: key, subkind: inferredKind, checked, diagnostics: d };
   }
   d.push(...checkBody(pr, parsed.value));
@@ -175,15 +171,28 @@ export async function lintTree(umbrella: Ref): Promise<Diagnostic[]> {
   return (await summarizeTree(umbrella)).diagnostics as Diagnostic[];
 }
 
-async function summarizeTree(umbrella: Ref): Promise<LintSummary> {
-  const root = await getIssue(umbrella);
+export type TreeLintDeps = { readonly getIssue: (ref: Ref) => Promise<IssueData> };
+
+const LIVE: TreeLintDeps = { getIssue };
+
+export async function summarizeTree(umbrella: Ref, deps: TreeLintDeps = LIVE): Promise<LintSummary> {
+  const root = await deps.getIssue(umbrella);
   const key = refKey(umbrella);
+  if (!isRootText(root.body)) {
+    return {
+      kind: "tree",
+      ref: key,
+      subkind: "tree",
+      checked: ["头部「树形：」"],
+      diagnostics: [err(key, `不是树根（头部没有「树形：」）：--tree 只用于树根；单 issue 根按独立 issue 检查，用 ghc lint ${key}`)],
+    };
+  }
   if (root.subIssues.length === 0) {
-    return { kind: "tree", ref: key, subkind: "tree", checked: ["sub-issues"], diagnostics: [err(key, "没有 sub-issue：--tree 只用于树根")] };
+    return { kind: "tree", ref: key, subkind: "tree", checked: ["sub-issues"], diagnostics: [err(key, "树根没有 sub-issue：先把 child 挂到树根下")] };
   }
   const nodes: Node[] = [];
   for (const s of root.subIssues) {
-    const data = await getIssue(s.ref);
+    const data = await deps.getIssue(s.ref);
     nodes.push({ ref: data.ref, repo: data.ref.repo, label: refKey(data.ref), text: data.body });
   }
   const res = checkTree({ ref: root.ref, repo: root.ref.repo, label: key, text: root.body }, nodes, refKey);

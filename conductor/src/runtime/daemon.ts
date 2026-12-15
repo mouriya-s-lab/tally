@@ -4,25 +4,35 @@ import {
 	refKey,
 	repoKey,
 	type TallyGraph,
+	type TransitAssessment,
 	type TreeLandOutcome,
 } from "../../../skills/gh-contract/src/contract/index.ts";
 import { harnessForRole } from "../domain/dsl.ts";
 import {
 	applyResult,
-	closureReady,
 	deriveAgendaStatus,
 	initAgenda,
 	itemNodes,
 	planEffects,
-	reconcileClosure,
-	reconcileIntegration,
 	reconcileItem,
+	reconcileTransit,
 	syncGraph,
 	unsatisfiedDependencies,
+	unsettledItems,
 } from "../domain/machine.ts";
 import { loadPromptTemplate, renderTemplate } from "../domain/prompts.ts";
-import type { ActiveSeat, AgendaState, ConductorEffect, ConductorPolicy, EffectResult, Millis, Result, SeatRole } from "../domain/types.ts";
-import type { SeatHost, SeatLaunchRequest, SeatOutcome } from "../ports/seat-host.ts";
+import type {
+	ActiveSeat,
+	AgendaState,
+	ConductorEffect,
+	ConductorPolicy,
+	EffectResult,
+	ItemRecord,
+	Millis,
+	Result,
+	SeatRole,
+} from "../domain/types.ts";
+import type { EvidenceInput, SeatHost, SeatLaunchRequest, SeatOutcome } from "../ports/seat-host.ts";
 import type { TallyContractPort } from "../ports/tally-contract.ts";
 import type { WorktreeSpec } from "../ports/worktrees.ts";
 import { acquireAgendaLock, agendaIdForRef, appendAgendaEvent, loadAgendaState, saveAgendaState } from "./store.ts";
@@ -54,6 +64,10 @@ function message(error: unknown): string {
 	return error instanceof Error ? error.message : String(error);
 }
 
+function refuse(error: string): () => Promise<Result<string, string>> {
+	return async () => ({ ok: false, error });
+}
+
 function describeLand(outcome: LandOutcome): string | null {
 	switch (outcome.kind) {
 		case "merged":
@@ -72,16 +86,16 @@ function describeLand(outcome: LandOutcome): string | null {
 	}
 }
 
-function describeTreeLand(outcome: TreeLandOutcome): string | null {
+function describeTransitLand(outcome: TreeLandOutcome): string | null {
 	switch (outcome.kind) {
 		case "merged":
 			return null;
 		case "not_merge_ready":
-			return `树不满足合并前提：${outcome.diagnostics.map((d) => `${d.where}: ${d.message}`).join("；")}`;
+			return `中转分支不满足合并前提：${outcome.diagnostics.map((d) => `${d.where}: ${d.message}`).join("；")}`;
 		case "pr_blocked":
-			return `tree PR ${refKey(outcome.pr)} 落盘受阻：${describeLand(outcome.outcome) ?? outcome.outcome.kind}`;
+			return `中转 PR ${refKey(outcome.pr)} 落盘受阻：${describeLand(outcome.outcome) ?? outcome.outcome.kind}`;
 		case "readback_failed":
-			return `树落盘读回失败：${outcome.detail}`;
+			return `中转落盘读回失败：${outcome.detail}`;
 	}
 }
 
@@ -98,6 +112,31 @@ function seatResult(outcome: SeatOutcome): Extract<EffectResult, { readonly kind
 		case "aborted":
 			return { kind: "aborted", reason: outcome.reason };
 	}
+}
+
+function deliveredLabel(item: ItemRecord): string | null {
+	switch (item.stage.kind) {
+		case "merged_to_transit":
+			return `${item.key} (PR #${item.stage.prNumber})`;
+		case "done":
+			return item.key;
+		case "pending_deps":
+		case "implementing":
+		case "publishing":
+		case "reviewing":
+		case "waiting_mergeable":
+		case "landing":
+		case "awaiting_human":
+		case "blocked":
+			return null;
+	}
+}
+
+function deliveredItems(state: AgendaState): string {
+	const delivered = Object.values(state.items)
+		.map(deliveredLabel)
+		.filter((label): label is string => label !== null);
+	return delivered.length === 0 ? "none" : delivered.join(", ");
 }
 
 export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<DaemonResult, string>> {
@@ -175,31 +214,41 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 				}
 			}
 			let next: AgendaState = { ...s, items };
-			const integration = next.integration;
-			if (integration !== null && g.integrationNode !== null) {
-				try {
-					const assessment = await contract.assessIntegration(g.integrationNode);
-					next = { ...next, integration: reconcileIntegration(integration, assessment, policy, now()) };
-				} catch (error) {
-					unreadable += 1;
-					await emit("assess_error", message(error), integration.key);
-				}
-			}
-			if (next.closure !== null) {
-				if (!closureReady(next)) {
-					next = { ...next, closure: reconcileClosure(next.closure, null, policy, now()) };
-				} else {
-					try {
-						const assessment = await contract.assessTreeClosure(g.root);
-						next = { ...next, closure: reconcileClosure(next.closure, assessment, policy, now()) };
-					} catch (error) {
-						unreadable += 1;
-						await emit("assess_error", message(error), rootKey);
-					}
-				}
+			const unmerged = unsettledItems(next);
+			try {
+				const assessment: TransitAssessment = unmerged.length > 0 ? { kind: "waiting_items", unmerged } : await contract.assessTransit(g);
+				next = { ...next, transit: reconcileTransit(next.transit, assessment, policy, now()) };
+			} catch (error) {
+				unreadable += 1;
+				await emit("assess_error", message(error), next.transit.key);
 			}
 			return { next, unreadable };
 		};
+
+		const recordEvidenceOn =
+			(issue: Ref) =>
+			async (input: EvidenceInput, worktree: string): Promise<Result<string, string>> => {
+				try {
+					const code = await contract.recordRunEvidence({
+						issue,
+						results: input.results,
+						face: input.face,
+						kind: input.kind,
+						step: input.step,
+						shows: input.shows,
+						quotes: input.quotes,
+						checkouts: [worktree],
+						artifacts: null,
+						timeoutSeconds: input.timeoutSeconds,
+						cwd: worktree,
+						argv: [input.command],
+						json: false,
+					});
+					return code === 0 ? { ok: true, value: "Evidence recorded (exit 0)" } : { ok: false, error: `Command exited with code ${code}` };
+				} catch (error) {
+					return { ok: false, error: message(error) };
+				}
+			};
 
 		const buildLaunchRequest = async (
 			g: TallyGraph,
@@ -212,14 +261,61 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 			if (s === null) return { ok: false, error: "Agenda state missing" };
 			const harness = harnessForRole(policy, role);
 			const template = await loadPromptTemplate(role, policy.routing.promptsDir);
-			const spec = g.nodes.find((n) => n.key === targetKey);
-			if (spec === undefined) return { ok: false, error: `Unknown target ${targetKey}` };
 
-			if (role === "integration") {
-				const integration = s.integration;
-				if (integration === null) return { ok: false, error: "Integration record missing" };
-				const bufferBranch = g.bufferBranch ?? spec.targetBase;
-				const context = integration.lastError === null ? reason : `${reason}\n\n上一轮：${integration.lastError}`;
+			if (role === "ci_fix" || role === "acceptance") {
+				const transit = s.transit;
+				if (targetKey !== transit.key) return { ok: false, error: `Unknown transit target ${targetKey}` };
+				const context = transit.lastError === null ? reason : `${reason}\n\n上一轮：${transit.lastError}`;
+				const rootUrl = `https://github.com/${repoKey(g.root.repo)}/issues/${g.root.number}`;
+
+				if (role === "ci_fix") {
+					const failing = transit.stage;
+					if (failing.kind !== "fixing_ci") return { ok: false, error: `Transit stage ${failing.kind} has no CI failure to fix` };
+					const transitPrs = failing.prs.join(", ");
+					return {
+						ok: true,
+						value: {
+							agendaId,
+							targetKey,
+							role,
+							revision,
+							harness,
+							worktreeSpec: { kind: "base_readonly", repo: g.repos[0] ?? g.root.repo, targetBase: g.transitBranch },
+							brief: (worktree) =>
+								renderTemplate(template, {
+									rootKey: g.rootKey,
+									rootUrl,
+									transitBranch: g.transitBranch,
+									transitPrs,
+									head: failing.head,
+									failedChecks: failing.failedChecks.join(", "),
+									cycle: String(failing.cycle),
+									context,
+									worktree,
+								}),
+							priorSessionId: transit.lastSessionId,
+							seatContext: async () =>
+								JSON.stringify({
+									role,
+									targetKey,
+									rootKey: g.rootKey,
+									transitBranch: g.transitBranch,
+									transitPrs,
+									stage: state?.transit.stage,
+								}),
+							onVerdict: refuse("CI fix seat cannot submit review verdicts"),
+							onRecordEvidence: refuse("CI fix seat does not record evidence"),
+						},
+					};
+				}
+
+				const collecting = transit.stage;
+				if (collecting.kind !== "collecting_evidence") {
+					return { ok: false, error: `Transit stage ${collecting.kind} is not collecting evidence` };
+				}
+				const recordIssue = g.integrationNode ?? g.nodes.find((n) => n.key === g.rootKey);
+				if (recordIssue === undefined) return { ok: false, error: `No issue records evidence for ${g.rootKey}` };
+				const items = deliveredItems(s);
 				return {
 					ok: true,
 					value: {
@@ -228,49 +324,37 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 						role,
 						revision,
 						harness,
-						worktreeSpec: { kind: "base_readonly", repo: spec.codeRepo, targetBase: bufferBranch },
+						worktreeSpec: { kind: "base_readonly", repo: recordIssue.codeRepo, targetBase: g.transitBranch },
 						brief: (worktree) =>
 							renderTemplate(template, {
-								issueKey: spec.key,
 								rootKey: g.rootKey,
-								issueUrl: spec.url,
-								bufferBranch,
-								composed: spec.composed.map(refKey).join(", "),
+								targetKey: collecting.target,
+								recordIssueKey: recordIssue.key,
+								transitBranch: g.transitBranch,
+								items,
 								context,
 								worktree,
 							}),
-						priorSessionId: integration.lastSessionId,
+						priorSessionId: transit.lastSessionId,
 						seatContext: async () =>
-							JSON.stringify({ role, targetKey, rootKey: g.rootKey, bufferBranch, stage: state?.integration?.stage, spec }),
-						onVerdict: async () => ({ ok: false, error: "Integration seat cannot submit review verdicts" }),
-						onRecordEvidence: async (input, worktree) => {
-							try {
-								const code = await contract.recordRunEvidence({
-									issue: spec.ref,
-									results: input.results,
-									face: input.face,
-									kind: input.kind,
-									step: input.step,
-									shows: input.shows,
-									quotes: input.quotes,
-									checkouts: [worktree],
-									artifacts: null,
-									timeoutSeconds: input.timeoutSeconds,
-									cwd: worktree,
-									argv: [input.command],
-									json: false,
-								});
-								return code === 0
-									? { ok: true, value: "Evidence recorded (exit 0)" }
-									: { ok: false, error: `Command exited with code ${code}` };
-							} catch (error) {
-								return { ok: false, error: message(error) };
-							}
-						},
+							JSON.stringify({
+								role,
+								targetKey,
+								rootKey: g.rootKey,
+								evidenceTarget: collecting.target,
+								recordIssueKey: recordIssue.key,
+								transitBranch: g.transitBranch,
+								items,
+								stage: state?.transit.stage,
+							}),
+						onVerdict: refuse("Acceptance seat cannot submit review verdicts"),
+						onRecordEvidence: recordEvidenceOn(recordIssue.ref),
 					},
 				};
 			}
 
+			const spec = g.nodes.find((n) => n.key === targetKey);
+			if (spec === undefined) return { ok: false, error: `Unknown target ${targetKey}` };
 			const item = s.items[targetKey];
 			if (item === undefined) return { ok: false, error: `Unknown item ${targetKey}` };
 			const prKey = item.prRef !== null ? refKey(item.prRef) : "none";
@@ -300,7 +384,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 								return { ok: false, error: message(error) };
 							}
 						},
-						onRecordEvidence: async () => ({ ok: false, error: "Review seat is read-only and does not record evidence" }),
+						onRecordEvidence: refuse("Review seat is read-only and does not record evidence"),
 					},
 				};
 			}
@@ -343,31 +427,8 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 							stage: state?.items[targetKey]?.stage,
 							spec,
 						}),
-					onVerdict: async () => ({ ok: false, error: "Deliver seat cannot submit review verdicts" }),
-					onRecordEvidence: async (input, worktree) => {
-						try {
-							const code = await contract.recordRunEvidence({
-								issue: spec.ref,
-								results: input.results,
-								face: input.face,
-								kind: input.kind,
-								step: input.step,
-								shows: input.shows,
-								quotes: input.quotes,
-								checkouts: [worktree],
-								artifacts: null,
-								timeoutSeconds: input.timeoutSeconds,
-								cwd: worktree,
-								argv: [input.command],
-								json: false,
-							});
-							return code === 0
-								? { ok: true, value: "Evidence recorded (exit 0)" }
-								: { ok: false, error: `Command exited with code ${code}` };
-						} catch (error) {
-							return { ok: false, error: message(error) };
-						}
-					},
+					onVerdict: refuse("Deliver seat cannot submit review verdicts"),
+					onRecordEvidence: refuse("Deliver seat does not record evidence; evidence is collected on the transit branch"),
 				},
 			};
 		};
@@ -407,14 +468,14 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 							}),
 						),
 					);
-				case "open_tree_prs": {
+				case "open_transit_prs": {
 					const opened = await contract.openTreePrs(effect.rootRef, effect.repos);
-					await emit("tree_prs_opened", opened.map((o) => o.url).join(", "), effect.targetKey);
+					await emit("transit_prs_opened", opened.map((o) => o.url).join(", "), effect.targetKey);
 					return done(null);
 				}
-				case "land_tree":
+				case "land_transit":
 					return done(
-						describeTreeLand(
+						describeTransitLand(
 							await contract.landTree(effect.rootRef, { pollSeconds: policy.ciPollSeconds, timeoutSeconds: policy.landTimeoutSeconds }),
 						),
 					);

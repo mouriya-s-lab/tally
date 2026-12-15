@@ -3,7 +3,7 @@ import { utcInstantFromDate } from "@botiverse/oar";
 import { DEFAULT_POLICY } from "../src/domain/dsl.ts";
 import { applyResult, initAgenda, reconcileItem } from "../src/domain/machine.ts";
 import { DEFAULT_RECOVERY, planRecovery, ZERO_COUNTS } from "../src/domain/recovery.ts";
-import type { AgendaState } from "../src/domain/types.ts";
+import type { AgendaState, TransitStage } from "../src/domain/types.ts";
 import { decideIssuesEvent } from "../src/launcher/trigger.ts";
 import { mapOarFailure } from "../src/ports/oar-host.ts";
 import { classifyRpcError } from "../src/ports/omp-rpc-host.ts";
@@ -104,7 +104,7 @@ describe("seat tool dispatch", () => {
 		expect((await dispatchSeatTool("tally_verdict", { result: "MAYBE", body: "x" }, "review", handlers)).ok).toBe(false);
 		expect((await dispatchSeatTool("tally_submit", { summary: "x", pr: "not-a-ref" }, "deliver", handlers)).ok).toBe(false);
 		expect(
-			(await dispatchSeatTool("tally_record_evidence", { results: [1], shows: "s", quotes: [], command: "c" }, "deliver", handlers)).ok,
+			(await dispatchSeatTool("tally_record_evidence", { results: [1], shows: "s", quotes: [], command: "c" }, "acceptance", handlers)).ok,
 		).toBe(false);
 		await dispatchSeatTool("tally_submit", { summary: "x", pr: "acme/app#12" }, "deliver", handlers);
 		await dispatchSeatTool("tally_verdict", { result: "FAIL@Gate3", body: "x" }, "review", handlers);
@@ -149,7 +149,8 @@ describe("GitHub issues trigger", () => {
 describe("state.json codec", () => {
 	test("round-trips every record shape the daemon persists", () => {
 		const c2 = child(2);
-		const graph = treeGraph([c2, child(3)], child(4, { kind: "integration", composed: [c2.ref] }));
+		const c3 = child(3);
+		const graph = treeGraph([c2, c3, child(5)], child(4, { kind: "integration", composed: [c2.ref] }));
 		let state: AgendaState = initAgenda("acme__app__1", graph, 1);
 		state = {
 			...state,
@@ -157,10 +158,11 @@ describe("state.json codec", () => {
 				...state.items,
 				[c2.key]: reconcileItem(
 					state.items[c2.key]!,
-					{ kind: "assessed", assessment: { kind: "ci_failed", pr: prSnap(20), failedChecks: ["test"] } },
+					{ kind: "assessed", assessment: { kind: "waiting_mergeable", pr: prSnap(20) } },
 					DEFAULT_POLICY,
 					2,
 				),
+				[c3.key]: { ...state.items[c3.key]!, stage: { kind: "merged_to_transit", mergeCommit: "a".repeat(40), prNumber: 21 } },
 			},
 			activeSeats: {
 				s1: {
@@ -173,20 +175,72 @@ describe("state.json codec", () => {
 					revision: 2,
 					startedAt: 3,
 				},
+				s2: {
+					seatId: "s2",
+					targetKey: state.transit.key,
+					role: "ci_fix",
+					harness: { kind: "oar", runtime: "antigravity" },
+					worktree: "/w2",
+					sessionId: "sess",
+					revision: 3,
+					startedAt: 4,
+				},
+				s3: {
+					seatId: "s3",
+					targetKey: state.transit.key,
+					role: "acceptance",
+					harness: { kind: "omp", profile: "tally" },
+					worktree: "/w3",
+					sessionId: null,
+					revision: 4,
+					startedAt: 5,
+				},
 			},
-			closure: { stage: { kind: "opening_tree_prs", missingRepos: [repo] }, runs: { mark: "m", count: 1 }, lastError: "e", updatedAt: 4 },
 		};
-		state = applyResult(state, { kind: "action_blocked", targetKey: "acme/app#3", reason: "secrets" }, 5);
-		expect(parseAgendaState(JSON.parse(JSON.stringify(state)))).toEqual({ ok: true, value: state });
+		const stages: readonly TransitStage[] = [
+			{ kind: "waiting_items", unmerged: [c2.key] },
+			{ kind: "opening_transit_prs", missingRepos: [repo] },
+			{ kind: "waiting_ci", reasons: ["acme/app#30 test：pending"] },
+			{ kind: "fixing_ci", head: `acme/app@${"b".repeat(40)}`, failedChecks: ["test", "lint"], prs: ["acme/app#30"], cycle: 2 },
+			{ kind: "replaying_evidence", target: "acme/app#30", runnableCount: 2 },
+			{ kind: "collecting_evidence", target: "acme/app#4", reasons: ["缺证据"], nextActions: ["ghc ev run"] },
+			{ kind: "publishing_evidence", target: "acme/app#4", reason: "齐全" },
+			{ kind: "landing", treePrs: ["acme/app#30"] },
+			{ kind: "done" },
+			{ kind: "awaiting_human", reason: "等待" },
+			{ kind: "blocked", reason: "受阻" },
+		];
+		for (const stage of stages) {
+			const withStage: AgendaState = {
+				...state,
+				transit: {
+					...state.transit,
+					stage,
+					ciFixCycles: 2,
+					lastFailedHead: "acme/app@h",
+					runs: { mark: "m", count: 1 },
+					lastError: "e",
+					lastSessionId: "sess",
+				},
+			};
+			expect(parseAgendaState(JSON.parse(JSON.stringify(withStage)))).toEqual({ ok: true, value: withStage });
+		}
+		const blocked = applyResult(state, { kind: "action_blocked", targetKey: "acme/app#5", reason: "secrets" }, 5);
+		expect(parseAgendaState(JSON.parse(JSON.stringify(blocked)))).toEqual({ ok: true, value: blocked });
 	});
 
 	test("rejects older versions and malformed stages with the offending path", () => {
 		const state = initAgenda("a", treeGraph([node(2)], null), 0);
-		expect(parseAgendaState({ ...state, version: 1 })).toEqual({ ok: false, error: "state.version: expected 2, found 1" });
+		expect(parseAgendaState({ ...state, version: 2 })).toEqual({ ok: false, error: "state.version: expected 3, found 2" });
 		const broken = JSON.parse(JSON.stringify(state));
 		broken.items["acme/app#2"].stage = { kind: "implementing", prKey: null };
 		const parsed = parseAgendaState(broken);
 		expect(parsed.ok).toBe(false);
 		if (!parsed.ok) expect(parsed.error).toBe("state.items.acme/app#2.stage.reason: expected string");
+		const brokenTransit = JSON.parse(JSON.stringify(state));
+		brokenTransit.transit.stage = { kind: "fixing_ci", head: "h", cycle: 1 };
+		const parsedTransit = parseAgendaState(brokenTransit);
+		expect(parsedTransit.ok).toBe(false);
+		if (!parsedTransit.ok) expect(parsedTransit.error).toBe("state.transit.stage.failedChecks: expected array");
 	});
 });

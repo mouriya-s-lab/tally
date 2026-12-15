@@ -111,7 +111,7 @@ export function parseHarnessSpec(value: unknown, path: string): Result<HarnessSp
 	return { ok: false, error: `${path}.kind must be "omp" or "oar"` };
 }
 
-const SEAT_ROLES: readonly SeatRole[] = ["deliver", "review", "integration"];
+const SEAT_ROLES: readonly SeatRole[] = ["deliver", "review", "ci_fix", "acceptance"];
 
 function parseRouting(value: unknown, base: RoutingConfig): Result<RoutingConfig, string> {
 	if (value === undefined) return { ok: true, value: base };

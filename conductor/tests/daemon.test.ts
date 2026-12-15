@@ -1,14 +1,20 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
-import type { ItemAssessment, TallyGraph, TallyNodeSpec } from "../../skills/gh-contract/src/contract/index.ts";
+import { dirname, join } from "node:path";
+import {
+	type ItemAssessment,
+	refKey,
+	type TallyGraph,
+	type TallyNodeSpec,
+	type TransitAssessment,
+} from "../../skills/gh-contract/src/contract/index.ts";
 import { DEFAULT_POLICY } from "../src/domain/dsl.ts";
 import type { ActiveSeat, ConductorPolicy } from "../src/domain/types.ts";
 import { createSeatHost, type SeatHost, type SeatOutcome } from "../src/ports/seat-host.ts";
 import type { TallyContractPort } from "../src/ports/tally-contract.ts";
 import { createWorktreeManager, type WorktreeManager } from "../src/ports/worktrees.ts";
 import { runAgendaDaemon } from "../src/runtime/daemon.ts";
-import { agendaIdForRef, readAgendaEvents } from "../src/runtime/store.ts";
+import { agendaIdForRef, readAgendaEvents, stateFilePath } from "../src/runtime/store.ts";
 import type { FakeLogEntry, FakeScenario } from "./fake-omp.ts";
 import { check, child, contract, node, P1, prSnap, ref, repo, standaloneGraph, treeGraph } from "./fixtures.ts";
 
@@ -111,50 +117,64 @@ async function run(r: Rig, rootRef: TallyNodeSpec["ref"], port: TallyContractPor
 const spec = node(7);
 const graph: TallyGraph = standaloneGraph(spec);
 const branch = "tally/acme-app-7";
+const transitBranch = spec.targetBase;
+const merged = (r: Rig): ItemAssessment => ({
+	kind: "merged_to_transit",
+	mergeCommit: r.mainSha,
+	prNumber: 20,
+	mergedAt: "2026-12-01T00:00:00Z",
+});
+const closed = async (): Promise<TransitAssessment> => ({ kind: "closed" });
 
 describe("agenda daemon with real git, store, seat host and an omp rpc peer", () => {
-	test("a pushed PR gets its evidence pack published before review, then lands", async () => {
-		const r = rig("publish-review-land", "push");
+	test("a delivery PR with red CI is reviewed and landed on its transit branch, and the closed transit completes the agenda", async () => {
+		const r = rig("review-land", "push");
 		const trace: string[] = [];
-		let published: string | null = null;
+		const landedWith: string[] = [];
 		let verdict = false;
 		let landed = false;
 		const port = contract({
 			loadGraph: async () => graph,
 			assessItem: async (): Promise<ItemAssessment> => {
-				if (landed) return { kind: "closed" };
+				if (landed) return merged(r);
 				const head = r.branchSha(branch);
 				if (head === null) return { kind: "needs_implementation", pr: null, reason: "还没有 PR" };
 				git(r.remote, "update-ref", "refs/pull/12/head", head);
-				const pr = prSnap(12, head, { headRefName: branch });
-				if (published !== head) return { kind: "needs_evidence_publish", pr, reason: "PR 上还没有证据包" };
+				const pr = prSnap(12, head, {
+					headRefName: branch,
+					baseRefName: transitBranch,
+					nonEvChecksState: "failure",
+					failedChecks: ["check"],
+					checks: [{ name: "check", state: "failure" }],
+				});
 				if (!verdict) return { kind: "needs_review", pr, review: { kind: "missing", reason: "no review" }, mode: "full" };
 				return { kind: "ready_to_land", pr };
-			},
-			publishEvidence: async () => {
-				trace.push("publish");
-				published = r.branchSha(branch);
-				return { kind: "published", ok: true, url: "https://github.com/acme/app/pull/12#issuecomment-1", reasons: [] };
 			},
 			postVerdict: async (_pr, v) => {
 				trace.push(`verdict ${v.kind}`);
 				verdict = true;
 				return { header: "Gate", url: "https://github.com/acme/app/pull/12#issuecomment-2", patchId: P1, patchIdU0: P1 };
 			},
-			landPr: async () => {
+			landPr: async (prRef, issueRef) => {
 				trace.push("land");
+				landedWith.push(refKey(prRef), refKey(issueRef));
 				landed = true;
 				return { kind: "merged", head: r.branchSha(branch) ?? "", rebased: false, patchId: P1 };
 			},
+			assessTransit: closed,
 		});
 
 		const result = await run(r, spec.ref, port);
 		expect(result.state.status).toBe("completed");
-		expect(trace).toEqual(["publish", "verdict pass", "land"]);
+		expect(result.state.items[spec.key]?.stage.kind).toBe("merged_to_transit");
+		expect(trace).toEqual(["verdict pass", "land"]);
+		expect(landedWith).toEqual(["acme/app#12", "acme/app#7"]);
 		const [deliver, review] = r.entries();
 		expect([deliver?.role, review?.role]).toEqual(["deliver", "review"]);
 		expect(deliver?.head).toBe(r.mainSha);
+		expect(deliver?.brief).toContain(transitBranch);
 		expect(review?.head).toBe(r.branchSha(branch) ?? "");
+		expect(r.branchSha(transitBranch)).toBe(r.mainSha);
 		for (const entry of r.entries()) expect(entry.brief).toContain(`\`${entry.cwd}\``);
 	}, 60_000);
 
@@ -181,8 +201,9 @@ describe("agenda daemon with real git, store, seat host and an omp rpc peer", ()
 			loadGraph: async () => graph,
 			assessItem: async (): Promise<ItemAssessment> =>
 				r.branchSha(branch) === before
-					? { kind: "ci_failed", pr: prSnap(12, before, { headRefName: branch }), failedChecks: ["test"] }
-					: { kind: "closed" },
+					? { kind: "needs_publish", pr: prSnap(12, before, { headRefName: branch }), reasons: ["PR 正文缺少 ## 实现说明"] }
+					: merged(r),
+			assessTransit: closed,
 		});
 		const result = await run(r, spec.ref, port);
 		expect(result.state.status).toBe("completed");
@@ -206,6 +227,7 @@ describe("agenda daemon with real git, store, seat host and an omp rpc peer", ()
 				if (assessCalls <= 2) throw new Error("gh: HTTP 502 Bad Gateway");
 				return { kind: "closed" };
 			},
+			assessTransit: closed,
 		});
 		const result = await run(r, spec.ref, port);
 		expect(result.state.status).toBe("completed");
@@ -216,61 +238,163 @@ describe("agenda daemon with real git, store, seat host and an omp rpc peer", ()
 		]);
 	}, 60_000);
 
-	test("a tree whose children are merged opens its missing tree PRs and lands them", async () => {
-		const r = rig("tree-close", "submit");
+	test("a state.json from the previous version is discarded with an event and the agenda is rebuilt from GitHub", async () => {
+		const r = rig("legacy-state", "submit");
+		const file = stateFilePath(r.dataDir, agendaIdForRef(spec.ref));
+		mkdirSync(dirname(file), { recursive: true });
+		writeFileSync(
+			file,
+			JSON.stringify({ version: 2, agendaId: agendaIdForRef(spec.ref), rootKey: spec.key, integration: null, closure: null }),
+		);
+		const port = contract({
+			loadGraph: async () => graph,
+			assessItem: async () => ({ kind: "closed" }),
+			assessTransit: closed,
+		});
+		const result = await run(r, spec.ref, port);
+		expect(result.state.status).toBe("completed");
+		expect(result.state.version).toBe(3);
+		const reset = result.events.find((e) => e.kind === "state_reset");
+		expect(reset?.detail).toBe("state.version: expected 3, found 2");
+	}, 60_000);
+
+	test("a tree whose items are merged opens its transit PRs, keeps polling while CI is pending, then lands", async () => {
+		const r = rig("transit-close", "submit");
 		const tree = treeGraph([child(2)], null);
 		const trace: string[] = [];
 		let opened = false;
+		let pending = 2;
 		let landed = false;
 		const port = contract({
 			loadGraph: async () => tree,
-			assessItem: async () => ({ kind: "merged_to_buffer", mergeCommit: r.mainSha, prNumber: 20, mergedAt: "2026-12-01T00:00:00Z" }),
-			assessTreeClosure: async () =>
-				landed
-					? { kind: "closed" }
-					: opened
-						? { kind: "ready_to_land", treePrs: [{ repo, pr: ref(30) }], repos: [repo] }
-						: { kind: "needs_tree_prs", missingRepos: [repo], problems: [] },
+			assessItem: async () => merged(r),
+			assessTransit: async (): Promise<TransitAssessment> => {
+				if (landed) return { kind: "closed" };
+				if (!opened) return { kind: "needs_transit_prs", missingRepos: [repo] };
+				if (pending > 0) {
+					pending -= 1;
+					return { kind: "waiting_ci", reasons: ["acme/app#30 check：pending"] };
+				}
+				return { kind: "ready_to_land", treePrs: [{ repo, pr: ref(30) }], repos: [repo] };
+			},
 			openTreePrs: async (rootRef, repos) => {
 				trace.push(`open ${rootRef.number} ${repos.map((x) => `${x.owner}/${x.name}`).join(",")}`);
 				opened = true;
 				return [{ repo, pr: ref(30), url: "https://github.com/acme/app/pull/30" }];
 			},
 			landTree: async () => {
-				trace.push("land tree");
+				trace.push(`land transit pending=${pending}`);
 				landed = true;
 				return { kind: "merged", landedPrs: [ref(30)] };
 			},
 		});
 		const result = await run(r, tree.root, port);
 		expect(result.state.status).toBe("completed");
-		expect(trace).toEqual(["open 1 acme/app", "land tree"]);
+		expect(trace).toEqual(["open 1 acme/app", "land transit pending=0"]);
 	}, 60_000);
 
-	test("integration evidence is recorded inside the seat's read-only checkout of the buffer branch", async () => {
-		const r = rig("integration-cwd", "integration_evidence");
-		const buffer = r.pushBranch("tree/acme-app-1", "buffer.txt");
-		const tree = treeGraph([child(2)], child(4, { kind: "integration", composed: [ref(2)] }));
-		const recorded: { cwd: string | null; checkouts: readonly string[] | null }[] = [];
+	test("acceptance evidence for a tree is recorded on the acceptance issue inside a read-only checkout of the transit branch", async () => {
+		const r = rig("acceptance-tree", "acceptance_evidence");
+		const transitSha = r.pushBranch("tree/acme-app-1", "transit.txt");
+		const acceptance = child(4, { kind: "integration", composed: [ref(2)] });
+		const tree = treeGraph([child(2)], acceptance);
+		const recorded: { issue: string; cwd: string | null; checkouts: readonly string[] | null }[] = [];
 		const port = contract({
 			loadGraph: async () => tree,
-			assessItem: async () => ({ kind: "merged_to_buffer", mergeCommit: buffer, prNumber: 20, mergedAt: "2026-12-01T00:00:00Z" }),
-			assessIntegration: async () =>
+			assessItem: async () => merged(r),
+			assessTransit: async (): Promise<TransitAssessment> =>
 				recorded.length > 0
 					? { kind: "closed" }
-					: { kind: "needs_evidence", reasons: ["结果 1 缺少证据"], nextActions: [], check: check(false) },
-			assessTreeClosure: async () => ({ kind: "closed" }),
+					: { kind: "needs_evidence", target: acceptance.ref, reasons: ["结果 1 缺少证据"], nextActions: [], check: check(false) },
 			recordRunEvidence: async (input) => {
-				recorded.push({ cwd: input.cwd ?? null, checkouts: input.checkouts ?? null });
+				recorded.push({ issue: refKey(input.issue), cwd: input.cwd ?? null, checkouts: input.checkouts ?? null });
 				return 0;
 			},
 		});
 		const result = await run(r, tree.root, port);
 		expect(result.state.status).toBe("completed");
 		const [seat] = r.entries();
-		expect(seat?.role).toBe("integration");
-		expect(seat?.head).toBe(buffer);
-		expect(recorded).toEqual([{ cwd: seat?.cwd ?? "", checkouts: [seat?.cwd ?? ""] }]);
+		expect(seat?.role).toBe("acceptance");
+		expect(seat?.head).toBe(transitSha);
+		expect(seat?.brief).toContain("acme/app#4");
+		expect(recorded).toEqual([{ issue: "acme/app#4", cwd: seat?.cwd ?? "", checkouts: [seat?.cwd ?? ""] }]);
+	}, 60_000);
+
+	test("acceptance evidence for a single issue is recorded on the root issue while the transit PR is the evidence target", async () => {
+		const r = rig("acceptance-single", "acceptance_evidence");
+		const transitSha = r.pushBranch(transitBranch, "transit.txt");
+		const recorded: string[] = [];
+		const port = contract({
+			loadGraph: async () => graph,
+			assessItem: async () => merged(r),
+			assessTransit: async (): Promise<TransitAssessment> =>
+				recorded.length > 0
+					? { kind: "closed" }
+					: { kind: "needs_evidence", target: ref(30), reasons: ["结果 1 缺少证据"], nextActions: [], check: check(false) },
+			recordRunEvidence: async (input) => {
+				recorded.push(refKey(input.issue));
+				return 0;
+			},
+		});
+		const result = await run(r, spec.ref, port);
+		expect(result.state.status).toBe("completed");
+		const [seat] = r.entries();
+		expect(seat?.role).toBe("acceptance");
+		expect(seat?.head).toBe(transitSha);
+		expect(seat?.brief).toContain("acme/app#30");
+		expect(recorded).toEqual(["acme/app#7"]);
+	}, 60_000);
+
+	test("a red transit launches a ci_fix seat on the transit branch whose brief names the failing head and checks", async () => {
+		const r = rig("ci-fix", "submit");
+		const transitSha = r.pushBranch(transitBranch, "transit.txt");
+		const head = `acme/app@${transitSha}`;
+		const port = contract({
+			loadGraph: async () => graph,
+			assessItem: async () => merged(r),
+			assessTransit: async (): Promise<TransitAssessment> =>
+				r.entries().length > 0 ? { kind: "closed" } : { kind: "ci_failed", head, failedChecks: ["check", "lint"], prs: [ref(30)] },
+		});
+		const result = await run(r, spec.ref, port);
+		expect(result.state.status).toBe("completed");
+		const [seat] = r.entries();
+		expect(seat?.role).toBe("ci_fix");
+		expect(seat?.head).toBe(transitSha);
+		for (const fragment of [head, "check", "lint", "acme/app#30", transitBranch]) expect(seat?.brief).toContain(fragment);
+	}, 60_000);
+
+	test("a transit that stays red on the same head launches ci_fix at most maxRunsWithoutProgress times", async () => {
+		const r = rig("ci-fix-same-head", "submit");
+		const head = `acme/app@${"c".repeat(40)}`;
+		const port = contract({
+			loadGraph: async () => graph,
+			assessItem: async () => merged(r),
+			assessTransit: async (): Promise<TransitAssessment> => ({ kind: "ci_failed", head, failedChecks: ["check"], prs: [ref(30)] }),
+		});
+		const result = await run(r, spec.ref, port);
+		expect(result.exitCode).toBe(1);
+		expect(result.state.transit.stage.kind).toBe("blocked");
+		expect(r.entries().filter((e) => e.role === "ci_fix")).toHaveLength(policy.maxRunsWithoutProgress);
+	}, 60_000);
+
+	test("a transit that is still red on a new head after every fix stops for a human at maxCiFixCycles distinct heads", async () => {
+		const r = rig("ci-fix-new-heads", "submit");
+		const port = contract({
+			loadGraph: async () => graph,
+			assessItem: async () => merged(r),
+			assessTransit: async (): Promise<TransitAssessment> => ({
+				kind: "ci_failed",
+				head: `acme/app@${String(r.entries().length).padStart(40, "0")}`,
+				failedChecks: ["check"],
+				prs: [ref(30)],
+			}),
+		});
+		const result = await run(r, spec.ref, port);
+		expect(result.exitCode).toBe(1);
+		const stage = result.state.transit.stage;
+		expect(stage.kind).toBe("awaiting_human");
+		if (stage.kind === "awaiting_human") expect(stage.reason).toContain("check");
+		expect(r.entries().filter((e) => e.role === "ci_fix")).toHaveLength(policy.maxCiFixCycles - 1);
 	}, 60_000);
 
 	test("seat launch failures count against the run budget and leave no worktree behind", async () => {

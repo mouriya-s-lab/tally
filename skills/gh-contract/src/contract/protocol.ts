@@ -30,7 +30,7 @@ export type TallyGraph = {
   readonly rootTitle: string;
   readonly rootState: "OPEN" | "CLOSED";
   readonly isTree: boolean;
-  readonly bufferBranch: string | null;
+  readonly transitBranch: string;
   readonly repos: readonly Repo[];
   readonly nodes: readonly TallyNodeSpec[];
   readonly integrationNode: TallyNodeSpec | null;
@@ -68,50 +68,31 @@ export type PrSnapshot = {
   readonly lintErrors: readonly string[];
 };
 
-export type EvidenceAssessment =
-  | { readonly kind: "satisfied"; readonly viaTestOnly: boolean; readonly check: CheckResult }
-  | { readonly kind: "awaiting_ci"; readonly pendingChecks: readonly string[]; readonly check: CheckResult }
-  | { readonly kind: "ci_failed"; readonly failedChecks: readonly string[]; readonly check: CheckResult }
-  | { readonly kind: "unpushed_local_head"; readonly localHead: string; readonly prHead: string; readonly check: CheckResult }
-  | { readonly kind: "replayable"; readonly runnableCount: number; readonly manualCount: number; readonly check: CheckResult }
-  | { readonly kind: "incomplete"; readonly reasons: readonly string[]; readonly nextActions: readonly string[]; readonly check: CheckResult };
-
 export type ReviewAssessment =
   | { readonly kind: "passed"; readonly verdictUrl: string; readonly patch: PatchId }
   | { readonly kind: "failed"; readonly verdictText: string; readonly verdictUrl: string; readonly gate: number | null; readonly verdict: Verdict }
   | { readonly kind: "missing"; readonly reason: string }
   | { readonly kind: "stale"; readonly previousVerdict: string; readonly previousUrl: string; readonly staleReasons: readonly string[]; readonly mode: "incremental" | "full" };
 
-export type PrPackStatus =
-  | { readonly kind: "current"; readonly url: string }
-  | { readonly kind: "missing" }
-  | { readonly kind: "outdated"; readonly url: string; readonly reason: string };
-
 export type ItemAssessment =
   | { readonly kind: "closed" }
-  | { readonly kind: "merged_to_buffer"; readonly mergeCommit: string; readonly prNumber: number; readonly mergedAt: string }
+  | { readonly kind: "merged_to_transit"; readonly mergeCommit: string; readonly prNumber: number; readonly mergedAt: string }
   | { readonly kind: "needs_implementation"; readonly pr: PrSnapshot | null; readonly reason: string }
   | { readonly kind: "needs_publish"; readonly pr: PrSnapshot; readonly reasons: readonly string[] }
-  | { readonly kind: "waiting_ci"; readonly pr: PrSnapshot; readonly pendingChecks: readonly string[] }
-  | { readonly kind: "ci_failed"; readonly pr: PrSnapshot; readonly failedChecks: readonly string[] }
-  | { readonly kind: "evidence_replayable"; readonly pr: PrSnapshot; readonly runnableCount: number; readonly manualCount: number; readonly check: CheckResult }
-  | { readonly kind: "needs_evidence"; readonly pr: PrSnapshot; readonly assessment: EvidenceAssessment }
-  | { readonly kind: "needs_evidence_publish"; readonly pr: PrSnapshot; readonly reason: string }
   | { readonly kind: "needs_review"; readonly pr: PrSnapshot; readonly review: ReviewAssessment; readonly mode: "full" | "incremental" }
   | { readonly kind: "review_failed"; readonly pr: PrSnapshot; readonly review: Extract<ReviewAssessment, { readonly kind: "failed" }> }
+  | { readonly kind: "waiting_mergeable"; readonly pr: PrSnapshot }
   | { readonly kind: "ready_to_land"; readonly pr: PrSnapshot };
 
-export type IntegrationAssessment =
+export type TransitAssessment =
   | { readonly kind: "closed" }
-  | { readonly kind: "waiting_children"; readonly unmergedChildren: readonly string[] }
-  | { readonly kind: "evidence_replayable"; readonly runnableCount: number; readonly manualCount: number; readonly check: CheckResult }
-  | { readonly kind: "needs_evidence"; readonly reasons: readonly string[]; readonly nextActions: readonly string[]; readonly check: CheckResult }
-  | { readonly kind: "published"; readonly packUrl: string };
-
-export type TreeClosureAssessment =
-  | { readonly kind: "closed" }
-  | { readonly kind: "needs_tree_prs"; readonly missingRepos: readonly Repo[]; readonly problems: readonly Diagnostic[] }
-  | { readonly kind: "waiting"; readonly reasons: readonly string[] }
+  | { readonly kind: "waiting_items"; readonly unmerged: readonly string[] }
+  | { readonly kind: "needs_transit_prs"; readonly missingRepos: readonly Repo[] }
+  | { readonly kind: "waiting_ci"; readonly reasons: readonly string[] }
+  | { readonly kind: "ci_failed"; readonly head: string; readonly failedChecks: readonly string[]; readonly prs: readonly Ref[] }
+  | { readonly kind: "evidence_replayable"; readonly target: Ref; readonly runnableCount: number; readonly manualCount: number; readonly check: CheckResult }
+  | { readonly kind: "needs_evidence"; readonly target: Ref; readonly reasons: readonly string[]; readonly nextActions: readonly string[]; readonly check: CheckResult }
+  | { readonly kind: "needs_evidence_publish"; readonly target: Ref; readonly reason: string }
   | { readonly kind: "blocked"; readonly problems: readonly Diagnostic[] }
   | { readonly kind: "ready_to_land"; readonly treePrs: readonly { readonly repo: Repo; readonly pr: Ref }[]; readonly repos: readonly Repo[] };
 

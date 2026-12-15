@@ -1,7 +1,7 @@
-import { type CheckResult, checkEvidence, outcomeVerdict } from "../evidence/check.ts";
-import { bufferMerge, integrationMerges, resolve, runCheck } from "../evidence/publish.ts";
+import { type CheckResult, outcomeVerdict } from "../evidence/check.ts";
+import { resolvePublishTarget, runCheck, transitMerge } from "../evidence/publish.ts";
 import { type EvidenceRecord, loadRecordsDetailed, tail } from "../evidence/record.ts";
-import { packComplete, parsePack, type RecordDetail, renderPack, toPack } from "../evidence/render.ts";
+import { type Pack, type PackHead, packComplete, parsePack, type RecordDetail, renderPack, toPack } from "../evidence/render.ts";
 import { type ReplayOptions, type ReplayReport, replayEvidence, selectReplayCandidates } from "../evidence/replay.ts";
 import { scanSecrets } from "../evidence/secrets.ts";
 import { gateEntries, headerFor, latestValid, type Verdict, verdictText } from "../gate.ts";
@@ -14,33 +14,29 @@ import {
   type MergedPr,
   type PrData,
   postComment,
-  repoDefaultBranch,
 } from "../github.ts";
-import { codeRepo, isRootText, outcomesDigest, parseIssue, parseRoot } from "../issue.ts";
+import { codeRepo, type IssueBody, isRootText, outcomesDigest, parseIssue, parseRoot } from "../issue.ts";
 import { type LandOutcome, landPrDetailed, type TreeLandOutcome, landTreeDetailed } from "../land.ts";
 import { checkTree } from "../lint.ts";
-import { treeStatus } from "../merge.ts";
+import { packCoverage, packCoverageProblem, TREE_DEPS, type TreeDeps, type TreeStatus, transitPackProblems, treeStatus } from "../merge.ts";
 import { type OpenedTreePr, openTreePrs } from "../tree-pr.ts";
-import { proofOf } from "../model.ts";
-import { type PatchId, prPatchIds } from "../patch.ts";
+import { type Diagnostic, proofOf } from "../model.ts";
+import { type PatchId, type PatchIds, prPatchIds } from "../patch.ts";
 import { checkBody, checkIdentity, checkNoCode, checkPlacement, firstLine } from "../pr.ts";
 import { ghJson } from "../proc.ts";
 import { arr, field, num, obj, str } from "../json.ts";
 import { type Ref, type Repo, refKey, repoKey, sameRef, sameRepo, treeBranch } from "../ref.ts";
 import type {
   ChecksSummary,
-  EvidenceAssessment,
-  IntegrationAssessment,
   ItemAssessment,
   PostedVerdict,
-  PrPackStatus,
   PrSnapshot,
   PublishEvidenceResult,
   ReviewAssessment,
   TallyGraph,
   TallyNodeKind,
   TallyNodeSpec,
-  TreeClosureAssessment,
+  TransitAssessment,
 } from "./protocol.ts";
 
 export function classifyChecks(checks: readonly Check[]): {
@@ -62,30 +58,6 @@ export function classifyChecks(checks: readonly Check[]): {
           ? "pending"
           : "success";
   return { nonEvChecksState, pendingChecks, failedChecks, hasTestCheck };
-}
-
-export function classifyEvidence(check: CheckResult): EvidenceAssessment {
-  if (check.complete) {
-    const viaTestOnly = check.outcomes.length > 0 && check.outcomes.every((o) => o.proof.kind === "test");
-    return { kind: "satisfied", viaTestOnly, check };
-  }
-  const hasTestPending = check.outcomes.some((o) => o.proof.kind === "test" && o.proof.state === "pending");
-  const hasTestFailed = check.outcomes.some((o) => o.proof.kind === "test" && o.proof.state === "failure");
-  const selection = selectReplayCandidates(check, { staleOnly: true });
-  const firstUnpushed = selection.unpushed[0];
-  if (firstUnpushed !== undefined) {
-    return { kind: "unpushed_local_head", localHead: firstUnpushed.localHead, prHead: firstUnpushed.prHead, check };
-  }
-  if (hasTestFailed) {
-    return { kind: "ci_failed", failedChecks: ["test"], check };
-  }
-  if (hasTestPending && selection.runnable.length === 0 && selection.manual.length === 0) {
-    return { kind: "awaiting_ci", pendingChecks: ["test"], check };
-  }
-  if (selection.runnable.length > 0) {
-    return { kind: "replayable", runnableCount: selection.runnable.length, manualCount: selection.manual.length, check };
-  }
-  return { kind: "incomplete", reasons: check.reasons, nextActions: check.nextActions, check };
 }
 
 export function classifyReview(pr: PrData, issue: IssueData, patchId: PatchId, patchIdU0: PatchId): ReviewAssessment {
@@ -116,46 +88,19 @@ export function classifyReview(pr: PrData, issue: IssueData, patchId: PatchId, p
   };
 }
 
-export function prPackStatus(
-  comments: readonly Comment[],
-  check: CheckResult,
-  patchId: PatchId,
-  patchIdU0: PatchId,
-): PrPackStatus {
-  const latest = comments
-    .flatMap((c) => {
-      const pack = parsePack(c.body);
-      return pack === null ? [] : [{ pack, url: c.url }];
-    })
-    .at(-1);
-  if (latest === undefined) return { kind: "missing" };
-  if (!packComplete(latest.pack)) return { kind: "outdated", url: latest.url, reason: "最新证据包不齐全" };
-  if (latest.pack.outcomesRev !== outcomesDigest(check.outcomes.map((x) => x.outcome))) {
-    return { kind: "outdated", url: latest.url, reason: "最新证据包采集之后预期结果的文字改过" };
-  }
-  const covers = latest.pack.heads.some(
-    (h) => (h.patchId !== null && h.patchId === patchId) || (h.patchIdU0 != null && h.patchIdU0 === patchIdU0),
-  );
-  if (!covers) return { kind: "outdated", url: latest.url, reason: `最新证据包不覆盖当前补丁 ${patchId.slice(0, 7)}` };
-  return { kind: "current", url: latest.url };
-}
-
 export function classifyItem(input: {
-  readonly node: TallyNodeSpec;
   readonly issueState: "OPEN" | "CLOSED";
-  readonly bufferMerged: { readonly mergeCommit: string; readonly prNumber: number; readonly mergedAt: string } | null;
+  readonly transitMerged: { readonly mergeCommit: string; readonly prNumber: number; readonly mergedAt: string } | null;
   readonly pr: PrSnapshot | null;
-  readonly evidence: EvidenceAssessment | null;
-  readonly pack: PrPackStatus;
   readonly review: ReviewAssessment | null;
 }): ItemAssessment {
   if (input.issueState === "CLOSED") return { kind: "closed" };
-  if (input.node.parent !== null && input.bufferMerged !== null) {
+  if (input.transitMerged !== null) {
     return {
-      kind: "merged_to_buffer",
-      mergeCommit: input.bufferMerged.mergeCommit,
-      prNumber: input.bufferMerged.prNumber,
-      mergedAt: input.bufferMerged.mergedAt,
+      kind: "merged_to_transit",
+      mergeCommit: input.transitMerged.mergeCommit,
+      prNumber: input.transitMerged.prNumber,
+      mergedAt: input.transitMerged.mergedAt,
     };
   }
   if (input.pr === null) {
@@ -173,45 +118,6 @@ export function classifyItem(input: {
   if (input.pr.lintErrors.length > 0) {
     return { kind: "needs_publish", pr: input.pr, reasons: input.pr.lintErrors };
   }
-  if (input.pr.nonEvChecksState === "failure") {
-    return { kind: "ci_failed", pr: input.pr, failedChecks: input.pr.failedChecks };
-  }
-  if (input.pr.nonEvChecksState === "pending") {
-    return { kind: "waiting_ci", pr: input.pr, pendingChecks: input.pr.pendingChecks };
-  }
-  if (input.node.kind !== "no_code") {
-    const ev = input.evidence;
-    if (ev === null) {
-      return { kind: "needs_implementation", pr: input.pr, reason: "缺少证据检查结果" };
-    }
-    switch (ev.kind) {
-      case "awaiting_ci":
-        return { kind: "waiting_ci", pr: input.pr, pendingChecks: ev.pendingChecks };
-      case "ci_failed":
-        return { kind: "ci_failed", pr: input.pr, failedChecks: ev.failedChecks };
-      case "unpushed_local_head":
-        return { kind: "needs_publish", pr: input.pr, reasons: [`本地提交 ${ev.localHead.slice(0, 7)} 尚未推送到 PR`] };
-      case "replayable":
-        return {
-          kind: "evidence_replayable",
-          pr: input.pr,
-          runnableCount: ev.runnableCount,
-          manualCount: ev.manualCount,
-          check: ev.check,
-        };
-      case "incomplete":
-        return { kind: "needs_evidence", pr: input.pr, assessment: ev };
-      case "satisfied":
-        if (!ev.viaTestOnly && input.pack.kind !== "current") {
-          return {
-            kind: "needs_evidence_publish",
-            pr: input.pr,
-            reason: input.pack.kind === "missing" ? "PR 上还没有证据包" : `${input.pack.reason}：${input.pack.url}`,
-          };
-        }
-        break;
-    }
-  }
   const rev = input.review;
   if (rev === null || rev.kind === "missing") {
     return {
@@ -228,27 +134,15 @@ export function classifyItem(input: {
     return { kind: "review_failed", pr: input.pr, review: rev };
   }
   if (input.pr.mergeable !== "MERGEABLE") {
-    return { kind: "waiting_ci", pr: input.pr, pendingChecks: [`mergeable=${input.pr.mergeable}`] };
+    return { kind: "waiting_mergeable", pr: input.pr };
   }
   return { kind: "ready_to_land", pr: input.pr };
 }
 
-async function nodeSpecOf(issue: IssueData, defaultBranchCache: Map<string, string>): Promise<TallyNodeSpec> {
+function nodeSpecOf(issue: IssueData): TallyNodeSpec {
   const parsed = parseIssue(issue.body, { repo: issue.ref.repo, hasParent: issue.parent !== null });
   const body = parsed.value;
   const repo = codeRepo(issue.body, issue.ref.repo);
-  let targetBase: string;
-  if (issue.parent !== null) {
-    targetBase = treeBranch(issue.parent);
-  } else {
-    const key = repoKey(repo);
-    let def = defaultBranchCache.get(key);
-    if (def === undefined) {
-      def = await repoDefaultBranch(repo);
-      defaultBranchCache.set(key, def);
-    }
-    targetBase = def;
-  }
   const kind: TallyNodeKind =
     body?.kind === "no-code" ? "no_code" : body?.kind === "integration" ? "integration" : "standard";
   const faces = body !== null && "scope" in body ? body.scope.faces : [];
@@ -262,7 +156,7 @@ async function nodeSpecOf(issue: IssueData, defaultBranchCache: Map<string, stri
     kind,
     parent: issue.parent,
     codeRepo: repo,
-    targetBase,
+    targetBase: treeBranch(issue.parent ?? issue.ref),
     dependsOn,
     composed,
     faces,
@@ -272,27 +166,50 @@ async function nodeSpecOf(issue: IssueData, defaultBranchCache: Map<string, stri
   };
 }
 
-export async function loadTallyGraph(rootRef: Ref): Promise<TallyGraph> {
-  const rootIssue = await getIssue(rootRef);
-  const defaultBranches = new Map<string, string>();
-  const isTree = rootIssue.subIssues.length > 0 || isRootText(rootIssue.body);
+export type GraphDeps = { readonly getIssue: (ref: Ref) => Promise<IssueData> };
+
+const GRAPH_DEPS: GraphDeps = { getIssue };
+
+function reposOf(first: Repo, specs: readonly TallyNodeSpec[]): Repo[] {
+  const repos: Repo[] = [first];
+  for (const spec of specs) {
+    if (!repos.some((r) => sameRepo(r, spec.codeRepo))) repos.push(spec.codeRepo);
+  }
+  return repos;
+}
+
+export async function loadTallyGraph(rootRef: Ref, deps: GraphDeps = GRAPH_DEPS): Promise<TallyGraph> {
+  const rootIssue = await deps.getIssue(rootRef);
+  const rootKey = refKey(rootIssue.ref);
+  const isTree = isRootText(rootIssue.body);
   const lintErrors: string[] = [];
+  if (rootIssue.parent !== null) {
+    lintErrors.push(`${rootKey} 挂在 ${refKey(rootIssue.parent)} 下：只有顶层 issue 是中转根`);
+  }
+  const children = await Promise.all(rootIssue.subIssues.map((s) => deps.getIssue(s.ref)));
+  const childSpecs = children.map((child) => nodeSpecOf(child));
 
   if (!isTree) {
     const parsed = parseIssue(rootIssue.body, { repo: rootIssue.ref.repo, hasParent: rootIssue.parent !== null });
     for (const d of parsed.diagnostics) {
       if (d.severity === "error") lintErrors.push(`${d.where}: ${d.message}`);
     }
-    const spec = await nodeSpecOf(rootIssue, defaultBranches);
+    for (const child of children) {
+      const childParsed = parseIssue(child.body, { repo: child.ref.repo, hasParent: true });
+      for (const d of childParsed.diagnostics) {
+        if (d.severity === "error") lintErrors.push(`${refKey(child.ref)} ${d.where}: ${d.message}`);
+      }
+    }
+    const rootSpec = nodeSpecOf(rootIssue);
     return {
       root: rootIssue.ref,
-      rootKey: refKey(rootIssue.ref),
+      rootKey,
       rootTitle: rootIssue.title,
       rootState: rootIssue.state,
       isTree: false,
-      bufferBranch: null,
-      repos: [spec.codeRepo],
-      nodes: [spec],
+      transitBranch: treeBranch(rootIssue.ref),
+      repos: reposOf(rootSpec.codeRepo, childSpecs),
+      nodes: [rootSpec, ...childSpecs],
       integrationNode: null,
       lintErrors,
     };
@@ -300,32 +217,23 @@ export async function loadTallyGraph(rootRef: Ref): Promise<TallyGraph> {
 
   const rootParsed = parseRoot(rootIssue.body, rootIssue.ref.repo);
   for (const d of rootParsed.diagnostics) {
-    if (d.severity === "error") lintErrors.push(`${refKey(rootIssue.ref)} ${d.where}: ${d.message}`);
+    if (d.severity === "error") lintErrors.push(`${rootKey} ${d.where}: ${d.message}`);
   }
-  const children = await Promise.all(rootIssue.subIssues.map((s) => getIssue(s.ref)));
   const toTreeNode = (issue: IssueData) => ({ ref: issue.ref, repo: issue.ref.repo, label: refKey(issue.ref), text: issue.body });
   const treeChecked = checkTree(toTreeNode(rootIssue), children.map(toTreeNode), refKey);
   for (const d of treeChecked.diagnostics) {
     if (d.severity === "error") lintErrors.push(`${d.where}: ${d.message}`);
   }
-  const nodes: TallyNodeSpec[] = [];
-  const repos: Repo[] = [rootIssue.ref.repo];
-  for (const child of children) {
-    const spec = await nodeSpecOf(child, defaultBranches);
-    nodes.push(spec);
-    if (!repos.some((r) => sameRepo(r, spec.codeRepo))) repos.push(spec.codeRepo);
-  }
-  const integrationNode = nodes.find((n) => n.kind === "integration") ?? null;
   return {
     root: rootIssue.ref,
-    rootKey: refKey(rootIssue.ref),
+    rootKey,
     rootTitle: rootIssue.title,
     rootState: rootIssue.state,
     isTree: true,
-    bufferBranch: treeBranch(rootIssue.ref),
-    repos,
-    nodes,
-    integrationNode,
+    transitBranch: treeBranch(rootIssue.ref),
+    repos: reposOf(rootIssue.ref.repo, childSpecs),
+    nodes: childSpecs,
+    integrationNode: childSpecs.find((n) => n.kind === "integration") ?? null,
     lintErrors,
   };
 }
@@ -359,30 +267,41 @@ export async function findOpenPrForIssue(node: TallyNodeSpec): Promise<Ref | nul
   return null;
 }
 
-export async function assessItem(node: TallyNodeSpec, knownPr?: Ref | null): Promise<ItemAssessment> {
-  const issue = await getIssue(node.ref);
+export type ItemDeps = {
+  readonly getIssue: (ref: Ref) => Promise<IssueData>;
+  readonly getPr: (ref: Ref) => Promise<PrData>;
+  readonly findOpenPr: (node: TallyNodeSpec) => Promise<Ref | null>;
+  readonly transitMerge: (issue: IssueData, cache: Map<string, MergedPr[]>) => Promise<MergedPr | null>;
+  readonly patchIds: (ref: Ref) => Promise<PatchIds>;
+};
+
+const ITEM_DEPS: ItemDeps = { getIssue, getPr, findOpenPr: findOpenPrForIssue, transitMerge, patchIds: prPatchIds };
+
+export async function assessItem(node: TallyNodeSpec, knownPr?: Ref | null, deps: ItemDeps = ITEM_DEPS): Promise<ItemAssessment> {
+  const issue = await deps.getIssue(node.ref);
   if (issue.state === "CLOSED") return { kind: "closed" };
-  let mergedInfo: { readonly mergeCommit: string; readonly prNumber: number; readonly mergedAt: string } | null = null;
-  if (node.parent !== null) {
-    const merged = await bufferMerge(issue, new Map<string, MergedPr[]>());
-    if (merged !== null) {
-      mergedInfo = { mergeCommit: merged.mergeCommit, prNumber: merged.ref.number, mergedAt: merged.mergedAt };
-      return classifyItem({ node, issueState: issue.state, bufferMerged: mergedInfo, pr: null, evidence: null, pack: { kind: "missing" }, review: null });
-    }
+  const merged = await deps.transitMerge(issue, new Map<string, MergedPr[]>());
+  if (merged !== null) {
+    return classifyItem({
+      issueState: issue.state,
+      transitMerged: { mergeCommit: merged.mergeCommit, prNumber: merged.ref.number, mergedAt: merged.mergedAt },
+      pr: null,
+      review: null,
+    });
   }
-  let prRef = knownPr ?? (await findOpenPrForIssue(node));
+  let prRef = knownPr ?? (await deps.findOpenPr(node));
   if (prRef === null) {
-    return classifyItem({ node, issueState: issue.state, bufferMerged: null, pr: null, evidence: null, pack: { kind: "missing" }, review: null });
+    return classifyItem({ issueState: issue.state, transitMerged: null, pr: null, review: null });
   }
-  let pr = await getPr(prRef);
+  let pr = await deps.getPr(prRef);
   if (pr.state !== "OPEN" && knownPr != null) {
-    const open = await findOpenPrForIssue(node);
+    const open = await deps.findOpenPr(node);
     if (open !== null && !sameRef(open, prRef)) {
       prRef = open;
-      pr = await getPr(open);
+      pr = await deps.getPr(open);
     }
   }
-  const { patchId, patchIdU0 } = await prPatchIds(prRef);
+  const { patchId, patchIdU0 } = await deps.patchIds(prRef);
   const checksSummary = classifyChecks(pr.checks);
   const parsedBody = parseIssue(issue.body, { repo: issue.ref.repo, hasParent: issue.parent !== null }).value;
   const lintDiags = [...checkIdentity(pr, node.ref).diagnostics, ...checkPlacement(pr, issue)];
@@ -420,74 +339,159 @@ export async function assessItem(node: TallyNodeSpec, knownPr?: Ref | null): Pro
     lintErrors,
   };
 
-  let evidence: EvidenceAssessment | null = null;
-  let pack: PrPackStatus = { kind: "missing" };
-  if (parsedBody !== null && parsedBody.kind === "standard") {
-    const loaded = await loadRecordsDetailed(issue.ref);
-    const check = await checkEvidence(
-      issue,
-      parsedBody,
-      loaded.records.map((r) => r.record),
-      { kind: "pr", pr },
-      { patch: patchId, patchU0: patchIdU0, treeOid: pr.headTreeOid ?? null, base: pr.baseRefOid },
-      { extraWarnings: loaded.warnings },
-    );
-    evidence = classifyEvidence(check);
-    pack = prPackStatus(pr.comments, check, patchId, patchIdU0);
-  }
   const review = classifyReview(pr, issue, patchId, patchIdU0);
-  return classifyItem({ node, issueState: issue.state, bufferMerged: null, pr: snapshot, evidence, pack, review });
+  return classifyItem({ issueState: issue.state, transitMerged: null, pr: snapshot, review });
 }
 
-export async function assessIntegration(node: TallyNodeSpec): Promise<IntegrationAssessment> {
-  const issue = await getIssue(node.ref);
-  if (issue.state === "CLOSED") return { kind: "closed" };
-  const parsed = parseIssue(issue.body, { repo: issue.ref.repo, hasParent: issue.parent !== null }).value;
-  if (parsed === null || parsed.kind !== "integration") {
-    return { kind: "waiting_children", unmergedChildren: ["总体验收 issue 正文解析失败"] };
-  }
-  const { merges, problems } = await integrationMerges(parsed);
-  const unmerged = problems.filter((p) => p.severity === "error").map((p) => p.where);
-  if (unmerged.length > 0) {
-    return { kind: "waiting_children", unmergedChildren: unmerged };
-  }
-  const packs = issue.comments.flatMap((c) => {
-    const pack = parsePack(c.body);
-    return pack === null ? [] : [{ pack, url: c.url }];
-  });
-  const latest = packs.at(-1);
-  if (latest !== undefined && packComplete(latest.pack) && latest.pack.outcomesRev === outcomesDigest(parsed.outcomes)) {
-    return { kind: "published", packUrl: latest.url };
-  }
-  const loaded = await loadRecordsDetailed(issue.ref);
-  const check = await checkEvidence(
-    issue,
-    parsed,
-    loaded.records.map((r) => r.record),
-    { kind: "integration", merges },
-    undefined,
-    { extraWarnings: loaded.warnings },
-  );
-  if (check.complete) {
-    return { kind: "needs_evidence", reasons: ["本地证据已齐全，待发布证据包"], nextActions: [`ghc ev publish ${refKey(issue.ref)}`], check };
-  }
-  const sel = selectReplayCandidates(check, { staleOnly: true });
-  if (sel.runnable.length > 0) {
-    return { kind: "evidence_replayable", runnableCount: sel.runnable.length, manualCount: sel.manual.length, check };
-  }
-  return { kind: "needs_evidence", reasons: check.reasons, nextActions: check.nextActions, check };
+type IntegrationBody = Extract<IssueBody, { kind: "integration" }>;
+
+function memoized(deps: TreeDeps): TreeDeps {
+  const issues = new Map<string, Promise<IssueData>>();
+  const prs = new Map<string, Promise<PrData>>();
+  const merges = new Map<string, Promise<MergedPr | null>>();
+  const checks = new Map<string, Promise<{ readonly check: CheckResult; readonly problems: readonly Diagnostic[] }>>();
+  const patches = new Map<string, Promise<PatchIds>>();
+  const once = <V>(store: Map<string, Promise<V>>, key: string, load: () => Promise<V>): Promise<V> => {
+    const hit = store.get(key);
+    if (hit !== undefined) return hit;
+    const pending = load();
+    store.set(key, pending);
+    return pending;
+  };
+  return {
+    ...deps,
+    getIssue: (ref) => once(issues, refKey(ref), () => deps.getIssue(ref)),
+    getPr: (ref) => once(prs, refKey(ref), () => deps.getPr(ref)),
+    transitMerge: (child, cache) => once(merges, refKey(child.ref), () => deps.transitMerge(child, cache)),
+    branchPatchIds: (repo, head) => once(patches, `${repoKey(repo)} ${head}`, () => deps.branchPatchIds(repo, head)),
+    runCheck: (t) => once(checks, t.kind === "pr" ? `pr ${refKey(t.pr.ref)}` : `issue ${refKey(t.issue.ref)}`, () => deps.runCheck(t)),
+  };
 }
 
-export async function assessTreeClosure(rootRef: Ref): Promise<TreeClosureAssessment> {
-  const status = await treeStatus(rootRef);
-  if (status.root.state === "CLOSED" && status.root.subIssues.every((s) => s.state === "CLOSED")) {
-    return { kind: "closed" };
+function latestPack(comments: readonly Comment[]): { readonly pack: Pack; readonly url: string } | undefined {
+  return comments
+    .flatMap((c) => {
+      const pack = parsePack(c.body);
+      return pack === null ? [] : [{ pack, url: c.url }];
+    })
+    .at(-1);
+}
+
+function evidenceGap(target: Ref, check: CheckResult): TransitAssessment {
+  const selection = selectReplayCandidates(check, { staleOnly: true });
+  if (selection.runnable.length > 0) {
+    return { kind: "evidence_replayable", target, runnableCount: selection.runnable.length, manualCount: selection.manual.length, check };
   }
-  if (status.missingTreePrRepos.length > 0) {
-    return { kind: "needs_tree_prs", missingRepos: status.missingTreePrRepos, problems: status.blocking };
+  return { kind: "needs_evidence", target, reasons: check.reasons, nextActions: check.nextActions, check };
+}
+
+function treePackProblem(issue: IssueData, body: IntegrationBody): string | null {
+  const latest = latestPack(issue.comments);
+  if (latest === undefined) return `${refKey(issue.ref)} 上没有证据包`;
+  if (!packComplete(latest.pack)) return `最新证据包不齐全：${latest.url}`;
+  if (latest.pack.outcomesRev !== outcomesDigest(body.outcomes)) return `最新证据包采集之后预期结果的文字改过：${latest.url}`;
+  return null;
+}
+
+async function coverageGaps(heads: readonly PackHead[], tips: TreeStatus["transitTips"], transit: string, deps: TreeDeps): Promise<string[]> {
+  const gaps: string[] = [];
+  for (const tip of tips) {
+    const problem = packCoverageProblem(await packCoverage(heads, tip.repo, tip.head, deps.branchPatchIds), transit);
+    if (problem !== null) gaps.push(problem.message);
   }
+  return gaps;
+}
+
+async function treeEvidence(issue: IssueData, body: IntegrationBody, status: TreeStatus, transit: string, deps: TreeDeps): Promise<TransitAssessment | null> {
+  const key = refKey(issue.ref);
+  const problem = treePackProblem(issue, body);
+  const latest = latestPack(issue.comments);
+  const published = latest === undefined ? [] : await coverageGaps(latest.pack.heads, status.transitTips, transit, deps);
+  if (problem === null && published.length === 0) return null;
+  const { check } = await deps.runCheck({ kind: "issue", issue, body });
+  if (!check.complete) return evidenceGap(issue.ref, check);
+  const taken = await coverageGaps(toPack(check, new Date().toISOString()).heads, status.transitTips, transit, deps);
+  if (taken.length > 0) {
+    return {
+      kind: "needs_evidence",
+      target: issue.ref,
+      reasons: taken.map((gap) => `现有记录生成的证据包仍对应旧的中转补丁：${gap}`),
+      nextActions: [`在 ${transit} 当前 HEAD 的检出上重采 ${key} 的全部结果（ghc ev plan ${key} 列出步骤），再 ghc ev publish ${key}`],
+      check,
+    };
+  }
+  return {
+    kind: "needs_evidence_publish",
+    target: issue.ref,
+    reason: problem ?? `最新证据包对应的补丁与当前中转补丁不同，记录已在当前补丁上重采：${published.join("；")}`,
+  };
+}
+
+async function rootEvidence(root: IssueData, treePrs: TreeStatus["treePrs"], deps: TreeDeps): Promise<TransitAssessment | null> {
+  const body = parseIssue(root.body, { repo: root.ref.repo, hasParent: false }).value;
+  if (body?.kind !== "standard") return null;
+  const rootRepo = codeRepo(root.body, root.ref.repo);
+  const transit = treePrs.find((t) => sameRepo(t.repo, rootRepo));
+  if (transit === undefined) return null;
+  const pr = await deps.getPr(transit.pr);
+  const { check } = await deps.runCheck({ kind: "pr", pr, issue: root, body });
+  if (!check.complete) return evidenceGap(pr.ref, check);
+  if (!check.outcomes.some((x) => x.proof.kind === "records")) return null;
+  const problems = transitPackProblems(pr, body, check);
+  return problems.length === 0 ? null : { kind: "needs_evidence_publish", target: pr.ref, reason: problems.map((p) => p.message).join("；") };
+}
+
+export async function assessTransit(graph: TallyGraph, deps: TreeDeps = TREE_DEPS): Promise<TransitAssessment> {
+  const d = memoized(deps);
+  const root = await d.getIssue(graph.root);
+  if (root.state === "CLOSED" && root.subIssues.every((s) => s.state === "CLOSED")) return { kind: "closed" };
+
+  const isTree = isRootText(root.body);
+  const subs = await Promise.all(root.subIssues.map((s) => d.getIssue(s.ref)));
+  const acceptances = isTree
+    ? subs.flatMap((issue) => {
+        const body = parseIssue(issue.body, { repo: issue.ref.repo, hasParent: true }).value;
+        return body?.kind === "integration" ? [{ issue, body }] : [];
+      })
+    : [];
+  const items = [...(isTree ? [] : [root]), ...subs.filter((s) => !acceptances.some((a) => sameRef(a.issue.ref, s.ref)))];
+  const cache = new Map<string, MergedPr[]>();
+  const unmerged: string[] = [];
+  for (const item of items) {
+    if (item.state === "CLOSED") continue;
+    if ((await d.transitMerge(item, cache)) === null) unmerged.push(refKey(item.ref));
+  }
+  if (unmerged.length > 0) return { kind: "waiting_items", unmerged };
+
+  const status = await treeStatus(graph.root, d);
+  if (status.missingTreePrRepos.length > 0) return { kind: "needs_transit_prs", missingRepos: status.missingTreePrRepos };
+
+  const checked = (await Promise.all(status.treePrs.map((t) => d.getPr(t.pr)))).map((pr) => ({ pr, ...classifyChecks(pr.checks) }));
+  const failing = checked.filter((c) => c.failedChecks.length > 0);
+  if (failing.length > 0) {
+    return {
+      kind: "ci_failed",
+      head: failing
+        .map((c) => `${repoKey(c.pr.ref.repo)}@${c.pr.headRefOid}`)
+        .sort()
+        .join(","),
+      failedChecks: [...new Set(failing.flatMap((c) => c.failedChecks))],
+      prs: failing.map((c) => c.pr.ref),
+    };
+  }
+  const pending = checked.flatMap((c) => c.pendingChecks.map((name) => `${refKey(c.pr.ref)} ${name}：pending`));
+  if (pending.length > 0) return { kind: "waiting_ci", reasons: pending };
+
+  const acceptance = acceptances[0];
+  const evidence = isTree
+    ? acceptance === undefined
+      ? null
+      : await treeEvidence(acceptance.issue, acceptance.body, status, graph.transitBranch, d)
+    : await rootEvidence(root, status.treePrs, d);
+  if (evidence !== null) return evidence;
+
   if (status.blocking.length > 0) return { kind: "blocked", problems: status.blocking };
-  if (status.waiting.length > 0) return { kind: "waiting", reasons: status.waiting.map((p) => `${p.where}: ${p.message}`) };
+  if (status.waiting.length > 0) return { kind: "waiting_ci", reasons: status.waiting.map((p) => `${p.where}: ${p.message}`) };
   return { kind: "ready_to_land", treePrs: status.treePrs, repos: status.repos };
 }
 
@@ -495,15 +499,12 @@ export async function openMissingTreePrs(rootRef: Ref, repos: readonly Repo[]): 
   return openTreePrs(rootRef, repos);
 }
 
-export async function replayTargetEvidence(ref: Ref, opts?: ReplayOptions): Promise<ReplayReport> {
-  return replayEvidence(ref, opts);
+export async function replayTargetEvidence(target: Ref, opts?: ReplayOptions): Promise<ReplayReport> {
+  return replayEvidence(target, opts);
 }
 
-export async function publishTargetEvidence(ref: Ref): Promise<PublishEvidenceResult> {
-  const t = await resolve(ref);
-  if (t.body.kind === "no-code") {
-    return { kind: "skipped_test_only" };
-  }
+export async function publishTargetEvidence(target: Ref): Promise<PublishEvidenceResult> {
+  const t = await resolvePublishTarget(target);
   const { check, problems } = await runCheck(t);
   const errorProblems = problems.filter((p) => p.severity === "error");
   const ok = check.complete && errorProblems.length === 0;
@@ -538,8 +539,8 @@ export async function publishTargetEvidence(ref: Ref): Promise<PublishEvidenceRe
     return { kind: "blocked_secrets", reasons: hits.map((h) => `疑似凭据（${h.kind}）在 ${h.where} 第 ${h.line} 行`) };
   }
   const pack = toPack(check, new Date().toISOString());
-  const target = t.kind === "pr" ? t.pr.ref : t.issue.ref;
-  const url = await postComment(target, renderPack(pack, det, check));
+  const destination = t.kind === "pr" ? t.pr.ref : t.issue.ref;
+  const url = await postComment(destination, renderPack(pack, det, check));
   return {
     kind: "published",
     ok,

@@ -8,11 +8,9 @@ export type { LandOutcome, TreeLandOutcome } from "../land.ts";
 export { type OpenedTreePr, renderTreePrBody } from "../tree-pr.ts";
 export { parseRef, parseRepo, type Ref, type Repo, refKey, repoKey, sameRef, sameRepo, treeBranch } from "../ref.ts";
 export {
-  assessIntegration,
   assessItem,
-  assessTreeClosure,
+  assessTransit,
   classifyChecks,
-  classifyEvidence,
   classifyItem,
   classifyReview,
   findOpenPrForIssue,
@@ -23,17 +21,13 @@ export {
   openMissingTreePrs,
   outcomeCountSummary,
   postReviewVerdict,
-  prPackStatus,
   publishTargetEvidence,
   replayTargetEvidence,
 } from "./probe.ts";
 export type {
   ChecksSummary,
-  EvidenceAssessment,
-  IntegrationAssessment,
   ItemAssessment,
   PostedVerdict,
-  PrPackStatus,
   PrSnapshot,
   PublishEvidenceResult,
   ReviewAssessment,
@@ -41,5 +35,5 @@ export type {
   TallyGraph,
   TallyNodeKind,
   TallyNodeSpec,
-  TreeClosureAssessment,
+  TransitAssessment,
 } from "./protocol.ts";

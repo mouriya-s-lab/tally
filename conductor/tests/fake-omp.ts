@@ -2,7 +2,7 @@
 import { appendFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
-export type FakeRole = "deliver" | "review" | "integration";
+export type FakeRole = "deliver" | "review" | "ci_fix" | "acceptance";
 export type FakeLogEntry = {
 	readonly pid: number;
 	readonly role: FakeRole;
@@ -13,7 +13,7 @@ export type FakeLogEntry = {
 	readonly prompt: string;
 	readonly plan: "calls" | "stall";
 };
-export type FakeScenario = "submit" | "push" | "stall_once" | "integration_evidence";
+export type FakeScenario = "submit" | "push" | "stall_once" | "acceptance_evidence";
 
 type FakeCall = { readonly tool: string; readonly args: Readonly<Record<string, unknown>> };
 type FakePlan = { readonly kind: "calls"; readonly calls: readonly FakeCall[] } | { readonly kind: "stall" };
@@ -41,11 +41,11 @@ function plan(scenario: FakeScenario, role: FakeRole, cwd: string, argv: readonl
 			return argv.includes("--resume")
 				? { kind: "calls", calls: [{ tool: "tally_submit", args: { summary: "resumed" } }] }
 				: { kind: "stall" };
-		case "integration_evidence":
+		case "acceptance_evidence":
 			return {
 				kind: "calls",
 				calls: [
-					{ tool: "tally_record_evidence", args: { results: [1], shows: "buffer head", quotes: ["a"], command: "git rev-parse HEAD" } },
+					{ tool: "tally_record_evidence", args: { results: [1], shows: "transit head", quotes: ["a"], command: "git rev-parse HEAD" } },
 					{ tool: "tally_submit", args: { summary: "accepted" } },
 				],
 			};
@@ -68,7 +68,13 @@ if (import.meta.main) {
 	let nextTool = 0;
 
 	const roleOf = (text: string): FakeRole =>
-		text.includes("Review Seat") ? "review" : text.includes("Integration Acceptance Seat") ? "integration" : "deliver";
+		text.includes("Review Seat")
+			? "review"
+			: text.includes("CI Fix Seat")
+				? "ci_fix"
+				: text.includes("Acceptance Seat")
+					? "acceptance"
+					: "deliver";
 
 	const runPrompt = async (id: string, text: string): Promise<void> => {
 		brief ??= text;

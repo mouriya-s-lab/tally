@@ -1,14 +1,15 @@
 // `ghc merge-ready`: the preconditions for merging a PR that delivers one issue, or for merging an issue tree into the default branch.
 
-import { bufferMerge, integrationMerges } from "./evidence/publish.ts";
-import { packComplete, parsePack } from "./evidence/render.ts";
+import { type CheckResult, describe } from "./evidence/check.ts";
+import { integrationMerges, runCheck, type Target, transitMerge } from "./evidence/publish.ts";
+import { type PackHead, packComplete, parsePack } from "./evidence/render.ts";
 import { gateEntries, latestValid, verdictText } from "./gate.ts";
 import { branchHead, compareDiff, getIssue, getPr, type IssueData, type MergedPr, type PrData, prsFrom, repoDefaultBranch } from "./github.ts";
-import { outcomesDigest, parseIssue } from "./issue.ts";
+import { codeRepo, type IssueBody, isRootText, outcomesDigest, parseIssue } from "./issue.ts";
 import { formatDiagnostic } from "./lint.ts";
 import { type Diagnostic, err } from "./model.ts";
 import { type CommandStatus, type JsonEnvelope, writeJson } from "./output.ts";
-import { type PatchId, patchIdsOfDiff, prPatchIds } from "./patch.ts";
+import { type PatchId, type PatchIds, patchIdsOfDiff, prPatchIds } from "./patch.ts";
 import { checkBody, checkIdentity, checkNoCode, checkPlacement, checkTreePr } from "./pr.ts";
 import { type Ref, type Repo, refKey, repoKey, sameRef, sameRepo, treeBranch } from "./ref.ts";
 
@@ -88,19 +89,120 @@ export type TreeStatus = {
   readonly root: IssueData;
   readonly repos: readonly Repo[];
   readonly treePrs: readonly { readonly repo: Repo; readonly pr: Ref }[];
+  readonly transitTips: readonly { readonly repo: Repo; readonly head: string }[];
   readonly problems: readonly Diagnostic[];
   readonly missingTreePrRepos: readonly Repo[];
   readonly waiting: readonly Diagnostic[];
   readonly blocking: readonly Diagnostic[];
 };
 
-export async function treeStatus(rootRef: Ref): Promise<TreeStatus> {
-  const root = await getIssue(rootRef);
-  const d: Diagnostic[] = [];
-  if (root.subIssues.length === 0) {
-    const notRoot = err(refKey(rootRef), "没有 sub-issue，不是树根");
-    return { root, repos: [], treePrs: [], problems: [notRoot], missingTreePrRepos: [], waiting: [], blocking: [notRoot] };
+export type TreeDeps = {
+  readonly getIssue: (ref: Ref) => Promise<IssueData>;
+  readonly getPr: (ref: Ref) => Promise<PrData>;
+  readonly prsFrom: (repo: Repo, head: string, state: "open" | "merged") => Promise<Ref[]>;
+  readonly branchHead: (repo: Repo, branch: string) => Promise<string | null>;
+  readonly branchPatchIds: (repo: Repo, head: string) => Promise<PatchIds>;
+  readonly transitMerge: (child: IssueData, cache: Map<string, MergedPr[]>) => Promise<MergedPr | null>;
+  readonly integrationMerges: (body: Extract<IssueBody, { kind: "integration" }>) => Promise<{ readonly problems: readonly Diagnostic[] }>;
+  readonly runCheck: (t: Target) => Promise<{ readonly check: CheckResult; readonly problems: readonly Diagnostic[] }>;
+};
+
+export const TREE_DEPS: TreeDeps = {
+  getIssue,
+  getPr,
+  prsFrom,
+  branchHead,
+  branchPatchIds: async (repo, head) => patchIdsOfDiff(await compareDiff(repo, await repoDefaultBranch(repo), head)),
+  transitMerge,
+  integrationMerges: (body) => integrationMerges(body),
+  runCheck: (t) => runCheck(t),
+};
+
+type StandardBody = Extract<IssueBody, { kind: "standard" }>;
+
+const shortPatch = (p: PatchId | null | undefined): string => (p == null ? "无" : p.slice(0, 7));
+
+export type PackCoverage =
+  | { readonly kind: "covered" }
+  | { readonly kind: "no_checkout"; readonly repo: Repo }
+  | { readonly kind: "patch_differs"; readonly repo: Repo; readonly packed: PatchId | null; readonly current: PatchId };
+
+export async function packCoverage(heads: readonly PackHead[], repo: Repo, tip: string, branchPatchIds: TreeDeps["branchPatchIds"]): Promise<PackCoverage> {
+  const packed = heads.find((h) => sameRepo(h.repo, repo));
+  if (packed === undefined) return { kind: "no_checkout", repo };
+  if (packed.head === tip) return { kind: "covered" };
+  const current = await branchPatchIds(repo, tip);
+  const patchMatches =
+    (packed.patchId !== null && packed.patchId === current.patchId) || (packed.patchIdU0 != null && packed.patchIdU0 === current.patchIdU0);
+  return patchMatches ? { kind: "covered" } : { kind: "patch_differs", repo, packed: packed.patchId, current: current.patchId };
+}
+
+export function packCoverageProblem(coverage: PackCoverage, transit: string): Diagnostic | null {
+  switch (coverage.kind) {
+    case "covered":
+      return null;
+    case "no_checkout":
+      return err(repoKey(coverage.repo), `总体验收证据包里没有 ${repoKey(coverage.repo)} 的检出：在 ${transit} 上重采再发布`);
+    case "patch_differs":
+      return err(
+        repoKey(coverage.repo),
+        `总体验收证据与 ${transit} 当前补丁不等（证据包 patch ${shortPatch(coverage.packed)}，当前 ${shortPatch(coverage.current)}）：在 ${transit} 上重采再发布`,
+      );
   }
+}
+
+export function transitPackProblems(pr: PrData, body: StandardBody, check: CheckResult): Diagnostic[] {
+  const where = refKey(pr.ref);
+  const latest = pr.comments
+    .flatMap((c) => {
+      const pack = parsePack(c.body);
+      return pack === null ? [] : [{ pack, url: c.url }];
+    })
+    .at(-1);
+  if (latest === undefined) return [err(where, `中转 PR 上没有证据包：先 ghc ev publish ${where}`)];
+  const d: Diagnostic[] = [];
+  if (!packComplete(latest.pack)) d.push(err(where, `最新证据包不齐全：${latest.url}`));
+  if (latest.pack.outcomesRev !== outcomesDigest(body.outcomes)) d.push(err(where, `最新证据包采集之后预期结果的文字改过：${latest.url}`));
+  const current = check.heads[0];
+  const packed = current === undefined ? undefined : latest.pack.heads.find((h) => sameRepo(h.repo, current.repo));
+  const covers =
+    current !== undefined &&
+    packed !== undefined &&
+    (packed.head === current.head ||
+      (packed.patchId !== null && packed.patchId === current.patchId) ||
+      (packed.patchIdU0 != null && packed.patchIdU0 === current.patchIdU0));
+  if (!covers) {
+    d.push(err(where, `最新证据包与中转 PR 当前补丁不等（证据包 patch ${shortPatch(packed?.patchId)}，当前 ${shortPatch(current?.patchId)}）：在中转分支 HEAD 的检出上重采再 ghc ev publish ${where}`));
+  }
+  return d;
+}
+
+async function transitAcceptanceProblems(pr: PrData, root: IssueData, body: StandardBody, deps: TreeDeps): Promise<Diagnostic[]> {
+  const where = refKey(pr.ref);
+  const { check, problems } = await deps.runCheck({ kind: "pr", pr, issue: root, body });
+  const d: Diagnostic[] = problems.map((x) => ({ ...x, where: `${where} ${x.where}` }));
+  if (!check.complete) {
+    d.push(err(where, `${refKey(root.ref)} 的证据在中转 PR 上不齐全：\n${describe(check)}`));
+    return d;
+  }
+  if (check.outcomes.some((x) => x.proof.kind === "records")) d.push(...transitPackProblems(pr, body, check));
+  return d;
+}
+
+export async function treeStatus(rootRef: Ref, deps: TreeDeps = TREE_DEPS): Promise<TreeStatus> {
+  const root = await deps.getIssue(rootRef);
+  const rootKey = refKey(root.ref);
+  const notRoot = (message: string): TreeStatus => {
+    const problem = err(rootKey, message);
+    return { root, repos: [], treePrs: [], transitTips: [], problems: [problem], missingTreePrRepos: [], waiting: [], blocking: [problem] };
+  };
+  if (root.parent !== null) return notRoot(`挂在 ${refKey(root.parent)} 下：只有顶层 issue 是中转根`);
+  const isTree = isRootText(root.body);
+  if (isTree && root.subIssues.length === 0) return notRoot("树根没有 sub-issue");
+  const rootBody = isTree ? null : parseIssue(root.body, { repo: root.ref.repo, hasParent: false }).value;
+  if (!isTree && (rootBody === null || rootBody.kind === "integration")) return notRoot("正文不合契约：先 ghc lint 修复");
+  const acceptanceBody = rootBody?.kind === "standard" ? rootBody : null;
+  const d: Diagnostic[] = [];
   const missingTreePrRepos: Repo[] = [];
   const missingTreePr: Diagnostic[] = [];
   const waiting: Diagnostic[] = [];
@@ -108,19 +210,20 @@ export async function treeStatus(rootRef: Ref): Promise<TreeStatus> {
     waiting.push(x);
     d.push(x);
   };
-  const buffer = treeBranch(root.ref);
+  const transit = treeBranch(root.ref);
+  const rootRepo = codeRepo(root.body, root.ref.repo);
   const cache = new Map<string, MergedPr[]>();
-  const repos: Repo[] = [root.ref.repo];
-  let integration: { data: IssueData; heads: readonly { repo: Repo; head: string; patchId: PatchId | null; patchIdU0?: PatchId | null }[] | null; composed: readonly Ref[] } | null = null;
-  const others: IssueData[] = [];
+  const repos: Repo[] = [rootRepo];
+  let integration: { data: IssueData; heads: readonly PackHead[] | null; composed: readonly Ref[] } | null = null;
+  const items: IssueData[] = isTree ? [] : [root];
   for (const s of root.subIssues) {
-    const data = await getIssue(s.ref);
-    const p = parseIssue(data.body, { repo: data.ref.repo, hasParent: true });
-    if (p.value?.kind !== "integration") {
-      others.push(data);
+    const data = await deps.getIssue(s.ref);
+    const p = isTree ? parseIssue(data.body, { repo: data.ref.repo, hasParent: true }) : null;
+    if (p?.value?.kind !== "integration") {
+      items.push(data);
       continue;
     }
-    const { problems } = await integrationMerges(p.value);
+    const { problems } = await deps.integrationMerges(p.value);
     d.push(...problems);
     const packs = data.comments.flatMap((c) => {
       const pack = parsePack(c.body);
@@ -134,70 +237,70 @@ export async function treeStatus(rootRef: Ref): Promise<TreeStatus> {
     }
     integration = { data, heads: latest?.pack.heads ?? null, composed: p.value.composed };
   }
-  if (integration === null) d.push(err(refKey(rootRef), "树里没有总体验收 issue"));
-  for (const data of others) {
+  if (isTree && integration === null) d.push(err(rootKey, "树里没有总体验收 issue"));
+  for (const data of items) {
     if (data.state === "CLOSED") continue;
-    const m = await bufferMerge(data, cache);
-    // Composed children without a buffer merge are already reported by the integration check.
+    const m = await deps.transitMerge(data, cache);
+    // Composed children without a transit merge are already reported by the integration check.
     if (m === null) {
-      if (!integration?.composed.some((r) => sameRef(r, data.ref))) d.push(err(refKey(data.ref), `还没有合入 ${buffer} 的 PR`));
+      if (!integration?.composed.some((r) => sameRef(r, data.ref))) d.push(err(refKey(data.ref), `还没有合入 ${transit} 的 PR`));
     } else if (!repos.some((r) => sameRepo(r, m.ref.repo))) repos.push(m.ref.repo);
   }
   const treePrs: { repo: Repo; pr: Ref }[] = [];
-  const ordered = [...repos.filter((r) => !sameRepo(r, root.ref.repo)), ...repos.filter((r) => sameRepo(r, root.ref.repo))];
+  const transitTips: { repo: Repo; head: string }[] = [];
+  const ordered = [...repos.filter((r) => !sameRepo(r, rootRepo)), ...repos.filter((r) => sameRepo(r, rootRepo))];
   for (const repo of ordered) {
-    const tip = await branchHead(repo, buffer);
+    const tip = await deps.branchHead(repo, transit);
     if (tip === null) {
-      if ((await prsFrom(repo, buffer, "merged")).length === 0) d.push(err(repoKey(repo), `没有缓冲分支 ${buffer}`));
+      if ((await deps.prsFrom(repo, transit, "merged")).length === 0) d.push(err(repoKey(repo), `没有中转分支 ${transit}`));
       continue;
     }
-    const packHead = integration?.heads?.find((h) => sameRepo(h.repo, repo));
-    if (integration?.heads != null && packHead?.head !== tip) {
-      const current = await patchIdsOfDiff(await compareDiff(repo, await repoDefaultBranch(repo), tip));
-      if (packHead === undefined) d.push(err(repoKey(repo), `总体验收证据包里没有 ${repoKey(repo)} 的检出：在 ${buffer} 上重采再发布`));
-      else {
-        const patchMatches =
-          (packHead.patchId !== null && packHead.patchId === current.patchId) ||
-          (packHead.patchIdU0 != null && packHead.patchIdU0 === current.patchIdU0);
-        if (!patchMatches) {
-          d.push(err(repoKey(repo), `总体验收证据与 ${buffer} 当前补丁不等（证据包 patch ${packHead.patchId === null ? "无" : packHead.patchId.slice(0, 7)}，当前 ${current.patchId.slice(0, 7)}）：在 ${buffer} 上重采再发布`));
-        }
-      }
+    transitTips.push({ repo, head: tip });
+    if (integration?.heads != null) {
+      const gap = packCoverageProblem(await packCoverage(integration.heads, repo, tip, deps.branchPatchIds), transit);
+      if (gap !== null) d.push(gap);
     }
-    const open = await prsFrom(repo, buffer, "open");
-    const merged = await prsFrom(repo, buffer, "merged");
+    const open = await deps.prsFrom(repo, transit, "open");
+    const merged = await deps.prsFrom(repo, transit, "merged");
     if (open.length === 0) {
       if (merged.length === 0) {
-        const missing = err(repoKey(repo), `没有从 ${buffer} 合入默认分支的 tree PR`);
+        const missing = err(repoKey(repo), `没有从 ${transit} 合入默认分支的中转 PR`);
         d.push(missing);
         missingTreePr.push(missing);
         missingTreePrRepos.push(repo);
       }
       continue;
     }
-    if (open.length > 1) d.push(err(repoKey(repo), `${buffer} 有 ${open.length} 个 open tree PR：${open.map(refKey).join(", ")}`));
+    if (open.length > 1) d.push(err(repoKey(repo), `${transit} 有 ${open.length} 个 open 中转 PR：${open.map(refKey).join(", ")}`));
     for (const r of open) {
-      const pr = await getPr(r);
+      const pr = await deps.getPr(r);
       const id = checkIdentity(pr, null);
       d.push(...id.diagnostics.map((x) => ({ ...x, where: `${refKey(r)} ${x.where}` })));
       if (id.target?.kind !== "tree") d.push(err(refKey(r), `第一行必须是 \`Tree ${refKey(root.ref)}\``));
       d.push(...checkTreePr(pr, root).map((x) => ({ ...x, where: `${refKey(r)} ${x.where}` })));
       if (pr.mergeable === "CONFLICTING") d.push(err(refKey(r), `mergeable = CONFLICTING（存在合并冲突，先解决冲突）`));
       else if (pr.mergeable !== "MERGEABLE") wait(err(refKey(r), `mergeable = ${pr.mergeable}（GitHub 正在计算可合并性，稍后重试）`));
+      let checksGreen = true;
       for (const c of pr.checks) {
         if (c.name.startsWith("evidence/")) continue;
-        if (c.state === "pending") wait(err(refKey(r), `${c.name}：pending（检查仍在运行，等待完成）`));
-        else if (c.state !== "success") d.push(err(refKey(r), `${c.name}：${c.state}（先修复失败检查）`));
+        if (c.state === "pending") {
+          checksGreen = false;
+          wait(err(refKey(r), `${c.name}：pending（检查仍在运行，等待完成）`));
+        } else if (c.state !== "success") {
+          checksGreen = false;
+          d.push(err(refKey(r), `${c.name}：${c.state}（先修复失败检查）`));
+        }
       }
+      if (acceptanceBody !== null && checksGreen && sameRepo(repo, rootRepo)) d.push(...(await transitAcceptanceProblems(pr, root, acceptanceBody, deps)));
       treePrs.push({ repo, pr: r });
     }
   }
   const blocking = d.filter((x) => x.severity === "error" && !waiting.includes(x) && !missingTreePr.includes(x));
-  return { root, repos, treePrs, problems: d, missingTreePrRepos, waiting, blocking };
+  return { root, repos, treePrs, transitTips, problems: d, missingTreePrRepos, waiting, blocking };
 }
 
-export async function treeMergeReady(rootRef: Ref): Promise<Diagnostic[]> {
-  return [...(await treeStatus(rootRef)).problems];
+export async function treeMergeReady(rootRef: Ref, deps: TreeDeps = TREE_DEPS): Promise<Diagnostic[]> {
+  return [...(await treeStatus(rootRef, deps)).problems];
 }
 
 export async function mergeReadyCommand(
@@ -209,9 +312,9 @@ export async function mergeReadyCommand(
     const errors = status.problems.filter((p) => p.severity === "error");
     const warnings = status.problems.filter((p) => p.severity === "warn");
     const checked = [
-      `树根=${refKey(ref)} (${status.root.subIssues.length} 个 sub-issue)`,
+      `中转根=${refKey(ref)} (${status.root.subIssues.length} 个 sub-issue)`,
       `涉及仓库=${status.repos.map(repoKey).join(", ") || "无"}`,
-      status.treePrs.length === 0 ? "待合并 tree PR=无（已合并或缺失）" : `待合并 tree PR=${status.treePrs.map((t) => `${repoKey(t.repo)} ${refKey(t.pr)}`).join(" -> ")}`,
+      status.treePrs.length === 0 ? "待合并中转 PR=无（已合并或缺失）" : `待合并中转 PR=${status.treePrs.map((t) => `${repoKey(t.repo)} ${refKey(t.pr)}`).join(" -> ")}`,
     ];
     const ok = errors.length === 0;
     const cmdStatus: CommandStatus = ok ? (warnings.length > 0 ? "warn" : "pass") : "fail";

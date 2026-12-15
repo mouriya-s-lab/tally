@@ -15,8 +15,9 @@ import {
   pushWithLease,
   unmergedFiles,
 } from "./git.ts";
+import { codeRepo } from "./issue.ts";
 import { formatDiagnostic } from "./lint.ts";
-import { prMergeReady, treeMergeReady, treeStatus } from "./merge.ts";
+import { prMergeReady, TREE_DEPS, type TreeDeps, treeMergeReady, treeStatus } from "./merge.ts";
 import type { Diagnostic } from "./model.ts";
 import { type CommandStatus, type JsonEnvelope, writeJson } from "./output.ts";
 import { localPatchId, localPatchIds, type PatchId } from "./patch.ts";
@@ -381,7 +382,7 @@ export async function landPr(ref: Ref, o: LandOptions, deps: LandDeps = LAND_DEP
 
 export type TreeLandOptions = { readonly pollSeconds: number; readonly timeoutSeconds: number };
 
-/** The order tree PRs are landed in: every other repo first, the root repo last. */
+/** The order transit PRs are landed in: every other repo first, the root repo last. */
 export function landOrder<T extends { readonly repo: Repo }>(steps: readonly T[], root: Repo): readonly T[] {
   return [...steps.filter((s) => !sameRepo(s.repo, root)), ...steps.filter((s) => sameRepo(s.repo, root))];
 }
@@ -392,18 +393,18 @@ export type TreeLandOutcome =
   | { readonly kind: "pr_blocked"; readonly pr: Ref; readonly outcome: Exclude<LandOutcome, { readonly kind: "merged" }> }
   | { readonly kind: "readback_failed"; readonly detail: string };
 
-export async function landTreeDetailed(root: Ref, o: TreeLandOptions, deps: LandDeps = LAND_DEPS): Promise<TreeLandOutcome> {
-  const status = await treeStatus(root);
+export async function landTreeDetailed(root: Ref, o: TreeLandOptions, deps: LandDeps = LAND_DEPS, tree: TreeDeps = TREE_DEPS): Promise<TreeLandOutcome> {
+  const status = await treeStatus(root, tree);
   if (!reportStage("merge-ready", status.problems, deps.log)) {
     return { kind: "not_merge_ready", diagnostics: status.problems };
   }
-  const ordered = landOrder(status.treePrs, root.repo);
+  const ordered = landOrder(status.treePrs, codeRepo(status.root.body, root.repo));
   if (ordered.length === 0) {
-    deps.log("tree-prs\t所有 repo 的 tree PR 已合并，跳过合并阶段，直接等待 issue CLOSED\n");
+    deps.log("tree-prs\t所有 repo 的中转 PR 已合并，跳过合并阶段，直接等待中转根与全部 sub-issue CLOSED\n");
   }
   const landedPrs: Ref[] = [];
   for (const step of ordered) {
-    const pr = await getPr(step.pr);
+    const pr = await tree.getPr(step.pr);
     if (pr.state !== "OPEN") {
       const detail = `${refKey(step.pr)} 状态是 ${pr.state}（必须为 OPEN 才能落盘）`;
       deps.log(`pr\t${detail}\n`);
@@ -423,7 +424,7 @@ export async function landTreeDetailed(root: Ref, o: TreeLandOptions, deps: Land
       pollSeconds: o.pollSeconds,
       timeoutSeconds: o.timeoutSeconds,
       checks: "await",
-      verify: () => treeMergeReady(root),
+      verify: () => treeMergeReady(root, tree),
       readback: async () => ({ ok: true, detail: "MERGED" }),
     }, deps);
     if (outcome.kind !== "merged") return { kind: "pr_blocked", pr: step.pr, outcome };
@@ -435,8 +436,8 @@ export async function landTreeDetailed(root: Ref, o: TreeLandOptions, deps: Land
   return readback.ok ? { kind: "merged", landedPrs } : { kind: "readback_failed", detail: readback.detail };
 }
 
-export async function landTree(root: Ref, o: TreeLandOptions, deps: LandDeps = LAND_DEPS): Promise<number> {
-  return (await landTreeDetailed(root, o, deps)).kind === "merged" ? 0 : 1;
+export async function landTree(root: Ref, o: TreeLandOptions, deps: LandDeps = LAND_DEPS, tree: TreeDeps = TREE_DEPS): Promise<number> {
+  return (await landTreeDetailed(root, o, deps, tree)).kind === "merged" ? 0 : 1;
 }
 
 export async function landCommand(

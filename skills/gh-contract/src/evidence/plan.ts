@@ -37,7 +37,7 @@ export async function evPlan(ref: Ref, opts: PlanOptions = {}): Promise<number> 
   }
   const warnings = parsed.diagnostics.filter((d) => d.severity === "warn").map((d) => `${d.where}: ${d.message}`);
   if (body.kind === "no-code") {
-    const summary = `${refKey(ref)} 是无代码变更 issue：不采集运行证据；PR 开出后跑 ghc lint <PR> 与 ghc ev publish <PR>`;
+    const summary = `${refKey(ref)} 是无代码变更 issue：不采集运行证据；PR 开出后跑 ghc lint <PR>`;
     if (opts.json) {
       writeJson({
         ok: true,
@@ -47,7 +47,7 @@ export async function evPlan(ref: Ref, opts: PlanOptions = {}): Promise<number> 
         summary,
         reasons: [],
         warnings,
-        nextSteps: ["ghc lint <PR>", "ghc ev publish <PR>"],
+        nextSteps: ["ghc lint <PR>"],
         data: { issueKind: "no-code", paths: body.paths, outcomes: body.outcomes },
       });
     } else {

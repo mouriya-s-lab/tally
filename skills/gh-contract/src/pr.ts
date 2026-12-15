@@ -1,14 +1,14 @@
 // PR contract: identity (closes exactly its issue), body template by issue kind, and the no-code checks.
 
 import { fileAt, type IssueData, type PrData } from "./github.ts";
-import type { IssueBody } from "./issue.ts";
+import { codeRepo, type IssueBody, isRootText } from "./issue.ts";
 import { bullets, findSection, headingSlugs, links, nonEmpty, parseDoc } from "./markdown.ts";
 import { type Diagnostic, err, warn } from "./model.ts";
 import { parseRef, type Ref, refKey, repoKey, sameRef, sameRepo, treeBranch } from "./ref.ts";
 
 const at = (line: number): string => `pr-body:${line}`;
 
-/** What the PR body's first line declares: the one issue it delivers, or the tree whose buffer branch it merges. */
+/** What the PR body's first line declares: the one issue it delivers, or the transit root whose transit branch it merges into the default branch. */
 export type PrTarget = { readonly kind: "issue"; readonly issue: Ref } | { readonly kind: "tree"; readonly root: Ref };
 
 export function firstLine(body: string, pr: Ref): PrTarget | null {
@@ -31,7 +31,7 @@ export function firstLine(body: string, pr: Ref): PrTarget | null {
 export function checkIdentity(pr: PrData, expected: Ref | null): { target: PrTarget | null; diagnostics: Diagnostic[] } {
   const d: Diagnostic[] = [];
   const target = firstLine(pr.body, pr.ref);
-  if (target === null) d.push(err(at(1), "PR 正文第一行必须是 `Closes owner/repo#N`（交付一个 issue）或 `Tree owner/repo#N`（把树的缓冲分支合入默认分支）"));
+  if (target === null) d.push(err(at(1), "PR 正文第一行必须是 `Closes owner/repo#N`（交付一个 issue）或 `Tree owner/repo#N`（把中转分支合入默认分支）"));
   if (expected !== null && target !== null && (target.kind !== "issue" || !sameRef(target.issue, expected))) {
     d.push(err(at(1), `PR 第一行声明的不是 ${refKey(expected)}`));
   }
@@ -48,26 +48,27 @@ export function checkPlacement(pr: PrData, issue: IssueData): Diagnostic[] {
 }
 
 /**
- * A tree PR merges the buffer branch into the default branch of its repo and closes, by `Closes` lines, every tree
- * issue that lives in that repo: the open children, and the root itself when the root lives there.
+ * A transit PR merges the transit branch into the default branch of its repo and closes, by `Closes` lines, every issue
+ * of the transit that lives in that repo: the open sub-issues, and the root itself when its code lives there. A tree
+ * root (tree template) must have sub-issues; a single issue root may have none.
  */
 export function checkTreePr(pr: PrData, root: IssueData): Diagnostic[] {
   const d: Diagnostic[] = [];
-  const buffer = treeBranch(root.ref);
-  if (root.parent !== null) d.push(err(refKey(root.ref), `${refKey(root.ref)} 自身挂在 ${refKey(root.parent)} 下：嵌套树不经 tree PR 交付`));
-  if (root.subIssues.length === 0) d.push(err(refKey(root.ref), `${refKey(root.ref)} 没有 sub-issue，不是树根`));
-  if (pr.headRefName !== buffer) d.push(err("pr", `tree PR 的 head 必须是缓冲分支 ${buffer}，现在是 ${pr.headRefName}`));
+  const transit = treeBranch(root.ref);
+  if (root.parent !== null) d.push(err(refKey(root.ref), `${refKey(root.ref)} 自身挂在 ${refKey(root.parent)} 下：嵌套树不经中转 PR 交付`));
+  if (isRootText(root.body) && root.subIssues.length === 0) d.push(err(refKey(root.ref), `${refKey(root.ref)} 是树根但没有 sub-issue`));
+  if (pr.headRefName !== transit) d.push(err("pr", `中转 PR 的 head 必须是中转分支 ${transit}，现在是 ${pr.headRefName}`));
   if (pr.defaultBranch === "") {
-    d.push(err("pr", `仓库 ${repoKey(pr.ref.repo)} 没有默认分支，无法校验 tree PR 的合入分支`));
+    d.push(err("pr", `仓库 ${repoKey(pr.ref.repo)} 没有默认分支，无法校验中转 PR 的合入分支`));
   } else if (pr.baseRefName !== pr.defaultBranch) {
-    d.push(err("pr", `tree PR 合入默认分支 ${pr.defaultBranch}，现在 base 是 ${pr.baseRefName}`));
+    d.push(err("pr", `中转 PR 合入默认分支 ${pr.defaultBranch}，现在 base 是 ${pr.baseRefName}`));
   }
   const expected = [
-    ...(sameRepo(root.ref.repo, pr.ref.repo) ? [root.ref] : []),
+    ...(sameRepo(codeRepo(root.body, root.ref.repo), pr.ref.repo) ? [root.ref] : []),
     ...root.subIssues.filter((s) => s.state === "OPEN" && sameRepo(s.ref.repo, pr.ref.repo)).map((s) => s.ref),
   ];
-  for (const r of expected) if (!pr.closingIssues.some((c) => sameRef(c, r))) d.push(err("closingIssuesReferences", `tree PR 没有关闭 ${refKey(r)}：正文写一行 \`Closes ${refKey(r)}\``));
-  for (const c of pr.closingIssues) if (!expected.some((r) => sameRef(c, r))) d.push(err("closingIssuesReferences", `tree PR 关闭了树外或别的 repo 的 ${refKey(c)}`));
+  for (const r of expected) if (!pr.closingIssues.some((c) => sameRef(c, r))) d.push(err("closingIssuesReferences", `中转 PR 没有关闭 ${refKey(r)}：正文写一行 \`Closes ${refKey(r)}\``));
+  for (const c of pr.closingIssues) if (!expected.some((r) => sameRef(c, r))) d.push(err("closingIssuesReferences", `中转 PR 关闭了树外或别的 repo 的 ${refKey(c)}`));
   return d;
 }
 
@@ -85,7 +86,7 @@ export function checkBody(pr: PrData, issue: IssueBody): Diagnostic[] {
     case "standard":
       for (const t of STANDARD_SECTIONS) if (findSection(doc, t) === undefined) d.push(err("pr-body", `缺少「## ${t}」段`));
       for (const s of doc.sections) {
-        if (LEGACY_EVIDENCE.test(s.title)) d.push(err(at(s.line), `「## ${s.title}」：证据不写进 PR 正文，由 ghc ev publish 发成证据包 comment`));
+        if (LEGACY_EVIDENCE.test(s.title)) d.push(err(at(s.line), `「## ${s.title}」：证据不写进交付 PR 正文，验收证据在中转阶段由 ghc ev publish 发布`));
       }
       return d;
     case "no-code": {

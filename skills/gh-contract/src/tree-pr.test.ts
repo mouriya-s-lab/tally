@@ -1,9 +1,64 @@
 import { describe, expect, test } from "bun:test";
-import { firstLine } from "./pr.ts";
-import { parseRef } from "./ref.ts";
-import { renderTreePrBody } from "./tree-pr.ts";
+import type { IssueData, MergedPr, PrData } from "./github.ts";
+import { checkTreePr, firstLine } from "./pr.ts";
+import { parseRef, type Ref, type Repo } from "./ref.ts";
+import { renderTreePrBody, treePrLines } from "./tree-pr.ts";
 
 const repo = { owner: "acme", name: "app" };
+const lib = { owner: "acme", name: "lib" };
+
+const issue = (number: number, o: Partial<IssueData> = {}, at: Repo = repo): IssueData => ({
+  ref: { repo: at, number },
+  nodeId: `I${number}`,
+  title: `issue ${number}`,
+  state: "OPEN",
+  stateReason: null,
+  body: "",
+  createdAt: "2026-11-01T00:00:00Z",
+  bodyRev: "2026-11-01T00:00:00Z",
+  url: `https://github.com/${at.owner}/${at.name}/issues/${number}`,
+  parent: null,
+  subIssues: [],
+  comments: [],
+  ...o,
+});
+
+const link = (i: IssueData): IssueData["subIssues"][number] => ({ ref: i.ref, state: i.state, title: i.title });
+
+const merged = (number: number, at: Repo = repo): MergedPr => ({
+  ref: { repo: at, number },
+  body: "",
+  headRefOid: "a".repeat(40),
+  mergeCommit: "c".repeat(40),
+  mergedAt: "2026-11-02T00:00:00Z",
+});
+
+const closedBy = (body: string): Ref[] =>
+  [...body.matchAll(/^Closes (\S+?)(?:（|$)/gm)].flatMap((m) => {
+    const r = parseRef(m[1] as string);
+    return r === null ? [] : [r];
+  });
+
+const treePr = (body: string, head: string): PrData => ({
+  ref: { repo, number: 100 },
+  title: "t",
+  state: "OPEN",
+  isDraft: false,
+  body,
+  url: "u",
+  headRefOid: "a".repeat(40),
+  headRefName: head,
+  headRepo: repo,
+  baseRefName: "main",
+  baseRefOid: "b".repeat(40),
+  mergeable: "MERGEABLE",
+  defaultBranch: "main",
+  checks: [],
+  closingIssues: closedBy(body),
+  files: [],
+  commits: [],
+  comments: [],
+});
 
 describe("tree PR body", () => {
   test("declares the tree on line 1 and closes every listed issue on its own Closes line", () => {
@@ -20,5 +75,33 @@ describe("tree PR body", () => {
       { repo, number: 4 },
       { repo, number: 1 },
     ]);
+  });
+
+  test("a single issue root with no sub-issue closes itself in its transit PR", async () => {
+    const root = issue(1, { title: "Ship search", body: "## 目标\nx" });
+    const body = renderTreePrBody(root, await treePrLines(root, repo, [], async () => null));
+    expect(firstLine(body, { repo, number: 30 })).toEqual({ kind: "tree", root: root.ref });
+    expect(body).toContain("Ship search：把中转分支 tree/acme-app-1 合入默认分支。");
+    expect(closedBy(body)).toEqual([root.ref]);
+    expect(checkTreePr(treePr(body, "tree/acme-app-1"), root)).toEqual([]);
+  });
+
+  test("a single issue root with sub-issues closes the root and every open sub-issue in its repo, and no other", async () => {
+    const open5 = issue(5, { parent: { repo, number: 1 } });
+    const closed6 = issue(6, { state: "CLOSED", parent: { repo, number: 1 } });
+    const open9 = issue(9, { parent: { repo, number: 1 } });
+    const otherRepo30 = issue(30, { parent: { repo, number: 1 } }, lib);
+    const root = issue(1, { subIssues: [link(open5), link(closed6), link(open9), link(otherRepo30)] });
+    const mergedOf = async (sub: IssueData): Promise<MergedPr | null> => (sub.ref.number === 5 ? merged(20) : null);
+    const body = renderTreePrBody(root, await treePrLines(root, repo, [open5, open9, otherRepo30], mergedOf));
+    expect(closedBy(body)).toEqual([open5.ref, open9.ref, root.ref]);
+    expect(body).toContain("Closes acme/app#5（acme/app#20）");
+    expect(checkTreePr(treePr(body, "tree/acme-app-1"), root)).toEqual([]);
+  });
+
+  test("a single issue root closes in the repo its code lives in, not the repo its issue lives in", async () => {
+    const root = issue(1, { body: "## 上下文\n- **Repo**: `acme/lib`（PR 开在这里）" });
+    expect(closedBy(renderTreePrBody(root, await treePrLines(root, lib, [], async () => null)))).toEqual([root.ref]);
+    expect(closedBy(renderTreePrBody(root, await treePrLines(root, repo, [], async () => null)))).toEqual([]);
   });
 });

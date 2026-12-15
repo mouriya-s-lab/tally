@@ -197,10 +197,7 @@ async function main(): Promise<number> {
 					`  item ${item.key}${item.prRef ? ` (PR #${item.prRef.number})` : ""}: ${detail(item.stage, item.lastError)}\n`,
 				);
 			}
-			if (state.integration !== null) {
-				process.stdout.write(`  integration ${state.integration.key}: ${detail(state.integration.stage, state.integration.lastError)}\n`);
-			}
-			if (state.closure !== null) process.stdout.write(`  closure: ${detail(state.closure.stage, state.closure.lastError)}\n`);
+			process.stdout.write(`  transit: ${detail(state.transit.stage, state.transit.lastError)}\n`);
 			return 0;
 		}
 		case "logs": {

@@ -1,4 +1,11 @@
-import type { CheckResult, PrSnapshot, Ref, TallyGraph, TallyNodeSpec } from "../../skills/gh-contract/src/contract/index.ts";
+import {
+	type CheckResult,
+	type PrSnapshot,
+	type Ref,
+	type TallyGraph,
+	type TallyNodeSpec,
+	treeBranch,
+} from "../../skills/gh-contract/src/contract/index.ts";
 import type { TallyContractPort } from "../src/ports/tally-contract.ts";
 
 export const repo = { owner: "acme", name: "app" };
@@ -17,7 +24,7 @@ export function node(number: number, over: Partial<TallyNodeSpec> = {}): TallyNo
 		kind: "standard",
 		parent: null,
 		codeRepo: repo,
-		targetBase: "main",
+		targetBase: `tree/acme-app-${number}`,
 		dependsOn: [],
 		composed: [],
 		faces: ["cli"],
@@ -35,7 +42,7 @@ export function standaloneGraph(spec: TallyNodeSpec, lintErrors: readonly string
 		rootTitle: spec.title,
 		rootState: "OPEN",
 		isTree: false,
-		bufferBranch: null,
+		transitBranch: treeBranch(spec.ref),
 		repos: [repo],
 		nodes: [spec],
 		integrationNode: null,
@@ -50,7 +57,7 @@ export function treeGraph(children: readonly TallyNodeSpec[], integration: Tally
 		rootTitle: "Tree",
 		rootState: "OPEN",
 		isTree: true,
-		bufferBranch: "tree/acme-app-1",
+		transitBranch: "tree/acme-app-1",
 		repos: [repo],
 		nodes: integration === null ? children : [...children, integration],
 		integrationNode: integration,
@@ -126,8 +133,7 @@ export function contract(over: Partial<TallyContractPort>): TallyContractPort {
 	return {
 		loadGraph: unexpected("loadGraph"),
 		assessItem: unexpected("assessItem"),
-		assessIntegration: unexpected("assessIntegration"),
-		assessTreeClosure: unexpected("assessTreeClosure"),
+		assessTransit: unexpected("assessTransit"),
 		replayEvidence: unexpected("replayEvidence"),
 		publishEvidence: unexpected("publishEvidence"),
 		postVerdict: unexpected("postVerdict"),

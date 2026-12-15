@@ -3,16 +3,14 @@ import type {
 	ActiveSeat,
 	AgendaState,
 	AgendaStatus,
-	ClosureRecord,
-	ClosureStage,
 	HarnessSpec,
-	IntegrationRecord,
-	IntegrationStage,
 	ItemRecord,
 	ItemStage,
 	Result,
 	RunMark,
 	SeatRole,
+	TransitRecord,
+	TransitStage,
 } from "../domain/types.ts";
 
 class CodecError extends Error {}
@@ -74,13 +72,10 @@ function itemStage(v: unknown, path: string): ItemStage {
 		"pending_deps",
 		"implementing",
 		"publishing",
-		"waiting_ci",
-		"replaying_evidence",
-		"collecting_evidence",
-		"publishing_evidence",
 		"reviewing",
+		"waiting_mergeable",
 		"landing",
-		"merged_to_buffer",
+		"merged_to_transit",
 		"done",
 		"awaiting_human",
 		"blocked",
@@ -92,19 +87,6 @@ function itemStage(v: unknown, path: string): ItemStage {
 			return { kind, prKey: strOrNull(r.prKey, `${path}.prKey`), reason: str(r.reason, `${path}.reason`) };
 		case "publishing":
 			return { kind, prKey: str(r.prKey, `${path}.prKey`), reasons: strings(r.reasons, `${path}.reasons`) };
-		case "waiting_ci":
-			return { kind, prKey: str(r.prKey, `${path}.prKey`), pendingChecks: strings(r.pendingChecks, `${path}.pendingChecks`) };
-		case "replaying_evidence":
-			return { kind, prKey: str(r.prKey, `${path}.prKey`), runnableCount: int(r.runnableCount, `${path}.runnableCount`) };
-		case "collecting_evidence":
-			return {
-				kind,
-				prKey: str(r.prKey, `${path}.prKey`),
-				reasons: strings(r.reasons, `${path}.reasons`),
-				nextActions: strings(r.nextActions, `${path}.nextActions`),
-			};
-		case "publishing_evidence":
-			return { kind, prKey: str(r.prKey, `${path}.prKey`), reason: str(r.reason, `${path}.reason`) };
 		case "reviewing":
 			return {
 				kind,
@@ -112,9 +94,10 @@ function itemStage(v: unknown, path: string): ItemStage {
 				mode: oneOf(r.mode, `${path}.mode`, ["full", "incremental"]),
 				cycle: int(r.cycle, `${path}.cycle`),
 			};
+		case "waiting_mergeable":
 		case "landing":
 			return { kind, prKey: str(r.prKey, `${path}.prKey`) };
-		case "merged_to_buffer":
+		case "merged_to_transit":
 			return { kind, mergeCommit: str(r.mergeCommit, `${path}.mergeCommit`), prNumber: int(r.prNumber, `${path}.prNumber`) };
 		case "done":
 			return { kind };
@@ -124,57 +107,51 @@ function itemStage(v: unknown, path: string): ItemStage {
 	}
 }
 
-function integrationStage(v: unknown, path: string): IntegrationStage {
-	const r = rec(v, path);
-	const kind = oneOf(r.kind, `${path}.kind`, [
-		"waiting_children",
-		"replaying_evidence",
-		"collecting_evidence",
-		"publishing_evidence",
-		"published",
-		"done",
-		"awaiting_human",
-		"blocked",
-	]);
-	switch (kind) {
-		case "waiting_children":
-			return { kind, unmergedChildren: strings(r.unmergedChildren, `${path}.unmergedChildren`) };
-		case "replaying_evidence":
-			return { kind, runnableCount: int(r.runnableCount, `${path}.runnableCount`) };
-		case "collecting_evidence":
-			return { kind, reasons: strings(r.reasons, `${path}.reasons`), nextActions: strings(r.nextActions, `${path}.nextActions`) };
-		case "publishing_evidence":
-		case "done":
-			return { kind };
-		case "published":
-			return { kind, packUrl: str(r.packUrl, `${path}.packUrl`) };
-		case "awaiting_human":
-		case "blocked":
-			return { kind, reason: str(r.reason, `${path}.reason`) };
-	}
-}
-
-function closureStage(v: unknown, path: string): ClosureStage {
+function transitStage(v: unknown, path: string): TransitStage {
 	const r = rec(v, path);
 	const kind = oneOf(r.kind, `${path}.kind`, [
 		"waiting_items",
-		"opening_tree_prs",
-		"waiting_tree_prs",
-		"landing_tree",
+		"opening_transit_prs",
+		"waiting_ci",
+		"fixing_ci",
+		"replaying_evidence",
+		"collecting_evidence",
+		"publishing_evidence",
+		"landing",
 		"done",
 		"awaiting_human",
 		"blocked",
 	]);
 	switch (kind) {
 		case "waiting_items":
+			return { kind, unmerged: strings(r.unmerged, `${path}.unmerged`) };
+		case "opening_transit_prs":
+			return { kind, missingRepos: list(r.missingRepos, `${path}.missingRepos`, repo) };
+		case "waiting_ci":
+			return { kind, reasons: strings(r.reasons, `${path}.reasons`) };
+		case "fixing_ci":
+			return {
+				kind,
+				head: str(r.head, `${path}.head`),
+				failedChecks: strings(r.failedChecks, `${path}.failedChecks`),
+				prs: strings(r.prs, `${path}.prs`),
+				cycle: int(r.cycle, `${path}.cycle`),
+			};
+		case "replaying_evidence":
+			return { kind, target: str(r.target, `${path}.target`), runnableCount: int(r.runnableCount, `${path}.runnableCount`) };
+		case "collecting_evidence":
+			return {
+				kind,
+				target: str(r.target, `${path}.target`),
+				reasons: strings(r.reasons, `${path}.reasons`),
+				nextActions: strings(r.nextActions, `${path}.nextActions`),
+			};
+		case "publishing_evidence":
+			return { kind, target: str(r.target, `${path}.target`), reason: str(r.reason, `${path}.reason`) };
+		case "landing":
+			return { kind, treePrs: strings(r.treePrs, `${path}.treePrs`) };
 		case "done":
 			return { kind };
-		case "opening_tree_prs":
-			return { kind, missingRepos: list(r.missingRepos, `${path}.missingRepos`, repo) };
-		case "waiting_tree_prs":
-			return { kind, reasons: strings(r.reasons, `${path}.reasons`) };
-		case "landing_tree":
-			return { kind, treePrs: strings(r.treePrs, `${path}.treePrs`) };
 		case "awaiting_human":
 		case "blocked":
 			return { kind, reason: str(r.reason, `${path}.reason`) };
@@ -193,34 +170,24 @@ function item(v: unknown, path: string): ItemRecord {
 		revision: int(r.revision, `${path}.revision`),
 		reviewCycles: int(r.reviewCycles, `${path}.reviewCycles`),
 		lastFailVerdict: strOrNull(r.lastFailVerdict, `${path}.lastFailVerdict`),
+		runs: runs(r.runs, `${path}.runs`),
+		lastError: strOrNull(r.lastError, `${path}.lastError`),
+		lastSessionId: strOrNull(r.lastSessionId, `${path}.lastSessionId`),
+		updatedAt: int(r.updatedAt, `${path}.updatedAt`),
+	};
+}
+
+function transit(v: unknown, path: string): TransitRecord {
+	const r = rec(v, path);
+	return {
+		key: str(r.key, `${path}.key`),
+		stage: transitStage(r.stage, `${path}.stage`),
+		revision: int(r.revision, `${path}.revision`),
 		ciFixCycles: int(r.ciFixCycles, `${path}.ciFixCycles`),
 		lastFailedHead: strOrNull(r.lastFailedHead, `${path}.lastFailedHead`),
 		runs: runs(r.runs, `${path}.runs`),
 		lastError: strOrNull(r.lastError, `${path}.lastError`),
 		lastSessionId: strOrNull(r.lastSessionId, `${path}.lastSessionId`),
-		updatedAt: int(r.updatedAt, `${path}.updatedAt`),
-	};
-}
-
-function integration(v: unknown, path: string): IntegrationRecord {
-	const r = rec(v, path);
-	return {
-		key: str(r.key, `${path}.key`),
-		stage: integrationStage(r.stage, `${path}.stage`),
-		revision: int(r.revision, `${path}.revision`),
-		runs: runs(r.runs, `${path}.runs`),
-		lastError: strOrNull(r.lastError, `${path}.lastError`),
-		lastSessionId: strOrNull(r.lastSessionId, `${path}.lastSessionId`),
-		updatedAt: int(r.updatedAt, `${path}.updatedAt`),
-	};
-}
-
-function closure(v: unknown, path: string): ClosureRecord {
-	const r = rec(v, path);
-	return {
-		stage: closureStage(r.stage, `${path}.stage`),
-		runs: runs(r.runs, `${path}.runs`),
-		lastError: strOrNull(r.lastError, `${path}.lastError`),
 		updatedAt: int(r.updatedAt, `${path}.updatedAt`),
 	};
 }
@@ -242,7 +209,7 @@ function seat(v: unknown, path: string): ActiveSeat {
 	return {
 		seatId: str(r.seatId, `${path}.seatId`),
 		targetKey: str(r.targetKey, `${path}.targetKey`),
-		role: oneOf<SeatRole>(r.role, `${path}.role`, ["deliver", "review", "integration"]),
+		role: oneOf<SeatRole>(r.role, `${path}.role`, ["deliver", "review", "ci_fix", "acceptance"]),
 		harness: harness(r.harness, `${path}.harness`),
 		worktree: str(r.worktree, `${path}.worktree`),
 		sessionId: strOrNull(r.sessionId, `${path}.sessionId`),
@@ -260,18 +227,17 @@ function keyed<T>(v: unknown, path: string, parse: (x: unknown, p: string) => T)
 export function parseAgendaState(raw: unknown): Result<AgendaState, string> {
 	try {
 		const r = rec(raw, "state");
-		if (r.version !== 2) return { ok: false, error: `state.version: expected 2, found ${JSON.stringify(r.version)}` };
+		if (r.version !== 3) return { ok: false, error: `state.version: expected 3, found ${JSON.stringify(r.version)}` };
 		return {
 			ok: true,
 			value: {
-				version: 2,
+				version: 3,
 				agendaId: str(r.agendaId, "state.agendaId"),
 				rootKey: str(r.rootKey, "state.rootKey"),
 				status: oneOf<AgendaStatus>(r.status, "state.status", ["running", "completed", "blocked", "stopped"]),
 				graphErrors: strings(r.graphErrors, "state.graphErrors"),
 				items: keyed(r.items, "state.items", item),
-				integration: r.integration === null ? null : integration(r.integration, "state.integration"),
-				closure: r.closure === null ? null : closure(r.closure, "state.closure"),
+				transit: transit(r.transit, "state.transit"),
 				activeSeats: keyed(r.activeSeats, "state.activeSeats", seat),
 				createdAt: int(r.createdAt, "state.createdAt"),
 				updatedAt: int(r.updatedAt, "state.updatedAt"),

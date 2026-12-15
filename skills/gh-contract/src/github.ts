@@ -1,7 +1,7 @@
 // GitHub reads and writes through `gh`. Every response is parsed here into the shapes the checks use.
 
 import { tmpdir } from "node:os";
-import { arr, bool, field, num, type Obj, obj, objOrNull, str, strOrNull } from "./json.ts";
+import { arr, bool, field, num, numOrNull, type Obj, obj, objOrNull, str, strOrNull } from "./json.ts";
 import { EnvError, ghJson, graphql, run, runOk } from "./proc.ts";
 import { type Ref, type Repo, repoKey } from "./ref.ts";
 
@@ -112,11 +112,74 @@ function statusState(state: string): CheckState {
   return state === "PENDING" || state === "EXPECTED" ? "pending" : "failure";
 }
 
-function parseCheck(o: Obj): Check {
+type RollupEntry =
+  | {
+      readonly kind: "CheckRun";
+      readonly key: string;
+      readonly check: Check;
+      readonly databaseId: number | null;
+      readonly timestamp: string | null;
+    }
+  | {
+      readonly kind: "StatusContext";
+      readonly key: string;
+      readonly check: Check;
+      readonly timestamp: string | null;
+    };
+
+function workflowNameOf(o: Obj): string | null {
+  const suite = objOrNull(field(o, "checkSuite"), "check.checkSuite");
+  const run = suite === null ? null : objOrNull(field(suite, "workflowRun"), "check.checkSuite.workflowRun");
+  const workflow = run === null ? null : objOrNull(field(run, "workflow"), "check.checkSuite.workflowRun.workflow");
+  return workflow === null ? null : strOrNull(field(workflow, "name"), "check.checkSuite.workflowRun.workflow.name");
+}
+
+function parseRollupEntry(o: Obj): RollupEntry {
   const t = str(field(o, "__typename"), "check.__typename");
-  if (t === "CheckRun") return { name: str(field(o, "name"), "check.name"), state: checkRunState(str(field(o, "status"), "check.status"), strOrNull(field(o, "conclusion"), "check.conclusion")) };
-  if (t === "StatusContext") return { name: str(field(o, "context"), "status.context"), state: statusState(str(field(o, "state"), "status.state")) };
+  if (t === "CheckRun") {
+    const name = str(field(o, "name"), "check.name");
+    const workflow = workflowNameOf(o);
+    const startedAt = strOrNull(field(o, "startedAt"), "check.startedAt");
+    const completedAt = strOrNull(field(o, "completedAt"), "check.completedAt");
+    return {
+      kind: "CheckRun",
+      key: `CheckRun\0${workflow ?? ""}\0${name}`,
+      check: {
+        name,
+        state: checkRunState(str(field(o, "status"), "check.status"), strOrNull(field(o, "conclusion"), "check.conclusion")),
+      },
+      databaseId: numOrNull(field(o, "databaseId"), "check.databaseId"),
+      timestamp: startedAt ?? completedAt,
+    };
+  }
+  if (t === "StatusContext") {
+    const name = str(field(o, "context"), "status.context");
+    return {
+      kind: "StatusContext",
+      key: `StatusContext\0${name}`,
+      check: { name, state: statusState(str(field(o, "state"), "status.state")) },
+      timestamp: strOrNull(field(o, "createdAt"), "status.createdAt"),
+    };
+  }
   throw new EnvError(`unexpected check type ${t}`);
+}
+
+function supersedes(prev: RollupEntry, next: RollupEntry): boolean {
+  if (prev.kind === "CheckRun" && next.kind === "CheckRun") {
+    if (prev.databaseId !== null && next.databaseId !== null) return next.databaseId >= prev.databaseId;
+  }
+  if (prev.timestamp !== null && next.timestamp !== null) return next.timestamp >= prev.timestamp;
+  return true;
+}
+
+export function parseRollupChecks(nodes: readonly unknown[]): readonly Check[] {
+  const latest = new Map<string, RollupEntry>();
+  for (const raw of nodes) {
+    const entry = parseRollupEntry(obj(raw, "check"));
+    const prev = latest.get(entry.key);
+    if (prev === undefined || supersedes(prev, entry)) latest.set(entry.key, entry);
+  }
+  return [...latest.values()].map((e) => e.check);
 }
 
 function rollupOf(core: Obj): { readonly head: string | null; readonly treeOid: string | null; readonly checks: readonly Check[] } {
@@ -128,7 +191,7 @@ function rollupOf(core: Obj): { readonly head: string | null; readonly treeOid: 
   const treeOid = tree === null ? null : strOrNull(field(tree, "oid"), "commit.tree.oid");
   const rollup = objOrNull(field(commit, "statusCheckRollup"), "rollup");
   const nodes = rollup === null ? [] : arr(field(obj(field(rollup, "contexts"), "contexts"), "nodes"), "contexts");
-  return { head, treeOid, checks: nodes.map((c) => parseCheck(obj(c, "check"))) };
+  return { head, treeOid, checks: parseRollupChecks(nodes) };
 }
 
 const PAGE = "pageInfo { hasNextPage endCursor }";
@@ -249,8 +312,9 @@ export async function getPr(ref: Ref): Promise<PrData> {
         labels(first:100){ nodes { name } }
         headRepository { name owner { login } }
         repository { defaultBranchRef { name } }
-        commits(last:1){ nodes { commit { oid tree { oid } statusCheckRollup { contexts(first:100){ nodes { __typename
-          ... on CheckRun { name status conclusion } ... on StatusContext { context state } } } } } } }
+        commits(last:1){ nodes { commit { oid tree { oid } statusCheckRollup { contexts(last:100){ nodes { __typename
+          ... on CheckRun { databaseId name status conclusion startedAt completedAt checkSuite { workflowRun { workflow { name } } } }
+          ... on StatusContext { context state createdAt } } } } } } }
       }}}`,
       v,
     ),
@@ -413,8 +477,9 @@ export async function prChecks(ref: Ref): Promise<PrChecks> {
   const core = node(
     await graphql(
       `query($o:String!,$n:String!,$num:Int!){repository(owner:$o,name:$n){pullRequest(number:$num){
-        commits(last:1){ nodes { commit { oid tree { oid } statusCheckRollup { contexts(first:100){ nodes { __typename
-          ... on CheckRun { name status conclusion } ... on StatusContext { context state } } } } } } }
+        commits(last:1){ nodes { commit { oid tree { oid } statusCheckRollup { contexts(last:100){ nodes { __typename
+          ... on CheckRun { databaseId name status conclusion startedAt completedAt checkSuite { workflowRun { workflow { name } } } }
+          ... on StatusContext { context state createdAt } } } } } } }
       }}}`,
       { o: ref.repo.owner, n: ref.repo.name, num: ref.number },
     ),

@@ -12,7 +12,7 @@ import { packComplete, parsePack, renderPack, toPack } from "./evidence/render.t
 import { scanSecrets } from "./evidence/secrets.ts";
 import { clauseText } from "./fetch.ts";
 import { type GateHeader, gateEntries, headerFor, latestValid, parseHeader, renderHeader } from "./gate.ts";
-import { type Comment, GHC_LABEL, hasGhcLabel, type IssueData, MERGE_QUEUE_LABELS, type MergedPr, type PrData, type PrQueueSnapshot, type PrState, repoHasLabelMergeQueue, repoMergeQueueMode, resetMergeQueueModeCache } from "./github.ts";
+import { type Comment, GHC_LABEL, hasGhcLabel, type IssueData, MERGE_QUEUE_LABELS, type MergedPr, parseRollupChecks, type PrData, type PrQueueSnapshot, type PrState, repoHasLabelMergeQueue, repoMergeQueueMode, resetMergeQueueModeCache } from "./github.ts";
 import { treeOf } from "./git.ts";
 import { codeRepo, type IssueBody, outcomesDigest, parseIssue, parseRoot, type TypedOutcome } from "./issue.ts";
 import { checkWaitDecision, type LandDeps, landOrder, landPipeline, landPipelineDetailed, landPrDetailed, landTreeDetailed, type Pipeline, readbackTree, type ReadbackDeps, rebaseOnto, type RebaseOutcome, waitMergeable } from "./land.ts";
@@ -3786,5 +3786,46 @@ describe("ghc label opt-in and merge-only mode", () => {
       "<!-- trailing comment -->",
     ].join("\n");
     expect(parseRoot(rootWithHidden, repo).diagnostics).toEqual([]);
+  });
+
+  test("parseRollupChecks keeps the latest CheckRun per workflow+name and StatusContext per context", () => {
+    const checkRun = (
+      name: string,
+      databaseId: number,
+      status: string,
+      conclusion: string | null,
+      workflowName: string,
+      startedAt: string,
+      completedAt: string | null = startedAt,
+    ) => ({
+      __typename: "CheckRun",
+      databaseId,
+      name,
+      status,
+      conclusion,
+      startedAt,
+      completedAt,
+      checkSuite: { workflowRun: { workflow: { name: workflowName } } },
+    });
+
+    const checks = parseRollupChecks([
+      checkRun("merge-queue / dequeue", 152805192560, "COMPLETED", "CANCELLED", "Merge Queue", "2026-12-15T18:41:40Z", "2026-12-15T18:41:41Z"),
+      checkRun("merge-queue / dequeue", 152805196554, "COMPLETED", "SUCCESS", "Merge Queue", "2026-12-15T18:41:44Z", "2026-12-15T18:42:19Z"),
+      checkRun("merge-queue / dequeue", 152805526817, "COMPLETED", "SKIPPED", "Merge Queue", "2026-12-15T18:42:07Z", "2026-12-15T18:42:20Z"),
+      checkRun("merge-queue / dequeue", 152805194909, "COMPLETED", "SKIPPED", "Merge Queue", "2026-12-15T18:41:41Z", "2026-12-15T18:41:40Z"),
+      checkRun("test", 200, "COMPLETED", "SUCCESS", "CI", "2026-12-15T18:45:00Z"),
+      checkRun("test", 100, "COMPLETED", "FAILURE", "CI", "2026-12-15T18:40:00Z"),
+      checkRun("test", 150, "COMPLETED", "FAILURE", "Other CI", "2026-12-15T18:42:00Z"),
+      { __typename: "StatusContext", context: "deploy/preview", state: "FAILURE", createdAt: "2026-12-15T18:40:00Z" },
+      { __typename: "StatusContext", context: "deploy/preview", state: "SUCCESS", createdAt: "2026-12-15T18:45:00Z" },
+      { __typename: "StatusContext", context: "deploy/preview", state: "PENDING", createdAt: "2026-12-15T18:41:00Z" },
+    ]);
+
+    expect(checks).toEqual([
+      { name: "merge-queue / dequeue", state: "success" },
+      { name: "test", state: "success" },
+      { name: "test", state: "failure" },
+      { name: "deploy/preview", state: "success" },
+    ]);
   });
 });

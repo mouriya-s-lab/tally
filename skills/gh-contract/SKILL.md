@@ -9,8 +9,8 @@ disable-model-invocation: true
 `ghc` 把 issue/PR 正文按模板解析成类型化内容再检查，`gh` 仍是传输层。凡是 `ghc` 能判定的（模板与段落、观察格式、结果类型、引文是否出自输出、证据和 review 结论对当前补丁是否有效、PR 落在哪个分支、合并前提），以它的输出为准，不人工复核，也不在别处另写一份规则。需要判断的部分按各流程 skill 执行。
 
 **`ghc` 标签准入**：
-- **带 `ghc` 标签的 issue / PR**：走完整 `ghc` 契约流程（`ghc lint`、`ghc ev`、`ghc gate`、`ghc merge-ready`、`ghc land`）。凡由 `writing-issue`、`writing-complex-issues`、`writing-pr`（代码 / 无代码交付 PR）、`landing-transit`（中转 PR）或 `conductor` 创建的受管 issue / PR，创建时必须打上 `--label ghc`。
-- **未打 `ghc` 标签的 issue / PR**：**不做任何契约检查**（`ghc lint`、`ghc ev`、`ghc gate` 直接跳过并退出 0），**`ghc` 只托管合并**——直接运行 `ghc land <PR>`（无需 `--issue`）或 `ghc merge-ready <PR>`，由 `ghc` 按仓库配置自动走原生 Merge Queue、`mouriya-devops/merge-queue` 标签队列或直接 rebase + squash 落盘；普通 PR 正文使用 `ghc template --pr`（无任何证据要求）。
+- **带 `ghc` 标签的 issue / PR**：走完整 `ghc` 契约流程（`ghc lint`、`ghc ev`、`ghc gate`、`ghc merge-ready`、`ghc land`）。凡由 `writing-issue`、`writing-complex-issues`、`writing-pr`（代码 / 无代码交付 PR）、`landing-transit`（中转 PR）或 `conductor` 创建的受管 issue / PR，创建时必须打上 `--label ghc`；在配置了 `mouriya-devops/merge-queue` 标签队列的仓库，开中转 PR 时同步打上 `merge-queue: preparing` + `merge-queue: ready` 开启事务锁。
+- **未打 `ghc` 标签的 issue / PR**：**不做任何契约检查**（`ghc lint`、`ghc ev`、`ghc gate` 直接跳过并退出 0），**`ghc` 只托管合并**——直接运行 `ghc land <PR>`（无需 `--issue`）或 `ghc merge-ready <PR>`，由 `ghc` 按仓库配置自动走原生 Merge Queue、`mouriya-devops/merge-queue` 标签队列（不带 `merge-queue: preparing`，直接打 `merge-queue: ready` 自动提交）或直接 rebase + squash 落盘；普通 PR 正文使用 `ghc template --pr`（无任何证据要求）。
 
 `ghc` 在 `PATH` 上，指向本 skill 的 `bin/ghc`；参数以 `ghc help` 或任意子命令的 `--help` / `-h`（如 `ghc ev run --help`、`ghc lint --help`）为准。`<ref>` 写 `owner/repo#N` 或链接；所有命令支持 `--json`（`{ ok, command, status, target?, summary, reasons, warnings, nextSteps, data? }`）。
 
@@ -30,12 +30,12 @@ disable-model-invocation: true
 | `ghc gate list <PR>` | 各 review 结论对当前补丁是否仍有效（未打 `ghc` 标签跳过并退出 0） |
 | `ghc merge-ready <PR> [--issue <ref>]` | 带 `ghc` 标签的交付 PR 须带 `--issue <ref>`（校验身份、落点、有效 `PASS`，不看检查与证据）；未打 `ghc` 标签的普通 PR 直接传 `<PR>`（跳过全部契约检查，仅核对 `OPEN` 与 `MERGEABLE`） |
 | `ghc merge-ready <中转根> --tree` | 中转 PR 落盘默认分支的前提：带 `ghc` 标签时核对交付全部合入、中转 PR 检查全绿、证据覆盖当前补丁；未打 `ghc` 标签时跳过契约检查仅核对中转分支 PR 可合并 |
-| `ghc land <PR> [--issue <ref>]` | 带 `ghc` 标签的交付 PR 须带 `--issue <ref>`（必要时 rebase、不等检查、squash 合入中转分支并读回 MERGED）；未打 `ghc` 标签的普通 PR 直接传 `<PR>`（跳过全部契约检查，仅托管合并：指向默认分支按仓库配置走原生 Merge Queue / `mouriya-devops/merge-queue` 标签队列 / 直接 rebase + squash，指向非默认分支直接 rebase + squash） |
-| `ghc land <中转根> --tree` | 中转 PR 落盘：带 `ghc` 标签时先核对 `ghc merge-ready <中转根> --tree`，再按外仓优先、中转根仓压轴把中转 PR 交由仓库合并队列（GitHub 原生 Merge Queue，或 `mouriya-devops/merge-queue` 标签队列 `merge-queue: ready` / `processing` / `action-required`，未配置队列时直接最终步 rebase、等检查并 squash）落盘默认分支并读回全部 `CLOSED`（最终步 rebase 保持零上下文补丁 `u0` 不变且检查通过时不重新采证）；未打 `ghc` 标签时跳过契约检查直接托管合并对应中转分支 PR |
+| `ghc land <PR> [--issue <ref>]` | 带 `ghc` 标签的交付 PR 须带 `--issue <ref>`（必要时 rebase、不等检查、squash 合入中转分支并读回 MERGED）；未打 `ghc` 标签的普通 PR 直接传 `<PR>`（跳过全部契约检查，仅托管合并：指向默认分支按仓库配置走原生 Merge Queue / `mouriya-devops/merge-queue` 标签队列直接打 `merge-queue: ready` 自动提交 / 直接 rebase + squash，指向非默认分支直接 rebase + squash） |
+| `ghc land <中转根> --tree` | 中转 PR 提交事务并落盘：带 `ghc` 标签时先核对 `ghc merge-ready <中转根> --tree`，再按外仓优先、中转根仓压轴把中转 PR 交由仓库合并队列落盘默认分支并读回全部 `CLOSED`——在 `mouriya-devops/merge-queue` 标签队列仓库移除 `merge-queue: preparing` 提交事务（保留 `merge-queue: ready` / `processing`，清除 `action-required`），由队列完成最终校验、squash 落盘并自动出队 rebase 下一个排队中转 PR；在 GitHub 原生 Merge Queue 仓库直接入队；未配置队列时直接执行最终步 rebase、等检查并 squash（持有锁期间默认分支未变动或最终步 rebase 保持零上下文补丁 `u0` 不变且检查通过时不重新采证）；未打 `ghc` 标签时跳过契约检查直接托管合并对应中转分支 PR |
 
 - 头部 `Session：` 支持 `omp`、`agy`、`claude`、`codex`（`<harness> <会话 id>`）；`ghc template` 与 `ghc scene` 自动检测 `PI_SESSION_ID` / `AGY_CONVERSATION_ID` / `CLAUDE_SESSION_ID` / `CODEX_SESSION_ID`。
 - 证据只经 `ghc ev run` / `ghc ev attach` 产生，记录存在 `${XDG_STATE_HOME:-~/.local/state}/ghc/<owner>/<repo>/<N>/`；什么算证明见 `../landing-transit/references/evidence.md`。
-- 证据与 review 结论都绑定补丁，有效性由 `ghc ev check` 和 `ghc gate list` 计算，`ghc merge-ready` 与 `ghc land` 落盘前核对；最终步 rebase 保持 `u0` 不变时不重复采证；不往提交 SHA 写状态，已发出的证据包和结论不改，补丁变化后发新的。
+- 证据与 review 结论都绑定补丁，有效性由 `ghc ev check` 和 `ghc gate list` 计算，`ghc merge-ready` 与 `ghc land` 落盘前核对；持有事务锁期间默认分支未变动或最终步 rebase 保持 `u0` 不变时不重复采证；不往提交 SHA 写状态，已发出的证据包和结论不改，补丁变化后发新的。
 - 截图经 `../gh-attachment/SKILL.md` 上传。
 - 中转分支是 `tree/<中转根 owner>-<中转根 repo>-<中转根编号>`：树内 child 的中转根是树根，顶层 issue 的中转根是它自己；交付 PR 在 issue `## 上下文` 的 `**Repo**` 所写 repo 里找，issue 与代码分处两个 repo 时这一行写代码所在的 repo。
 

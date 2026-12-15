@@ -141,7 +141,8 @@ function templateSpec(f: Flags): TemplateSpec {
 
 const SUBCOMMAND_HELP: Readonly<Record<string, string>> = {
   fetch: `用法：ghc fetch <ref> [--out DIR] [--checkout PATH]... [--json]
-完整抓取 issue/PR 到本地（默认 /tmp/ghc/<owner>-<repo>-<N>）；issue 还写出原始意图 intent.md、展开现场包与 drift、列出 Session 日志。`,
+完整抓取 issue/PR 到本地（默认 /tmp/ghc/<owner>-<repo>-<N>）；issue 还写出原始意图 intent.md、展开现场包与 drift、列出 Session 日志。
+issue 的 --checkout 是现场包对比用的已有检出（可多个）；PR 只接受一个 --checkout：路径不存在时克隆该仓库，已有检出须属于同一仓库且已跟踪文件无未提交改动，随后抓取 PR head 与 base，HEAD 切到 PR head（游离），origin/<base> 同步到 base。`,
   scene: `用法：
   ghc scene create <name> --repo owner/repo [--json]
   ghc scene commit <name> <path>... [--json]
@@ -265,7 +266,7 @@ async function main(argv: readonly string[], json: boolean): Promise<number> {
       const summary =
         report.kind === "Issue"
           ? `已抓取 ${report.ref} (Issue) 到 ${report.dir}：body.md、${report.comments} 条 comment、${report.timeline} 条 timeline、${attOk}/${report.attachments.length} 个附件、${refOk}/${report.contractRefs.length} 条契约引用`
-          : `已抓取 ${report.ref} (PullRequest) 到 ${report.dir}：body.md、${report.comments} 条 comment、${report.reviews} 条 review、${report.reviewThreads} 条 thread、${report.timeline} 条 timeline、${attOk}/${report.attachments.length} 个附件`;
+          : `已抓取 ${report.ref} (PullRequest) 到 ${report.dir}：body.md、${report.comments} 条 comment、${report.reviews} 条 review、${report.reviewThreads} 条 thread、${report.timeline} 条 timeline、${attOk}/${report.attachments.length} 个附件${report.checkout === null ? "" : `；检出 ${report.checkout.path} 位于 PR head ${report.checkout.head}，base ${report.checkout.base}`}`;
       const nextSteps =
         warnings.length > 0
           ? [`检查失败的附件/引用详情（${join(report.dir, "payload.json")}）后可重跑 ghc fetch ${report.ref}`]

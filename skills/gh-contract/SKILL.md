@@ -12,7 +12,7 @@ disable-model-invocation: true
 
 | 命令 | 何时用 |
 |---|---|
-| `ghc fetch <ref> [--checkout PATH]...` | 读任何 issue/PR 之前：一次落盘正文、comment、review、timeline、checks、图边、附件，展开契约引用；issue 还写出最近祖先的原始意图 `intent.md`，解开最近祖先的现场包并与检出比较（`scene/drift.json` 与 diff），列出 Session 日志位置（支持 `omp`/`agy`/`claude`/`codex`）。之后只读本地文件 |
+| `ghc fetch <ref> [--checkout PATH]...` | 读任何 issue/PR 之前：一次落盘正文、comment、review、timeline、checks、图边、附件，展开契约引用；issue 还写出最近祖先的原始意图 `intent.md`，解开最近祖先的现场包并与检出比较（`scene/drift.json` 与 diff），列出 Session 日志位置（支持 `omp`/`agy`/`claude`/`codex`）；PR 带一个 `--checkout PATH` 时把 PATH 置于 PR head（不存在则克隆），`origin/<base>` 同步到 base，审查从这里读源码与 diff。之后只读本地文件 |
 | `ghc scene create/commit/publish` | 写 issue 前的调研：建暂存区、交入文件、上传并输出头部两行；空暂存区、私有 repo、疑似凭据时拒绝上传 |
 | `ghc template …` | 起草 issue：输出所选路由的空模板 |
 | `ghc lint --file / --dir` | 发布前离线检查草稿或整棵树草稿 |

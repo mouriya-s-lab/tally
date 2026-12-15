@@ -1,14 +1,15 @@
 // `ghc fetch`: the complete issue/PR to local files, attachments downloaded, contract references expanded.
 
+import { existsSync } from "node:fs";
 import { mkdir, rm } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join } from "node:path";
-import { type Checkout, checkoutAt } from "./git.ts";
+import { join, resolve } from "node:path";
+import { type Checkout, checkoutAt, checkoutDetached, cloneRepo, fetchRefs, headOf, isClean } from "./git.ts";
 import { type Comment, getIssue, getPr, type IssueData, objectKind, type PrData } from "./github.ts";
 import { type Harness, type IssueMeta, parseIssue, parseMeta, type SceneBundle, type SessionRef } from "./issue.ts";
 import { arr, bool, field, obj, str } from "./json.ts";
-import { EnvError, graphql, run } from "./proc.ts";
-import { type Ref, refKey, repoKey } from "./ref.ts";
+import { EnvError, graphql, run, UsageError } from "./proc.ts";
+import { type Ref, refKey, type Repo, repoKey, sameRepo } from "./ref.ts";
 import { countDrift, type DriftCounts, driftOf, parseManifest } from "./scene.ts";
 
 const PAGE = "pageInfo { hasNextPage endCursor }";
@@ -322,6 +323,29 @@ async function resolveCheckouts(paths: readonly string[]): Promise<Checkout[]> {
   }
 }
 
+type CheckoutPlan = { readonly kind: "clone"; readonly path: string } | { readonly kind: "reuse"; readonly path: string };
+
+export type ReviewCheckout = { readonly path: string; readonly head: string; readonly base: string };
+
+async function planReviewCheckout(repo: Repo, paths: readonly string[]): Promise<CheckoutPlan | null> {
+  if (paths.length > 1) throw new UsageError(`PR 只接受一个 --checkout，收到 ${paths.length} 个`);
+  const [raw] = paths;
+  if (raw === undefined) return null;
+  const path = resolve(raw);
+  if (!existsSync(path)) return { kind: "clone", path };
+  const co = await checkoutAt(path);
+  if (!sameRepo(co.repo, repo)) throw new UsageError(`--checkout 指向 ${repoKey(co.repo)}，PR 属于 ${repoKey(repo)}`);
+  if (!(await isClean(co.path))) throw new UsageError(`--checkout ${co.path} 有未提交的改动：先提交或清理，ghc fetch 只把干净检出切到 PR head`);
+  return { kind: "reuse", path: co.path };
+}
+
+async function placeReviewCheckout(plan: CheckoutPlan, pr: PrData): Promise<ReviewCheckout> {
+  if (plan.kind === "clone") await cloneRepo(pr.ref.repo, plan.path);
+  await fetchRefs(plan.path, "origin", [`+refs/heads/${pr.baseRefName}:refs/remotes/origin/${pr.baseRefName}`, `refs/pull/${pr.ref.number}/head`]);
+  await checkoutDetached(plan.path, pr.headRefOid);
+  return { path: plan.path, head: await headOf(plan.path), base: `origin/${pr.baseRefName}` };
+}
+
 export type FetchReport = {
   readonly dir: string;
   readonly kind: "Issue" | "PullRequest";
@@ -336,6 +360,7 @@ export type FetchReport = {
   readonly scene: SceneReport | null;
   readonly sessions: readonly SessionReport[];
   readonly notes: readonly string[];
+  readonly checkout: ReviewCheckout | null;
 };
 
 export async function fetchWithReport(ref: Ref, outDir: string | null, checkoutPaths: readonly string[] = []): Promise<FetchReport> {
@@ -352,6 +377,7 @@ export async function fetchWithReport(ref: Ref, outDir: string | null, checkoutP
   let scene: SceneReport | null = null;
   let sessions: SessionReport[] = [];
   let notes: readonly string[] = [];
+  let checkout: ReviewCheckout | null = null;
   if (kind === "Issue") {
     const checkouts = await resolveCheckouts(checkoutPaths);
     const issue = await getIssue(ref);
@@ -366,7 +392,9 @@ export async function fetchWithReport(ref: Ref, outDir: string | null, checkoutP
     if (held?.meta.scene) scene = await fetchScene({ bundle: held.meta.scene, from: held.from, dir, checkouts });
     sessions = await reportSessions(walked.chain);
   } else {
-    core = await getPr(ref);
+    const plan = await planReviewCheckout(ref.repo, checkoutPaths);
+    const pr = await getPr(ref);
+    core = pr;
     extras = await prExtras(ref);
     const reviews = arr(extras.reviews, "reviews").map((r) => str(field(obj(r, "review"), "body"), "review.body"));
     const threads = arr(extras.reviewThreads, "threads");
@@ -376,6 +404,7 @@ export async function fetchWithReport(ref: Ref, outDir: string | null, checkoutP
       arr(field(obj(field(obj(t, "thread"), "comments"), "comments"), "nodes"), "thread.comments").map((c) => str(field(obj(c, "c"), "body"), "c.body")),
     );
     texts.push(...reviews, ...threadBodies);
+    if (plan !== null) checkout = await placeReviewCheckout(plan, pr);
   }
   texts.push(core.body, ...core.comments.map((c) => c.body));
   await Bun.write(join(dir, "body.md"), `${core.body}\n`);
@@ -398,6 +427,7 @@ export async function fetchWithReport(ref: Ref, outDir: string | null, checkoutP
     scene,
     sessions,
     notes,
+    checkout,
   };
 }
 

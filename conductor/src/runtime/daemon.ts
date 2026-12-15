@@ -114,7 +114,7 @@ function seatResult(outcome: SeatOutcome): Extract<EffectResult, { readonly kind
 		case "escalated":
 			return { kind: "escalated", reason: outcome.reason, sessionId: outcome.sessionId };
 		case "aborted":
-			return { kind: "aborted", reason: outcome.reason };
+			return { kind: "aborted", reason: outcome.reason, sessionId: outcome.sessionId };
 	}
 }
 

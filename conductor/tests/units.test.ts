@@ -1,9 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import { utcInstantFromDate } from "@botiverse/oar";
 import { DEFAULT_POLICY } from "../src/domain/dsl.ts";
+import { applyMetaToLaunch, mergeAgendaLaunch, parseIssueConductorMeta } from "../src/domain/issue-meta.ts";
 import { applyResult, initAgenda, reconcileItem } from "../src/domain/machine.ts";
 import { DEFAULT_RECOVERY, planRecovery, ZERO_COUNTS } from "../src/domain/recovery.ts";
-import type { AgendaState, TransitStage } from "../src/domain/types.ts";
+import { type AgendaState, EMPTY_LAUNCH, type TransitStage } from "../src/domain/types.ts";
 import { decideIssuesEvent } from "../src/launcher/trigger.ts";
 import { mapOarFailure } from "../src/ports/oar-host.ts";
 import { classifyRpcError } from "../src/ports/omp-rpc-host.ts";
@@ -172,6 +173,7 @@ describe("state.json codec", () => {
 					harness: { kind: "omp", profile: "tally", effort: "high" },
 					worktree: "/w",
 					sessionId: null,
+					pid: 101,
 					revision: 2,
 					startedAt: 3,
 				},
@@ -182,6 +184,7 @@ describe("state.json codec", () => {
 					harness: { kind: "oar", runtime: "antigravity" },
 					worktree: "/w2",
 					sessionId: "sess",
+					pid: null,
 					revision: 3,
 					startedAt: 4,
 				},
@@ -192,6 +195,7 @@ describe("state.json codec", () => {
 					harness: { kind: "omp", profile: "tally" },
 					worktree: "/w3",
 					sessionId: null,
+					pid: 103,
 					revision: 4,
 					startedAt: 5,
 				},
@@ -243,5 +247,59 @@ describe("state.json codec", () => {
 		const parsedTransit = parseAgendaState(brokenTransit);
 		expect(parsedTransit.ok).toBe(false);
 		if (!parsedTransit.ok) expect(parsedTransit.error).toBe("state.transit.stage.failedChecks: expected array");
+	});
+});
+
+describe("hidden issue conductor metadata", () => {
+	test("parses YAML and JSON tally-conductor HTML comments outside code fences and merges precedence cleanly", () => {
+		const body = [
+			"## 上下文",
+			"```html",
+			"<!-- tally-conductor",
+			"workspace: /should/be/ignored",
+			"-->",
+			"```",
+			"<!-- tally-conductor",
+			"workspace: /Users/dev/pepgent",
+			"harness: omp:tally",
+			"repos:",
+			"  Pepgent/design: /Users/dev/pepgent/pepgent-design",
+			"env:",
+			"  PEPGENT_DESIGN_DIR: /Users/dev/pepgent/pepgent-design",
+			"-->",
+			'<!-- tally-conductor {"env":{"PEPGENT_LAB_DIR":"/Users/dev/pepgent/pepgent"}} -->',
+		].join("\n");
+		const parsed = parseIssueConductorMeta(body);
+		expect(parsed).toEqual({
+			ok: true,
+			value: {
+				workspace: "/Users/dev/pepgent",
+				harness: { kind: "omp", profile: "tally" },
+				promptsDir: null,
+				repos: { "Pepgent/design": "/Users/dev/pepgent/pepgent-design" },
+				env: {
+					PEPGENT_DESIGN_DIR: "/Users/dev/pepgent/pepgent-design",
+					PEPGENT_LAB_DIR: "/Users/dev/pepgent/pepgent",
+				},
+			},
+		});
+		if (!parsed.ok) return;
+		const merged = mergeAgendaLaunch(applyMetaToLaunch(EMPTY_LAUNCH, parsed.value), {
+			harness: { kind: "omp", profile: "custom" },
+			env: { EXTRA: "1" },
+		});
+		expect(merged.workspace).toBe("/Users/dev/pepgent");
+		expect(merged.harness).toEqual({ kind: "omp", profile: "custom" });
+		expect(merged.env).toEqual({
+			PEPGENT_DESIGN_DIR: "/Users/dev/pepgent/pepgent-design",
+			PEPGENT_LAB_DIR: "/Users/dev/pepgent/pepgent",
+			EXTRA: "1",
+		});
+	});
+
+	test("rejects unknown keys, invalid repo names and invalid env variable keys", () => {
+		expect(parseIssueConductorMeta("<!-- tally-conductor\nunknown: 1\n-->").ok).toBe(false);
+		expect(parseIssueConductorMeta("<!-- tally-conductor\nrepos:\n  badrepo: /x\n-->").ok).toBe(false);
+		expect(parseIssueConductorMeta("<!-- tally-conductor\nenv:\n  9BAD: x\n-->").ok).toBe(false);
 	});
 });

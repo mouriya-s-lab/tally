@@ -100,6 +100,26 @@ export type TransitRecord = {
 	readonly updatedAt: Millis;
 };
 
+export const AGENDA_STATE_VERSION = 3 as const;
+
+export type AgendaLaunch = {
+	readonly configPath: string | null;
+	readonly harness: HarnessSpec | null;
+	readonly promptsDir: string | null;
+	readonly workspace: string | null;
+	readonly repos: Readonly<Record<string, string>>;
+	readonly env: Readonly<Record<string, string>>;
+};
+
+export const EMPTY_LAUNCH: AgendaLaunch = {
+	configPath: null,
+	harness: null,
+	promptsDir: null,
+	workspace: null,
+	repos: {},
+	env: {},
+};
+
 export type ActiveSeat = {
 	readonly seatId: string;
 	readonly targetKey: string;
@@ -107,17 +127,20 @@ export type ActiveSeat = {
 	readonly harness: HarnessSpec;
 	readonly worktree: string;
 	readonly sessionId: string | null;
+	readonly pid: number | null;
 	readonly revision: number;
 	readonly startedAt: Millis;
 };
 
-export type AgendaStatus = "running" | "completed" | "blocked" | "stopped";
+export type AgendaStatus = "running" | "paused" | "completed" | "blocked" | "stopped";
 
 export type AgendaState = {
-	readonly version: 3;
+	readonly version: typeof AGENDA_STATE_VERSION;
 	readonly agendaId: string;
 	readonly rootKey: string;
 	readonly status: AgendaStatus;
+	readonly launch: AgendaLaunch;
+	readonly pausedAt: Millis | null;
 	readonly graphErrors: readonly string[];
 	readonly items: Readonly<Record<string, ItemRecord>>;
 	readonly transit: TransitRecord;
@@ -166,7 +189,7 @@ export type ConductorEffect =
 export type SeatResult =
 	| { readonly kind: "handed_off"; readonly submittedPr: Ref | null; readonly sessionId: string | null }
 	| { readonly kind: "escalated"; readonly reason: string; readonly sessionId: string | null }
-	| { readonly kind: "aborted"; readonly reason: string };
+	| { readonly kind: "aborted"; readonly reason: string; readonly sessionId: string | null };
 
 export type EffectResult =
 	| {

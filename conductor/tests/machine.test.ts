@@ -5,6 +5,8 @@ import {
 	applyResult,
 	deriveAgendaStatus,
 	initAgenda,
+	initPendingAgenda,
+	pauseAgenda,
 	planEffects,
 	reconcileItem,
 	reconcileTransit,
@@ -601,5 +603,56 @@ describe("single-issue root", () => {
 			stage: { kind: "reviewing", prKey: "acme/app#12", mode: "full", cycle: 1 },
 		});
 		expect(deriveAgendaStatus(stillWorking, graph, DEFAULT_POLICY, none)).toBe("running");
+	});
+});
+
+describe("pause and pending persistence", () => {
+	test("initPendingAgenda persists launch before first graph load and pauseAgenda preserves all progress without bumping runs", () => {
+		const launch = {
+			configPath: "/tmp/c.yml",
+			harness: { kind: "omp" as const, profile: "tally" },
+			promptsDir: null,
+			workspace: "/tmp/ws",
+			repos: {},
+			env: { FOO: "bar" },
+		};
+		const pending = initPendingAgenda("acme__app__7", spec.key, 10, launch);
+		expect(pending.version).toBe(3);
+		expect(pending.status).toBe("running");
+		expect(pending.launch).toEqual(launch);
+		expect(pending.pausedAt).toBeNull();
+
+		let state = syncGraph(pending, graph, 11);
+		state = withItem(
+			state,
+			reconcileItem(state.items[spec.key]!, assessed({ kind: "needs_implementation", pr: prSnap(12), reason: "fix" }), DEFAULT_POLICY, 12),
+		);
+		state = applyResult(
+			state,
+			{
+				kind: "seat_finished",
+				targetKey: spec.key,
+				seatId: "s1",
+				mark: stageMark(state.items[spec.key]!.stage, H1),
+				result: { kind: "aborted", reason: "", sessionId: "sess-paused" },
+			},
+			13,
+		);
+		expect(state.items[spec.key]!.runs).toBeNull();
+		expect(state.items[spec.key]!.lastError).toBeNull();
+		expect(state.items[spec.key]!.lastSessionId).toBe("sess-paused");
+
+		const paused = pauseAgenda(state, 14);
+		expect(paused.status).toBe("paused");
+		expect(paused.pausedAt).toBe(14);
+		expect(paused.activeSeats).toEqual({});
+		expect(paused.launch).toEqual(launch);
+		expect(paused.items[spec.key]!.prRef).toEqual(ref(12));
+		expect(deriveAgendaStatus(paused, graph, DEFAULT_POLICY, none)).toBe("paused");
+
+		const retried = retryAgenda(paused, 15);
+		expect(retried.status).toBe("running");
+		expect(retried.pausedAt).toBeNull();
+		expect(retried.launch).toEqual(launch);
 	});
 });

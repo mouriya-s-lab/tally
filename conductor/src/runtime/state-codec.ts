@@ -1,16 +1,18 @@
 import type { Ref, Repo } from "../../../skills/gh-contract/src/contract/index.ts";
-import type {
-	ActiveSeat,
-	AgendaState,
-	AgendaStatus,
-	HarnessSpec,
-	ItemRecord,
-	ItemStage,
-	Result,
-	RunMark,
-	SeatRole,
-	TransitRecord,
-	TransitStage,
+import {
+	type ActiveSeat,
+	AGENDA_STATE_VERSION,
+	type AgendaLaunch,
+	type AgendaState,
+	type AgendaStatus,
+	type HarnessSpec,
+	type ItemRecord,
+	type ItemStage,
+	type Result,
+	type RunMark,
+	type SeatRole,
+	type TransitRecord,
+	type TransitStage,
 } from "../domain/types.ts";
 
 class CodecError extends Error {}
@@ -35,6 +37,10 @@ function strOrNull(v: unknown, path: string): string | null {
 
 function int(v: unknown, path: string): number {
 	return typeof v === "number" && Number.isInteger(v) ? v : fail(path, "integer");
+}
+
+function intOrNull(v: unknown, path: string): number | null {
+	return v === null ? null : int(v, path);
 }
 
 function list<T>(v: unknown, path: string, item: (x: unknown, p: string) => T): readonly T[] {
@@ -219,8 +225,21 @@ function seat(v: unknown, path: string): ActiveSeat {
 		harness: harness(r.harness, `${path}.harness`),
 		worktree: str(r.worktree, `${path}.worktree`),
 		sessionId: strOrNull(r.sessionId, `${path}.sessionId`),
+		pid: intOrNull(r.pid, `${path}.pid`),
 		revision: int(r.revision, `${path}.revision`),
 		startedAt: int(r.startedAt, `${path}.startedAt`),
+	};
+}
+
+function launch(v: unknown, path: string): AgendaLaunch {
+	const r = rec(v, path);
+	return {
+		configPath: strOrNull(r.configPath, `${path}.configPath`),
+		harness: r.harness === null ? null : harness(r.harness, `${path}.harness`),
+		promptsDir: strOrNull(r.promptsDir, `${path}.promptsDir`),
+		workspace: strOrNull(r.workspace, `${path}.workspace`),
+		repos: keyed(r.repos, `${path}.repos`, str),
+		env: keyed(r.env, `${path}.env`, str),
 	};
 }
 
@@ -233,14 +252,18 @@ function keyed<T>(v: unknown, path: string, parse: (x: unknown, p: string) => T)
 export function parseAgendaState(raw: unknown): Result<AgendaState, string> {
 	try {
 		const r = rec(raw, "state");
-		if (r.version !== 3) return { ok: false, error: `state.version: expected 3, found ${JSON.stringify(r.version)}` };
+		if (r.version !== AGENDA_STATE_VERSION) {
+			return { ok: false, error: `state.version: expected ${AGENDA_STATE_VERSION}, found ${JSON.stringify(r.version)}` };
+		}
 		return {
 			ok: true,
 			value: {
-				version: 3,
+				version: AGENDA_STATE_VERSION,
 				agendaId: str(r.agendaId, "state.agendaId"),
 				rootKey: str(r.rootKey, "state.rootKey"),
-				status: oneOf<AgendaStatus>(r.status, "state.status", ["running", "completed", "blocked", "stopped"]),
+				status: oneOf<AgendaStatus>(r.status, "state.status", ["running", "paused", "completed", "blocked", "stopped"]),
+				launch: launch(r.launch, "state.launch"),
+				pausedAt: intOrNull(r.pausedAt, "state.pausedAt"),
 				graphErrors: strings(r.graphErrors, "state.graphErrors"),
 				items: keyed(r.items, "state.items", item),
 				transit: transit(r.transit, "state.transit"),

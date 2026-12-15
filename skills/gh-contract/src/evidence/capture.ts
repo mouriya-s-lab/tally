@@ -4,7 +4,7 @@ import { createWriteStream } from "node:fs";
 import { readdir, rm, stat } from "node:fs/promises";
 import { extname, join, resolve } from "node:path";
 import { getIssue } from "../github.ts";
-import { type Checkout, checkoutAt, hasRef, headOf, isClean, treeOf } from "../git.ts";
+import { type Checkout, checkoutAt, fetchRefs, hasRef, headOf, isClean, treeOf } from "../git.ts";
 import { codeRepo, type IssueBody, parseIssue, type TypedOutcome } from "../issue.ts";
 import { type Face, IMAGE_TYPES, isFace, isKind, KINDS, type Kind } from "../model.ts";
 import { writeJson } from "../output.ts";
@@ -129,12 +129,22 @@ function repoWarnings(opened: readonly Opened[], expectedRepo: Repo | null): str
   ];
 }
 
-async function checkoutPatch(
+export async function checkoutPatch(
   path: string,
   root: Ref | null,
 ): Promise<{ patchId: PatchId | null; patchIdU0: PatchId | null; warning: string | null }> {
   try {
     const baseRef = await baseRefFor(path, root);
+    let fetchWarning: string | null = null;
+    if (baseRef.startsWith("origin/")) {
+      const branch = baseRef.slice("origin/".length);
+      try {
+        await fetchRefs(path, "origin", [branch]);
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e);
+        fetchWarning = `刷新远端基准分支 ${baseRef} 失败（${msg}），继续使用本地已有引用计算 patch-id`;
+      }
+    }
     if (!(await hasRef(path, baseRef))) {
       return {
         patchId: null,
@@ -143,7 +153,7 @@ async function checkoutPatch(
       };
     }
     const ids = await localPatchIds(path, baseRef);
-    return { patchId: ids.patchId, patchIdU0: ids.patchIdU0, warning: null };
+    return { patchId: ids.patchId, patchIdU0: ids.patchIdU0, warning: fetchWarning };
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
     return { patchId: null, patchIdU0: null, warning: `无法计算 ${path} 的 patch-id：${msg}；rebase 后的补丁等价判定将不可用` };

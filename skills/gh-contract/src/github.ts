@@ -30,8 +30,27 @@ export type IssueData = {
   readonly comments: readonly Comment[];
 };
 
+export const MERGE_QUEUE_LABELS = {
+  ready: "merge-queue: ready",
+  processing: "merge-queue: processing",
+  actionRequired: "merge-queue: action-required",
+} as const;
+
+export type MergeQueueMode = "native" | "label" | "direct";
+
+export type PrQueueSnapshot = {
+  readonly state: PrData["state"];
+  readonly headRefOid: string;
+  readonly mergeable: PrData["mergeable"];
+  readonly isInMergeQueue: boolean;
+  readonly mergeQueueState: string | null;
+  readonly labels: readonly string[];
+  readonly latestComment: Comment | null;
+};
+
 export type PrData = {
   readonly ref: Ref;
+  readonly nodeId?: string;
   readonly title: string;
   readonly state: "OPEN" | "CLOSED" | "MERGED";
   readonly isDraft: boolean;
@@ -45,12 +64,16 @@ export type PrData = {
   readonly baseRefOid: string;
   readonly mergeable: "MERGEABLE" | "CONFLICTING" | "UNKNOWN";
   readonly defaultBranch: string;
-  /** Every check run and commit status on the head commit. */
   readonly checks: readonly Check[];
   readonly closingIssues: readonly Ref[];
   readonly files: readonly string[];
   readonly commits: readonly string[];
   readonly comments: readonly Comment[];
+  readonly labels?: readonly string[];
+  readonly isMergeQueueEnabled?: boolean;
+  readonly isInMergeQueue?: boolean;
+  readonly mergeQueueEntryState?: string | null;
+  readonly autoMergeEnabled?: boolean;
 };
 
 export type CheckState = "success" | "pending" | "failure";
@@ -194,7 +217,9 @@ export async function getPr(ref: Ref): Promise<PrData> {
   const core = node(
     await graphql(
       `query($o:String!,$n:String!,$num:Int!){repository(owner:$o,name:$n){pullRequest(number:$num){
-        title state isDraft body url headRefOid headRefName baseRefName baseRefOid mergeable
+        id title state isDraft body url headRefOid headRefName baseRefName baseRefOid mergeable
+        isMergeQueueEnabled isInMergeQueue mergeQueueEntry { state } autoMergeRequest { mergeMethod }
+        labels(first:100){ nodes { name } }
         headRepository { name owner { login } }
         repository { defaultBranchRef { name } }
         commits(last:1){ nodes { commit { oid tree { oid } statusCheckRollup { contexts(first:100){ nodes { __typename
@@ -237,8 +262,16 @@ export async function getPr(ref: Ref): Promise<PrData> {
   const rollup = rollupOf(core);
   const checks = rollup.checks;
   const defaultRef = objOrNull(field(obj(field(core, "repository"), "repository"), "defaultBranchRef"), "defaultBranchRef");
+  const labelNodes = arr(field(obj(field(core, "labels"), "labels"), "nodes"), "labels.nodes");
+  const labels = labelNodes.map((n) => str(field(obj(n, "label"), "name"), "label.name"));
+  const isMergeQueueEnabled = bool(field(core, "isMergeQueueEnabled"), "isMergeQueueEnabled");
+  const isInMergeQueue = bool(field(core, "isInMergeQueue"), "isInMergeQueue");
+  const mqEntry = objOrNull(field(core, "mergeQueueEntry"), "mergeQueueEntry");
+  const mergeQueueEntryState = mqEntry === null ? null : str(field(mqEntry, "state"), "mergeQueueEntry.state");
+  const autoMergeEnabled = objOrNull(field(core, "autoMergeRequest"), "autoMergeRequest") !== null;
   return {
     ref,
+    nodeId: str(field(core, "id"), "id"),
     title: str(field(core, "title"), "title"),
     state,
     isDraft: bool(field(core, "isDraft"), "isDraft"),
@@ -260,6 +293,11 @@ export async function getPr(ref: Ref): Promise<PrData> {
     files: files.map((f) => str(field(obj(f, "file"), "path"), "file.path")),
     commits: commits.map((c) => str(field(obj(field(obj(c, "c"), "commit"), "commit"), "oid"), "oid")),
     comments: comments.map(parseComment),
+    labels,
+    isMergeQueueEnabled,
+    isInMergeQueue,
+    mergeQueueEntryState,
+    autoMergeEnabled,
   };
 }
 
@@ -448,4 +486,126 @@ export async function fileAt(repo: Repo, sha: string, path: string): Promise<str
 export async function repoDatabaseId(repo: Repo): Promise<number> {
   const res = obj(await ghJson(["api", `repos/${repoKey(repo)}`, "--jq", "{id: .id}"]), "repo");
   return num(field(res, "id"), "repo.id");
+}
+
+export type RepoMergeQueueDeps = {
+  readonly allowAutoMerge: (repo: Repo) => Promise<boolean>;
+  readonly hasLabel: (repo: Repo, label: string) => Promise<boolean>;
+};
+
+const mergeQueueModeCache = new Map<string, Exclude<MergeQueueMode, "native">>();
+
+export function resetMergeQueueModeCache(): void {
+  mergeQueueModeCache.clear();
+}
+
+const defaultRepoMergeQueueDeps: RepoMergeQueueDeps = {
+  allowAutoMerge: async (repo) => {
+    const res = obj(await ghJson(["api", `repos/${repoKey(repo)}`, "--jq", "{allowAutoMerge: (.allow_auto_merge // false)}"]), "repo");
+    return bool(field(res, "allowAutoMerge"), "repo.allow_auto_merge");
+  },
+  hasLabel: async (repo, label) => {
+    const r = await run(["gh", "api", `repos/${repoKey(repo)}/labels/${encodeURIComponent(label)}`]);
+    if (r.code === 0) return true;
+    if (/HTTP 404/.test(r.stderr)) return false;
+    const detail = r.stderr.trim() || r.stdout.trim() || `(exit ${r.code}，无输出)`;
+    throw new EnvError(`label ${label}: ${detail}`);
+  },
+};
+
+export async function repoMergeQueueMode(
+  repo: Repo,
+  pr: PrData,
+  deps: RepoMergeQueueDeps = defaultRepoMergeQueueDeps,
+): Promise<MergeQueueMode> {
+  if (pr.isMergeQueueEnabled === true) return "native";
+  const key = repoKey(repo);
+  const cached = mergeQueueModeCache.get(key);
+  if (cached !== undefined) return cached;
+  const autoMerge = await deps.allowAutoMerge(repo);
+  const mode: Exclude<MergeQueueMode, "native"> =
+    autoMerge && (await deps.hasLabel(repo, MERGE_QUEUE_LABELS.ready)) ? "label" : "direct";
+  mergeQueueModeCache.set(key, mode);
+  return mode;
+}
+
+export async function enqueueNativeMergeQueue(
+  prNodeId: string,
+  expectedHeadOid: string,
+): Promise<{ readonly ok: boolean; readonly output: string }> {
+  if (prNodeId === "") return { ok: false, output: "PR 缺少 GraphQL nodeId，无法加入原生 merge queue" };
+  try {
+    const data = await graphql(
+      "mutation($id:ID!,$head:GitObjectID!){ enqueuePullRequest(input:{pullRequestId:$id,expectedHeadOid:$head}){ mergeQueueEntry { id state } } }",
+      { id: prNodeId, head: expectedHeadOid },
+    );
+    const payload = obj(field(obj(data, "data"), "enqueuePullRequest"), "enqueuePullRequest");
+    const entry = objOrNull(field(payload, "mergeQueueEntry"), "mergeQueueEntry");
+    const state = entry === null ? "QUEUED" : str(field(entry, "state"), "mergeQueueEntry.state");
+    return { ok: true, output: state };
+  } catch (e) {
+    const output = e instanceof Error ? e.message : String(e);
+    return { ok: false, output };
+  }
+}
+
+export async function addLabel(ref: Ref, label: string): Promise<void> {
+  await runOk(["gh", "api", "-X", "POST", `repos/${repoKey(ref.repo)}/issues/${ref.number}/labels`, "--input", "-"], {
+    stdin: JSON.stringify({ labels: [label] }),
+  });
+}
+
+export async function removeLabel(ref: Ref, label: string): Promise<void> {
+  const r = await run(["gh", "api", "-X", "DELETE", `repos/${repoKey(ref.repo)}/issues/${ref.number}/labels/${encodeURIComponent(label)}`]);
+  if (r.code === 0 || /HTTP 404/.test(r.stderr)) return;
+  const detail = r.stderr.trim() || r.stdout.trim() || `(exit ${r.code}，无输出)`;
+  throw new EnvError(`remove label ${label}: ${detail}`);
+}
+
+export async function prQueueSnapshot(ref: Ref): Promise<PrQueueSnapshot> {
+  const core = node(
+    await graphql(
+      `query($o:String!,$n:String!,$num:Int!){repository(owner:$o,name:$n){pullRequest(number:$num){
+        state headRefOid mergeable isInMergeQueue mergeQueueEntry { state }
+        labels(first:100){ nodes { name } }
+        comments(last:1){ ${COMMENT_FIELDS} }
+      }}}`,
+      { o: ref.repo.owner, n: ref.repo.name, num: ref.number },
+    ),
+    "pullRequest",
+  );
+  const state = str(field(core, "state"), "state");
+  if (state !== "OPEN" && state !== "CLOSED" && state !== "MERGED") throw new EnvError(`unexpected PR state ${state}`);
+  const mergeable = str(field(core, "mergeable"), "mergeable");
+  if (mergeable !== "MERGEABLE" && mergeable !== "CONFLICTING" && mergeable !== "UNKNOWN") {
+    throw new EnvError(`unexpected mergeable ${mergeable}`);
+  }
+  const mqEntry = objOrNull(field(core, "mergeQueueEntry"), "mergeQueueEntry");
+  const labelNodes = arr(field(obj(field(core, "labels"), "labels"), "nodes"), "labels.nodes");
+  const commentNodes = arr(field(obj(field(core, "comments"), "comments"), "nodes"), "comments.nodes");
+  const lastComment = commentNodes.at(-1);
+  return {
+    state,
+    headRefOid: str(field(core, "headRefOid"), "headRefOid"),
+    mergeable,
+    isInMergeQueue: bool(field(core, "isInMergeQueue"), "isInMergeQueue"),
+    mergeQueueState: mqEntry === null ? null : str(field(mqEntry, "state"), "mergeQueueEntry.state"),
+    labels: labelNodes.map((n) => str(field(obj(n, "label"), "name"), "label.name")),
+    latestComment: lastComment === undefined ? null : parseComment(lastComment),
+  };
+}
+
+export async function prMergeable(ref: Ref): Promise<PrData["mergeable"]> {
+  const core = node(
+    await graphql(
+      "query($o:String!,$n:String!,$num:Int!){repository(owner:$o,name:$n){pullRequest(number:$num){mergeable}}}",
+      { o: ref.repo.owner, n: ref.repo.name, num: ref.number },
+    ),
+    "pullRequest",
+  );
+  const mergeable = str(field(core, "mergeable"), "mergeable");
+  if (mergeable !== "MERGEABLE" && mergeable !== "CONFLICTING" && mergeable !== "UNKNOWN") {
+    throw new EnvError(`unexpected mergeable ${mergeable}`);
+  }
+  return mergeable;
 }

@@ -12,7 +12,7 @@ disable-model-invocation: true
 
 | 命令 | 何时用 |
 |---|---|
-| `ghc fetch <ref> [--checkout PATH]...` | 读任何 issue/PR 之前：一次落盘正文、comment、review、timeline、checks、图边、附件，展开契约引用；issue 还写出最近祖先的原始意图 `intent.md`，解开最近祖先的现场包并与检出比较（`scene/drift.json` 与 diff），列出 Session 日志位置（支持 `omp`/`agy`/`claude`/`codex`）；PR 带一个 `--checkout PATH` 时把 PATH 置于 PR head（不存在则克隆），`origin/<base>` 同步到 base，审查从这里读源码与 diff。之后只读本地文件 |
+| `ghc fetch <ref> [--checkout PATH]...` | 读任何 issue/PR 之前：一次落盘正文、comment、review、timeline、checks、图边、附件，展开契约引用；issue 还写出最近祖先的原始意图 `intent.md`，解开最近祖先的现场包并与检出比较（`scene/drift.json` 与 diff），列出 Session 日志位置（支持 `omp`/`agy`/`claude`/`codex`）；PR 同时在本地写出 `diff.patch`，需要查阅 diff hunk 引用的符号上下文时再带 `--checkout PATH`（把 PATH 置于 PR head，不存在则克隆，`origin/<base>` 同步到 base）。之后只读本地文件 |
 | `ghc scene create/commit/publish` | 写 issue 前的调研：建暂存区、交入文件、上传并输出头部两行；空暂存区、私有 repo、疑似凭据时拒绝上传 |
 | `ghc template …` | 起草 issue：输出所选路由的空模板 |
 | `ghc lint --file / --dir` | 发布前离线检查草稿或整棵树草稿 |
@@ -27,11 +27,11 @@ disable-model-invocation: true
 | `ghc merge-ready <PR> --issue <ref>` | 交付 PR 合入中转分支的前提：身份、落点、有效 `PASS`（不看检查与证据） |
 | `ghc merge-ready <中转根> --tree` | 中转 PR 落盘默认分支的前提：交付全部合入、中转 PR 检查全绿、证据覆盖当前补丁 |
 | `ghc land <PR> --issue <ref>` | 交付 PR 合入中转分支：必要时 rebase、不等检查、squash 合并并读回 MERGED |
-| `ghc land <中转根> --tree` | 中转 PR 落盘：必要时 rebase、等检查、squash 合入默认分支并读回全部 CLOSED |
+| `ghc land <中转根> --tree` | 中转 PR 落盘：先核对 `ghc merge-ready <中转根> --tree`，再按外仓优先、中转根仓压轴把中转 PR 交由仓库合并队列（GitHub 原生 Merge Queue，或 `mouriya-devops/merge-queue` 标签队列 `merge-queue: ready` / `processing` / `action-required`，未配置队列时直接最终步 rebase、等检查并 squash）落盘默认分支并读回全部 `CLOSED`；最终步 rebase 保持零上下文补丁 `u0` 不变且检查通过时不重新采证 |
 
 - 头部 `Session：` 支持 `omp`、`agy`、`claude`、`codex`（`<harness> <会话 id>`）；`ghc template` 与 `ghc scene` 自动检测 `PI_SESSION_ID` / `AGY_CONVERSATION_ID` / `CLAUDE_SESSION_ID` / `CODEX_SESSION_ID`。
 - 证据只经 `ghc ev run` / `ghc ev attach` 产生，记录存在 `${XDG_STATE_HOME:-~/.local/state}/ghc/<owner>/<repo>/<N>/`；什么算证明见 `../landing-transit/references/evidence.md`。
-- 证据与 review 结论都绑定补丁，有效性由 `ghc ev check` 和 `ghc gate list` 计算，`ghc merge-ready` 与 `ghc land` 落盘前复算；不往提交 SHA 写状态，已发出的证据包和结论不改，补丁变化后发新的。
+- 证据与 review 结论都绑定补丁，有效性由 `ghc ev check` 和 `ghc gate list` 计算，`ghc merge-ready` 与 `ghc land` 落盘前核对；最终步 rebase 保持 `u0` 不变时不重复采证；不往提交 SHA 写状态，已发出的证据包和结论不改，补丁变化后发新的。
 - 截图经 `../gh-attachment/SKILL.md` 上传。
 - 中转分支是 `tree/<中转根 owner>-<中转根 repo>-<中转根编号>`：树内 child 的中转根是树根，顶层 issue 的中转根是它自己；交付 PR 在 issue `## 上下文` 的 `**Repo**` 所写 repo 里找，issue 与代码分处两个 repo 时这一行写代码所在的 repo。
 

@@ -28,7 +28,7 @@ CI 转绿之后，在每个涉及 repo 中转分支当前 HEAD 的干净检出�
 2. **对照现场，按型采证**（对照 issue `## 现场`）：`[改]` 原入口同输入新读数；`[新]` 新入口及全部 variant；`[删]` 原入口拒绝/缺席且「不应残留」查不到；`[保持]` 路径上保持原样。一次合并多条用 `--result N,M`，但不同类型需分开采或显式 `--kind`；多面 issue 加 `--face`。
 3. **`--shows` 与 `--quote`**：`--shows` 写具体读数或画面区域（不写「功能正常」）；`ghc ev run` 的 `--quote` 必须原样出现在输出里，且 **`ghc ev run` 会当场扫描疑似凭据，命中直接拒存退出 2**（换成不打印凭据的命令重采）。
 4. **证据边界**：经真实入口观察，不交一次性取证脚本/mock/stub/构建与 lint 输出；不手写输出。观察不到时分清原因：仅观察方式不对则直接换入口重采；结果本身不成立或本层无入口转 `../../delivering-issues/references/contract-gap.md`。
-5. **HEAD 变动后的复用与回放**：`ghc ev check` 支持 L0/L1/L2 等价（相同 tree、`patch-id`/`patch-id -U0` 等价或仅改文档不失效）。中转分支 HEAD 前移（新的修复合入、落盘 rebase）后先跑 **`ghc ev replay <目标> --stale-only`** 自动按序重跑过期 `run` 记录，仅人工补采 `attach` 截图或措辞已改的项，再重新发布。
+5. **HEAD 变动后的复用与回放**：`ghc ev check` 支持 L0/L1/L2 等价（相同 tree、`patch-id`/`patch-id -U0` 等价或仅改文档不失效）。采证与发布均在最终步落盘前完成；进入最终步落盘（合并队列或直接落盘）时，最终步 rebase 只要保持零上下文补丁 `u0` 不变且 rebase 后 CI 通过，**不重新采证**。只有解冲突、rebase 后 CI 修复或 rebase 本身确实改变了 `u0`（使 `ghc ev check` 标出过期项）时，才先跑 **`ghc ev replay <目标> --stale-only`** 自动按序重跑过期 `run` 记录，仅人工补采 `attach` 截图或措辞已改的项，再重新发布。
 
 ## 发布
 

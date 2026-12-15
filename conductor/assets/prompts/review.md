@@ -12,10 +12,20 @@ Worktree (read-only checkout of PR HEAD): `{{worktree}}`
 ## Protocol
 
 1. Call `tally_seat` first to inspect your bound PR fingerprint and issue snapshot.
-2. Run `ghc fetch {{prKey}}` and `ghc fetch {{issueKey}}`, then review only the diff according to `review-pr` rules.
-3. Judge the mechanism, the boundaries that must stay unchanged, whether the tests shipped with the PR really prove the issue's expected outcomes, redundancy, and the `## 实现说明` section.
+2. Run `ghc fetch {{prKey}}` and `ghc fetch {{issueKey}}`. Inspect the PR diff first (`diff.patch` saved by `ghc fetch {{prKey}}`, or `git diff origin/<base>...HEAD` in `{{worktree}}`). Only read surrounding files or lines when strictly needed to understand a diff hunk.
+3. Judge strictly against the issue's functional requirements (`## 预期结果`, `## 范围边界`, `## 目标`) following `review-pr`:
+   - **ONLY these concrete defects may trigger `FAIL`**:
+     1. The diff fails an expected outcome, violates a scope boundary (including leftover items marked 「不应残留」), or introduces a concrete functional bug, regression, broken contract, or secret leak;
+     2. An issue-declared testable outcome lacks a real test shipped with the PR that actually asserts the new behavior;
+     3. The diff adds dead code, pointless compatibility fallbacks, or out-of-scope edits, or `## 实现说明` contradicts the diff facts.
+   - **NEVER fail or nitpick over**:
+     - Existing code outside the PR diff;
+     - Speculative or hypothetical risks, future-proofing, or edge cases not requested by the issue;
+     - Naming, formatting, style, or refactoring preferences;
+     - Wording polish in `## 实现说明` when its facts match the diff;
+     - Extra tests for scenarios the issue does not declare.
 4. Do NOT review evidence and do NOT look at CI: the transit stage owns both.
-5. When `{{reviewMode}}` is `incremental`, review only the delta since the prior verdict.
+5. When `{{reviewMode}}` is `incremental`, inspect ONLY the delta diff since the prior verdict: verify that prior blocking defects are fixed and that new/changed hunks introduce no concrete bug or dead code. Do NOT invent new nitpicks on unchanged hunks or outside issue requirements.
 6. Do NOT edit tracked code, commit, push, or merge.
-7. Submit your final decision exclusively through `tally_verdict` (`result`: `PASS`, `FAIL`, or `FAIL@Gate1`..`FAIL@Gate6`, plus detailed `body` findings). Conductor generates the `ghc gate header` line and posts the GitHub comment.
+7. Submit your final decision exclusively through `tally_verdict` (`result`: `PASS`, `FAIL`, or `FAIL@Gate1`..`FAIL@Gate6`, plus concise `body` findings citing `file:line` and the issue requirement). Conductor generates the `ghc gate header` line and posts the GitHub comment.
 8. If you hit an unrecoverable environment blocker, call `tally_escalate`.

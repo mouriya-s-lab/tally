@@ -1,6 +1,6 @@
 # 中转分支 CI 转绿
 
-判据：中转 PR 在中转分支当前 HEAD 上的非 `evidence/` 检查全部 success。等检查用阻塞式 `gh pr checks <中转 PR> --watch`，不写 `sleep` 轮询。
+判据：中转 PR 在中转分支当前 HEAD 上的非 `evidence/` 检查全部 success。等检查用阻塞式 `gh pr checks <中转 PR> --watch`，不写 `sleep` 轮询。若中转 PR 在最终步落盘（合并队列或直接 rebase）后因检查失败退队，此时 `tree/*` 已在最新默认分支之上，直接按本节修绿；修绿后仅当补丁 `u0` 因修复发生变化时，才回到 [evidence.md](evidence.md) 补采/回放过期证据。
 
 ## 1. 读失败并在本地复现
 

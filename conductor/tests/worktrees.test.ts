@@ -1,6 +1,6 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { openOmpRpcSession } from "../src/ports/omp-rpc-host.ts";
 import type { SeatToolHandlers } from "../src/ports/seat-tools.ts";
 import { createWorktreeManager } from "../src/ports/worktrees.ts";
@@ -253,6 +253,18 @@ if (args[0] === "new") {
 				ask: refuse,
 				escalate: refuse,
 			};
+			const seatDir = join(wtDir, "seat-live-siblings");
+			const wsDir = join(dir, "live-workspace");
+			const wsDesign = join(wsDir, "pepgent-design");
+			mkdirSync(join(wsDesign, "traces"), { recursive: true });
+			writeFileSync(join(wsDir, "AGENTS.md"), "# live workspace\n");
+			writeFileSync(join(wsDesign, "traces", "manifest.json"), '{"ok":true}\n');
+			gitSync(wsDesign, "init", "-b", "main");
+			gitSync(wsDesign, "remote", "add", "origin", "https://github.com/acme/design.git");
+			await manager.linkWorkspaceSiblings(seatDir, {
+				currentRepo: { owner: "acme", name: "app" },
+				workspace: wsDir,
+			});
 			const ompOpened = await manager.withPrimaryCheckout(
 				{ kind: "base_readonly", repo: { owner: "acme", name: "app" }, targetBase: "main", remoteUrl: remote },
 				"tally-wt/live-rpc-ro",
@@ -263,7 +275,8 @@ if (args[0] === "new") {
 						cwd: primary.repoRoot,
 						sessionDir: join(dir, "sessions"),
 						handlers,
-						worktree: { kind: "enter_wt", branch: primary.branch, worktreeDir: wtDir },
+						worktree: { kind: "enter_wt", branch: primary.branch, worktreeDir: seatDir },
+						env: { PEPGENT_DESIGN_DIR: wsDesign },
 					});
 					if (!session.ok) return session;
 					return { ok: true, value: { session: session.value, primary } };
@@ -272,14 +285,17 @@ if (args[0] === "new") {
 			expect(ompOpened.ok).toBe(true);
 			if (!ompOpened.ok) return;
 			const { session, primary } = ompOpened.value;
+			expect(session.pid()).toBeGreaterThan(0);
 			const relocated = session.worktree();
 			expect(relocated).not.toBeNull();
 			if (relocated === null) return;
 			expect(relocated.path).not.toBe(primary.repoRoot);
-			expect(relocated.path.startsWith(wtDir)).toBe(true);
+			expect(relocated.path.startsWith(seatDir)).toBe(true);
 			expect(relocated.branch).toBe("tally-wt/live-rpc-ro");
 			expect(gitSync(relocated.path, "symbolic-ref", "--short", "HEAD")).toBe("tally-wt/live-rpc-ro");
 			expect(gitSync(relocated.path, "rev-parse", "HEAD")).toBe(head);
+			expect(lstatSync(join(dirname(relocated.path), "AGENTS.md")).isSymbolicLink()).toBe(true);
+			expect(existsSync(join(relocated.path, "..", "pepgent-design", "traces", "manifest.json"))).toBe(true);
 			await session.dispose();
 
 			const released = await manager.release({
@@ -293,12 +309,16 @@ if (args[0] === "new") {
 						? {
 								kind: "ovnfs",
 								checkout: relocated.backend.checkout,
-								command: await manager.resolveOvnfsCommand(wtDir, relocated.backend.checkout),
+								command: await manager.resolveOvnfsCommand(seatDir, relocated.backend.checkout),
 							}
 						: { kind: "omp_git" },
 			});
 			expect(released.ok).toBe(true);
+			await manager.discardStale(seatDir);
 			expect(existsSync(relocated.path)).toBe(false);
+			expect(existsSync(seatDir)).toBe(false);
+			expect(existsSync(join(wsDir, "AGENTS.md"))).toBe(true);
+			expect(existsSync(join(wsDesign, "traces", "manifest.json"))).toBe(true);
 		}, 60_000);
 	}
 });

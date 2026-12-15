@@ -17,12 +17,26 @@ import {
 	type TransitAssessment,
 } from "../../skills/gh-contract/src/contract/index.ts";
 import { DEFAULT_POLICY } from "../src/domain/dsl.ts";
+import { initPendingAgenda, pauseAgenda } from "../src/domain/machine.ts";
 import type { ActiveSeat, ConductorPolicy } from "../src/domain/types.ts";
+import { isProcessAlive } from "../src/ports/flock.ts";
 import { createSeatHost, type SeatHost, type SeatOutcome } from "../src/ports/seat-host.ts";
 import type { TallyContractPort } from "../src/ports/tally-contract.ts";
 import { createWorktreeManager, type WorktreeManager } from "../src/ports/worktrees.ts";
+import { haltAgenda, resumeAgendas, spawnDetachedConductor } from "../src/runtime/cli.ts";
 import { runAgendaDaemon } from "../src/runtime/daemon.ts";
-import { agendaIdForRef, readAgendaEvents, stateFilePath } from "../src/runtime/store.ts";
+import {
+	type AgendaEvent,
+	agendaDir,
+	agendaIdForRef,
+	agendaLockHolder,
+	listAgendas,
+	loadAgendaState,
+	saveAgendaState,
+	sessionAgendaDir,
+	stateFilePath,
+	worktreeAgendaDir,
+} from "../src/runtime/store.ts";
 import type { FakeLogEntry, FakeScenario } from "./fake-omp.ts";
 import { check, child, contract, node, P1, prSnap, ref, repo, standaloneGraph, treeGraph } from "./fixtures.ts";
 
@@ -139,9 +153,24 @@ function rig(name: string, scenario: FakeScenario): Rig {
 }
 
 async function run(r: Rig, rootRef: TallyNodeSpec["ref"], port: TallyContractPort, seatHost: SeatHost = r.seatHost()) {
-	const res = await runAgendaDaemon({ rootRef, dataDir: r.dataDir, policy, contract: port, seatHost, log: () => {} });
+	const events: AgendaEvent[] = [];
+	const res = await runAgendaDaemon({
+		rootRef,
+		dataDir: r.dataDir,
+		policy,
+		contract: port,
+		seatHost,
+		log: () => {},
+		onEvent: (ev) => events.push(ev),
+	});
 	if (!res.ok) throw new Error(res.error);
-	const events = await readAgendaEvents(r.dataDir, agendaIdForRef(rootRef), 10_000);
+	if (res.value.state.status === "completed") {
+		const id = agendaIdForRef(rootRef);
+		expect(existsSync(agendaDir(r.dataDir, id))).toBe(false);
+		expect(existsSync(worktreeAgendaDir(r.dataDir, id))).toBe(false);
+		expect(existsSync(sessionAgendaDir(r.dataDir, id))).toBe(false);
+		expect(existsSync(r.primaryRepo)).toBe(true);
+	}
 	return { ...res.value, events };
 }
 
@@ -551,6 +580,482 @@ describe("agenda daemon with real git, store, seat host and an omp rpc peer", ()
 		expect(result.exitCode).toBe(1);
 		expect(result.state.graphErrors).toEqual(["结果 1 没有声明面"]);
 		expect(r.entries()).toEqual([]);
+	}, 60_000);
+
+	test("hidden tally-conductor metadata links cross-repo workspace siblings and env for omp seats without touching the workspace on cleanup", async () => {
+		const r = rig("pepgent-workspace-siblings", "submit");
+		const ws = join(r.dir, "pepgent-ws");
+		const wsDesign = join(ws, "pepgent-design");
+		const wsStore = join(ws, "pepgent-soroi-store");
+		const wsSelf = join(ws, "pepgent-app");
+		mkdirSync(join(wsDesign, "traces"), { recursive: true });
+		mkdirSync(join(wsStore, "src"), { recursive: true });
+		mkdirSync(wsSelf, { recursive: true });
+		writeFileSync(join(ws, "AGENTS.md"), "# Workspace Rules\n");
+		writeFileSync(join(wsDesign, "traces", "manifest.json"), '{"version":1}\n');
+		writeFileSync(join(wsStore, "src", "contract.ts"), "export const v = 1;\n");
+		writeFileSync(join(wsSelf, "LOCAL_UNTRACKED.txt"), "do-not-delete\n");
+
+		for (const [dirPath, url] of [
+			[wsDesign, "https://github.com/acme/design.git"],
+			[wsStore, "git@github.com:acme/soroi-store.git"],
+			[wsSelf, "https://github.com/acme/app.git"],
+		] as const) {
+			git(dirPath, "init", "--quiet", "-b", "main");
+			git(dirPath, "remote", "add", "origin", url);
+		}
+
+		const hiddenBody = ["<!-- tally-conductor", `workspace: ${ws}`, "env:", `  PEPGENT_DESIGN_DIR: ${wsDesign}`, "-->"].join("\n");
+		const wsGraph: TallyGraph = { ...graph, rootBody: hiddenBody };
+		const port = contract({
+			loadGraph: async () => wsGraph,
+			assessItem: async (): Promise<ItemAssessment> =>
+				r.entries().length > 0 ? merged(r) : { kind: "needs_implementation", pr: null, reason: "还没有 PR" },
+			assessTransit: closed,
+		});
+
+		const result = await run(r, spec.ref, port);
+		expect(result.state.status).toBe("completed");
+		const [deliver] = r.entries();
+		expect(deliver?.env?.PEPGENT_DESIGN_DIR).toBe(wsDesign);
+		expect(deliver?.siblings).toContain("AGENTS.md");
+		expect(deliver?.siblings).toContain("pepgent-design");
+		expect(deliver?.siblings).toContain("pepgent-soroi-store");
+		expect(deliver?.siblings).not.toContain("pepgent-app");
+		expect(existsSync(join(ws, "AGENTS.md"))).toBe(true);
+		expect(existsSync(join(wsDesign, "traces", "manifest.json"))).toBe(true);
+		expect(existsSync(join(wsStore, "src", "contract.ts"))).toBe(true);
+		expect(existsSync(join(wsSelf, "LOCAL_UNTRACKED.txt"))).toBe(true);
+		expect(existsSync(agendaDir(r.dataDir, agendaIdForRef(spec.ref)))).toBe(false);
+	}, 60_000);
+
+	test("multi-repo tree: ci_fix checks out the failing repo and acceptance prepares companion transit checkouts for all repos", async () => {
+		const r = rig("multi-repo-tree", "acceptance_evidence");
+		const libRepo = { owner: "acme", name: "lib" };
+		const libRemote = join(r.dir, "lib-origin.git");
+		const libSeed = join(r.dir, "lib-seed");
+		const libPrimary = join(r.dir, "repos", "acme__lib");
+		mkdirSync(libRemote, { recursive: true });
+		mkdirSync(libSeed, { recursive: true });
+		git(libRemote, "init", "--quiet", "--bare", "-b", "main");
+		git(libSeed, "init", "--quiet", "-b", "main");
+		writeFileSync(join(libSeed, "lib.txt"), "v1\n");
+		git(libSeed, "add", "-A");
+		git(libSeed, "-c", "commit.gpgsign=false", "commit", "--quiet", "-m", "lib init");
+		git(libSeed, "remote", "add", "origin", libRemote);
+		git(libSeed, "push", "--quiet", "origin", "main");
+		git(libSeed, "checkout", "--quiet", "-b", "tree/acme-app-1");
+		writeFileSync(join(libSeed, "lib-transit.txt"), "transit\n");
+		git(libSeed, "add", "-A");
+		git(libSeed, "-c", "commit.gpgsign=false", "commit", "--quiet", "-m", "lib transit");
+		git(libSeed, "push", "--quiet", "origin", "tree/acme-app-1");
+		const libTransitSha = git(libSeed, "rev-parse", "HEAD");
+		git(r.dir, "clone", "--quiet", libRemote, libPrimary);
+		const appTransitSha = r.pushBranch("tree/acme-app-1", "app-transit.txt");
+
+		const c2 = child(2);
+		const c3 = child(3, { ref: { repo: libRepo, number: 3 }, key: "acme/lib#3", codeRepo: libRepo });
+		const acceptance = child(4, { kind: "integration", composed: [c2.ref, c3.ref] });
+		const multiTree: TallyGraph = { ...treeGraph([c2, c3], acceptance), repos: [repo, libRepo] };
+
+		const recorded: { checkouts: readonly string[]; heads: readonly string[] }[] = [];
+		let phase: "ci" | "ev" | "done" = "ci";
+		const port = contract({
+			loadGraph: async () => multiTree,
+			assessItem: async () => merged(r),
+			assessTransit: async (): Promise<TransitAssessment> => {
+				if (phase === "ci") {
+					if (r.entries().some((e) => e.role === "ci_fix")) phase = "ev";
+					else
+						return { kind: "ci_failed", head: `acme/lib@${libTransitSha}`, failedChecks: ["test"], prs: [{ repo: libRepo, number: 31 }] };
+				}
+				if (phase === "ev") {
+					if (recorded.length > 0) phase = "done";
+					else {
+						return {
+							kind: "needs_evidence",
+							target: acceptance.ref,
+							reasons: ["结果 1 缺少证据"],
+							nextActions: [],
+							check: check(false),
+						};
+					}
+				}
+				return { kind: "closed" };
+			},
+			recordRunEvidence: async (input) => {
+				recorded.push({ checkouts: input.checkouts, heads: input.checkouts.map((c) => git(c, "rev-parse", "HEAD")) });
+				return 0;
+			},
+		});
+
+		const result = await run(r, multiTree.root, port);
+		expect(result.state.status).toBe("completed");
+		const ciSeat = r.entries().find((e) => e.role === "ci_fix");
+		const accSeat = r.entries().find((e) => e.role === "acceptance");
+		expect(ciSeat?.head).toBe(libTransitSha);
+		expect(ciSeat?.siblings).toContain("app");
+		expect(accSeat?.head).toBe(appTransitSha);
+		expect(accSeat?.siblings).toContain("lib");
+		expect(accSeat?.brief).toContain("Companion transit checkouts:");
+		expect(recorded).toHaveLength(1);
+		expect(recorded[0]?.checkouts).toHaveLength(2);
+		expect(recorded[0]?.heads).toEqual([appTransitSha, libTransitSha]);
+		expect(existsSync(agendaDir(r.dataDir, agendaIdForRef(multiTree.root)))).toBe(false);
+	}, 60_000);
+});
+
+describe("pause, force-kill, resume, and per-tree purge", () => {
+	const DAEMON_MOD = join(import.meta.dir, "../src/runtime/daemon.ts");
+	const SEAT_HOST_MOD = join(import.meta.dir, "../src/ports/seat-host.ts");
+	const WORKTREES_MOD = join(import.meta.dir, "../src/ports/worktrees.ts");
+	const DSL_MOD = join(import.meta.dir, "../src/domain/dsl.ts");
+
+	function writeMockCli(
+		dir: string,
+		opts: {
+			readonly dataDir: string;
+			readonly reposDir: string;
+			readonly ompBin: string;
+			readonly phaseFile: string;
+			readonly mainSha: string;
+			readonly grandchildPidFile?: string;
+		},
+	): string {
+		const script = join(dir, "mock-cli.ts");
+		writeFileSync(
+			script,
+			`import { readFileSync } from "node:fs";
+import { DEFAULT_POLICY } from ${JSON.stringify(DSL_MOD)};
+import { createSeatHost } from ${JSON.stringify(SEAT_HOST_MOD)};
+import { createWorktreeManager } from ${JSON.stringify(WORKTREES_MOD)};
+import { runAgendaDaemon } from ${JSON.stringify(DAEMON_MOD)};
+
+const argv = process.argv.slice(2);
+const rootStr = argv[1]!;
+const wsIdx = argv.indexOf("--workspace");
+const workspace = wsIdx >= 0 ? argv[wsIdx + 1]! : null;
+const env: Record<string, string> = {};
+for (let i = 0; i < argv.length; i += 1) {
+	if (argv[i] === "--env" && argv[i + 1]) {
+		const pair = argv[i + 1]!;
+		const eq = pair.indexOf("=");
+		env[pair.slice(0, eq)] = pair.slice(eq + 1);
+	}
+}
+const [repoPart, numStr] = rootStr.split("#");
+const [owner, name] = repoPart!.split("/");
+const rootRef = { repo: { owner: owner!, name: name! }, number: Number(numStr) };
+const dataDir = ${JSON.stringify(opts.dataDir)};
+if (${JSON.stringify(opts.grandchildPidFile ?? "")} !== "") {
+	process.env.FAKE_OMP_SPAWN_GRANDCHILD_PID_FILE = ${JSON.stringify(opts.grandchildPidFile ?? "")};
+}
+const worktrees = createWorktreeManager(${JSON.stringify(opts.reposDir)}, { ompBin: ${JSON.stringify(opts.ompBin)}, ovnfsBin: null });
+const seatHost = createSeatHost({ dataDir, worktrees, idleTimeoutMs: 60_000, ompBin: ${JSON.stringify(opts.ompBin)}, abortGraceMs: 200 });
+const policy = { ...DEFAULT_POLICY, recomputeIntervalSeconds: 0.05, ciPollSeconds: 1, landTimeoutSeconds: 5 };
+const phase = () => readFileSync(${JSON.stringify(opts.phaseFile)}, "utf8").trim();
+const spec = {
+	ref: rootRef,
+	key: rootStr,
+	title: "Mock Issue",
+	state: "OPEN" as const,
+	kind: "standard" as const,
+	parent: null,
+	codeRepo: rootRef.repo,
+	targetBase: \`tree/\${owner}-\${name}-\${rootRef.number}\`,
+	dependsOn: [],
+	composed: [],
+	faces: ["cli" as const],
+	hasExternalFace: false,
+	bodyRev: "r1",
+	url: "https://github.com/acme/app/issues/7",
+};
+const graph = {
+	root: rootRef,
+	rootKey: rootStr,
+	rootTitle: "Mock",
+	rootState: "OPEN" as const,
+	isTree: false,
+	transitBranch: spec.targetBase,
+	repos: [rootRef.repo],
+	nodes: [spec],
+	integrationNode: null,
+	lintErrors: [],
+};
+const res = await runAgendaDaemon({
+	rootRef,
+	dataDir,
+	policy,
+	launch: { configPath: null, harness: { kind: "omp", profile: "tally" }, promptsDir: null, workspace, repos: {}, env },
+	seatHost,
+	contract: {
+		loadGraph: async () => graph,
+		assessItem: async () =>
+			phase() === "complete"
+				? { kind: "merged_to_transit", mergeCommit: ${JSON.stringify(opts.mainSha)}, prNumber: 20, mergedAt: "2026-12-01T00:00:00Z" }
+				: {
+						kind: "review_failed",
+						pr: {
+							ref: { repo: rootRef.repo, number: 12 },
+							key: "acme/app#12",
+							url: "https://github.com/acme/app/pull/12",
+							state: "OPEN",
+							isDraft: false,
+							headRefName: "tally/acme-app-7",
+							headRefOid: "a".repeat(40),
+							headTreeOid: null,
+							baseRefName: spec.targetBase,
+							mergeable: "MERGEABLE",
+							checks: [],
+							nonEvChecksState: "none",
+							pendingChecks: [],
+							failedChecks: [],
+							hasTestCheck: false,
+							fingerprint: { head: "a".repeat(40), treeOid: null, patchId: "1".repeat(40), patchIdU0: "1".repeat(40), base: spec.targetBase, issueRev: "r1" },
+							lintErrors: [],
+						},
+						review: { kind: "failed", verdictText: "FAIL@Gate2", verdictUrl: "https://github.com/acme/app/pull/12#c1", gate: 2, verdict: { kind: "fail", gate: 2 } },
+					},
+		assessTransit: async () => ({ kind: "closed" }),
+		replayEvidence: async () => { throw new Error("unused"); },
+		publishEvidence: async () => { throw new Error("unused"); },
+		postVerdict: async () => { throw new Error("unused"); },
+		landPr: async () => { throw new Error("unused"); },
+		landTree: async () => { throw new Error("unused"); },
+		openTreePrs: async () => { throw new Error("unused"); },
+		beginTransitTransaction: async () => { throw new Error("unused"); },
+		recordRunEvidence: async () => 0,
+		recordAttachEvidence: async () => 0,
+	},
+	log: (line) => console.log(line),
+});
+if (!res.ok) console.error("daemon error:", res.error);
+process.exit(res.ok ? res.value.exitCode : 1);
+`,
+		);
+		return script;
+	}
+
+	async function waitFor<T>(fn: () => Promise<T | null>, label: () => string, timeoutMs = 15_000): Promise<T> {
+		const deadline = Date.now() + timeoutMs;
+		while (Date.now() < deadline) {
+			const val = await fn();
+			if (val !== null) return val;
+			await Bun.sleep(40);
+		}
+		throw new Error(`waitFor timed out: ${label()}`);
+	}
+
+	test("graceful pause saves state machine progress and kills daemon + omp seat, then resume completes and permanently deletes tree record", async () => {
+		const r = rig("pause-resume-graceful", "stall_forever");
+		const phaseFile = join(r.dir, "phase.txt");
+		writeFileSync(phaseFile, "stall");
+		const cliEntry = writeMockCli(r.dir, {
+			dataDir: r.dataDir,
+			reposDir: join(r.dir, "repos"),
+			ompBin: r.ompBin,
+			phaseFile,
+			mainSha: r.mainSha,
+		});
+		const prevEnv = process.env.TEST_DATA_DIR;
+		process.env.TEST_DATA_DIR = r.dataDir;
+		try {
+			const started = await spawnDetachedConductor({
+				reference: "acme/app#7",
+				dataDir: r.dataDir,
+				cliEntry,
+				extraArgs: ["--workspace", "/tmp/demo-ws", "--env", "PEPGENT_DESIGN_DIR=/tmp/demo-design"],
+			});
+			expect(started.kind).toBe("started");
+			const agendaId = agendaIdForRef(spec.ref);
+
+			const activeSeat = await waitFor(
+				async () => {
+					const loaded = await loadAgendaState(r.dataDir, agendaId);
+					if (!loaded.ok || loaded.value === null) return null;
+					const list = Object.values(loaded.value.activeSeats);
+					return list.length > 0 && list[0]!.pid !== null ? list[0]! : null;
+				},
+				() => `activeSeat log=${existsSync(started.logPath) ? readFileSync(started.logPath, "utf8") : "missing"}`,
+			);
+			const seatPid = activeSeat.pid!;
+			const holder = await agendaLockHolder(r.dataDir, agendaId);
+			expect(holder?.pid).toBe(started.pid);
+			expect(holder?.pgid).toBe(started.pid);
+			expect(isProcessAlive(seatPid)).toBe(true);
+
+			const halted = await haltAgenda({ dataDir: r.dataDir, ref: spec.ref, mode: "pause", force: false, graceMs: 5_000 });
+			expect(halted.kind).toBe("paused");
+			expect(isProcessAlive(started.pid)).toBe(false);
+			expect(isProcessAlive(seatPid)).toBe(false);
+			expect(await agendaLockHolder(r.dataDir, agendaId)).toBeNull();
+
+			const pausedState = await loadAgendaState(r.dataDir, agendaId);
+			expect(pausedState.ok).toBe(true);
+			if (!pausedState.ok || pausedState.value === null) return;
+			expect(pausedState.value.status).toBe("paused");
+			expect(pausedState.value.pausedAt).not.toBeNull();
+			expect(pausedState.value.activeSeats).toEqual({});
+			expect(pausedState.value.launch.workspace).toBe("/tmp/demo-ws");
+			expect(pausedState.value.launch.env).toEqual({ PEPGENT_DESIGN_DIR: "/tmp/demo-design" });
+			expect(pausedState.value.items["acme/app#7"]?.reviewCycles).toBe(1);
+			expect(pausedState.value.items["acme/app#7"]?.prRef).toEqual(ref(12));
+			expect(pausedState.value.items["acme/app#7"]?.runs).toBeNull();
+			expect(pausedState.value.items["acme/app#7"]?.lastSessionId).toBe(`fake-${seatPid}`);
+
+			writeFileSync(phaseFile, "complete");
+			const resumed = await resumeAgendas({
+				dataDir: r.dataDir,
+				target: null,
+				maxParallel: 2,
+				spawn: (o) => spawnDetachedConductor({ ...o, cliEntry }),
+			});
+			expect(resumed).toHaveLength(1);
+			expect(resumed[0]?.kind).toBe("resumed");
+
+			await waitFor(
+				async () => (!existsSync(agendaDir(r.dataDir, agendaId)) ? true : null),
+				() => `agenda purged log=${existsSync(started.logPath) ? readFileSync(started.logPath, "utf8") : "missing"}`,
+			);
+			expect(existsSync(worktreeAgendaDir(r.dataDir, agendaId))).toBe(false);
+			expect(existsSync(sessionAgendaDir(r.dataDir, agendaId))).toBe(false);
+			expect(await listAgendas(r.dataDir)).toEqual([]);
+		} finally {
+			if (prevEnv === undefined) delete process.env.TEST_DATA_DIR;
+			else process.env.TEST_DATA_DIR = prevEnv;
+		}
+	}, 60_000);
+
+	test("force pause SIGKILLs daemon, omp seat and grandchild process, cleans stale worktrees, and persists paused state for resume", async () => {
+		const r = rig("pause-force-kill", "stall_forever");
+		const phaseFile = join(r.dir, "phase.txt");
+		const grandchildFile = join(r.dir, "grandchild.pid");
+		writeFileSync(phaseFile, "stall");
+		const cliEntry = writeMockCli(r.dir, {
+			dataDir: r.dataDir,
+			reposDir: join(r.dir, "repos"),
+			ompBin: r.ompBin,
+			phaseFile,
+			mainSha: r.mainSha,
+			grandchildPidFile: grandchildFile,
+		});
+		const prevEnv = process.env.TEST_DATA_DIR;
+		process.env.TEST_DATA_DIR = r.dataDir;
+		try {
+			const started = await spawnDetachedConductor({ reference: "acme/app#7", dataDir: r.dataDir, cliEntry });
+			expect(started.kind).toBe("started");
+			const agendaId = agendaIdForRef(spec.ref);
+
+			const grandchildPid = await waitFor(
+				async () => {
+					if (!existsSync(grandchildFile)) return null;
+					const parsed = Number(readFileSync(grandchildFile, "utf8").trim());
+					return Number.isInteger(parsed) && parsed > 0 ? parsed : null;
+				},
+				() => `grandchild log=${existsSync(started.logPath) ? readFileSync(started.logPath, "utf8") : "missing"}`,
+			);
+			const activeSeat = await waitFor(
+				async () => {
+					const loaded = await loadAgendaState(r.dataDir, agendaId);
+					if (!loaded.ok || loaded.value === null) return null;
+					return Object.values(loaded.value.activeSeats)[0] ?? null;
+				},
+				() => `force activeSeat log=${existsSync(started.logPath) ? readFileSync(started.logPath, "utf8") : "missing"}`,
+			);
+			const seatPid = activeSeat.pid!;
+			expect(isProcessAlive(started.pid)).toBe(true);
+			expect(isProcessAlive(seatPid)).toBe(true);
+			expect(isProcessAlive(grandchildPid)).toBe(true);
+
+			const halted = await haltAgenda({ dataDir: r.dataDir, ref: spec.ref, mode: "pause", force: true, graceMs: 1_000 });
+			expect(halted).toMatchObject({ kind: "paused", rootKey: "acme/app#7", forced: true });
+			expect(isProcessAlive(started.pid)).toBe(false);
+			expect(isProcessAlive(seatPid)).toBe(false);
+			expect(isProcessAlive(grandchildPid)).toBe(false);
+			expect(existsSync(worktreeAgendaDir(r.dataDir, agendaId))).toBe(false);
+
+			const loaded = await loadAgendaState(r.dataDir, agendaId);
+			expect(loaded.ok && loaded.value?.status).toBe("paused");
+			expect(loaded.ok && loaded.value?.activeSeats).toEqual({});
+			expect(loaded.ok && loaded.value?.items["acme/app#7"]?.reviewCycles).toBe(1);
+		} finally {
+			if (prevEnv === undefined) delete process.env.TEST_DATA_DIR;
+			else process.env.TEST_DATA_DIR = prevEnv;
+		}
+	}, 60_000);
+
+	test("resumeAgendas enforces --max-parallel across multiple persisted paused trees", async () => {
+		const dataDir = join(root, "resume-max-parallel");
+		for (const n of [1, 2, 3]) {
+			const id = `acme__app__${n}`;
+			const state = pauseAgenda(initPendingAgenda(id, `acme/app#${n}`, n * 100), n * 100 + 1);
+			await saveAgendaState(dataDir, state);
+		}
+		const launched: string[] = [];
+		const outcomes = await resumeAgendas({
+			dataDir,
+			target: null,
+			maxParallel: 2,
+			spawn: async (opts) => {
+				launched.push(opts.reference);
+				return { kind: "started", pid: 9000 + launched.length, logPath: "/tmp/mock.log" };
+			},
+		});
+		expect(launched).toHaveLength(2);
+		expect(outcomes.filter((o) => o.kind === "resumed")).toHaveLength(2);
+		expect(outcomes.filter((o) => o.kind === "deferred")).toHaveLength(1);
+	});
+
+	test("an externally SIGKILLed daemon left as running(dead) is auto-recovered by resume --all and purged on completion", async () => {
+		const r = rig("crash-recovery", "stall_forever");
+		const phaseFile = join(r.dir, "phase.txt");
+		writeFileSync(phaseFile, "stall");
+		const cliEntry = writeMockCli(r.dir, {
+			dataDir: r.dataDir,
+			reposDir: join(r.dir, "repos"),
+			ompBin: r.ompBin,
+			phaseFile,
+			mainSha: r.mainSha,
+		});
+		const started = await spawnDetachedConductor({ reference: "acme/app#7", dataDir: r.dataDir, cliEntry });
+		const agendaId = agendaIdForRef(spec.ref);
+		const activeSeat = await waitFor(
+			async () => {
+				const loaded = await loadAgendaState(r.dataDir, agendaId);
+				if (!loaded.ok || loaded.value === null) return null;
+				return Object.values(loaded.value.activeSeats)[0] ?? null;
+			},
+			() => "crash activeSeat",
+		);
+		process.kill(-started.pid, "SIGKILL");
+		await waitFor(
+			async () =>
+				!isProcessAlive(started.pid) && !isProcessAlive(activeSeat.pid!) && (await agendaLockHolder(r.dataDir, agendaId)) === null
+					? true
+					: null,
+			() => "crash dead",
+		);
+
+		const listed = await listAgendas(r.dataDir);
+		expect(listed).toHaveLength(1);
+		expect(listed[0]?.status).toBe("running");
+		expect(listed[0]?.daemonAlive).toBe(false);
+
+		writeFileSync(phaseFile, "complete");
+		const resumed = await resumeAgendas({
+			dataDir: r.dataDir,
+			target: null,
+			maxParallel: 2,
+			spawn: (o) => spawnDetachedConductor({ ...o, cliEntry }),
+		});
+		expect(resumed).toHaveLength(1);
+		expect(resumed[0]?.kind).toBe("resumed");
+
+		await waitFor(
+			async () => (!existsSync(agendaDir(r.dataDir, agendaId)) ? true : null),
+			() => "crash purged",
+		);
+		expect(await listAgendas(r.dataDir)).toEqual([]);
 	}, 60_000);
 });
 

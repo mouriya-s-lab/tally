@@ -1,18 +1,23 @@
 import {
 	type LandOutcome,
+	parseRef,
 	type Ref,
+	type Repo,
 	refKey,
 	repoKey,
+	sameRepo,
 	type TallyGraph,
 	type TransitAssessment,
 	type TreeLandOutcome,
 } from "../../../skills/gh-contract/src/contract/index.ts";
 import { harnessForRole } from "../domain/dsl.ts";
+import { applyMetaToLaunch, mergeAgendaLaunch, parseIssueConductorMeta } from "../domain/issue-meta.ts";
 import {
 	applyResult,
 	deriveAgendaStatus,
-	initAgenda,
+	initPendingAgenda,
 	itemNodes,
+	pauseAgenda,
 	planEffects,
 	reconcileItem,
 	reconcileTransit,
@@ -21,21 +26,32 @@ import {
 	unsettledItems,
 } from "../domain/machine.ts";
 import { loadPromptTemplate, renderTemplate } from "../domain/prompts.ts";
-import type {
-	ActiveSeat,
-	AgendaState,
-	ConductorEffect,
-	ConductorPolicy,
-	EffectResult,
-	ItemRecord,
-	Millis,
-	Result,
-	SeatRole,
+import {
+	type ActiveSeat,
+	type AgendaLaunch,
+	type AgendaState,
+	type ConductorEffect,
+	type ConductorPolicy,
+	type EffectResult,
+	EMPTY_LAUNCH,
+	type ItemRecord,
+	type Millis,
+	type Result,
+	type SeatRole,
 } from "../domain/types.ts";
 import type { EvidenceInput, SeatHost, SeatLaunchRequest, SeatOutcome } from "../ports/seat-host.ts";
 import type { TallyContractPort } from "../ports/tally-contract.ts";
 import type { WorktreeSpec } from "../ports/worktrees.ts";
-import { acquireAgendaLock, agendaIdForRef, appendAgendaEvent, loadAgendaState, saveAgendaState } from "./store.ts";
+import { expandPath } from "./config.ts";
+import {
+	type AgendaEvent,
+	acquireAgendaLock,
+	agendaIdForRef,
+	appendAgendaEvent,
+	loadAgendaState,
+	purgeAgenda,
+	saveAgendaState,
+} from "./store.ts";
 
 export type DaemonOptions = {
 	readonly rootRef: Ref;
@@ -43,9 +59,12 @@ export type DaemonOptions = {
 	readonly policy: ConductorPolicy;
 	readonly contract: TallyContractPort;
 	readonly seatHost: SeatHost;
+	readonly launch?: AgendaLaunch;
+	readonly configLaunch?: AgendaLaunch;
 	readonly once?: boolean;
 	readonly now?: () => Millis;
 	readonly log?: (line: string) => void;
+	readonly onEvent?: (event: AgendaEvent) => void;
 };
 
 export type DaemonResult = {
@@ -66,6 +85,27 @@ function message(error: unknown): string {
 
 function refuse(error: string): () => Promise<Result<string, string>> {
 	return async () => ({ ok: false, error });
+}
+
+function expandLaunchPaths(launch: AgendaLaunch): AgendaLaunch {
+	const repos: Record<string, string> = {};
+	for (const [k, v] of Object.entries(launch.repos)) repos[k] = expandPath(v);
+	return {
+		...launch,
+		configPath: launch.configPath !== null ? expandPath(launch.configPath) : null,
+		promptsDir: launch.promptsDir !== null ? expandPath(launch.promptsDir) : null,
+		workspace: launch.workspace !== null ? expandPath(launch.workspace) : null,
+		repos,
+	};
+}
+
+function policyWithLaunch(policy: ConductorPolicy, launch: AgendaLaunch): ConductorPolicy {
+	const routing = {
+		...policy.routing,
+		...(launch.harness !== null ? { defaultHarness: launch.harness } : {}),
+		...(launch.promptsDir !== null ? { promptsDir: launch.promptsDir } : {}),
+	};
+	return { ...policy, routing };
 }
 
 function describeLand(outcome: LandOutcome): string | null {
@@ -143,13 +183,25 @@ function deliveredItems(state: AgendaState): string {
 	return delivered.length === 0 ? "none" : delivered.join(", ");
 }
 
+function formatCompanions(companions: Readonly<Record<string, string>>): string {
+	const entries = Object.entries(companions);
+	if (entries.length === 0) return "";
+	return `\n\nCompanion transit checkouts:\n${entries.map(([r, p]) => `- ${r}: \`${p}\``).join("\n")}`;
+}
+
+function companionSpecsFor(repos: readonly Repo[], primary: Repo, transitBranch: string): readonly WorktreeSpec[] {
+	return repos.filter((r) => !sameRepo(r, primary)).map((r) => ({ kind: "base_readonly" as const, repo: r, targetBase: transitBranch }));
+}
+
 export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<DaemonResult, string>> {
 	const now = options.now ?? Date.now;
 	const log = options.log ?? ((line: string) => process.stdout.write(`${line}\n`));
-	const policy = options.policy;
+	const basePolicy = options.policy;
 	const contract = options.contract;
 	const rootKey = refKey(options.rootRef);
 	const agendaId = agendaIdForRef(options.rootRef);
+	const cliLaunch = options.launch ?? EMPTY_LAUNCH;
+	const configLaunch = options.configLaunch ?? EMPTY_LAUNCH;
 
 	const lock = await acquireAgendaLock(options.dataDir, agendaId, rootKey);
 	if (!lock.ok) {
@@ -161,20 +213,44 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 	}
 
 	let wakeup = Promise.withResolvers<void>();
-	let stopping = false;
+	let stopMode: "none" | "pause" | "stop" = "none";
+	let completed = false;
 	const triggerWake = (): void => {
 		wakeup.resolve();
 	};
-	const onSignal = (): void => {
-		stopping = true;
+	const onPauseSignal = (): void => {
+		if (stopMode === "none") stopMode = "pause";
 		triggerWake();
 	};
-	process.on("SIGINT", onSignal);
-	process.on("SIGTERM", onSignal);
+	const onStopSignal = (): void => {
+		stopMode = "stop";
+		triggerWake();
+	};
+	process.on("SIGUSR1", onPauseSignal);
+	process.on("SIGINT", onStopSignal);
+	process.on("SIGTERM", onStopSignal);
+
+	let saveChain = Promise.resolve();
+	const persist = (next: AgendaState): Promise<void> => {
+		saveChain = saveChain.then(async () => {
+			if (!completed) await saveAgendaState(options.dataDir, next);
+		});
+		return saveChain;
+	};
 
 	const emit = async (kind: string, detail: string, target?: string, data?: Readonly<Record<string, unknown>>): Promise<void> => {
-		await appendAgendaEvent(options.dataDir, agendaId, { kind, detail, ...(target ? { target } : {}), ...(data ? { data } : {}) });
-		log(`[${new Date().toISOString()}] ${kind}${target ? ` (${target})` : ""}: ${detail}`);
+		const entry: AgendaEvent = {
+			at: new Date().toISOString(),
+			kind,
+			detail,
+			...(target ? { target } : {}),
+			...(data ? { data } : {}),
+		};
+		options.onEvent?.(entry);
+		if (!completed) {
+			await appendAgendaEvent(options.dataDir, agendaId, { kind, detail, ...(target ? { target } : {}), ...(data ? { data } : {}) });
+		}
+		log(`[${entry.at}] ${kind}${target ? ` (${target})` : ""}: ${detail}`);
 	};
 
 	const results: EffectResult[] = [];
@@ -185,20 +261,38 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 		triggerWake();
 	};
 
-	let state: AgendaState | null = null;
+	let state: AgendaState;
+	let persistedBaseLaunch = configLaunch;
+	let rootEffectiveLaunch = expandLaunchPaths(mergeAgendaLaunch(configLaunch, cliLaunch));
 	let graph: TallyGraph | null = null;
+	let lastMetaError: string | null = null;
 
 	try {
 		await options.seatHost.discardStale(agendaId);
 		const loaded = await loadAgendaState(options.dataDir, agendaId);
-		if (loaded.ok) {
-			state = loaded.value === null ? null : { ...loaded.value, status: "running", activeSeats: {}, updatedAt: now() };
+		if (loaded.ok && loaded.value !== null) {
+			persistedBaseLaunch = mergeAgendaLaunch(configLaunch, loaded.value.launch);
+			rootEffectiveLaunch = expandLaunchPaths(mergeAgendaLaunch(persistedBaseLaunch, cliLaunch));
+			state = {
+				...loaded.value,
+				status: "running",
+				pausedAt: null,
+				launch: rootEffectiveLaunch,
+				activeSeats: {},
+				updatedAt: now(),
+			};
 		} else {
-			await emit("state_reset", loaded.error);
+			if (!loaded.ok) await emit("state_reset", loaded.error);
+			state = initPendingAgenda(agendaId, rootKey, now(), rootEffectiveLaunch);
 		}
+		await persist(state);
 		await emit("daemon_started", `root=${rootKey} pid=${process.pid}`);
 
-		const assess = async (s: AgendaState, g: TallyGraph): Promise<{ readonly next: AgendaState; readonly unreadable: number }> => {
+		const assess = async (
+			s: AgendaState,
+			g: TallyGraph,
+			activePolicy: ConductorPolicy,
+		): Promise<{ readonly next: AgendaState; readonly unreadable: number }> => {
 			let unreadable = 0;
 			const items = { ...s.items };
 			for (const node of itemNodes(g)) {
@@ -206,12 +300,12 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 				if (item === undefined) continue;
 				const waitingOn = unsatisfiedDependencies(node, items);
 				if (waitingOn.length > 0) {
-					items[node.key] = reconcileItem(item, { kind: "waiting", waitingOn }, policy, now());
+					items[node.key] = reconcileItem(item, { kind: "waiting", waitingOn }, activePolicy, now());
 					continue;
 				}
 				try {
 					const assessment = await contract.assessItem(node, item.prRef);
-					items[node.key] = reconcileItem(item, { kind: "assessed", assessment }, policy, now());
+					items[node.key] = reconcileItem(item, { kind: "assessed", assessment }, activePolicy, now());
 				} catch (error) {
 					unreadable += 1;
 					await emit("assess_error", message(error), node.key);
@@ -221,7 +315,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 			const unmerged = unsettledItems(next);
 			try {
 				const assessment: TransitAssessment = unmerged.length > 0 ? { kind: "waiting_items", unmerged } : await contract.assessTransit(g);
-				next = { ...next, transit: reconcileTransit(next.transit, assessment, policy, now()) };
+				next = { ...next, transit: reconcileTransit(next.transit, assessment, activePolicy, now()) };
 			} catch (error) {
 				unreadable += 1;
 				await emit("assess_error", message(error), next.transit.key);
@@ -230,7 +324,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 		};
 
 		const recordEvidenceOn =
-			(issue: Ref) =>
+			(issue: Ref, env: Readonly<Record<string, string>>) =>
 			async (input: EvidenceInput, checkouts: readonly string[]): Promise<Result<string, string>> => {
 				try {
 					const code = await contract.recordRunEvidence({
@@ -245,6 +339,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 						artifacts: null,
 						timeoutSeconds: input.timeoutSeconds,
 						cwd: checkouts[0] ?? process.cwd(),
+						...(Object.keys(env).length > 0 ? { env } : {}),
 						argv: [input.command],
 						json: false,
 					});
@@ -254,6 +349,16 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 				}
 			};
 
+		const resolveLaunchForBody = async (body: string | undefined, targetKey: string): Promise<AgendaLaunch> => {
+			if (body === undefined || body === "") return rootEffectiveLaunch;
+			const parsed = parseIssueConductorMeta(body);
+			if (!parsed.ok) {
+				await emit("meta_error", parsed.error, targetKey);
+				return rootEffectiveLaunch;
+			}
+			return expandLaunchPaths(mergeAgendaLaunch(applyMetaToLaunch(rootEffectiveLaunch, parsed.value), cliLaunch));
+		};
+
 		const buildLaunchRequest = async (
 			g: TallyGraph,
 			targetKey: string,
@@ -262,19 +367,22 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 			reason: string,
 		): Promise<Result<SeatLaunchRequest, string>> => {
 			const s = state;
-			if (s === null) return { ok: false, error: "Agenda state missing" };
-			const harness = harnessForRole(policy, role);
-			const template = await loadPromptTemplate(role, policy.routing.promptsDir);
-
 			if (role === "ci_fix" || role === "acceptance") {
 				const transit = s.transit;
 				if (targetKey !== transit.key) return { ok: false, error: `Unknown transit target ${targetKey}` };
+				const targetBody = role === "acceptance" ? g.integrationNode?.body : undefined;
+				const seatLaunch = await resolveLaunchForBody(targetBody, targetKey);
+				const seatPolicy = policyWithLaunch(basePolicy, seatLaunch);
+				const harness = harnessForRole(seatPolicy, role);
+				const template = await loadPromptTemplate(role, seatPolicy.routing.promptsDir);
 				const context = transit.lastError === null ? reason : `${reason}\n\n上一轮：${transit.lastError}`;
 				const rootUrl = `https://github.com/${repoKey(g.root.repo)}/issues/${g.root.number}`;
 
 				if (role === "ci_fix") {
 					const failing = transit.stage;
 					if (failing.kind !== "fixing_ci") return { ok: false, error: `Transit stage ${failing.kind} has no CI failure to fix` };
+					const failingRepo =
+						failing.prs.map((k) => parseRef(k)?.repo ?? null).find((r): r is Repo => r !== null) ?? g.repos[0] ?? g.root.repo;
 					const transitPrs = failing.prs.join(", ");
 					return {
 						ok: true,
@@ -284,8 +392,12 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 							role,
 							revision,
 							harness,
-							worktreeSpec: { kind: "base_readonly", repo: g.repos[0] ?? g.root.repo, targetBase: g.transitBranch },
-							brief: (worktree) =>
+							worktreeSpec: { kind: "base_readonly", repo: failingRepo, targetBase: g.transitBranch },
+							companionSpecs: companionSpecsFor(g.repos, failingRepo, g.transitBranch),
+							workspace: seatLaunch.workspace,
+							repos: seatLaunch.repos,
+							env: seatLaunch.env,
+							brief: (worktree, companions) =>
 								renderTemplate(template, {
 									rootKey: g.rootKey,
 									rootUrl,
@@ -294,7 +406,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 									head: failing.head,
 									failedChecks: failing.failedChecks.join(", "),
 									cycle: String(failing.cycle),
-									context,
+									context: `${context}${formatCompanions(companions)}`,
 									worktree,
 								}),
 							priorSessionId: transit.lastSessionId,
@@ -305,7 +417,8 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 									rootKey: g.rootKey,
 									transitBranch: g.transitBranch,
 									transitPrs,
-									stage: state?.transit.stage,
+									workspace: seatLaunch.workspace,
+									stage: state.transit.stage,
 								}),
 							onVerdict: refuse("CI fix seat cannot submit review verdicts"),
 							onRecordEvidence: refuse("CI fix seat does not record evidence"),
@@ -320,6 +433,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 				const recordIssue = g.integrationNode ?? g.nodes.find((n) => n.key === g.rootKey);
 				if (recordIssue === undefined) return { ok: false, error: `No issue records evidence for ${g.rootKey}` };
 				const items = deliveredItems(s);
+				const primaryRepo = recordIssue.codeRepo;
 				return {
 					ok: true,
 					value: {
@@ -328,15 +442,19 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 						role,
 						revision,
 						harness,
-						worktreeSpec: { kind: "base_readonly", repo: recordIssue.codeRepo, targetBase: g.transitBranch },
-						brief: (worktree) =>
+						worktreeSpec: { kind: "base_readonly", repo: primaryRepo, targetBase: g.transitBranch },
+						companionSpecs: companionSpecsFor(g.repos, primaryRepo, g.transitBranch),
+						workspace: seatLaunch.workspace,
+						repos: seatLaunch.repos,
+						env: seatLaunch.env,
+						brief: (worktree, companions) =>
 							renderTemplate(template, {
 								rootKey: g.rootKey,
 								targetKey: collecting.target,
 								recordIssueKey: recordIssue.key,
 								transitBranch: g.transitBranch,
 								items,
-								context,
+								context: `${context}${formatCompanions(companions)}`,
 								worktree,
 							}),
 						priorSessionId: transit.lastSessionId,
@@ -349,10 +467,11 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 								recordIssueKey: recordIssue.key,
 								transitBranch: g.transitBranch,
 								items,
-								stage: state?.transit.stage,
+								workspace: seatLaunch.workspace,
+								stage: state.transit.stage,
 							}),
 						onVerdict: refuse("Acceptance seat cannot submit review verdicts"),
-						onRecordEvidence: recordEvidenceOn(recordIssue.ref),
+						onRecordEvidence: recordEvidenceOn(recordIssue.ref, seatLaunch.env),
 					},
 				};
 			}
@@ -361,6 +480,10 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 			if (spec === undefined) return { ok: false, error: `Unknown target ${targetKey}` };
 			const item = s.items[targetKey];
 			if (item === undefined) return { ok: false, error: `Unknown item ${targetKey}` };
+			const seatLaunch = await resolveLaunchForBody(spec.body, targetKey);
+			const seatPolicy = policyWithLaunch(basePolicy, seatLaunch);
+			const harness = harnessForRole(seatPolicy, role);
+			const template = await loadPromptTemplate(role, seatPolicy.routing.promptsDir);
 			const prKey = item.prRef !== null ? refKey(item.prRef) : "none";
 			const prUrl = item.prUrl ?? "none";
 			const context = item.lastError === null ? reason : `${reason}\n\n上一轮：${item.lastError}`;
@@ -378,8 +501,21 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 						revision,
 						harness,
 						worktreeSpec: { kind: "pr_readonly", repo: spec.codeRepo, targetBase: spec.targetBase, prNumber: prRef.number },
+						workspace: seatLaunch.workspace,
+						repos: seatLaunch.repos,
+						env: seatLaunch.env,
 						brief: (worktree) => renderTemplate(template, { issueKey: spec.key, prKey, prUrl, reviewMode: mode, context, worktree }),
-						seatContext: async () => JSON.stringify({ role, targetKey, prKey, prUrl, mode, stage: state?.items[targetKey]?.stage, spec }),
+						seatContext: async () =>
+							JSON.stringify({
+								role,
+								targetKey,
+								prKey,
+								prUrl,
+								mode,
+								workspace: seatLaunch.workspace,
+								stage: state.items[targetKey]?.stage,
+								spec,
+							}),
 						onVerdict: async (input) => {
 							try {
 								const posted = await contract.postVerdict(prRef, input.verdict, input.body, input.design);
@@ -408,6 +544,9 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 					revision,
 					harness,
 					worktreeSpec,
+					workspace: seatLaunch.workspace,
+					repos: seatLaunch.repos,
+					env: seatLaunch.env,
 					brief: (worktree) =>
 						renderTemplate(template, {
 							issueKey: spec.key,
@@ -428,7 +567,8 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 							prKey,
 							prUrl,
 							targetBase: spec.targetBase,
-							stage: state?.items[targetKey]?.stage,
+							workspace: seatLaunch.workspace,
+							stage: state.items[targetKey]?.stage,
 							spec,
 						}),
 					onVerdict: refuse("Deliver seat cannot submit review verdicts"),
@@ -437,7 +577,10 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 			};
 		};
 
-		const runAction = async (effect: Exclude<ConductorEffect, { readonly kind: "launch_seat" }>): Promise<EffectResult> => {
+		const runAction = async (
+			effect: Exclude<ConductorEffect, { readonly kind: "launch_seat" }>,
+			activePolicy: ConductorPolicy,
+		): Promise<EffectResult> => {
 			const done = (note: string | null): EffectResult => ({
 				kind: "action_finished",
 				targetKey: effect.targetKey,
@@ -467,8 +610,8 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 					return done(
 						describeLand(
 							await contract.landPr(effect.prRef, effect.issueRef, {
-								pollSeconds: policy.ciPollSeconds,
-								timeoutSeconds: policy.landTimeoutSeconds,
+								pollSeconds: activePolicy.ciPollSeconds,
+								timeoutSeconds: activePolicy.landTimeoutSeconds,
 							}),
 						),
 					);
@@ -484,8 +627,8 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 				}
 				case "land_transit": {
 					const outcome = await contract.landTree(effect.rootRef, {
-						pollSeconds: policy.ciPollSeconds,
-						timeoutSeconds: policy.landTimeoutSeconds,
+						pollSeconds: activePolicy.ciPollSeconds,
+						timeoutSeconds: activePolicy.landTimeoutSeconds,
 						enqueueOnly: true,
 					});
 					if (outcome.kind === "queued") {
@@ -497,11 +640,12 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 			}
 		};
 
-		const dispatch = async (g: TallyGraph, effect: ConductorEffect): Promise<void> => {
+		const dispatch = async (g: TallyGraph, effect: ConductorEffect, activePolicy: ConductorPolicy): Promise<void> => {
+			if (stopMode !== "none") return;
 			inflight.set(effect.targetKey, effect.kind);
 			if (effect.kind !== "launch_seat") {
 				await emit(`${effect.kind}_started`, effect.mark, effect.targetKey);
-				const result = await runAction(effect).catch(
+				const result = await runAction(effect, activePolicy).catch(
 					(error): EffectResult => ({
 						kind: "action_finished",
 						targetKey: effect.targetKey,
@@ -553,65 +697,99 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 				return;
 			}
 			seats.set(launched.value.seatId, launched.value);
+			if (stopMode === "none") {
+				state = {
+					...state,
+					activeSeats: Object.fromEntries(seats),
+					updatedAt: now(),
+				};
+				await persist(state);
+			}
 			const h = launched.value.harness;
 			await emit("seat_launched", `${effect.role} via ${h.kind === "omp" ? `omp:${h.profile}` : `oar:${h.runtime}`}`, effect.targetKey, {
 				seatId: launched.value.seatId,
+				pid: launched.value.pid,
 				worktree: launched.value.worktree,
 			});
 		};
 
+		const handleStopOrPause = async (): Promise<Result<DaemonResult, string>> => {
+			const isPause = stopMode === "pause";
+			await options.seatHost.cancelAll(isPause ? "" : "daemon received stop signal");
+			for (const result of results.splice(0)) state = applyResult(state, result, now());
+			state = isPause ? pauseAgenda(state, now()) : { ...state, status: "stopped", activeSeats: {}, updatedAt: now() };
+			await persist(state);
+			await emit(isPause ? "daemon_paused" : "daemon_stopped", isPause ? "received pause signal" : "received signal");
+			return { ok: true, value: { state, exitCode: 0 } };
+		};
+
 		for (;;) {
 			wakeup = Promise.withResolvers<void>();
+			if (stopMode !== "none") return await handleStopOrPause();
 			try {
 				graph = await contract.loadGraph(options.rootRef);
 			} catch (error) {
 				await emit("graph_error", message(error));
 			}
+			if (stopMode !== "none") return await handleStopOrPause();
+
 			if (graph !== null) {
-				let s: AgendaState = state === null ? initAgenda(agendaId, graph, now()) : syncGraph(state, graph, now());
+				if (graph.rootBody !== undefined) {
+					const parsedRootMeta = parseIssueConductorMeta(graph.rootBody);
+					if (!parsedRootMeta.ok) {
+						if (lastMetaError !== parsedRootMeta.error) {
+							lastMetaError = parsedRootMeta.error;
+							await emit("meta_error", parsedRootMeta.error, graph.rootKey);
+						}
+					} else {
+						lastMetaError = null;
+						rootEffectiveLaunch = expandLaunchPaths(
+							mergeAgendaLaunch(applyMetaToLaunch(persistedBaseLaunch, parsedRootMeta.value), cliLaunch),
+						);
+					}
+				}
+				const activePolicy = policyWithLaunch(basePolicy, rootEffectiveLaunch);
+				let s: AgendaState = syncGraph({ ...state, launch: rootEffectiveLaunch }, graph, now());
 				for (const result of results.splice(0)) s = applyResult(s, result, now());
-				const assessed = await assess(s, graph);
+				const assessed = await assess(s, graph, activePolicy);
 				s = assessed.next;
 				s = { ...s, activeSeats: Object.fromEntries(seats), updatedAt: now() };
-				const status = deriveAgendaStatus(s, graph, policy, inflight);
+				const status = deriveAgendaStatus(s, graph, activePolicy, inflight);
 				const unsettled = assessed.unreadable > 0 || results.length > 0;
 				s = { ...s, status: status === "blocked" && unsettled && s.graphErrors.length === 0 ? "running" : status };
 				state = s;
-				await saveAgendaState(options.dataDir, s);
-				if (s.graphErrors.length > 0) await emit("graph_invalid", s.graphErrors.join("；"));
-			}
-			if (stopping) {
-				await options.seatHost.cancelAll("daemon received stop signal");
-				if (state !== null) {
-					state = { ...state, status: "stopped", activeSeats: {}, updatedAt: now() };
-					await saveAgendaState(options.dataDir, state);
-				}
-				await emit("daemon_stopped", "received signal");
-				return state === null ? { ok: false, error: "stopped before the first graph load" } : { ok: true, value: { state, exitCode: 0 } };
-			}
-			if (state !== null && graph !== null) {
-				if (state.status === "completed") {
+				if (stopMode !== "none") return await handleStopOrPause();
+				if (s.status === "completed") {
+					completed = true;
 					await emit("daemon_completed", `agenda ${rootKey} completed`);
-					return { ok: true, value: { state, exitCode: 0 } };
+					return { ok: true, value: { state: s, exitCode: 0 } };
 				}
-				if (state.status === "blocked") {
+				await persist(s);
+				if (s.graphErrors.length > 0) await emit("graph_invalid", s.graphErrors.join("；"));
+				if (s.status === "blocked") {
 					await emit("daemon_blocked", `agenda ${rootKey} blocked with no runnable work`);
-					return { ok: true, value: { state, exitCode: 1 } };
+					return { ok: true, value: { state: s, exitCode: 1 } };
 				}
-				if (options.once) return { ok: true, value: { state, exitCode: 0 } };
+				if (options.once) return { ok: true, value: { state: s, exitCode: 0 } };
 				const stale = new Set(results.map((r) => r.targetKey));
-				for (const effect of planEffects(state, graph, policy, inflight)) {
-					if (!stale.has(effect.targetKey)) void dispatch(graph, effect);
+				for (const effect of planEffects(s, graph, activePolicy, inflight)) {
+					if (!stale.has(effect.targetKey)) void dispatch(graph, effect, activePolicy);
 				}
 			}
-			if (results.length === 0 && !stopping) {
-				await Promise.race([wakeup.promise, Bun.sleep(policy.recomputeIntervalSeconds * 1000)]);
+			if (results.length === 0 && stopMode === "none") {
+				const activePolicy = policyWithLaunch(basePolicy, rootEffectiveLaunch);
+				await Promise.race([wakeup.promise, Bun.sleep(activePolicy.recomputeIntervalSeconds * 1000)]);
 			}
 		}
 	} finally {
-		process.off("SIGINT", onSignal);
-		process.off("SIGTERM", onSignal);
+		process.off("SIGUSR1", onPauseSignal);
+		process.off("SIGINT", onStopSignal);
+		process.off("SIGTERM", onStopSignal);
+		await saveChain.catch(() => {});
 		await options.seatHost.dispose().catch(() => {});
+		if (completed) {
+			await purgeAgenda(options.dataDir, agendaId).catch(() => {});
+		}
 		await lock.value.release().catch(() => {});
 	}
 }

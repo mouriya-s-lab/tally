@@ -1,5 +1,5 @@
 #!/usr/bin/env bun
-import { appendFileSync, mkdirSync, realpathSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, readdirSync, realpathSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
 export type FakeRole = "deliver" | "review" | "ci_fix" | "acceptance";
@@ -13,8 +13,10 @@ export type FakeLogEntry = {
 	readonly brief: string;
 	readonly prompt: string;
 	readonly plan: "calls" | "stall";
+	readonly env?: Readonly<Record<string, string | null>>;
+	readonly siblings?: readonly string[];
 };
-export type FakeScenario = "submit" | "push" | "stall_once" | "acceptance_evidence";
+export type FakeScenario = "submit" | "push" | "stall_once" | "stall_forever" | "acceptance_evidence";
 
 type FakeCall = { readonly tool: string; readonly args: Readonly<Record<string, unknown>> };
 type FakePlan = { readonly kind: "calls"; readonly calls: readonly FakeCall[] } | { readonly kind: "stall" };
@@ -94,6 +96,8 @@ function plan(scenario: FakeScenario, role: FakeRole, cwd: string, argv: readonl
 			return argv.includes("--resume")
 				? { kind: "calls", calls: [{ tool: "tally_submit", args: { summary: "resumed" } }] }
 				: { kind: "stall" };
+		case "stall_forever":
+			return { kind: "stall" };
 		case "acceptance_evidence":
 			return {
 				kind: "calls",
@@ -167,6 +171,13 @@ if (import.meta.main) {
 		const cwd = currentCwd;
 		const head = git(cwd, "rev-parse", "HEAD");
 		const next = plan(scenario, role, cwd, argv);
+		const parentEntries = (() => {
+			try {
+				return readdirSync(dirname(cwd)).sort();
+			} catch {
+				return [];
+			}
+		})();
 		const entry: FakeLogEntry = {
 			pid: process.pid,
 			role,
@@ -177,9 +188,20 @@ if (import.meta.main) {
 			brief,
 			prompt: text,
 			plan: next.kind,
+			env: {
+				PEPGENT_DESIGN_DIR: process.env.PEPGENT_DESIGN_DIR ?? null,
+				PEPGENT_LAB_DIR: process.env.PEPGENT_LAB_DIR ?? null,
+			},
+			siblings: parentEntries,
 		};
 		appendFileSync(logPath, `${JSON.stringify(entry)}\n`);
-		if (next.kind === "stall") return;
+		if (next.kind === "stall") {
+			if (process.env.FAKE_OMP_SPAWN_GRANDCHILD_PID_FILE) {
+				const child = Bun.spawn(["sleep", "60"], { stdin: "ignore", stdout: "ignore", stderr: "ignore" });
+				writeFileSync(process.env.FAKE_OMP_SPAWN_GRANDCHILD_PID_FILE, String(child.pid));
+			}
+			return;
+		}
 		for (const call of next.calls) {
 			const toolId = `tc-${++nextTool}`;
 			const answered = Promise.withResolvers<void>();

@@ -1,6 +1,6 @@
 # 核查与无代码关闭
 
-以下 5 类情形不建分支、不开 PR，但必须在最新 `main`（或缓冲分支）亲自取证后，在 issue 发结论 comment（写类别、基准 `owner/repo@<sha>`、取证事实与关联链接），关闭并读回 `CLOSED`：
+以下 5 类情形不建分支、不开 PR，但必须在最新 `main`（树内 child 在中转分支）亲自取证后，在 issue 发结论 comment（写类别、基准 `owner/repo@<sha>`、取证事实与关联链接），关闭并读回 `CLOSED`：
 
 | 类别 | 必备取证 |
 |---|---|
@@ -12,4 +12,4 @@
 
 - **误关重开**：已关闭但既无合并 PR 也无关闭理由 → `gh issue reopen`，重新按实时状态分类。
 - **中途拆分**：按 `../../writing-issue/SKILL.md` 起草新 issue 并改写原范围；树内新 child 用 `ghc template --role <角色> --scene <场景>` 起草、挂树并补进总体验收的组合对象与依赖。
-- 树内已无代码关闭的 child 不再写入 Tree PR 的 `Closes`。
+- 已无代码关闭的 child 不再写入中转 PR 的 `Closes`。

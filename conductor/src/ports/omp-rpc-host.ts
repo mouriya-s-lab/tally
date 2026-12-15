@@ -26,6 +26,7 @@ export type OmpRpcTelemetry = {
 };
 
 export type OmpRpcSession = {
+	pid(): number;
 	sessionId(): string | null;
 	sessionFile(): string | null;
 	worktree(): OmpRelocatedWorktree | null;
@@ -42,6 +43,7 @@ export type OmpRpcOpenOptions = {
 	readonly sessionDir: string;
 	readonly handlers: SeatToolHandlers;
 	readonly worktree: OmpWorktreeMode;
+	readonly env?: Readonly<Record<string, string>>;
 	readonly ompBin?: string;
 	readonly startupTimeoutMs?: number;
 	readonly now?: () => Millis;
@@ -135,7 +137,7 @@ export async function openOmpRpcSession(options: OmpRpcOpenOptions): Promise<Res
 	try {
 		proc = Bun.spawn(argv, {
 			cwd: options.cwd,
-			env: { ...process.env, OMP_WORKTREE_DIR: options.worktree.worktreeDir },
+			env: { ...process.env, ...(options.env ?? {}), OMP_WORKTREE_DIR: options.worktree.worktreeDir },
 			stdin: "pipe",
 			stdout: "pipe",
 			stderr: "pipe",
@@ -374,6 +376,7 @@ export async function openOmpRpcSession(options: OmpRpcOpenOptions): Promise<Res
 	}
 
 	const session: OmpRpcSession = {
+		pid: () => proc.pid,
 		sessionId: () => sessionId,
 		sessionFile: () => sessionFile,
 		worktree: () => relocatedWorktree,

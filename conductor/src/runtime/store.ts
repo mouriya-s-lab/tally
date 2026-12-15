@@ -1,12 +1,13 @@
-import { appendFile, mkdir, open, readdir, readFile, rename, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, open, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { Ref } from "../../../skills/gh-contract/src/contract/index.ts";
 import type { AgendaState, Millis, Result } from "../domain/types.ts";
-import { tryLockExclusive } from "../ports/flock.ts";
+import { currentProcessGroup, tryLockExclusive } from "../ports/flock.ts";
 import { parseAgendaState } from "./state-codec.ts";
 
 export type PidLock = {
 	readonly pid: number;
+	readonly pgid: number | null;
 	readonly agendaId: string;
 	readonly rootKey: string;
 	readonly startedAt: Millis;
@@ -49,6 +50,22 @@ export function daemonLogPath(dataDir: string, agendaId: string): string {
 	return join(agendaDir(dataDir, agendaId), "daemon.log");
 }
 
+export function worktreeAgendaDir(dataDir: string, agendaId: string): string {
+	return join(dataDir, "worktrees", agendaId);
+}
+
+export function sessionAgendaDir(dataDir: string, agendaId: string): string {
+	return join(dataDir, "sessions", agendaId);
+}
+
+export async function purgeAgenda(dataDir: string, agendaId: string): Promise<void> {
+	await Promise.all([
+		rm(agendaDir(dataDir, agendaId), { recursive: true, force: true }),
+		rm(worktreeAgendaDir(dataDir, agendaId), { recursive: true, force: true }),
+		rm(sessionAgendaDir(dataDir, agendaId), { recursive: true, force: true }),
+	]);
+}
+
 export async function readPidLock(dataDir: string, agendaId: string): Promise<PidLock | null> {
 	const raw = await readFile(pidFilePath(dataDir, agendaId), "utf8").catch(() => null);
 	if (raw === null) return null;
@@ -59,6 +76,7 @@ export async function readPidLock(dataDir: string, agendaId: string): Promise<Pi
 		}
 		return {
 			pid: parsed.pid,
+			pgid: typeof parsed.pgid === "number" && Number.isInteger(parsed.pgid) && parsed.pgid > 0 ? parsed.pgid : null,
 			agendaId: parsed.agendaId,
 			rootKey: parsed.rootKey,
 			startedAt: typeof parsed.startedAt === "number" ? parsed.startedAt : 0,
@@ -81,7 +99,15 @@ export async function acquireAgendaLock(dataDir: string, agendaId: string, rootK
 		await handle.close();
 		return { ok: false, error: { kind: "held", holder: await readPidLock(dataDir, agendaId) } };
 	}
-	const info: PidLock = { pid: process.pid, agendaId, rootKey, startedAt: Date.now(), logPath: daemonLogPath(dataDir, agendaId) };
+	const pgrp = currentProcessGroup();
+	const info: PidLock = {
+		pid: process.pid,
+		pgid: pgrp === process.pid ? pgrp : null,
+		agendaId,
+		rootKey,
+		startedAt: Date.now(),
+		logPath: daemonLogPath(dataDir, agendaId),
+	};
 	const tmp = `${pidFilePath(dataDir, agendaId)}.${process.pid}.tmp`;
 	await writeFile(tmp, `${JSON.stringify(info, null, 2)}\n`, { mode: 0o600 });
 	await rename(tmp, pidFilePath(dataDir, agendaId));
@@ -95,7 +121,14 @@ export async function agendaLockHolder(dataDir: string, agendaId: string): Promi
 	try {
 		if (tryLockExclusive(handle.fd, path)) return null;
 		return (
-			(await readPidLock(dataDir, agendaId)) ?? { pid: 0, agendaId, rootKey: "", startedAt: 0, logPath: daemonLogPath(dataDir, agendaId) }
+			(await readPidLock(dataDir, agendaId)) ?? {
+				pid: 0,
+				pgid: null,
+				agendaId,
+				rootKey: "",
+				startedAt: 0,
+				logPath: daemonLogPath(dataDir, agendaId),
+			}
 		);
 	} finally {
 		await handle.close();
@@ -150,7 +183,11 @@ export type AgendaSummary = {
 	readonly agendaId: string;
 	readonly rootKey: string;
 	readonly status: AgendaState["status"];
+	readonly daemonAlive: boolean;
 	readonly pid: number | null;
+	readonly pgid: number | null;
+	readonly pausedAt: Millis | null;
+	readonly workspace: string | null;
 	readonly activeSeatCount: number;
 	readonly itemCount: number;
 	readonly updatedAt: Millis;
@@ -170,7 +207,11 @@ export async function listAgendas(dataDir: string): Promise<readonly AgendaSumma
 			agendaId: state.agendaId,
 			rootKey: state.rootKey,
 			status: state.status,
+			daemonAlive: holder !== null,
 			pid: holder?.pid ?? null,
+			pgid: holder?.pgid ?? null,
+			pausedAt: state.pausedAt,
+			workspace: state.launch.workspace,
 			activeSeatCount: Object.keys(state.activeSeats).length,
 			itemCount: Object.keys(state.items).length,
 			updatedAt: state.updatedAt,

@@ -231,7 +231,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 
 		const recordEvidenceOn =
 			(issue: Ref) =>
-			async (input: EvidenceInput, worktree: string): Promise<Result<string, string>> => {
+			async (input: EvidenceInput, checkouts: readonly string[]): Promise<Result<string, string>> => {
 				try {
 					const code = await contract.recordRunEvidence({
 						issue,
@@ -241,10 +241,10 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 						step: input.step,
 						shows: input.shows,
 						quotes: input.quotes,
-						checkouts: [worktree],
+						checkouts,
 						artifacts: null,
 						timeoutSeconds: input.timeoutSeconds,
-						cwd: worktree,
+						cwd: checkouts[0] ?? process.cwd(),
 						argv: [input.command],
 						json: false,
 					});

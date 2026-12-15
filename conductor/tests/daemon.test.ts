@@ -704,7 +704,7 @@ describe("seat supervision", () => {
 		expect(existsSync(observed.cwd!)).toBe(false);
 		expect(r.wtAdds()).toHaveLength(1);
 		expect(r.wtAdds()[0]?.branchName).toBe(branch);
-		expect(r.wtAdds()[0]?.ompWorktreeDir).toBe(join(r.dataDir, "worktrees", "acme__app__7"));
+		expect(r.wtAdds()[0]?.ompWorktreeDir).toStartWith(join(r.dataDir, "worktrees", "acme__app__7", "seat-"));
 	}, 60_000);
 });
 

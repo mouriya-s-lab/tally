@@ -1,9 +1,9 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { access, mkdir, open, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { access, lstat, mkdir, open, readdir, readFile, realpath, rm, symlink, unlink, writeFile } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
-import type { Repo } from "../../../skills/gh-contract/src/contract/index.ts";
+import { parseRepo, type Repo, repoKey } from "../../../skills/gh-contract/src/contract/index.ts";
 import type { Result } from "../domain/types.ts";
 import { lockExclusive } from "./flock.ts";
 
@@ -114,6 +114,14 @@ export type WorktreeManagerOptions = {
 	readonly ovnfsBin?: string | null;
 };
 
+export type LinkWorkspaceOptions = {
+	readonly currentRepo: Repo;
+	readonly workspace: string | null;
+	readonly explicitRepos?: Readonly<Record<string, string>>;
+	readonly companions?: Readonly<Record<string, string>>;
+	readonly skipNames?: ReadonlySet<string>;
+};
+
 export type WorktreeManager = {
 	withPrimaryCheckout<T>(
 		spec: WorktreeSpec,
@@ -121,10 +129,36 @@ export type WorktreeManager = {
 		work: (primary: PrimaryCheckout) => Promise<Result<T, string>>,
 	): Promise<Result<T, string>>;
 	prepare(worktreePath: string, spec: WorktreeSpec, opts?: { readonly worktreeDir?: string }): Promise<Result<PreparedWorktree, string>>;
+	linkWorkspaceSiblings(seatDir: string, opts: LinkWorkspaceOptions): Promise<readonly string[]>;
 	resolveOvnfsCommand(worktreeDir: string, checkout: string): Promise<string>;
 	release(worktree: PreparedWorktree): Promise<Result<null, string>>;
 	discardStale(worktreeDir: string): Promise<void>;
 };
+
+const WORKSPACE_ROOT_FILES = ["AGENTS.md", "TODO.md", "CLAUDE.md"] as const;
+
+export function parseRemoteRepo(url: string): Repo | null {
+	const trimmed = url
+		.trim()
+		.replace(/\/+$/, "")
+		.replace(/\.git$/i, "");
+	const scp = /^[^@\s]+@[^:\s]+:([^/\s]+\/[^/\s]+)$/.exec(trimmed);
+	if (scp?.[1] !== undefined) return parseRepo(scp[1]);
+	const uri = /^[a-z][a-z0-9+.-]*:\/\/[^/\s]+\/([^/\s]+\/[^/\s]+)$/i.exec(trimmed);
+	if (uri?.[1] !== undefined) return parseRepo(uri[1]);
+	return null;
+}
+
+function repoLower(repo: Repo): string {
+	return `${repo.owner}/${repo.name}`.toLowerCase();
+}
+
+async function safeSymlink(target: string, dest: string): Promise<boolean> {
+	const existing = await lstat(dest).catch(() => null);
+	if (existing !== null) return false;
+	await symlink(target, dest);
+	return true;
+}
 
 async function ensurePrimaryCheckout(repoRoot: string, repo: Repo, remoteUrl: string | null | undefined): Promise<string> {
 	const hasWorkTree = await pathExists(join(repoRoot, ".git"));
@@ -256,36 +290,73 @@ async function removeOvnfsCheckout(command: string, checkout: string): Promise<v
 }
 
 async function cleanupLinkedWorktreeDir(dir: string): Promise<void> {
-	const gitFile = join(dir, ".git");
-	let contents: string;
-	try {
-		contents = await readFile(gitFile, "utf8");
-	} catch {
+	const st = await lstat(dir).catch(() => null);
+	if (st === null) return;
+	if (st.isSymbolicLink()) {
+		await unlink(dir).catch(() => {});
 		return;
 	}
-	const match = /^gitdir:\s*(.+?)\s*$/m.exec(contents);
-	if (match === null || match[1] === undefined) return;
-	const parentGitDir = resolve(dir, match[1]);
-	if (basename(dirname(parentGitDir)) !== "worktrees") return;
-	const parentRepo = dirname(dirname(dirname(parentGitDir)));
-	if (!(await pathExists(join(parentRepo, ".git")))) return;
-
-	let branch: string | null = null;
-	try {
-		const head = (await readFile(join(parentGitDir, "HEAD"), "utf8")).trim();
-		const refMatch = /^ref:\s*refs\/heads\/(.+)$/.exec(head);
-		if (refMatch !== null && refMatch[1] !== undefined) branch = refMatch[1];
-	} catch {}
-
-	await lockRepo(parentRepo, async () => {
-		await git(["-C", parentRepo, "worktree", "remove", "--force", dir]).catch(async () => {
-			await rm(dir, { recursive: true, force: true });
-			await git(["-C", parentRepo, "worktree", "prune"]).catch(() => {});
-		});
-		if (branch !== null) {
-			await git(["-C", parentRepo, "branch", "-D", branch]).catch(() => {});
+	if (!st.isDirectory()) return;
+	const gitFile = join(dir, ".git");
+	const gitStat = await lstat(gitFile).catch(() => null);
+	if (gitStat?.isFile()) {
+		let contents: string;
+		try {
+			contents = await readFile(gitFile, "utf8");
+		} catch {
+			return;
 		}
-	});
+		const match = /^gitdir:\s*(.+?)\s*$/m.exec(contents);
+		if (match !== null && match[1] !== undefined) {
+			const parentGitDir = resolve(dir, match[1]);
+			if (basename(dirname(parentGitDir)) === "worktrees") {
+				const parentRepo = dirname(dirname(dirname(parentGitDir)));
+				if (await pathExists(join(parentRepo, ".git"))) {
+					let branch: string | null = null;
+					try {
+						const head = (await readFile(join(parentGitDir, "HEAD"), "utf8")).trim();
+						const refMatch = /^ref:\s*refs\/heads\/(.+)$/.exec(head);
+						if (refMatch !== null && refMatch[1] !== undefined) branch = refMatch[1];
+					} catch {}
+
+					await lockRepo(parentRepo, async () => {
+						await git(["-C", parentRepo, "worktree", "remove", "--force", dir]).catch(async () => {
+							await rm(dir, { recursive: true, force: true });
+							await git(["-C", parentRepo, "worktree", "prune"]).catch(() => {});
+						});
+						if (branch !== null) {
+							await git(["-C", parentRepo, "branch", "-D", branch]).catch(() => {});
+						}
+					});
+					return;
+				}
+			}
+		}
+	}
+	await cleanupWorktreeContainer(dir);
+}
+
+async function cleanupWorktreeContainer(worktreeDir: string): Promise<void> {
+	const st = await lstat(worktreeDir).catch(() => null);
+	if (st === null) return;
+	if (st.isSymbolicLink()) {
+		await unlink(worktreeDir).catch(() => {});
+		return;
+	}
+	if (!st.isDirectory()) return;
+	const entries = await readdir(worktreeDir).catch(() => []);
+	for (const sub of [OVNFS_OMP_RECORD_DIR, OVNFS_TALLY_RECORD_DIR]) {
+		for (const { record } of await readOvnfsRecordFiles(join(worktreeDir, sub))) {
+			if (!record.removed) {
+				await removeOvnfsCheckout(record.command, record.checkout).catch(() => {});
+			}
+		}
+	}
+	for (const name of entries) {
+		if (name === OVNFS_OMP_RECORD_DIR || name === OVNFS_TALLY_RECORD_DIR) continue;
+		await cleanupLinkedWorktreeDir(join(worktreeDir, name)).catch(() => {});
+	}
+	await rm(worktreeDir, { recursive: true, force: true });
 }
 
 export function createWorktreeManager(reposDir: string, options?: WorktreeManagerOptions): WorktreeManager {
@@ -389,6 +460,78 @@ export function createWorktreeManager(reposDir: string, options?: WorktreeManage
 			}
 		},
 
+		async linkWorkspaceSiblings(seatDir, opts) {
+			await mkdir(seatDir, { recursive: true, mode: 0o700 });
+			const created: string[] = [];
+			const skip = opts.skipNames ?? new Set<string>();
+			const currentKey = repoLower(opts.currentRepo);
+			const companionsLower = new Map<string, { readonly key: string; readonly path: string }>();
+			for (const [k, v] of Object.entries(opts.companions ?? {})) {
+				companionsLower.set(k.toLowerCase(), { key: k, path: v });
+			}
+			const linkedRepos = new Set<string>([currentKey]);
+
+			if (opts.workspace !== null) {
+				const wsRoot = opts.workspace;
+				for (const fileName of WORKSPACE_ROOT_FILES) {
+					if (skip.has(fileName)) continue;
+					const src = join(wsRoot, fileName);
+					if (await pathExists(src)) {
+						const dest = join(seatDir, fileName);
+						if (await safeSymlink(src, dest)) created.push(dest);
+					}
+				}
+				const entries = await readdir(wsRoot, { withFileTypes: true }).catch(() => []);
+				for (const entry of entries) {
+					if (skip.has(entry.name) || entry.name.startsWith(".")) continue;
+					if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
+					const fullPath = join(wsRoot, entry.name);
+					if (!(await pathExists(join(fullPath, ".git")))) continue;
+					const originUrl = await git(["-C", fullPath, "config", "--get", "remote.origin.url"]).catch(() => "");
+					const detected = originUrl === "" ? null : parseRemoteRepo(originUrl);
+					const detectedLower = detected !== null ? repoLower(detected) : null;
+					if (detectedLower === currentKey) continue;
+					const companion = detectedLower !== null ? companionsLower.get(detectedLower) : undefined;
+					const target = companion?.path ?? fullPath;
+					const dest = join(seatDir, entry.name);
+					if (await safeSymlink(target, dest)) {
+						created.push(dest);
+						if (detectedLower !== null) linkedRepos.add(detectedLower);
+					}
+				}
+			}
+
+			for (const [k, rawPath] of Object.entries(opts.explicitRepos ?? {})) {
+				const parsed = parseRepo(k);
+				const lower = parsed !== null ? repoLower(parsed) : k.toLowerCase();
+				if (linkedRepos.has(lower)) continue;
+				const companion = companionsLower.get(lower);
+				const target = companion?.path ?? rawPath;
+				const name = basename(rawPath);
+				if (name === "" || skip.has(name)) continue;
+				if (!(await pathExists(target))) continue;
+				const dest = join(seatDir, name);
+				if (await safeSymlink(target, dest)) {
+					created.push(dest);
+					linkedRepos.add(lower);
+				}
+			}
+
+			for (const [lower, companion] of companionsLower) {
+				if (linkedRepos.has(lower)) continue;
+				const parsed = parseRepo(companion.key);
+				const name = parsed !== null ? parsed.name : repoKey(opts.currentRepo);
+				if (skip.has(name)) continue;
+				const dest = join(seatDir, name);
+				if (await safeSymlink(companion.path, dest)) {
+					created.push(dest);
+					linkedRepos.add(lower);
+				}
+			}
+
+			return created;
+		},
+
 		async resolveOvnfsCommand(worktreeDir, checkout) {
 			for (const sub of [OVNFS_OMP_RECORD_DIR, OVNFS_TALLY_RECORD_DIR]) {
 				const records = await readOvnfsRecordFiles(join(worktreeDir, sub));
@@ -424,24 +567,7 @@ export function createWorktreeManager(reposDir: string, options?: WorktreeManage
 		},
 
 		async discardStale(worktreeDir) {
-			let entries: string[];
-			try {
-				entries = await readdir(worktreeDir);
-			} catch {
-				return;
-			}
-			for (const sub of [OVNFS_OMP_RECORD_DIR, OVNFS_TALLY_RECORD_DIR]) {
-				for (const { record } of await readOvnfsRecordFiles(join(worktreeDir, sub))) {
-					if (!record.removed) {
-						await removeOvnfsCheckout(record.command, record.checkout).catch(() => {});
-					}
-				}
-			}
-			for (const name of entries) {
-				if (name === OVNFS_OMP_RECORD_DIR || name === OVNFS_TALLY_RECORD_DIR) continue;
-				await cleanupLinkedWorktreeDir(join(worktreeDir, name)).catch(() => {});
-			}
-			await rm(worktreeDir, { recursive: true, force: true });
+			await cleanupWorktreeContainer(worktreeDir);
 		},
 	};
 }

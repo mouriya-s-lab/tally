@@ -4,7 +4,7 @@ import { transitMerge } from "../evidence/publish.ts";
 import type { EvidenceRecord } from "../evidence/record.ts";
 import { renderPack, toPack } from "../evidence/render.ts";
 import { renderHeader } from "../gate.ts";
-import { type Comment, type IssueData, MERGE_QUEUE_LABELS, type MergedPr, type PrData } from "../github.ts";
+import { type Comment, GHC_LABEL, type IssueData, MERGE_QUEUE_LABELS, type MergedPr, type PrData } from "../github.ts";
 import { parseIssue, type TypedOutcome } from "../issue.ts";
 import type { TreeDeps } from "../merge.ts";
 import type { PatchIds } from "../patch.ts";
@@ -113,6 +113,7 @@ const issueData = (number: number, over: Partial<IssueData> = {}): IssueData => 
   parent: null,
   subIssues: [],
   comments: [],
+  labels: [GHC_LABEL],
   ...over,
 });
 
@@ -137,6 +138,7 @@ const dummyPr = (comments: readonly Comment[]): PrData => ({
   files: [],
   commits: [],
   comments,
+  labels: [GHC_LABEL],
 });
 
 const comment = (id: number, body: string): Comment => ({

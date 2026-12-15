@@ -3,7 +3,7 @@
 import { createWriteStream } from "node:fs";
 import { readdir, rm, stat } from "node:fs/promises";
 import { extname, join, resolve } from "node:path";
-import { getIssue } from "../github.ts";
+import { getIssue, hasGhcLabel, type IssueData } from "../github.ts";
 import { type Checkout, checkoutAt, fetchRefs, hasRef, headOf, isClean, treeOf } from "../git.ts";
 import { codeRepo, type IssueBody, parseIssue, type TypedOutcome } from "../issue.ts";
 import { type Face, IMAGE_TYPES, isFace, isKind, KINDS, type Kind } from "../model.ts";
@@ -13,7 +13,7 @@ import { UsageError } from "../proc.ts";
 import { type Ref, type Repo, refKey, repoKey, sameRepo } from "../ref.ts";
 import { defaultStep, isStep, requirementFor, type Step } from "../requirements.ts";
 import { uploadAttachment } from "../upload.ts";
-import { baseRefFor } from "./publish.ts";
+import { baseRefFor, reportUnlabeledEvidenceSkip } from "./publish.ts";
 import { type Attachment, type CheckoutState, type Completion, type EvidenceRecord, missingQuotes, newRecordDir, saveRecord } from "./record.ts";
 import { scanSecrets } from "./secrets.ts";
 
@@ -42,8 +42,13 @@ type Target = {
 
 const stepsText = (face: Face): string => requirementFor(face).steps.map((s) => s.step).join(" → ");
 
-async function resolveTarget(o: CaptureOptions): Promise<Target> {
-  const issueData = await getIssue(o.issue);
+export type CaptureDeps = {
+  readonly getIssue: (ref: Ref) => Promise<IssueData>;
+};
+
+const LIVE_CAPTURE: CaptureDeps = { getIssue };
+
+async function resolveTarget(o: CaptureOptions, issueData: IssueData): Promise<Target> {
   const parsed = parseIssue(issueData.body, { repo: o.issue.repo, hasParent: issueData.parent !== null });
   const body = parsed.value;
   if (body === null) {
@@ -251,14 +256,16 @@ export type RunOptions = CaptureOptions & {
   readonly json?: boolean;
 };
 
-export async function evRun(o: RunOptions): Promise<number> {
+export async function evRun(o: RunOptions, deps: CaptureDeps = LIVE_CAPTURE): Promise<number> {
+  const issueData = await deps.getIssue(o.issue);
+  if (!hasGhcLabel(issueData.labels)) return reportUnlabeledEvidenceSkip("ev run", o.issue, "Issue", o.json === true);
   if (o.argv.length === 0) throw new UsageError('缺少要执行的命令：ghc ev run <issue> --result N --shows "<看点>" --quote "<输出原文>" [--step S] -- <command>');
   if (o.quotes.length === 0) {
     throw new UsageError('缺少 --quote：从命令输出里原样引用能看出结果的那一段（可重复），ghc 会核对它确实出现在输出里', {
       nextSteps: ['用法：ghc ev run <issue> --result N --shows "<看点>" --quote "<输出原文>" -- <command>'],
     });
   }
-  const t = await resolveTarget(o);
+  const t = await resolveTarget(o, issueData);
   const cos = await openCheckouts(o.checkouts);
   const warnings = repoWarnings(cos, t.expectedRepo);
   const artifactsDir = o.artifacts === null ? null : resolve(o.artifacts);
@@ -416,9 +423,11 @@ export type AttachOptions = CaptureOptions & {
   readonly json?: boolean;
 };
 
-export async function evAttach(o: AttachOptions): Promise<number> {
+export async function evAttach(o: AttachOptions, deps: CaptureDeps = LIVE_CAPTURE): Promise<number> {
+  const issueData = await deps.getIssue(o.issue);
+  if (!hasGhcLabel(issueData.labels)) return reportUnlabeledEvidenceSkip("ev attach", o.issue, "Issue", o.json === true);
   if (o.quotes.length > 0) throw new UsageError("ghc ev attach 登记截图，不写 --quote：图里能看出什么写在 --shows");
-  const t = await resolveTarget(o);
+  const t = await resolveTarget(o, issueData);
   const attachSecrets = scanSecrets("shows", t.shows);
   if (attachSecrets.length > 0) {
     throw new UsageError(`发现 ${attachSecrets.length} 处疑似凭据，已拒绝登记附件`, {

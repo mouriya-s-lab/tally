@@ -15,20 +15,42 @@ export type Comment = {
 
 export type IssueData = {
   readonly ref: Ref;
-  /** GraphQL node ID, for sub-issue mutations. */
   readonly nodeId: string;
   readonly title: string;
   readonly state: "OPEN" | "CLOSED";
   readonly stateReason: string | null;
   readonly body: string;
   readonly createdAt: string;
-  /** Body revision: last body edit, else creation. */
   readonly bodyRev: string;
   readonly url: string;
   readonly parent: Ref | null;
   readonly subIssues: readonly { ref: Ref; state: "OPEN" | "CLOSED"; title: string }[];
   readonly comments: readonly Comment[];
+  readonly labels?: readonly string[];
 };
+
+export const GHC_LABEL = "ghc";
+
+export function hasGhcLabel(labels: readonly string[] | undefined): boolean {
+  return labels?.some((l) => l.toLowerCase() === GHC_LABEL) === true;
+}
+
+export async function ensureLabel(
+  repo: Repo,
+  name: string,
+  color = "0e8a16",
+  description = "Managed by ghc contract checks",
+): Promise<void> {
+  const r = await run(
+    ["gh", "api", "-X", "POST", `repos/${repoKey(repo)}/labels`, "--input", "-"],
+    { stdin: JSON.stringify({ name, color, description }) },
+  );
+  if (r.code === 0) return;
+  const text = `${r.stderr}\n${r.stdout}`;
+  if (/already_exists/i.test(text) || /HTTP 422/.test(text)) return;
+  const detail = r.stderr.trim() || r.stdout.trim() || `(exit ${r.code}，无输出)`;
+  throw new EnvError(`ensure label ${name}: ${detail}`);
+}
 
 export const MERGE_QUEUE_LABELS = {
   ready: "merge-queue: ready",
@@ -173,6 +195,7 @@ export async function getIssue(ref: Ref): Promise<IssueData> {
     await graphql(
       `query($o:String!,$n:String!,$num:Int!){repository(owner:$o,name:$n){issue(number:$num){
         id title state stateReason body createdAt lastEditedAt url
+        labels(first:100){ nodes { name } }
         parent { number repository { name owner { login } } }
       }}}`,
       v,
@@ -193,6 +216,8 @@ export async function getIssue(ref: Ref): Promise<IssueData> {
   );
   const parent = objOrNull(field(core, "parent"), "parent");
   const createdAt = str(field(core, "createdAt"), "createdAt");
+  const labelNodes = arr(field(obj(field(core, "labels"), "labels"), "nodes"), "labels.nodes");
+  const labels = labelNodes.map((n) => str(field(obj(n, "label"), "name"), "label.name"));
   return {
     ref,
     nodeId: str(field(core, "id"), "id"),
@@ -209,6 +234,7 @@ export async function getIssue(ref: Ref): Promise<IssueData> {
       return { ref: refOf(o, "subIssue"), state: state2(field(o, "state"), "subIssue.state"), title: str(field(o, "title"), "subIssue.title") };
     }),
     comments: comments.map(parseComment),
+    labels,
   };
 }
 

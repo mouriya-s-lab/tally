@@ -1,7 +1,7 @@
 // `ghc ev check` and `ghc ev publish`: compute completeness for a target, render, post.
 
 import { resolve as resolvePath } from "node:path";
-import { getIssue, getPr, type IssueData, type MergedPr, mergedPrsFrom, mergedPrsInto, objectKind, type PrData, postComment } from "../github.ts";
+import { getIssue, getPr, hasGhcLabel, type IssueData, type MergedPr, mergedPrsFrom, mergedPrsInto, objectKind, type PrData, postComment } from "../github.ts";
 import { checkoutAt, defaultBranchRef } from "../git.ts";
 import { codeRepo, type IssueBody, isRootText, parseIssue } from "../issue.ts";
 import { type Diagnostic, err } from "../model.ts";
@@ -47,37 +47,95 @@ const noEvidence = (ref: Ref, what: string): UsageError =>
     nextSteps: ["无代码变更的 PR 用 ghc lint 与 ghc merge-ready 检查"],
   });
 
-export async function resolve(ref: Ref, deps: ResolveDeps = { objectKind, getPr, getIssue }): Promise<Target> {
-  if ((await deps.objectKind(ref)) === "PullRequest") {
+export type ManagedTargetCheck =
+  | { readonly managed: true; readonly kind: "Issue"; readonly issue: IssueData }
+  | { readonly managed: true; readonly kind: "PullRequest"; readonly pr: PrData }
+  | { readonly managed: false; readonly kind: "Issue" | "PullRequest" };
+
+export async function checkGhcManagedTarget(
+  ref: Ref,
+  deps: ResolveDeps = { objectKind, getPr, getIssue },
+): Promise<ManagedTargetCheck> {
+  const kind = await deps.objectKind(ref);
+  if (kind === "PullRequest") {
     const pr = await deps.getPr(ref);
-    const target = checkIdentity(pr, null).target;
-    if (target === null) {
-      throw new UsageError(`${refKey(ref)} 正文第一行没有 Closes 或 Tree：先修正 PR 身份`, {
-        nextSteps: [`在 PR 正文第一行添加 Closes owner/repo#N（交付 PR）或 Tree owner/repo#N（中转 PR）后运行 ghc lint ${refKey(ref)}`],
-      });
-    }
-    if (target.kind === "issue") {
-      throw new UsageError(`${refKey(ref)} 是交付 PR：交付 PR 不采证据，证据在中转阶段采集`, {
-        nextSteps: [
-          "单个 issue 的证据在它的中转 PR 上：ghc ev check / ghc ev publish <中转 PR>",
-          "树的证据在总体验收 issue 上：ghc ev check / ghc ev publish <总体验收 issue>",
-        ],
-      });
-    }
-    const root = await deps.getIssue(target.root);
-    if (isRootText(root.body)) {
-      throw new UsageError(`${refKey(ref)} 是树 ${refKey(root.ref)} 的中转 PR：证据在总体验收 issue 上发布`, {
-        nextSteps: [`在 ${refKey(root.ref)} 下的总体验收 issue 上运行 ghc ev check / ghc ev publish`],
-      });
-    }
-    const body = parsedBody(root);
-    if (body.kind === "no-code") throw noEvidence(ref, `是无代码变更 issue ${refKey(root.ref)} 的中转 PR`);
-    return { kind: "pr", pr, issue: root, body };
+    return hasGhcLabel(pr.labels) ? { managed: true, kind: "PullRequest", pr } : { managed: false, kind: "PullRequest" };
   }
   const issue = await deps.getIssue(ref);
+  return hasGhcLabel(issue.labels) ? { managed: true, kind: "Issue", issue } : { managed: false, kind: "Issue" };
+}
+
+export function reportUnlabeledEvidenceSkip(
+  command: string,
+  ref: Ref,
+  kind: "Issue" | "PullRequest",
+  json: boolean,
+): number {
+  const key = refKey(ref);
+  const targetKind = kind === "PullRequest" ? "pr" : "issue";
+  const summary = `SKIP ${key} (${targetKind}/unlabeled)：未打 ghc 标签，不做任何证据检查，ghc 仅托管合并`;
+  const nextSteps = [
+    "普通 PR 模板（无证据要求）：ghc template --pr",
+    kind === "PullRequest" ? `托管合并：ghc land ${key}` : "托管合并：ghc land <PR>",
+  ];
+  if (json) {
+    writeJson({
+      ok: true,
+      command,
+      status: "noop",
+      target: { kind: targetKind, ref: key },
+      summary,
+      reasons: [],
+      warnings: [],
+      nextSteps,
+      data: { skipped: true, reason: "unlabeled" },
+    });
+  } else {
+    process.stdout.write(`${summary}\n`);
+    for (const s of nextSteps) process.stdout.write(`下一步：${s}\n`);
+  }
+  return 0;
+}
+
+async function resolvePrTarget(ref: Ref, pr: PrData, deps: Pick<ResolveDeps, "getIssue">): Promise<Target> {
+  const target = checkIdentity(pr, null).target;
+  if (target === null) {
+    throw new UsageError(`${refKey(ref)} 正文第一行没有 Closes 或 Tree：先修正 PR 身份`, {
+      nextSteps: [`在 PR 正文第一行添加 Closes owner/repo#N（交付 PR）或 Tree owner/repo#N（中转 PR）后运行 ghc lint ${refKey(ref)}`],
+    });
+  }
+  if (target.kind === "issue") {
+    throw new UsageError(`${refKey(ref)} 是交付 PR：交付 PR 不采证据，证据在中转阶段采集`, {
+      nextSteps: [
+        "单个 issue 的证据在它的中转 PR 上：ghc ev check / ghc ev publish <中转 PR>",
+        "树的证据在总体验收 issue 上：ghc ev check / ghc ev publish <总体验收 issue>",
+      ],
+    });
+  }
+  const root = await deps.getIssue(target.root);
+  if (isRootText(root.body)) {
+    throw new UsageError(`${refKey(ref)} 是树 ${refKey(root.ref)} 的中转 PR：证据在总体验收 issue 上发布`, {
+      nextSteps: [`在 ${refKey(root.ref)} 下的总体验收 issue 上运行 ghc ev check / ghc ev publish`],
+    });
+  }
+  const body = parsedBody(root);
+  if (body.kind === "no-code") throw noEvidence(ref, `是无代码变更 issue ${refKey(root.ref)} 的中转 PR`);
+  return { kind: "pr", pr, issue: root, body };
+}
+
+function resolveIssueTarget(ref: Ref, issue: IssueData): Target {
   const body = parsedBody(issue);
   if (body.kind === "no-code") throw noEvidence(ref, "是无代码变更 issue");
   return { kind: "issue", issue, body };
+}
+
+export async function resolve(ref: Ref, deps: ResolveDeps = { objectKind, getPr, getIssue }): Promise<Target> {
+  if ((await deps.objectKind(ref)) === "PullRequest") {
+    const pr = await deps.getPr(ref);
+    return resolvePrTarget(ref, pr, deps);
+  }
+  const issue = await deps.getIssue(ref);
+  return resolveIssueTarget(ref, issue);
 }
 
 /** The newest PR merged into the transit branch of `issue`'s code repo that delivers `issue`, if any. */
@@ -188,8 +246,14 @@ function checkSummaryFields(t: Target, check: CheckResult, problems: readonly Di
   return { ok, targetRef, summary, reasons, warnings, nextSteps };
 }
 
-export async function evCheck(ref: Ref, opts: CheckOptions = {}): Promise<number> {
-  const t = await resolve(ref);
+export async function evCheck(
+  ref: Ref,
+  opts: CheckOptions = {},
+  deps: ResolveDeps = { objectKind, getPr, getIssue },
+): Promise<number> {
+  const checked = await checkGhcManagedTarget(ref, deps);
+  if (!checked.managed) return reportUnlabeledEvidenceSkip("ev check", ref, checked.kind, opts.json === true);
+  const t = checked.kind === "PullRequest" ? await resolvePrTarget(ref, checked.pr, deps) : resolveIssueTarget(ref, checked.issue);
   const { check, problems } = await runCheck(t, { checkout: opts.checkout });
   const { ok, targetRef, summary, reasons, warnings, nextSteps } = checkSummaryFields(t, check, problems);
   if (opts.json) {
@@ -261,8 +325,19 @@ export async function resolvePublishTarget(ref: Ref): Promise<Target> {
   return t;
 }
 
-export async function evPublish(ref: Ref, opts: PublishOptions = {}): Promise<number> {
-  const t = await resolvePublishTarget(ref);
+export async function evPublish(
+  ref: Ref,
+  opts: PublishOptions = {},
+  deps: ResolveDeps = { objectKind, getPr, getIssue },
+): Promise<number> {
+  const checked = await checkGhcManagedTarget(ref, deps);
+  if (!checked.managed) return reportUnlabeledEvidenceSkip("ev publish", ref, checked.kind, opts.json === true);
+  const t = checked.kind === "PullRequest" ? await resolvePrTarget(ref, checked.pr, deps) : resolveIssueTarget(ref, checked.issue);
+  if (t.kind === "issue" && t.body.kind !== "integration") {
+    throw new UsageError(`${refKey(ref)} 的证据包发在中转 PR 上，不发在 issue 上`, {
+      nextSteps: ["运行 ghc ev publish <中转 PR>；树的总体验收 issue 才直接发布在 issue 上"],
+    });
+  }
   const generatedAt = new Date().toISOString();
   const { check, problems } = await runCheck(t);
   const { ok, targetRef, reasons, warnings, nextSteps } = checkSummaryFields(t, check, problems);

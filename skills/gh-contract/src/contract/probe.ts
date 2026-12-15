@@ -166,6 +166,7 @@ function nodeSpecOf(issue: IssueData): TallyNodeSpec {
     faces,
     hasExternalFace: faces.some((f) => proofOf(f) === "external"),
     bodyRev: issue.bodyRev,
+    body: issue.body,
     url: issue.url,
   };
 }
@@ -210,6 +211,7 @@ export async function loadTallyGraph(rootRef: Ref, deps: GraphDeps = GRAPH_DEPS)
       rootKey,
       rootTitle: rootIssue.title,
       rootState: rootIssue.state,
+      rootBody: rootIssue.body,
       isTree: false,
       transitBranch: treeBranch(rootIssue.ref),
       repos: reposOf(rootSpec.codeRepo, childSpecs),
@@ -233,6 +235,7 @@ export async function loadTallyGraph(rootRef: Ref, deps: GraphDeps = GRAPH_DEPS)
     rootKey,
     rootTitle: rootIssue.title,
     rootState: rootIssue.state,
+    rootBody: rootIssue.body,
     isTree: true,
     transitBranch: treeBranch(rootIssue.ref),
     repos: reposOf(rootIssue.ref.repo, childSpecs),

@@ -14,7 +14,7 @@ import { clauseText } from "./fetch.ts";
 import { type GateHeader, gateEntries, headerFor, latestValid, parseHeader, renderHeader } from "./gate.ts";
 import { type Comment, GHC_LABEL, hasGhcLabel, type IssueData, MERGE_QUEUE_LABELS, type MergedPr, type PrData, type PrQueueSnapshot, type PrState, repoHasLabelMergeQueue, repoMergeQueueMode, resetMergeQueueModeCache } from "./github.ts";
 import { treeOf } from "./git.ts";
-import { codeRepo, type IssueBody, parseIssue, parseRoot, type TypedOutcome } from "./issue.ts";
+import { codeRepo, type IssueBody, outcomesDigest, parseIssue, parseRoot, type TypedOutcome } from "./issue.ts";
 import { checkWaitDecision, type LandDeps, landOrder, landPipeline, landPipelineDetailed, landPrDetailed, landTreeDetailed, type Pipeline, readbackTree, type ReadbackDeps, rebaseOnto, type RebaseOutcome, waitMergeable } from "./land.ts";
 import { checkTree, lint, summarizeDraftDir, summarizeDraftFile, summarizeIssue, summarizePr, summarizeTree } from "./lint.ts";
 import { checkPrMergeReady, packCoverage, prMergeReadyDetail, transitPackProblems, type TreeDeps, treeStatus } from "./merge.ts";
@@ -3731,5 +3731,60 @@ describe("ghc label opt-in and merge-only mode", () => {
       },
     );
     expect(landed).toEqual({ kind: "merged", landedPrs: [transitPrRef] });
+  });
+
+  test("hidden HTML comment metadata blocks outside code fences are ignored by parseIssue, parseRoot and outcomesDigest", () => {
+    const baseText = standard();
+    const withHidden = [
+      "<!-- tally-conductor",
+      "workspace: /tmp/ws",
+      "-->",
+      baseText,
+      "<!-- tally-conductor {\"harness\":\"omp:tally\"} -->",
+    ].join("\n");
+    const parsedBase = parseIssue(baseText, { repo, hasParent: false });
+    const parsedHidden = parseIssue(withHidden, { repo, hasParent: false });
+    expect(parsedBase.diagnostics).toEqual([]);
+    expect(parsedHidden.diagnostics).toEqual([]);
+    expect(parsedBase.value?.kind).toBe("standard");
+    expect(parsedHidden.value?.kind).toBe("standard");
+    if (parsedBase.value?.kind === "standard" && parsedHidden.value?.kind === "standard") {
+      expect(outcomesDigest(parsedHidden.value.outcomes)).toBe(outcomesDigest(parsedBase.value.outcomes));
+    }
+
+    const rootWithHidden = [
+      "树形：新能力",
+      "Session：omp 01a26a23-3d00-7058-bc18-b591925a74b0",
+      "<!-- tally-conductor",
+      "workspace: /tmp/ws",
+      "-->",
+      "",
+      "## 原始意图",
+      "意图",
+      "",
+      "## 现场",
+      "### 观察 1",
+      "- 入口：a",
+      "- 看到：`<!-- literal inside inline code -->`",
+      "- 本该：b",
+      "",
+      "## 系统定位",
+      "定位",
+      "",
+      "## 契约",
+      "契约",
+      "",
+      "## 范围",
+      "- child a",
+      "",
+      "## 依赖图",
+      "- a",
+      "",
+      "## 不在范围内",
+      "- 无",
+      "",
+      "<!-- trailing comment -->",
+    ].join("\n");
+    expect(parseRoot(rootWithHidden, repo).diagnostics).toEqual([]);
   });
 });

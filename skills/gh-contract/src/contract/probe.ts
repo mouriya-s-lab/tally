@@ -6,8 +6,10 @@ import { type ReplayOptions, type ReplayReport, replayEvidence, selectReplayCand
 import { scanSecrets } from "../evidence/secrets.ts";
 import { gateEntries, headerFor, latestValid, type Verdict, verdictText } from "../gate.ts";
 import {
+  addLabels,
   type Check,
   type Comment,
+  ensureLabel,
   getIssue,
   getPr,
   type IssueData,
@@ -430,10 +432,11 @@ async function treeEvidence(issue: IssueData, body: IntegrationBody, status: Tre
 }
 
 const EVICTED_MARKER = /<!--\s*merge-queue:evicted\s+head=([0-9a-f]{40})\b/i;
+const CONFLICT_MARKER = /<!--\s*merge-queue:conflict\s+head=([0-9a-f]{40})\b/i;
 
-function latestEvictedHead(comments: readonly Comment[]): string | null {
+function latestMarkerHead(comments: readonly Comment[], marker: RegExp): string | null {
   for (let i = comments.length - 1; i >= 0; i -= 1) {
-    const match = EVICTED_MARKER.exec(comments[i]!.body);
+    const match = marker.exec(comments[i]!.body);
     if (match?.[1] !== undefined) return match[1].toLowerCase();
   }
   return null;
@@ -453,17 +456,35 @@ export function prMergeQueueState(pr: PrData): PrMergeQueueState {
     return { kind: "in_queue", mode: "native", state: pr.mergeQueueEntryState ?? "QUEUED" };
   }
   const labels = pr.labels ?? [];
+  const currentHead = pr.headRefOid.toLowerCase();
   if (labels.includes(MERGE_QUEUE_LABELS.actionRequired)) {
-    const evictedHead = latestEvictedHead(pr.comments);
-    if (evictedHead !== null && evictedHead !== pr.headRefOid.toLowerCase()) {
-      return { kind: "idle" };
+    const evictedHead = latestMarkerHead(pr.comments, EVICTED_MARKER);
+    if (evictedHead === null || evictedHead === currentHead) {
+      const excerpt = latestCommentExcerpt(pr.comments);
+      const detail = excerpt === "" ? `${refKey(pr.ref)} 带有 ${MERGE_QUEUE_LABELS.actionRequired} 标签` : excerpt;
+      return { kind: "evicted", detail };
     }
-    const excerpt = latestCommentExcerpt(pr.comments);
-    const detail = excerpt === "" ? `${refKey(pr.ref)} 带有 ${MERGE_QUEUE_LABELS.actionRequired} 标签` : excerpt;
-    return { kind: "evicted", detail };
   }
   const hasProcessing = labels.includes(MERGE_QUEUE_LABELS.processing);
-  if (hasProcessing || labels.includes(MERGE_QUEUE_LABELS.ready)) {
+  const hasReady = labels.includes(MERGE_QUEUE_LABELS.ready);
+  if (labels.includes(MERGE_QUEUE_LABELS.preparing)) {
+    if (hasProcessing) {
+      const conflictHead = latestMarkerHead(pr.comments, CONFLICT_MARKER);
+      const hasConflict = pr.mergeable === "CONFLICTING" || (conflictHead !== null && conflictHead === currentHead);
+      const excerpt = hasConflict ? latestCommentExcerpt(pr.comments) : "";
+      const conflict = hasConflict
+        ? excerpt === ""
+          ? `${refKey(pr.ref)} 在 merge queue 事务中与目标分支存在合并冲突`
+          : excerpt
+        : null;
+      return { kind: "transaction_active", mode: "label", conflict };
+    }
+    if (hasReady) {
+      return { kind: "queued_for_turn", mode: "label" };
+    }
+    return { kind: "idle" };
+  }
+  if (hasProcessing || hasReady) {
     return { kind: "in_queue", mode: "label", state: hasProcessing ? "processing" : "ready" };
   }
   return { kind: "idle" };
@@ -512,10 +533,33 @@ export async function assessTransit(graph: TallyGraph, deps: TreeDeps = TREE_DEP
 
   const openPrs = await Promise.all(status.treePrs.map((t) => d.getPr(t.pr)));
   const mqStates = openPrs.map((pr) => ({ pr, mq: prMergeQueueState(pr) }));
-  const inQueue = mqStates.flatMap((x) =>
-    x.mq.kind === "in_queue" ? [{ pr: x.pr.ref, mode: x.mq.mode, state: x.mq.state }] : [],
+  const waitingQueue = mqStates.flatMap((x) => {
+    if (x.mq.kind === "in_queue") return [{ pr: x.pr.ref, mode: x.mq.mode, state: x.mq.state }];
+    if (x.mq.kind === "queued_for_turn") return [{ pr: x.pr.ref, mode: x.mq.mode, state: "queued_for_turn" }];
+    return [];
+  });
+  if (waitingQueue.length > 0) return { kind: "waiting_merge_queue", prs: waitingQueue };
+
+  if (d.queueMode !== undefined) {
+    const needsBegin: Ref[] = [];
+    for (const x of mqStates) {
+      if (x.mq.kind !== "idle") continue;
+      if ((await d.queueMode(x.pr.ref.repo, x.pr)) === "label") needsBegin.push(x.pr.ref);
+    }
+    if (needsBegin.length > 0) return { kind: "needs_queue_begin", prs: needsBegin };
+  }
+
+  const activeConflicts = mqStates.flatMap((x) =>
+    x.mq.kind === "transaction_active" && x.mq.conflict !== null ? [{ pr: x.pr, conflict: x.mq.conflict }] : [],
   );
-  if (inQueue.length > 0) return { kind: "waiting_merge_queue", prs: inQueue };
+  if (activeConflicts.length > 0) {
+    return {
+      kind: "blocked",
+      problems: activeConflicts.map((x) =>
+        err(refKey(x.pr.ref), `merge queue 事务持有中存在合并冲突，需在中转分支解决冲突：${x.conflict}`),
+      ),
+    };
+  }
 
   const checked = openPrs.map((pr) => ({ pr, ...classifyChecks(pr.checks) }));
   const failing = checked.filter((c) => c.failedChecks.length > 0);
@@ -561,6 +605,33 @@ export async function assessTransit(graph: TallyGraph, deps: TreeDeps = TREE_DEP
   if (status.blocking.length > 0) return { kind: "blocked", problems: status.blocking };
   if (status.waiting.length > 0) return { kind: "waiting_ci", reasons: status.waiting.map((p) => `${p.where}: ${p.message}`) };
   return { kind: "ready_to_land", treePrs: status.treePrs, repos: status.repos };
+}
+
+export type BeginTransactionDeps = {
+  readonly ensureLabel: (repo: Repo, name: string, color?: string, description?: string) => Promise<void>;
+  readonly addLabels: (ref: Ref, labels: readonly string[]) => Promise<void>;
+};
+
+const BEGIN_TRANSACTION_DEPS: BeginTransactionDeps = { ensureLabel, addLabels };
+
+export async function beginTransitTransaction(
+  prs: readonly Ref[],
+  deps: BeginTransactionDeps = BEGIN_TRANSACTION_DEPS,
+): Promise<void> {
+  const ensured = new Set<string>();
+  for (const pr of prs) {
+    const key = repoKey(pr.repo);
+    if (!ensured.has(key)) {
+      await deps.ensureLabel(
+        pr.repo,
+        MERGE_QUEUE_LABELS.preparing,
+        "fbca04",
+        "Transaction open: holding merge queue slot during CI fix and acceptance",
+      );
+      ensured.add(key);
+    }
+    await deps.addLabels(pr, [MERGE_QUEUE_LABELS.preparing, MERGE_QUEUE_LABELS.ready]);
+  }
 }
 
 export async function openMissingTreePrs(rootRef: Ref, repos: readonly Repo[]): Promise<readonly OpenedTreePr[]> {

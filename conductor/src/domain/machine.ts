@@ -144,6 +144,7 @@ function isItemAction(stage: ItemStage): boolean {
 function isTransitAction(stage: TransitStage): boolean {
 	switch (stage.kind) {
 		case "opening_transit_prs":
+		case "beginning_queue_transaction":
 		case "fixing_ci":
 		case "collecting_evidence":
 		case "publishing_evidence":
@@ -262,6 +263,9 @@ export function reconcileTransit(rec: TransitRecord, assessment: TransitAssessme
 			break;
 		case "needs_transit_prs":
 			next = { kind: "opening_transit_prs", missingRepos: assessment.missingRepos };
+			break;
+		case "needs_queue_begin":
+			next = { kind: "beginning_queue_transaction", prs: assessment.prs };
 			break;
 		case "waiting_ci":
 			next = { kind: "waiting_ci", reasons: assessment.reasons };
@@ -473,6 +477,14 @@ export function planEffects(
 					mark,
 				});
 				break;
+			case "beginning_queue_transaction":
+				effects.push({
+					kind: "begin_queue_transaction",
+					targetKey: transit.key,
+					prs: transit.stage.prs,
+					mark,
+				});
+				break;
 			case "replaying_evidence": {
 				const ref = parseRef(transit.stage.target);
 				if (ref !== null) effects.push({ kind: "replay_evidence", targetKey: transit.key, ref, mark });
@@ -575,6 +587,7 @@ export function planEffects(
 				break;
 			case "waiting_items":
 			case "opening_transit_prs":
+			case "beginning_queue_transaction":
 			case "waiting_ci":
 			case "waiting_merge_queue":
 			case "replaying_evidence":

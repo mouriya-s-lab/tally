@@ -53,6 +53,7 @@ export async function ensureLabel(
 }
 
 export const MERGE_QUEUE_LABELS = {
+  preparing: "merge-queue: preparing",
   ready: "merge-queue: ready",
   processing: "merge-queue: processing",
   actionRequired: "merge-queue: action-required",
@@ -534,21 +535,28 @@ const defaultRepoMergeQueueDeps: RepoMergeQueueDeps = {
   },
 };
 
+export async function repoHasLabelMergeQueue(
+  repo: Repo,
+  deps: RepoMergeQueueDeps = defaultRepoMergeQueueDeps,
+): Promise<boolean> {
+  const key = repoKey(repo);
+  const cached = mergeQueueModeCache.get(key);
+  if (cached !== undefined) return cached === "label";
+  const mode: Exclude<MergeQueueMode, "native"> =
+    (await deps.hasLabel(repo, MERGE_QUEUE_LABELS.ready)) && (await deps.hasLabel(repo, MERGE_QUEUE_LABELS.processing))
+      ? "label"
+      : "direct";
+  mergeQueueModeCache.set(key, mode);
+  return mode === "label";
+}
+
 export async function repoMergeQueueMode(
   repo: Repo,
   pr: PrData,
   deps: RepoMergeQueueDeps = defaultRepoMergeQueueDeps,
 ): Promise<MergeQueueMode> {
   if (pr.isMergeQueueEnabled === true) return "native";
-  const key = repoKey(repo);
-  const cached = mergeQueueModeCache.get(key);
-  if (cached !== undefined) return cached;
-  const mode: Exclude<MergeQueueMode, "native"> =
-    (await deps.hasLabel(repo, MERGE_QUEUE_LABELS.ready)) && (await deps.hasLabel(repo, MERGE_QUEUE_LABELS.processing))
-      ? "label"
-      : "direct";
-  mergeQueueModeCache.set(key, mode);
-  return mode;
+  return (await repoHasLabelMergeQueue(repo, deps)) ? "label" : "direct";
 }
 
 export async function enqueueNativeMergeQueue(
@@ -571,10 +579,15 @@ export async function enqueueNativeMergeQueue(
   }
 }
 
-export async function addLabel(ref: Ref, label: string): Promise<void> {
+export async function addLabels(ref: Ref, labels: readonly string[]): Promise<void> {
+  if (labels.length === 0) return;
   await runOk(["gh", "api", "-X", "POST", `repos/${repoKey(ref.repo)}/issues/${ref.number}/labels`, "--input", "-"], {
-    stdin: JSON.stringify({ labels: [label] }),
+    stdin: JSON.stringify({ labels }),
   });
+}
+
+export async function addLabel(ref: Ref, label: string): Promise<void> {
+  await addLabels(ref, [label]);
 }
 
 export async function removeLabel(ref: Ref, label: string): Promise<void> {

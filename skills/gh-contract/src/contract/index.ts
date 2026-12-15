@@ -4,6 +4,7 @@ export type { ReplayOptions, ReplayReport } from "../evidence/replay.ts";
 export { fetchWithReport } from "../fetch.ts";
 export { parseVerdict, type Verdict, verdictText } from "../gate.ts";
 export {
+  addLabels,
   ensureLabel,
   GHC_LABEL,
   getIssue,
@@ -14,6 +15,8 @@ export {
   postComment,
   type PrQueueSnapshot,
   repoDefaultBranch,
+  repoHasLabelMergeQueue,
+  repoMergeQueueMode,
 } from "../github.ts";
 export type { LandOutcome, TreeLandOutcome } from "../land.ts";
 export { type OpenedTreePr, renderTreePrBody } from "../tree-pr.ts";
@@ -21,6 +24,7 @@ export { parseRef, parseRepo, type Ref, type Repo, refKey, repoKey, sameRef, sam
 export {
   assessItem,
   assessTransit,
+  beginTransitTransaction,
   classifyChecks,
   classifyItem,
   classifyReview,

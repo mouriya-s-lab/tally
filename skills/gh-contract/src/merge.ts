@@ -4,7 +4,20 @@ import { type CheckResult, describe } from "./evidence/check.ts";
 import { integrationMerges, runCheck, type Target, transitMerge } from "./evidence/publish.ts";
 import { type PackHead, packComplete, parsePack } from "./evidence/render.ts";
 import { gateEntries, latestValid, verdictText } from "./gate.ts";
-import { branchHead, compareDiff, getIssue, getPr, hasGhcLabel, type IssueData, type MergedPr, type PrData, prsFrom, repoDefaultBranch } from "./github.ts";
+import {
+  branchHead,
+  compareDiff,
+  getIssue,
+  getPr,
+  hasGhcLabel,
+  type IssueData,
+  type MergeQueueMode,
+  type MergedPr,
+  type PrData,
+  prsFrom,
+  repoDefaultBranch,
+  repoMergeQueueMode,
+} from "./github.ts";
 import { codeRepo, type IssueBody, isRootText, outcomesDigest, parseIssue } from "./issue.ts";
 import { formatDiagnostic } from "./lint.ts";
 import { type Diagnostic, err } from "./model.ts";
@@ -169,6 +182,7 @@ export type TreeDeps = {
   readonly transitMerge: (child: IssueData, cache: Map<string, MergedPr[]>) => Promise<MergedPr | null>;
   readonly integrationMerges: (body: Extract<IssueBody, { kind: "integration" }>) => Promise<{ readonly problems: readonly Diagnostic[] }>;
   readonly runCheck: (t: Target) => Promise<{ readonly check: CheckResult; readonly problems: readonly Diagnostic[] }>;
+  readonly queueMode?: (repo: Repo, pr: PrData) => Promise<MergeQueueMode>;
 };
 
 export const TREE_DEPS: TreeDeps = {
@@ -180,6 +194,7 @@ export const TREE_DEPS: TreeDeps = {
   transitMerge,
   integrationMerges: (body) => integrationMerges(body),
   runCheck: (t) => runCheck(t),
+  queueMode: repoMergeQueueMode,
 };
 
 type StandardBody = Extract<IssueBody, { kind: "standard" }>;

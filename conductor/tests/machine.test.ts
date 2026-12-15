@@ -391,6 +391,38 @@ describe("transit closure", () => {
 		}
 		expect(state.transit.stage.kind).toBe("blocked");
 	});
+
+	test("needs_queue_begin plans begin_queue_transaction, clears runs on waiting_merge_queue, and bounds retries on failure", () => {
+		const policy = { ...DEFAULT_POLICY, maxRunsWithoutProgress: 2 };
+		const begin: TransitAssessment = { kind: "needs_queue_begin", prs: [ref(30)] };
+		let state = step(settleItems(initAgenda("t", tree, 0)), begin, 1, policy);
+		expect(state.transit.stage).toEqual({ kind: "beginning_queue_transaction", prs: [ref(30)] });
+		const [effect] = planEffects(state, tree, policy, none);
+		expect(effect).toEqual({
+			kind: "begin_queue_transaction",
+			targetKey: treeKey,
+			prs: [ref(30)],
+			mark: stageMark(state.transit.stage, null),
+		});
+		expect(deriveAgendaStatus(state, tree, policy, none)).toBe("running");
+
+		state = applyResult(state, { kind: "action_finished", targetKey: treeKey, mark: effect!.mark, note: null }, 2);
+		state = step(state, { kind: "waiting_merge_queue", prs: [{ pr: ref(30), mode: "label", state: "queued_for_turn" }] }, 3, policy);
+		expect(state.transit.stage).toEqual({
+			kind: "waiting_merge_queue",
+			prs: ["acme/app#30 (label:queued_for_turn)"],
+		});
+		expect(state.transit.runs).toBeNull();
+		expect(state.transit.lastError).toBeNull();
+
+		let stuck = step(settleItems(initAgenda("t", tree, 0)), begin, 10, policy);
+		for (let i = 0; i < 2; i += 1) {
+			const [e] = planEffects(stuck, tree, policy, none);
+			stuck = applyResult(stuck, { kind: "action_finished", targetKey: treeKey, mark: e!.mark, note: "api error" }, 11 + i);
+			stuck = step(stuck, begin, 12 + i, policy);
+		}
+		expect(stuck.transit.stage.kind).toBe("blocked");
+	});
 });
 
 describe("transit CI repair", () => {

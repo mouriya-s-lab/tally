@@ -1,6 +1,18 @@
 import { transitMerge } from "./evidence/publish.ts";
 import { parsePack } from "./evidence/render.ts";
-import { addLabel, ensureLabel, GHC_LABEL, getIssue, hasGhcLabel, type IssueData, type MergedPr, repoDefaultBranch } from "./github.ts";
+import {
+  addLabel,
+  addLabels,
+  ensureLabel,
+  GHC_LABEL,
+  getIssue,
+  hasGhcLabel,
+  type IssueData,
+  MERGE_QUEUE_LABELS,
+  type MergedPr,
+  repoDefaultBranch,
+  repoHasLabelMergeQueue,
+} from "./github.ts";
 import { codeRepo, parseIssue } from "./issue.ts";
 import { EnvError, runOk } from "./proc.ts";
 import { type Ref, type Repo, refKey, repoKey, sameRepo, treeBranch } from "./ref.ts";
@@ -65,8 +77,10 @@ export type OpenTreePrDeps = {
     readonly title: string;
     readonly body: string;
   }) => Promise<string>;
-  readonly ensureLabel: (repo: Repo, name: string) => Promise<void>;
+  readonly ensureLabel: (repo: Repo, name: string, color?: string, description?: string) => Promise<void>;
   readonly addLabel: (ref: Ref, label: string) => Promise<void>;
+  readonly addLabels?: (ref: Ref, labels: readonly string[]) => Promise<void>;
+  readonly repoHasLabelMergeQueue?: (repo: Repo) => Promise<boolean>;
 };
 
 const LIVE_OPEN_TREE_PR: OpenTreePrDeps = {
@@ -80,6 +94,8 @@ const LIVE_OPEN_TREE_PR: OpenTreePrDeps = {
     ),
   ensureLabel,
   addLabel,
+  addLabels,
+  repoHasLabelMergeQueue,
 };
 
 export async function openTreePrs(
@@ -109,7 +125,24 @@ export async function openTreePrs(
     const pr: Ref = { repo, number };
     if (managed) {
       await deps.ensureLabel(repo, GHC_LABEL);
-      await deps.addLabel(pr, GHC_LABEL);
+      const hasLabelQueue = deps.repoHasLabelMergeQueue !== undefined ? await deps.repoHasLabelMergeQueue(repo) : false;
+      if (hasLabelQueue) {
+        await deps.ensureLabel(
+          repo,
+          MERGE_QUEUE_LABELS.preparing,
+          "fbca04",
+          "Transaction open: holding merge queue slot during CI fix and acceptance",
+        );
+        const labels = [GHC_LABEL, MERGE_QUEUE_LABELS.preparing, MERGE_QUEUE_LABELS.ready];
+        if (deps.addLabels !== undefined) await deps.addLabels(pr, labels);
+        else {
+          for (const label of labels) await deps.addLabel(pr, label);
+        }
+      } else if (deps.addLabels !== undefined) {
+        await deps.addLabels(pr, [GHC_LABEL]);
+      } else {
+        await deps.addLabel(pr, GHC_LABEL);
+      }
     }
     opened.push({ repo, pr, url });
   }

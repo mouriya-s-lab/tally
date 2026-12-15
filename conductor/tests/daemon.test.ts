@@ -326,6 +326,45 @@ describe("agenda daemon with real git, store, seat host and an omp rpc peer", ()
 		expect(queuedEvent?.detail).toBe("acme/app#30 (label)");
 	}, 60_000);
 
+	test("needs_queue_begin calls beginTransitTransaction, emits transit_transaction_begun, waits in waiting_merge_queue, then lands", async () => {
+		const r = rig("transit-begin-transaction", "submit");
+		const tree = treeGraph([child(2)], null);
+		const begun: string[] = [];
+		let phase: "begin" | "queued" | "ready" | "closed" = "begin";
+		const port = contract({
+			loadGraph: async () => tree,
+			assessItem: async () => merged(r),
+			assessTransit: async (): Promise<TransitAssessment> => {
+				switch (phase) {
+					case "begin":
+						return { kind: "needs_queue_begin", prs: [ref(30)] };
+					case "queued":
+						phase = "ready";
+						return { kind: "waiting_merge_queue", prs: [{ pr: ref(30), mode: "label", state: "queued_for_turn" }] };
+					case "ready":
+						return { kind: "ready_to_land", treePrs: [{ repo, pr: ref(30) }], repos: [repo] };
+					case "closed":
+						return { kind: "closed" };
+				}
+			},
+			beginTransitTransaction: async (prs) => {
+				begun.push(...prs.map(refKey));
+				phase = "queued";
+			},
+			landTree: async () => {
+				phase = "closed";
+				return { kind: "queued", queuedPrs: [{ pr: ref(30), mode: "label" }], landedPrs: [] };
+			},
+		});
+		const result = await run(r, tree.root, port);
+		expect(result.exitCode).toBe(0);
+		expect(result.state.status).toBe("completed");
+		expect(begun).toEqual(["acme/app#30"]);
+		const begunEvent = result.events.find((e) => e.kind === "transit_transaction_begun");
+		expect(begunEvent?.target).toBe("transit:acme/app#1");
+		expect(begunEvent?.detail).toBe("acme/app#30");
+	}, 60_000);
+
 	test("acceptance evidence for a tree is recorded on the acceptance issue inside a read-only checkout of the transit branch", async () => {
 		const r = rig("acceptance-tree", "acceptance_evidence");
 		const transitSha = r.pushBranch("tree/acme-app-1", "transit.txt");

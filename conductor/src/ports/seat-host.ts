@@ -296,6 +296,7 @@ export function createSeatHost(options: SeatHostOptions): SeatHost {
 				harness: req.harness,
 				worktree: worktree.path,
 				sessionId: session.sessionId(),
+				pid: null,
 				revision: req.revision,
 				startedAt: now(),
 			};

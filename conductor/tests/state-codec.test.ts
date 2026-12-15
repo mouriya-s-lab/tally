@@ -71,6 +71,7 @@ describe("state.json through the store", () => {
 					harness: { kind: "omp" as const, profile: "tally" },
 					worktree: `/w/${role}`,
 					sessionId: null,
+					pid: 1234 + i,
 					revision: 1,
 					startedAt: 2,
 				},
@@ -81,6 +82,16 @@ describe("state.json through the store", () => {
 			const b = base();
 			const state: AgendaState = {
 				...b,
+				status: stage.kind === "done" ? "completed" : "paused",
+				pausedAt: stage.kind === "done" ? null : 42,
+				launch: {
+					configPath: "/tmp/conductor.yml",
+					harness: { kind: "omp", profile: "tally" },
+					promptsDir: "/tmp/prompts",
+					workspace: "/tmp/ws",
+					repos: { "acme/app": "/tmp/ws/app" },
+					env: { PEPGENT_DESIGN_DIR: "/tmp/ws/design" },
+				},
 				items,
 				activeSeats: seats,
 				transit: {
@@ -129,6 +140,7 @@ describe("state.json through the store", () => {
 				harness: { kind: "omp", profile: "tally" },
 				worktree: "/w",
 				sessionId: null,
+				pid: null,
 				revision: 1,
 				startedAt: 1,
 			},
@@ -136,5 +148,13 @@ describe("state.json through the store", () => {
 		const parsedRole = parseAgendaState(oldRole);
 		expect(parsedRole.ok).toBe(false);
 		if (!parsedRole.ok) expect(parsedRole.error).toContain("state.activeSeats.s1.role");
+
+		const noLaunch = JSON.parse(JSON.stringify(b));
+		delete noLaunch.launch;
+		expect(parseAgendaState(noLaunch)).toEqual({ ok: false, error: "state.launch: expected object" });
+
+		const noPausedAt = JSON.parse(JSON.stringify(b));
+		delete noPausedAt.pausedAt;
+		expect(parseAgendaState(noPausedAt)).toEqual({ ok: false, error: "state.pausedAt: expected integer" });
 	});
 });

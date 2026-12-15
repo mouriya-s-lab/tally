@@ -6,18 +6,21 @@ import {
 	type TallyNodeSpec,
 	type TransitAssessment,
 } from "../../../skills/gh-contract/src/contract/index.ts";
-import type {
-	AgendaState,
-	AgendaStatus,
-	ConductorEffect,
-	ConductorPolicy,
-	EffectResult,
-	ItemRecord,
-	ItemStage,
-	Millis,
-	RunMark,
-	TransitRecord,
-	TransitStage,
+import {
+	AGENDA_STATE_VERSION,
+	type AgendaLaunch,
+	type AgendaState,
+	type AgendaStatus,
+	type ConductorEffect,
+	type ConductorPolicy,
+	type EffectResult,
+	EMPTY_LAUNCH,
+	type ItemRecord,
+	type ItemStage,
+	type Millis,
+	type RunMark,
+	type TransitRecord,
+	type TransitStage,
 } from "./types.ts";
 
 export type InflightEffects = ReadonlyMap<string, ConductorEffect["kind"]>;
@@ -78,23 +81,35 @@ export function itemNodes(graph: TallyGraph): readonly TallyNodeSpec[] {
 	return graph.nodes.filter((n) => n.kind !== "integration");
 }
 
-export function initAgenda(agendaId: string, graph: TallyGraph, now: Millis): AgendaState {
-	return syncGraph(
-		{
-			version: 3,
-			agendaId,
-			rootKey: graph.rootKey,
-			status: "running",
-			graphErrors: [],
-			items: {},
-			transit: newTransit(graph.rootKey, now),
-			activeSeats: {},
-			createdAt: now,
-			updatedAt: now,
-		},
-		graph,
-		now,
-	);
+export function initPendingAgenda(agendaId: string, rootKey: string, now: Millis, launch: AgendaLaunch = EMPTY_LAUNCH): AgendaState {
+	return {
+		version: AGENDA_STATE_VERSION,
+		agendaId,
+		rootKey,
+		status: "running",
+		launch,
+		pausedAt: null,
+		graphErrors: [],
+		items: {},
+		transit: newTransit(rootKey, now),
+		activeSeats: {},
+		createdAt: now,
+		updatedAt: now,
+	};
+}
+
+export function initAgenda(agendaId: string, graph: TallyGraph, now: Millis, launch: AgendaLaunch = EMPTY_LAUNCH): AgendaState {
+	return syncGraph(initPendingAgenda(agendaId, graph.rootKey, now, launch), graph, now);
+}
+
+export function pauseAgenda(state: AgendaState, now: Millis): AgendaState {
+	return {
+		...state,
+		status: "paused",
+		pausedAt: state.pausedAt ?? now,
+		activeSeats: {},
+		updatedAt: now,
+	};
 }
 
 export function syncGraph(state: AgendaState, graph: TallyGraph, now: Millis): AgendaState {
@@ -389,8 +404,16 @@ function applySeatResult(state: AgendaState, result: Extract<EffectResult, { rea
 			return blockTarget(base, result.targetKey, `席位升级：${seat.reason}`, now);
 		case "aborted":
 			return updateTarget(base, result.targetKey, {
-				item: (i) => ({ ...i, lastError: seat.reason }),
-				transit: (t) => ({ ...t, lastError: seat.reason }),
+				item: (i) => ({
+					...i,
+					lastError: seat.reason === "" ? i.lastError : seat.reason,
+					lastSessionId: seat.sessionId ?? i.lastSessionId,
+				}),
+				transit: (t) => ({
+					...t,
+					lastError: seat.reason === "" ? t.lastError : seat.reason,
+					lastSessionId: seat.sessionId ?? t.lastSessionId,
+				}),
 			});
 	}
 }
@@ -432,7 +455,7 @@ export function retryAgenda(state: AgendaState, now: Millis): AgendaState {
 		lastError: null,
 		updatedAt: now,
 	};
-	return { ...state, status: "running", items, transit, updatedAt: now };
+	return { ...state, status: "running", pausedAt: null, items, transit, updatedAt: now };
 }
 
 export function planEffects(
@@ -609,7 +632,7 @@ export function deriveAgendaStatus(
 	policy: ConductorPolicy,
 	inflight: InflightEffects,
 ): AgendaStatus {
-	if (state.status === "stopped") return "stopped";
+	if (state.status === "stopped" || state.status === "paused") return state.status;
 	if (state.graphErrors.length > 0) return "blocked";
 	if (Object.values(state.items).every(isSettled) && state.transit.stage.kind === "done") return "completed";
 	if (inflight.size > 0) return "running";

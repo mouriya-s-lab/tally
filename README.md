@@ -3,13 +3,13 @@
 `tally` 是一个可信的 GitHub issue–PR 工作流程，把从需求立项到代码落盘默认分支的完整链路做成可核验、可恢复、有界收敛的工程闭环：
 
 1. **立项（Issue / Issue 树）**：在真实会话中调查现状、保留现场包与原始意图，按场景与责任单元拆分成可独立交付的 issue 或 issue 树，在写作期收口关键契约决策，保持独立任务解耦并有界收敛。
-2. **交付与证明（Delivery & PR）**：以 GitHub 与 git 的实际状态为准按依赖推进，按证明分层交验——可测试面由随 PR 提交并经 `test` 检查的行为测试证明，外部观察面与总体验收由 `ghc ev` 记录证明；树内 child 先合入缓冲分支，经总体验收后由 tree PR 统一落盘。
-3. **独立审查与落盘（Review & Land）**：实现与审查上下文隔离，只读审查按补丁给出绑定补丁的结论，满足合并前提后只经 `ghc land` 以 squash 合并并读回关闭。
+2. **逐个交付 PR（Delivery PR）**：以 GitHub 与 git 的实际状态为准按依赖推进；每个 issue 的交付 PR 合入它的中转分支（单个 issue 用自己的，树内 child 用树根的），只经与实现上下文隔离的只读 diff 审查，取得绑定补丁的 `PASS` 后经 `ghc land` 合入中转分支，不等 CI、不采证据。
+3. **中转分支收口（Transit）**：中转 PR 负责把中转分支上的 CI 修到全绿（红灯一律以修复 issue 与交付 PR 修掉），再在中转分支 HEAD 上按证明分层验收——可测试面由随交付 PR 提交并经中转 PR `test` 检查的行为测试证明，外部观察面与树的总体验收由 `ghc ev` 记录证明——最后只经 `ghc land --tree` 以 squash 落盘默认分支并读回关闭。
 
 本仓库统一维护这套工作流的三个部分：
 
-- **路由与场景 Skill（`skills/`）**：5 个流程路由 skill（`writing-issue`、`writing-complex-issues`、`delivering-issues`、`writing-pr`、`review-pr`）各自按任务规模、模板路由与证明分层 1 跳导向 `references/` 下对应的单场景细则（5 种 `--scene`、4 种 `--shape`、多专题规划、4 类外部证明面等），避免无关规则进入上下文；另配 `gh-contract` 与 `gh-attachment` 两个工具 skill。
-- **确定性核验 CLI（`ghc`）**：把模板解析、结构与依赖检查、现场包与漂移对比、证据采集/回放与 L0–L2 补丁等价校验、review 结论补丁绑定、合并前提与 `ghc land` 落盘等所有有确定答案的环节收进程序化检查，不靠人工或模型重复核对。
+- **路由与场景 Skill（`skills/`）**：6 个流程路由 skill（`writing-issue`、`writing-complex-issues`、`delivering-issues`、`writing-pr`、`review-pr`、`landing-transit`）各自按交付步骤、模板路由与证明分层 1 跳导向 `references/` 下对应的单场景细则（5 种 `--scene`、4 种 `--shape`、多专题规划、4 类证明面等），避免无关规则进入上下文；另配 `gh-contract` 与 `gh-attachment` 两个工具 skill。
+- **确定性核验 CLI（`ghc`）**：把模板解析、结构与依赖检查、现场包与漂移对比、证据采集/回放与 L0–L2 补丁等价校验、review 结论补丁绑定、交付 PR 与中转 PR 的合并前提与 `ghc land` 落盘等所有有确定答案的环节收进程序化检查，不靠人工或模型重复核对。
 - **专属状态机处理器（[`conductor/`](conductor/README.md)）**：面向 `tally` 工作流的独立 daemon issue 处理器，直接 import `ghc` 契约层，无 pane 依赖、无凭据托管，支持全默认 `omp --profile`（经 RPC）与原生 `agy acp`（经 `@botiverse/oar`）双 harness。
 
 ### Skill 清单
@@ -18,9 +18,10 @@
 |---|---|
 | [`writing-issue`](skills/writing-issue/SKILL.md) | 单 issue 路由 → 5 种 `--scene`、`no-code`、`amend`（修订/comment 层/sub-issue） |
 | [`writing-complex-issues`](skills/writing-complex-issues/SKILL.md) | Issue 树与多专题路由 → `portfolio`（多专题解耦）、4 种 `--shape`、`retroactive`（追溯） |
-| [`delivering-issues`](skills/delivering-issues/SKILL.md) | 交付路由 → `triage`（无代码关闭）、`standalone`、`tree`（缓冲分支/总体验收/Tree PR）、`contract-gap` |
-| [`writing-pr`](skills/writing-pr/SKILL.md) | PR 与证明分层路由 → `testable`（纯可测试面免 `ghc ev`）、`evidence`（`gui`/`iac`/`agent-config`/回退与 `ev replay`）、`no-code` |
-| [`review-pr`](skills/review-pr/SKILL.md) | 独立只读审查路由 → `code`（标准首次审查）、`no-code`、`delta`（增量复核、止损与 `ghc land`） |
+| [`delivering-issues`](skills/delivering-issues/SKILL.md) | 交付路由 → `triage`（无代码关闭）、`pr`（中转分支、实现、只审 diff、合入中转分支）、`contract-gap` |
+| [`writing-pr`](skills/writing-pr/SKILL.md) | 交付 PR 路由 → `code`（可执行场景代码 PR，可测试面随 PR 测试）、`no-code` |
+| [`review-pr`](skills/review-pr/SKILL.md) | 交付 PR 只读 diff 审查路由 → `code`（首次审查）、`no-code`、`delta`（增量复核、止损与合入中转分支） |
+| [`landing-transit`](skills/landing-transit/SKILL.md) | 中转分支收口路由 → 中转 PR、`ci`（CI 转绿）、`evidence`（`gui`/`iac`/`agent-config`/回退与总体验收采证）、`ghc land --tree` |
 | [`gh-contract`](skills/gh-contract/SKILL.md) | 隐藏工具 skill：`ghc` CLI 抓取、模板、lint、证据采集/回放、review 结论首行、合并前提与落盘 |
 | [`gh-attachment`](skills/gh-attachment/SKILL.md) | 上传图片与视频为 GitHub 附件，`ghc ev` 经它上传证据截图 |
 

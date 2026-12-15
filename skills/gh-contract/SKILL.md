@@ -1,6 +1,6 @@
 ---
 name: gh-contract
-description: ghc CLI：程序化读取与检查 GitHub issue/PR 内容——完整抓取（含原始意图、现场包与漂移、Session 日志）、现场包采集与发布、issue 模板、issue/PR/树 lint（含发布前离线检查草稿）、证据采集与证据包、review 结论首行、PR 合并前提与 `ghc land` 落盘。writing-issue / writing-complex-issues / writing-pr / review-pr / delivering-issues 要求调用它的地方使用。
+description: ghc CLI：程序化读取与检查 GitHub issue/PR 内容——完整抓取（含原始意图、现场包与漂移、Session 日志）、现场包采集与发布、issue 模板、issue/PR/树 lint（含发布前离线检查草稿）、证据采集与证据包、review 结论首行、交付 PR 与中转 PR 的合并前提与 `ghc land` 落盘。writing-issue / writing-complex-issues / delivering-issues / writing-pr / review-pr / landing-transit 要求调用它的地方使用。
 disable-model-invocation: true
 ---
 
@@ -17,20 +17,22 @@ disable-model-invocation: true
 | `ghc template …` | 起草 issue：输出所选路由的空模板 |
 | `ghc lint --file / --dir` | 发布前离线检查草稿或整棵树草稿 |
 | `ghc lint <ref> [--tree]` | 发布或修改 issue、PR、树之后 |
-| `ghc ev plan <issue>` | 开工前定证据计划 |
-| `ghc ev run / attach <issue> …` | 采集一条记录：命令输出带 `--shows` 与 `--quote`，截图带 `--shows` |
-| `ghc ev check <issue\|PR>` | 开 PR 前与发布前：逐条报告 linked / stale / invalid / missing 与下一步 |
-| `ghc ev replay <issue\|PR> [--stale-only]` | 按原序自动回放已过期且可重跑的 `run` 证据记录；`attach` 与改写措辞的项留待人工重采 |
-| `ghc ev publish <PR\|总体验收 issue>` | 发布证据包 comment |
+| `ghc ev plan <issue>` | 中转阶段采证前定证据计划 |
+| `ghc ev run / attach <issue> …` | 在中转分支 HEAD 检出上采集一条记录：命令输出带 `--shows` 与 `--quote`，截图带 `--shows` |
+| `ghc ev check <issue\|中转 PR>` | 发布前：逐条报告 linked / stale / invalid / missing 与下一步 |
+| `ghc ev replay <issue\|中转 PR> [--stale-only]` | 按原序自动回放已过期且可重跑的 `run` 证据记录；`attach` 与改写措辞的项留待人工重采 |
+| `ghc ev publish <中转 PR\|总体验收 issue>` | 发布证据包 comment（单个 issue 发在中转 PR，树发在总体验收 issue） |
 | `ghc gate header <PR> --result …` | review 结论 comment 的第一行 |
 | `ghc gate list <PR>` | 各 review 结论对当前补丁是否仍有效 |
-| `ghc merge-ready <PR> --issue <ref>` / `<树根> --tree` | 合并前提 |
-| `ghc land <PR> --issue <ref>` / `<树根> --tree` | 落盘：必要时 rebase、等检查、squash 合并并读回 |
+| `ghc merge-ready <PR> --issue <ref>` | 交付 PR 合入中转分支的前提：身份、落点、有效 `PASS`（不看检查与证据） |
+| `ghc merge-ready <中转根> --tree` | 中转 PR 落盘默认分支的前提：交付全部合入、中转 PR 检查全绿、证据覆盖当前补丁 |
+| `ghc land <PR> --issue <ref>` | 交付 PR 合入中转分支：必要时 rebase、不等检查、squash 合并并读回 MERGED |
+| `ghc land <中转根> --tree` | 中转 PR 落盘：必要时 rebase、等检查、squash 合入默认分支并读回全部 CLOSED |
 
 - 头部 `Session：` 支持 `omp`、`agy`、`claude`、`codex`（`<harness> <会话 id>`）；`ghc template` 与 `ghc scene` 自动检测 `PI_SESSION_ID` / `AGY_CONVERSATION_ID` / `CLAUDE_SESSION_ID` / `CODEX_SESSION_ID`。
-- 证据只经 `ghc ev run` / `ghc ev attach` 产生，记录存在 `${XDG_STATE_HOME:-~/.local/state}/ghc/<owner>/<repo>/<N>/`；什么算证明见 `../writing-pr/SKILL.md`。
+- 证据只经 `ghc ev run` / `ghc ev attach` 产生，记录存在 `${XDG_STATE_HOME:-~/.local/state}/ghc/<owner>/<repo>/<N>/`；什么算证明见 `../landing-transit/references/evidence.md`。
 - 证据与 review 结论都绑定补丁，有效性由 `ghc ev check` 和 `ghc gate list` 计算，`ghc merge-ready` 与 `ghc land` 落盘前复算；不往提交 SHA 写状态，已发出的证据包和结论不改，补丁变化后发新的。
 - 截图经 `../gh-attachment/SKILL.md` 上传。
-- 树的缓冲分支是 `tree/<树根 owner>-<树根 repo>-<树根编号>`；child 的 PR 在 issue `## 上下文` 的 `**Repo**` 所写 repo 里找，issue 与代码分处两个 repo 时这一行写代码所在的 repo。
+- 中转分支是 `tree/<中转根 owner>-<中转根 repo>-<中转根编号>`：树内 child 的中转根是树根，顶层 issue 的中转根是它自己；交付 PR 在 issue `## 上下文` 的 `**Repo**` 所写 repo 里找，issue 与代码分处两个 repo 时这一行写代码所在的 repo。
 
 退出码：`0` 通过；`1` 检查未通过或落盘未完成；`2` 用法或环境错误。`ghc ev run` 返回被执行命令自己的退出码（超时 124，信号 128），`--quote` 找不到或检出疑似凭据时不保存记录、退出 2。

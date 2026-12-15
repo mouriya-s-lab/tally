@@ -5,7 +5,7 @@ description: 起草或修订单个 GitHub issue 的场景路由：按 5 种可�
 
 # writing-issue：单 issue 路由
 
-管不在树里、由单个 PR 闭合的 issue；选不出唯一场景或需拆出 2+ 个可独立合入的 issue 时，转 `../writing-complex-issues/SKILL.md`。按表只读命中的 1 份细则：
+管不在树里、由一个交付 PR 实现的 issue；选不出唯一场景或需拆出 2+ 个可独立合入的 issue 时，转 `../writing-complex-issues/SKILL.md`。按表只读命中的 1 份细则：
 
 | 场景 / 路由 | 模板 / 动作 | 细则 |
 |---|---|---|

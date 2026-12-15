@@ -21,6 +21,7 @@ export type TallyNodeSpec = {
   readonly faces: readonly Face[];
   readonly hasExternalFace: boolean;
   readonly bodyRev: string;
+  readonly body?: string;
   readonly url: string;
 };
 
@@ -29,6 +30,7 @@ export type TallyGraph = {
   readonly rootKey: string;
   readonly rootTitle: string;
   readonly rootState: "OPEN" | "CLOSED";
+  readonly rootBody?: string;
   readonly isTree: boolean;
   readonly transitBranch: string;
   readonly repos: readonly Repo[];

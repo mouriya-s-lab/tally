@@ -29,18 +29,60 @@ export function structuralLines(text: string): { line: Line; inFence: boolean }[
   return out;
 }
 
+function stripHtmlCommentsFromLine(text: string, inComment: boolean): { readonly text: string; readonly inComment: boolean; readonly stripped: boolean } {
+  let out = "";
+  let i = 0;
+  let inside = inComment;
+  let stripped = false;
+  let inCode = false;
+  while (i < text.length) {
+    if (inside) {
+      stripped = true;
+      const close = text.indexOf("-->", i);
+      if (close === -1) return { text: out, inComment: true, stripped };
+      i = close + 3;
+      inside = false;
+      continue;
+    }
+    if (text[i] === "`") {
+      inCode = !inCode;
+      out += text[i];
+      i += 1;
+      continue;
+    }
+    if (!inCode && text.startsWith("<!--", i)) {
+      stripped = true;
+      const close = text.indexOf("-->", i + 4);
+      if (close === -1) return { text: out, inComment: true, stripped };
+      i = close + 3;
+      continue;
+    }
+    out += text[i];
+    i += 1;
+  }
+  return { text: out, inComment: inside, stripped };
+}
+
 export function parseDoc(text: string): Doc {
   const preamble: Line[] = [];
   const sections: { title: string; line: number; lines: Line[] }[] = [];
+  let inComment = false;
   for (const { line, inFence } of structuralLines(text)) {
-    const h = inFence ? null : /^##\s+(.+?)\s*#*\s*$/.exec(line.text);
-    if (h !== null && !line.text.startsWith("###")) {
-      sections.push({ title: (h[1] as string).trim(), line: line.n, lines: [] });
+    let effective = line;
+    if (!inFence) {
+      const cleaned = stripHtmlCommentsFromLine(line.text, inComment);
+      inComment = cleaned.inComment;
+      if (cleaned.stripped && cleaned.text.trim() === "") continue;
+      if (cleaned.stripped) effective = { n: line.n, text: cleaned.text };
+    }
+    const h = inFence ? null : /^##\s+(.+?)\s*#*\s*$/.exec(effective.text);
+    if (h !== null && !effective.text.startsWith("###")) {
+      sections.push({ title: (h[1] as string).trim(), line: effective.n, lines: [] });
       continue;
     }
     const cur = sections.at(-1);
-    if (cur === undefined) preamble.push(line);
-    else cur.lines.push(line);
+    if (cur === undefined) preamble.push(effective);
+    else cur.lines.push(effective);
   }
   return { preamble, sections };
 }

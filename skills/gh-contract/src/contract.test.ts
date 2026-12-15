@@ -13,7 +13,7 @@ import { type GateHeader, gateEntries, headerFor, latestValid, parseHeader, rend
 import type { Comment, IssueData, PrData, PrState } from "./github.ts";
 import { treeOf } from "./git.ts";
 import { codeRepo, type IssueBody, parseIssue, parseRoot, type TypedOutcome } from "./issue.ts";
-import { checkWaitDecision, type LandDeps, landOrder, landPipeline, landPipelineDetailed, type Pipeline, readbackIssue, readbackTree, type ReadbackDeps, rebaseOnto, type RebaseOutcome } from "./land.ts";
+import { checkWaitDecision, type LandDeps, landOrder, landPipeline, landPipelineDetailed, type Pipeline, readbackTree, type ReadbackDeps, rebaseOnto, type RebaseOutcome } from "./land.ts";
 import { checkTree, summarizeDraftDir, summarizeDraftFile } from "./lint.ts";
 import { checkPrMergeReady } from "./merge.ts";
 import { err, FACES, templateOf } from "./model.ts";
@@ -482,6 +482,7 @@ const HEAD = "a".repeat(40);
 const H2 = "c".repeat(40);
 const P1 = "1".repeat(40);
 const P2 = "2".repeat(40);
+const TRANSIT = "tree/acme-app-7";
 
 const prData = (over: Partial<PrData> = {}): PrData => ({
   ref: { repo, number: 77 },
@@ -1260,35 +1261,15 @@ describe("gate header", () => {
 describe("merge readiness", () => {
   const text = standard();
   const issue = issueData(text);
-  const passLine = (patch: string, head: string) => renderHeader({ verdict: { kind: "pass" }, patch, head, base: "main", issueRev: issue.bodyRev, design: null });
-  const failLine = () => renderHeader({ verdict: { kind: "fail", gate: null }, patch: P1, head: HEAD, base: "main", issueRev: issue.bodyRev, design: null });
-  const evidence = (complete: boolean): CheckResult => ({
-    issue,
-    modeKind: "pr",
-    testState: "absent",
-    declaredFaces: ["cli"],
-    expectedOutcomeCount: 0,
-    skippedOutcomes: [],
-    recordsLoaded: 0,
-    outcomes: [],
-    unseenFaces: [],
-    complete,
-    reasons: complete ? [] : ["测试用缺失"],
-    warnings: [],
-    nextActions: [],
-    patch: P1,
-    heads: [{ repo, head: HEAD, patchId: P1 }],
-    base: "b".repeat(40),
-  });
-  const readyPr = (over: Partial<PrData> = {}): PrData => prData({ baseRefName: "main", closingIssues: [{ repo, number: 7 }], ...over });
-  const problems = async (
-    o: { pr?: Partial<PrData>; comments?: readonly Comment[]; patch?: string; evidence?: CheckResult | null; head?: string | null } = {},
-  ): Promise<string[]> => {
+  const passLine = (patch: string, head: string, base = TRANSIT) => renderHeader({ verdict: { kind: "pass" }, patch, head, base, issueRev: issue.bodyRev, design: null });
+  const failLine = () => renderHeader({ verdict: { kind: "fail", gate: null }, patch: P1, head: HEAD, base: TRANSIT, issueRev: issue.bodyRev, design: null });
+  const readyPr = (over: Partial<PrData> = {}): PrData => prData({ baseRefName: TRANSIT, ...over });
+  const problems = async (o: { pr?: Partial<PrData>; comments?: readonly Comment[]; patch?: string; head?: string | null } = {}): Promise<string[]> => {
     const d = await checkPrMergeReady(
       readyPr({ comments: o.comments ?? [comment(1, "2026-11-03T01:00:00Z", passLine(P1, HEAD))], ...o.pr }),
       issue,
       { issue: issue.ref, head: o.head ?? null },
-      { patch: o.patch ?? P1, evidence: o.evidence === undefined ? evidence(true) : o.evidence },
+      { patch: o.patch ?? P1 },
     );
     return d.map((x) => x.message);
   };
@@ -1307,12 +1288,20 @@ describe("merge readiness", () => {
     expect(await problems({ pr: { isDraft: true } })).toEqual(["PR 不允许是 draft"]);
   });
 
-  test("a non-success check blocks the merge, evidence/ statuses are ignored", async () => {
+  test("a failing or pending CI check does not block a delivery PR: the transit PR owns CI", async () => {
     const checks = [
       { name: "test", state: "failure" as const },
+      { name: "lint", state: "pending" as const },
       { name: "evidence/acme/app#7", state: "failure" as const },
     ];
-    expect(await problems({ pr: { checks } })).toEqual(["test：failure（先修复失败检查）"]);
+    expect(await problems({ pr: { checks } })).toEqual([]);
+  });
+
+  test("a delivery PR aimed at the default branch is never merge-ready, even with a PASS on that base", async () => {
+    const onMain = [comment(1, "2026-11-03T01:00:00Z", passLine(P1, HEAD, "main"))];
+    expect(await problems({ pr: { baseRefName: "main" }, comments: onMain })).toEqual([
+      `acme/app#7 的 PR 必须合入自身的中转分支 ${TRANSIT}，现在 base 是 main`,
+    ]);
   });
 
   test("a missing or stale PASS is rejected", async () => {
@@ -1333,14 +1322,8 @@ describe("merge readiness", () => {
   test("a FAIL given after a PASS on the same patch blocks the merge", async () => {
     const comments = [comment(1, "2026-11-03T01:00:00Z", passLine(P1, HEAD)), comment(2, "2026-11-03T02:00:00Z", failLine())];
     expect(await problems({ comments })).toEqual(["当前有效的 review 结论是 FAIL 而非 PASS：u2"]);
-    const gateFail = renderHeader({ verdict: { kind: "fail", gate: 3 }, patch: P1, head: HEAD, base: "main", issueRev: issue.bodyRev, design: null });
+    const gateFail = renderHeader({ verdict: { kind: "fail", gate: 3 }, patch: P1, head: HEAD, base: TRANSIT, issueRev: issue.bodyRev, design: null });
     expect(await problems({ comments: [comment(3, "2026-11-03T03:00:00Z", gateFail)] })).toEqual(["当前有效的 review 结论是 FAIL@Gate3 而非 PASS：u3"]);
-  });
-
-  test("incomplete evidence, or evidence never computed, blocks the merge", async () => {
-    expect(await problems({ evidence: null })).toEqual(["没有计算证据完备性：先 ghc ev check"]);
-    const [first] = await problems({ evidence: evidence(false) });
-    expect(first).toStartWith("证据不齐全：");
   });
 
   test("a no-code issue merges on its PR body checks without an evidence package", async () => {
@@ -1377,7 +1360,7 @@ describe("merge readiness", () => {
       readyPr({ comments: [comment(1, "2026-11-03T01:00:00Z", passLine(P1, HEAD))], body }),
       nc,
       { issue: nc.ref, head: null },
-      { patch: P1, evidence: null },
+      { patch: P1 },
     );
     expect(d.map((x) => x.message)).toEqual([]);
   });
@@ -1389,7 +1372,7 @@ describe("merge readiness", () => {
       readyPr({ comments: [comment(1, "2026-11-03T01:00:00Z", passLine(P1, HEAD))], body: "Closes acme/app#7\n\n## 摘要\nx\n## 做了什么\n- x\n## 调整思路\n- x\n## 增加\n- x\n## 减少\n- x" }),
       nc,
       { issue: nc.ref, head: null },
-      { patch: P1, evidence: null },
+      { patch: P1 },
     );
     expect(d.map((x) => x.message)).toContain("结果 1 没有要点标注「（结果 1）」");
   });
@@ -1448,10 +1431,10 @@ describe("land check wait", () => {
 describe("land pipeline", () => {
   const ref: Ref = { repo, number: 77 };
   const fetched = "h-fetched";
-  type Calls = { pushed: string[]; merged: string[]; verified: string[]; readbacks: string[]; lines: string[] };
+  type Calls = { pushed: string[]; merged: string[]; verified: string[]; readbacks: string[]; lines: string[]; waited: string[] };
 
   const harness = (o: { rebase?: RebaseOutcome; checks?: number; mergeOk?: boolean; state?: PrState["state"] } = {}) => {
-    const calls: Calls = { pushed: [], merged: [], verified: [], readbacks: [], lines: [] };
+    const calls: Calls = { pushed: [], merged: [], verified: [], readbacks: [], lines: [], waited: [] };
     const deps: LandDeps = {
       workspace: async () => ({ path: "/w", close: async () => {} }),
       fetchRefs: async () => {},
@@ -1462,7 +1445,10 @@ describe("land pipeline", () => {
       pushWithLease: async (_path, _headRef, expected) => {
         calls.pushed.push(expected);
       },
-      waitChecks: async () => o.checks ?? 0,
+      waitChecks: async (_ref, head) => {
+        calls.waited.push(head);
+        return o.checks ?? 0;
+      },
       squashMerge: async (_ref, head) => {
         calls.merged.push(head);
         return { ok: o.mergeOk ?? true, output: "merge failed" };
@@ -1483,6 +1469,7 @@ describe("land pipeline", () => {
       checkout: null,
       pollSeconds: 0,
       timeoutSeconds: 600,
+      checks: "await",
       verify: async (head) => {
         calls.verified.push(head);
         return [];
@@ -1528,11 +1515,42 @@ describe("land pipeline", () => {
     expect(calls.lines.join("")).toContain("冲突\ta.txt");
   });
 
-  test("a failed check stops before merge readiness is even checked", async () => {
+  test("a failed check stops a transit PR before merge readiness is even checked", async () => {
     const { calls, deps, pipeline } = harness({ checks: 1 });
-    expect(await landPipeline(pipeline(), deps)).toBe(1);
+    expect(await landPipeline(pipeline({ checks: "await" }), deps)).toBe(1);
+    expect(calls.waited).toEqual([fetched]);
     expect(calls.verified).toEqual([]);
     expect(calls.merged).toEqual([]);
+  });
+
+  test("a delivery PR with red CI is merge-ready and lands without waiting for any check", async () => {
+    const issue = issueData(standard());
+    const pass = renderHeader({ verdict: { kind: "pass" }, patch: P1, head: HEAD, base: TRANSIT, issueRev: issue.bodyRev, design: null });
+    const pr = prData({
+      baseRefName: TRANSIT,
+      checks: [
+        { name: "test", state: "failure" },
+        { name: "lint", state: "pending" },
+      ],
+      comments: [comment(1, "2026-11-03T01:00:00Z", pass)],
+    });
+    const { calls, deps, pipeline } = harness({ checks: 1 });
+    const outcome = await landPipelineDetailed(
+      pipeline({
+        pr,
+        base: TRANSIT,
+        checks: "skip",
+        verify: async (head) => {
+          calls.verified.push(head);
+          return checkPrMergeReady(pr, issue, { issue: issue.ref, head: null }, { patch: P1 });
+        },
+      }),
+      deps,
+    );
+    expect(outcome).toEqual({ kind: "merged", head: fetched, rebased: false, patchId: P1 });
+    expect(calls.waited).toEqual([]);
+    expect(calls.verified).toEqual([fetched]);
+    expect(calls.merged).toEqual([fetched]);
   });
 
   test("merge-ready problems stop the landing without merging", async () => {
@@ -1600,7 +1618,6 @@ describe("land pipeline", () => {
 });
 
 describe("land readback", () => {
-  const issue: Ref = { repo, number: 7 };
   const root: Ref = { repo, number: 11 };
   const sub: Ref = { repo, number: 12 };
   const keyOf = (r: Ref): string => `${r.repo.owner}/${r.repo.name}#${r.number}`;
@@ -1647,20 +1664,6 @@ describe("land readback", () => {
   test("a tree readback fails with the existing message only after the bound", async () => {
     const { calls, deps } = readbackDeps({ [keyOf(root)]: ["OPEN"], [keyOf(sub)]: ["CLOSED"] });
     expect(await readbackTree([root, sub], 20, 60, deps)).toEqual({ ok: false, detail: "仍未 CLOSED：acme/app#11" });
-    expect(calls.sleeps).toEqual([20_000, 20_000, 20_000]);
-    expect(calls.lines).toHaveLength(1);
-  });
-
-  test("a standalone readback waits for the issue to propagate CLOSED", async () => {
-    const { calls, deps } = readbackDeps({ [keyOf(issue)]: ["OPEN", "CLOSED"] });
-    expect(await readbackIssue(issue, 20, 60, deps)).toEqual({ ok: true, detail: "MERGED; acme/app#7 CLOSED" });
-    expect(calls.sleeps).toEqual([20_000]);
-    expect(calls.lines).toEqual(["readback\t等待 acme/app#7 CLOSED（OPEN，最多 60s）\n"]);
-  });
-
-  test("a standalone readback fails with the existing message only after the bound", async () => {
-    const { calls, deps } = readbackDeps({ [keyOf(issue)]: ["OPEN"] });
-    expect(await readbackIssue(issue, 20, 60, deps)).toEqual({ ok: false, detail: "PR 已 MERGED，但 acme/app#7 是 OPEN" });
     expect(calls.sleeps).toEqual([20_000, 20_000, 20_000]);
     expect(calls.lines).toHaveLength(1);
   });
@@ -1873,19 +1876,23 @@ describe("PR placement", () => {
   });
   const msgs = (d: { message: string }[]) => d.map((x) => x.message);
 
-  test("a tree child merges into its tree's buffer branch, never the default branch", () => {
+  test("a tree child merges into its parent's transit branch, never the default branch or its own", () => {
     const child = issue(5, { parent: ref(1) });
     expect(checkPlacement(pr({ base: "tree/acme-app-1" }), child)).toEqual([]);
-    expect(msgs(checkPlacement(pr({ base: "main", closing: [5] }), child))).toEqual([
-      "acme/app#5 属于 acme/app#1 的树：PR 的 base 必须是缓冲分支 tree/acme-app-1，现在是 main",
+    const expected = ["acme/app#5 的 PR 必须合入所属 acme/app#1 的中转分支 tree/acme-app-1，现在 base 是 main"];
+    expect(msgs(checkPlacement(pr({ base: "main", closing: [5] }), child))).toEqual(expected);
+    expect(msgs(checkPlacement(pr({ base: "tree/acme-app-5" }), child))).toEqual([
+      "acme/app#5 的 PR 必须合入所属 acme/app#1 的中转分支 tree/acme-app-1，现在 base 是 tree/acme-app-5",
     ]);
   });
 
-  test("a standalone issue merges into the default branch and GitHub records exactly it", () => {
-    expect(checkPlacement(pr({ base: "main", closing: [7] }), issue(7))).toEqual([]);
-    expect(msgs(checkPlacement(pr({ base: "dev", closing: [] }), issue(7)))).toEqual([
-      "独立 issue 的 PR 合入默认分支 main，现在 base 是 dev",
-      "PR 关闭 0 个 issue（无），必须恰好一个",
+  test("a top-level issue's PR merges into its own transit branch, not the default branch, and needs no closing reference", () => {
+    expect(checkPlacement(pr({ base: "tree/acme-app-7", closing: [] }), issue(7))).toEqual([]);
+    expect(msgs(checkPlacement(pr({ base: "main", closing: [7] }), issue(7)))).toEqual([
+      "acme/app#7 的 PR 必须合入自身的中转分支 tree/acme-app-7，现在 base 是 main",
+    ]);
+    expect(msgs(checkPlacement(pr({ base: "tree/acme-app-8" }), issue(7)))).toEqual([
+      "acme/app#7 的 PR 必须合入自身的中转分支 tree/acme-app-7，现在 base 是 tree/acme-app-8",
     ]);
   });
 
@@ -1966,6 +1973,7 @@ describe("evidence equivalence, secret shift-left and replay", () => {
         checkout: null,
         pollSeconds: 1,
         timeoutSeconds: 10,
+        checks: "await",
         verify: async () => [],
         readback: async () => ({ ok: true, detail: "MERGED" }),
       },

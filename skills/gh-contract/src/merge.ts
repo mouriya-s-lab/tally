@@ -1,7 +1,6 @@
 // `ghc merge-ready`: the preconditions for merging a PR that delivers one issue, or for merging an issue tree into the default branch.
 
-import { type CheckResult, describe } from "./evidence/check.ts";
-import { bufferMerge, integrationMerges, resolve, runCheck } from "./evidence/publish.ts";
+import { bufferMerge, integrationMerges } from "./evidence/publish.ts";
 import { packComplete, parsePack } from "./evidence/render.ts";
 import { gateEntries, latestValid, verdictText } from "./gate.ts";
 import { branchHead, compareDiff, getIssue, getPr, type IssueData, type MergedPr, type PrData, prsFrom, repoDefaultBranch } from "./github.ts";
@@ -16,7 +15,6 @@ import { type Ref, type Repo, refKey, repoKey, sameRef, sameRepo, treeBranch } f
 export type MergeDeps = {
   readonly patch: PatchId;
   readonly patchU0?: PatchId | null;
-  readonly evidence: CheckResult | null;
 };
 
 function assessPrMergeReady(
@@ -24,7 +22,6 @@ function assessPrMergeReady(
   issue: IssueData,
   o: { readonly issue: Ref; readonly head: string | null },
   deps: MergeDeps,
-  skipMissingEvidence: boolean,
 ): { readonly diagnostics: Diagnostic[]; readonly checked: readonly string[] } {
   const d: Diagnostic[] = [];
   if (pr.state !== "OPEN") d.push(err("pr", `PR 状态是 ${pr.state}（必须为 OPEN）`));
@@ -32,11 +29,6 @@ function assessPrMergeReady(
   else if (pr.mergeable !== "MERGEABLE") d.push(err("pr", `mergeable = ${pr.mergeable}（GitHub 正在计算可合并性，稍后重试）`));
   if (o.head !== null && pr.headRefOid !== o.head) d.push(err("pr", `HEAD 是 ${pr.headRefOid}，授权的是 ${o.head}`));
   d.push(...checkIdentity(pr, o.issue).diagnostics, ...checkPlacement(pr, issue));
-  const nonEvChecks = pr.checks.filter((c) => !c.name.startsWith("evidence/"));
-  for (const c of nonEvChecks) {
-    if (c.state === "pending") d.push(err("checks", `${c.name}：pending（检查仍在运行，等待完成）`));
-    else if (c.state !== "success") d.push(err("checks", `${c.name}：${c.state}（先修复失败检查）`));
-  }
   const entries = gateEntries(pr, issue, deps.patch, deps.patchU0);
   const review = latestValid(entries);
   if (review === null) {
@@ -56,23 +48,17 @@ function assessPrMergeReady(
   }
   const body = parseIssue(issue.body, { repo: issue.ref.repo, hasParent: issue.parent !== null }).value;
   if (body !== null && body.kind === "no-code") d.push(...checkBody(pr, body));
-  else if (deps.evidence === null) {
-    if (!skipMissingEvidence) d.push(err("evidence", "没有计算证据完备性：先 ghc ev check"));
-  } else if (!deps.evidence.complete) {
-    d.push(err("evidence", `证据不齐全：\n${describe(deps.evidence)}`));
-  }
   const checked = [
     `PR 状态=${pr.state}, mergeable=${pr.mergeable}`,
     `目标分支=${pr.baseRefName}, Closes=${refKey(o.issue)}`,
-    nonEvChecks.length === 0 ? "非 evidence/* 检查=无" : `非 evidence/* 检查=${nonEvChecks.length} 个`,
     review ? `Review=${verdictText(review.header.verdict)} (patch ${deps.patch.slice(0, 7)}, ${review.comment.url})` : `Review=缺失/失效 (patch ${deps.patch.slice(0, 7)})`,
-    body?.kind === "no-code" ? "交付类型=no-code（正文与范围链接）" : "交付类型=证据完备性",
+    ...(body?.kind === "no-code" ? ["交付类型=no-code（正文与范围链接）"] : []),
   ];
   return { diagnostics: d, checked };
 }
 
 export async function checkPrMergeReady(pr: PrData, issue: IssueData, o: { readonly issue: Ref; readonly head: string | null }, deps: MergeDeps): Promise<Diagnostic[]> {
-  return assessPrMergeReady(pr, issue, o, deps, false).diagnostics;
+  return assessPrMergeReady(pr, issue, o, deps).diagnostics;
 }
 
 export async function prMergeReady(ref: Ref, o: { readonly issue: Ref; readonly head: string | null }): Promise<Diagnostic[]> {
@@ -87,17 +73,8 @@ async function prMergeReadyDetail(
   const issue = await getIssue(o.issue);
   const { patchId: patch, patchIdU0: patchU0 } = await prPatchIds(ref);
   const body = parseIssue(issue.body, { repo: issue.ref.repo, hasParent: issue.parent !== null }).value;
-  const extra: Diagnostic[] = [];
-  let evidence: CheckResult | null = null;
-  let skipMissingEvidence = false;
-  if (body !== null && body.kind === "no-code") extra.push(...(await checkNoCode(pr, body)).diagnostics);
-  else {
-    const checkedEv = await runCheck(await resolve(ref));
-    evidence = checkedEv.check;
-    extra.push(...checkedEv.problems);
-    skipMissingEvidence = evidence === null && checkedEv.problems.length > 0;
-  }
-  const assessed = assessPrMergeReady(pr, issue, o, { patch, patchU0, evidence }, skipMissingEvidence);
+  const extra = body !== null && body.kind === "no-code" ? (await checkNoCode(pr, body)).diagnostics : [];
+  const assessed = assessPrMergeReady(pr, issue, o, { patch, patchU0 });
   return {
     diagnostics: [...extra, ...assessed.diagnostics],
     checked: assessed.checked,

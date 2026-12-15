@@ -198,6 +198,7 @@ export type Pipeline = {
   readonly checkout: string | null;
   readonly pollSeconds: number;
   readonly timeoutSeconds: number;
+  readonly checks: "await" | "skip";
   readonly verify: (head: string) => Promise<readonly Diagnostic[]>;
   readonly readback: (state: PrState) => Promise<{ readonly ok: boolean; readonly detail: string }>;
 };
@@ -259,22 +260,6 @@ export async function readbackTree(issues: readonly Ref[], pollSeconds: number, 
   }
 }
 
-/** Poll the issue the landed PR closes until it reads CLOSED, or `timeoutSeconds` passes. */
-export async function readbackIssue(issue: Ref, pollSeconds: number, timeoutSeconds: number, deps: ReadbackDeps): Promise<Readback> {
-  const deadline = deps.now() + timeoutSeconds * 1000;
-  let reported = false;
-  for (;;) {
-    const state = await deps.issueState(issue);
-    if (state === "CLOSED") return { ok: true, detail: `MERGED; ${refKey(issue)} CLOSED` };
-    if (deps.now() >= deadline) return { ok: false, detail: `PR 已 MERGED，但 ${refKey(issue)} 是 ${state}` };
-    if (!reported) {
-      deps.log(`readback\t等待 ${refKey(issue)} CLOSED（${state}，最多 ${timeoutSeconds}s）\n`);
-      reported = true;
-    }
-    await deps.sleep(pollSeconds * 1000);
-  }
-}
-
 export async function landPipelineDetailed(p: Pipeline, deps: LandDeps = LAND_DEPS): Promise<LandOutcome> {
   const step = (name: string, detail: string): void => deps.log(`${name}\t${detail}\n`);
   const ws = await deps.workspace(p.pr, p.checkout);
@@ -313,8 +298,16 @@ export async function landPipelineDetailed(p: Pipeline, deps: LandDeps = LAND_DE
         step("patch-u0", `仅上下文变化（u0 ${short(rebase.newPatchU0!)} 不变），补丁等价`);
       }
     } else step("patch-id", patch);
-    const checks = await deps.waitChecks(p.ref, current, p.pollSeconds, p.timeoutSeconds);
-    if (checks !== 0) return { kind: "checks_failed", detail: `HEAD ${short(current)} 的检查未通过` };
+    switch (p.checks) {
+      case "await": {
+        const checks = await deps.waitChecks(p.ref, current, p.pollSeconds, p.timeoutSeconds);
+        if (checks !== 0) return { kind: "checks_failed", detail: `HEAD ${short(current)} 的检查未通过` };
+        break;
+      }
+      case "skip":
+        step("checks", "不等待：交付 PR 只经 diff 审查合入中转分支，检查由中转 PR 负责");
+        break;
+    }
     const problems = await p.verify(current);
     if (!reportStage("merge-ready", problems, deps.log)) return { kind: "not_merge_ready", diagnostics: problems };
     const merge = await deps.squashMerge(p.ref, current);
@@ -376,11 +369,9 @@ export async function landPrDetailed(ref: Ref, o: LandOptions, deps: LandDeps = 
     checkout: o.checkout,
     pollSeconds: o.pollSeconds,
     timeoutSeconds: o.timeoutSeconds,
+    checks: "skip",
     verify: (head) => prMergeReady(ref, { issue: o.issue, head }),
-    readback: async (state) => {
-      if (pr.baseRefName !== state.defaultBranch) return { ok: true, detail: "MERGED" };
-      return readbackIssue(o.issue, o.pollSeconds, o.timeoutSeconds, deps);
-    },
+    readback: async () => ({ ok: true, detail: "MERGED" }),
   }, deps);
 }
 
@@ -431,6 +422,7 @@ export async function landTreeDetailed(root: Ref, o: TreeLandOptions, deps: Land
       checkout: null,
       pollSeconds: o.pollSeconds,
       timeoutSeconds: o.timeoutSeconds,
+      checks: "await",
       verify: () => treeMergeReady(root),
       readback: async () => ({ ok: true, detail: "MERGED" }),
     }, deps);

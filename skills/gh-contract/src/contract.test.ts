@@ -2561,34 +2561,31 @@ describe("transit status of a single issue root", () => {
 
     test("repoMergeQueueMode detects native, label (cached), and direct modes", async () => {
       resetMergeQueueModeCache();
-      let calls = 0;
-      const labelDeps = {
-        allowAutoMerge: async () => {
-          calls += 1;
-          return true;
+      const queried: string[] = [];
+      const bothLabels = {
+        hasLabel: async (_repo: typeof repo, label: string) => {
+          queried.push(label);
+          return label === MERGE_QUEUE_LABELS.ready || label === MERGE_QUEUE_LABELS.processing;
         },
-        hasLabel: async () => true,
       };
-      expect(await repoMergeQueueMode(repo, prData({ isMergeQueueEnabled: true }), labelDeps)).toBe("native");
-      expect(calls).toBe(0);
+      expect(await repoMergeQueueMode(repo, prData({ isMergeQueueEnabled: true }), bothLabels)).toBe("native");
+      expect(queried).toEqual([]);
 
-      expect(await repoMergeQueueMode(repo, prData({ isMergeQueueEnabled: false }), labelDeps)).toBe("label");
-      expect(await repoMergeQueueMode(repo, prData({ isMergeQueueEnabled: false }), labelDeps)).toBe("label");
-      expect(calls).toBe(1);
+      expect(await repoMergeQueueMode(repo, prData({ isMergeQueueEnabled: false, autoMergeEnabled: false }), bothLabels)).toBe("label");
+      expect(await repoMergeQueueMode(repo, prData({ isMergeQueueEnabled: false, autoMergeEnabled: false }), bothLabels)).toBe("label");
+      expect(queried).toEqual([MERGE_QUEUE_LABELS.ready, MERGE_QUEUE_LABELS.processing]);
 
       resetMergeQueueModeCache();
       expect(
         await repoMergeQueueMode(repo, prData({ isMergeQueueEnabled: false }), {
-          allowAutoMerge: async () => true,
-          hasLabel: async () => false,
+          hasLabel: async (_repo, label) => label === MERGE_QUEUE_LABELS.processing,
         }),
       ).toBe("direct");
 
       resetMergeQueueModeCache();
       expect(
         await repoMergeQueueMode(repo, prData({ isMergeQueueEnabled: false }), {
-          allowAutoMerge: async () => false,
-          hasLabel: async () => true,
+          hasLabel: async (_repo, label) => label === MERGE_QUEUE_LABELS.ready,
         }),
       ).toBe("direct");
       resetMergeQueueModeCache();

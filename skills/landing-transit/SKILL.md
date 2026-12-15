@@ -45,7 +45,7 @@ Closes <owner>/<repo>#<中转根>
 1. 中转 PR 的 `Closes` 覆盖本 repo 内全部未关闭的中转 issue，`ghc lint <中转 PR>` 退出 0。
 2. `ghc merge-ready <中转根> --tree` 退出 0 后运行 `ghc land <中转根> --tree`：先核对 `ghc merge-ready <中转根> --tree`，再按仓库顺序（多 repo 先入队/落盘外仓，最后落中转根所在仓）把中转 PR 交由仓库的合并队列完成最终步落盘，最后读回中转根与全部 sub-issue `CLOSED`：
    - **GitHub 原生 Merge Queue**：仓库已启用原生合并队列时直接入队。
-   - **标签驱动合并队列（`mouriya-devops/merge-queue`）**：未启原生队列但启用 auto-merge 且存在 `merge-queue: ready` 标签时，打 `merge-queue: ready` 入队（队列处理中挂 `merge-queue: processing`，异常退队挂 `merge-queue: action-required`），由队列在最终步执行 rebase、`u0` 守恒校验、等待检查并 squash 合并。
+   - **标签驱动合并队列（`mouriya-devops/merge-queue`）**：未启原生队列但仓库配置了 `merge-queue: ready` 与 `merge-queue: processing` 标签时，打 `merge-queue: ready` 入队（队列处理中挂 `merge-queue: processing`，异常退队挂 `merge-queue: action-required`），由队列在最终步执行 rebase、`u0` 守恒校验、等待检查并 squash 合并。
    - **直接落盘回退**：仓库未配置合并队列时，`ghc land` 直接执行最终步 rebase 到最新默认分支、等待新 HEAD 检查并 squash 合并。
    - 只要最终步 rebase 保持零上下文补丁 `u0` 不变且 rebase 后检查全绿，即直接落盘默认分支，**不重新采证**。
 3. 退队或 `ghc land` 退出 1 时按原因分流：

@@ -49,7 +49,10 @@ describe("structural gates", () => {
 			contractEntry: CONTRACT_ENTRY,
 			spawnHomes: homes([
 				[join(CONDUCTOR, "src/ports/omp-rpc-host.ts"), { kind: "omp_argv", builder: "buildOmpRpcArgv" }],
-				[join(CONDUCTOR, "src/ports/worktrees.ts"), { kind: "reviewed", purpose: "git and gh for the bare repository cache" }],
+				[
+					join(CONDUCTOR, "src/ports/worktrees.ts"),
+					{ kind: "reviewed", purpose: "git, gh, omp worktree and ovnfs for the primary repo cache and worktree isolation" },
+				],
 				[join(CONDUCTOR, "src/launcher/launch-agent.ts"), { kind: "reviewed", purpose: "LaunchAgent install and the bun probe" }],
 				[join(CONDUCTOR, "src/runtime/cli.ts"), { kind: "reviewed", purpose: "detached daemon start" }],
 			]),

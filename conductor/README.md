@@ -9,9 +9,9 @@
 - **席位**：`deliver` 实现交付 PR，`review` 只审 diff 并紧扣原 issue 功能要求（不查 diff 外既有代码、不提非功能挑刺），`ci_fix` 读中转 PR 的失败日志、为每个独立失败写修复 issue 并挂到中转根下（修复再走 `deliver`/`review` 合入中转分支），`acceptance` 在中转分支 HEAD 的只读检出上采证。
 - **有界收敛**：同一 head 上的同一步（席位、回放、发布、落盘）连续 `maxRunsWithoutProgress` 次没有推进即标记阻塞；review 按不同的 FAIL 结论计数，CI 修复按中转分支不同的失败 HEAD 计数，达到 `maxCiFixCycles` 交给人工。席位超过 `seatIdleTimeoutSeconds` 没有任何输出时中止并从会话文件恢复。阻塞项在 issue 关闭或执行 `retry` 前保持阻塞；`autoLand`、`autoPublishEvidence` 关闭时对应步骤等人工处理。
 - **独立 daemon**：通过 `tally-conductor` 前台运行或后台常驻，每个 agenda 同时只允许一个 daemon；`tally-launcher` 提供本机启动链接（`http://127.0.0.1:47591/<owner>/<repo>/issues/<N>`）与 GitHub App webhook，直接拉起 detached daemon。
-- **双 Harness（零凭据介入）**：
-  - `omp`（默认 `omp --profile tally`）：通过 `omp --profile <name> --mode rpc` 直接作为子进程驱动，使用原生全默认 profile，不安装重插件、不读写凭据，便于后期自行在 profile 内定制。
-  - `agy` / `oar:antigravity`：经 `@botiverse/oar` 连接本机 `agy acp`，零改动 `~/.gemini` 与本机默认设置，仅附加无凭据 loopback MCP URL。
+- **双 Harness（零凭据介入与 `wt` 隔离）**：
+  - `omp`（默认 `omp --profile tally`）：通过 `omp --profile <name> --mode rpc` 直接作为子进程驱动，使用原生全默认 profile，不安装重插件、不读写凭据，便于后期自行在 profile 内定制。无论席位是交付还是只读，每次新开会话都强制在非 bare 主检出上经 `omp` 内置 `/wt <branch>` 进入隔离工作树（`OMP_WORKTREE_DIR` 指向该 agenda 的工作树目录），会话重连（`reopen`）直接在已迁入的工作树内恢复而不重复 `/wt`。
+  - `agy` / `oar:antigravity`：经 `@botiverse/oar` 连接本机 `agy acp`，零改动 `~/.gemini` 与本机默认设置，仅附加无凭据 loopback MCP URL；其工作树由 `conductor` 使用与 `omp` 相同的 `wt` 隔离机制手动管理（检测到 `ovnfs` 时优先 `ovnfs new/rm`，否则调用 `omp worktree add` 执行 copy-on-write 克隆与 `post-checkout` 钩子）。
 - **Prompt 模板定制**：角色模板位于 `assets/prompts/{deliver,review,ci-fix,acceptance}.md`，可通过配置 `routing.promptsDir` 或 `--prompts-dir` 覆盖单个或全部模板。
 
 ## 配置文件（`~/.config/tally/conductor.yml`）

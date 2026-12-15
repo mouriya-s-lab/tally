@@ -8,6 +8,16 @@ export type OmpHarnessSpec = Extract<HarnessSpec, { readonly kind: "omp" }>;
 export type OmpTurnOutcome =
 	{ readonly kind: "completed" } | { readonly kind: "aborted" } | { readonly kind: "failed"; readonly failure: SeatFailure };
 
+export type OmpRelocatedWorktree = {
+	readonly path: string;
+	readonly branch: string;
+	readonly backend: { readonly kind: "git" } | { readonly kind: "ovnfs"; readonly checkout: string };
+};
+
+export type OmpWorktreeMode =
+	| { readonly kind: "enter_wt"; readonly branch: string; readonly worktreeDir: string }
+	| { readonly kind: "resumed"; readonly worktreeDir: string; readonly resume?: string | null };
+
 export type OmpRpcTelemetry = {
 	readonly sessionId: string | null;
 	readonly sessionFile: string | null;
@@ -18,6 +28,7 @@ export type OmpRpcTelemetry = {
 export type OmpRpcSession = {
 	sessionId(): string | null;
 	sessionFile(): string | null;
+	worktree(): OmpRelocatedWorktree | null;
 	telemetry(): OmpRpcTelemetry;
 	prompt(text: string): Promise<OmpTurnOutcome>;
 	abort(): Promise<void>;
@@ -30,12 +41,41 @@ export type OmpRpcOpenOptions = {
 	readonly cwd: string;
 	readonly sessionDir: string;
 	readonly handlers: SeatToolHandlers;
+	readonly worktree: OmpWorktreeMode;
 	readonly ompBin?: string;
-	readonly resume?: string | null;
 	readonly startupTimeoutMs?: number;
 	readonly now?: () => Millis;
 	readonly onEvent?: (frame: Readonly<Record<string, unknown>>) => void;
 };
+
+export function parseOmpWorktreeOutput(outputs: readonly string[], expectedBranch: string): OmpRelocatedWorktree | null {
+	const suffix = ` on branch ${expectedBranch} (`;
+	for (const raw of outputs) {
+		for (const line of raw.split("\n")) {
+			const trimmed = line.trim();
+			const suffixIdx = trimmed.lastIndexOf(suffix);
+			if (suffixIdx === -1) continue;
+			if (trimmed.startsWith("Moved to ovnfs checkout ")) {
+				const rest = trimmed.slice("Moved to ovnfs checkout ".length, suffixIdx);
+				const atIdx = rest.indexOf(" at ");
+				if (atIdx <= 0) continue;
+				const checkout = rest.slice(0, atIdx).trim();
+				const wtPath = rest.slice(atIdx + " at ".length).trim();
+				if (checkout !== "" && wtPath !== "") {
+					return { path: wtPath, branch: expectedBranch, backend: { kind: "ovnfs", checkout } };
+				}
+				continue;
+			}
+			if (trimmed.startsWith("Moved to worktree ")) {
+				const wtPath = trimmed.slice("Moved to worktree ".length, suffixIdx).trim();
+				if (wtPath !== "") {
+					return { path: wtPath, branch: expectedBranch, backend: { kind: "git" } };
+				}
+			}
+		}
+	}
+	return null;
+}
 
 export function buildOmpRpcArgv(opts: {
 	readonly harness: OmpHarnessSpec;
@@ -81,12 +121,25 @@ export function classifyRpcError(error: Readonly<Record<string, unknown>>): Seat
 
 export async function openOmpRpcSession(options: OmpRpcOpenOptions): Promise<Result<OmpRpcSession, string>> {
 	await mkdir(options.sessionDir, { recursive: true, mode: 0o700 });
+	await mkdir(options.worktree.worktreeDir, { recursive: true, mode: 0o700 });
 	const now = options.now ?? Date.now;
-	const argv = buildOmpRpcArgv(options);
+	const resume = options.worktree.kind === "resumed" ? (options.worktree.resume ?? null) : null;
+	const argv = buildOmpRpcArgv({
+		harness: options.harness,
+		sessionDir: options.sessionDir,
+		ompBin: options.ompBin,
+		resume,
+	});
 
 	let proc: Bun.Subprocess<"pipe", "pipe", "pipe">;
 	try {
-		proc = Bun.spawn(argv, { cwd: options.cwd, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+		proc = Bun.spawn(argv, {
+			cwd: options.cwd,
+			env: { ...process.env, OMP_WORKTREE_DIR: options.worktree.worktreeDir },
+			stdin: "pipe",
+			stdout: "pipe",
+			stderr: "pipe",
+		});
 	} catch (error) {
 		return { ok: false, error: `Failed to spawn omp rpc: ${error instanceof Error ? error.message : String(error)}` };
 	}
@@ -94,6 +147,8 @@ export async function openOmpRpcSession(options: OmpRpcOpenOptions): Promise<Res
 	let nextReqId = 0;
 	let sessionId: string | null = null;
 	let sessionFile: string | null = null;
+	let relocatedWorktree: OmpRelocatedWorktree | null = null;
+	let wtOutputs: string[] | null = null;
 	let lastEventAt = now();
 	let exitedCode: number | null = null;
 	let stderrTail = "";
@@ -144,6 +199,10 @@ export async function openOmpRpcSession(options: OmpRpcOpenOptions): Promise<Res
 		lastEventAt = now();
 		options.onEvent?.(frame);
 		const type = typeof frame.type === "string" ? frame.type : "";
+		if (type === "command_output" && wtOutputs !== null && typeof frame.text === "string") {
+			wtOutputs.push(frame.text);
+			return;
+		}
 		if (type === "response") {
 			const id = typeof frame.id === "string" ? frame.id : "";
 			const waiter = pendingResponses.get(id);
@@ -264,6 +323,7 @@ export async function openOmpRpcSession(options: OmpRpcOpenOptions): Promise<Res
 	});
 
 	try {
+		const startupTimeout = options.startupTimeoutMs ?? 120_000;
 		const hostTools = seatToolDefinitions(options.role).map((t) => ({
 			name: t.name,
 			label: t.name,
@@ -271,11 +331,37 @@ export async function openOmpRpcSession(options: OmpRpcOpenOptions): Promise<Res
 			parameters: t.parameters,
 			loadMode: "essential",
 		}));
-		const reg = await request({ type: "set_host_tools", tools: hostTools }, options.startupTimeoutMs ?? 120_000);
+		const reg = await request({ type: "set_host_tools", tools: hostTools }, startupTimeout);
 		if (reg.success !== true) {
 			throw new Error(`set_host_tools failed: ${String(reg.error ?? "unknown")}`);
 		}
-		const state = await request({ type: "get_state" });
+		if (options.worktree.kind === "enter_wt") {
+			const branch = options.worktree.branch;
+			wtOutputs = [];
+			let wtResponse: Record<string, unknown>;
+			let captured: string[];
+			try {
+				wtResponse = await request({ type: "prompt", message: `/wt ${branch}` }, startupTimeout);
+			} finally {
+				captured = wtOutputs;
+				wtOutputs = null;
+			}
+			if (wtResponse.success !== true) {
+				throw new Error(`omp /wt ${branch} failed: ${String(wtResponse.error ?? (captured.join(" | ") || "unknown"))}`);
+			}
+			const data = typeof wtResponse.data === "object" && wtResponse.data !== null ? (wtResponse.data as Record<string, unknown>) : {};
+			if (data.agentInvoked !== false) {
+				throw new Error(`omp /wt ${branch} was not handled locally by omp built-in /wt`);
+			}
+			const parsed = parseOmpWorktreeOutput(captured, branch);
+			if (parsed === null) {
+				throw new Error(
+					`omp /wt ${branch} did not relocate into an isolated worktree: ${captured.join(" | ") || "missing command_output"}`,
+				);
+			}
+			relocatedWorktree = parsed;
+		}
+		const state = await request({ type: "get_state" }, startupTimeout);
 		if (state.success === true && typeof state.data === "object" && state.data !== null) {
 			const data = state.data as Record<string, unknown>;
 			sessionId = typeof data.sessionId === "string" ? data.sessionId : null;
@@ -290,6 +376,7 @@ export async function openOmpRpcSession(options: OmpRpcOpenOptions): Promise<Res
 	const session: OmpRpcSession = {
 		sessionId: () => sessionId,
 		sessionFile: () => sessionFile,
+		worktree: () => relocatedWorktree,
 		telemetry: () => ({ sessionId, sessionFile, lastEventAt, exitedCode }),
 		async prompt(text) {
 			if (disposed || exitedCode !== null) {

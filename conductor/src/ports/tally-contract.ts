@@ -1,6 +1,7 @@
 import {
 	assessItem,
 	assessTransit,
+	beginTransitTransaction,
 	evAttach,
 	evRun,
 	type ItemAssessment,
@@ -43,6 +44,7 @@ export type TallyContractPort = {
 		opts?: { readonly pollSeconds?: number; readonly timeoutSeconds?: number; readonly enqueueOnly?: boolean },
 	): Promise<TreeLandOutcome>;
 	openTreePrs(rootRef: Ref, repos: readonly Repo[]): Promise<readonly OpenedTreePr[]>;
+	beginTransitTransaction(prs: readonly Ref[]): Promise<void>;
 	recordRunEvidence: typeof evRun;
 	recordAttachEvidence: typeof evAttach;
 };
@@ -58,6 +60,7 @@ export function createLiveTallyContractPort(): TallyContractPort {
 		landPr: landItemPr,
 		landTree: landIssueTree,
 		openTreePrs: openMissingTreePrs,
+		beginTransitTransaction,
 		recordRunEvidence: evRun,
 		recordAttachEvidence: evAttach,
 	};

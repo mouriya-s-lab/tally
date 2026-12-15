@@ -112,6 +112,7 @@ function transitStage(v: unknown, path: string): TransitStage {
 	const kind = oneOf(r.kind, `${path}.kind`, [
 		"waiting_items",
 		"opening_transit_prs",
+		"beginning_queue_transaction",
 		"waiting_ci",
 		"fixing_ci",
 		"replaying_evidence",
@@ -128,6 +129,8 @@ function transitStage(v: unknown, path: string): TransitStage {
 			return { kind, unmerged: strings(r.unmerged, `${path}.unmerged`) };
 		case "opening_transit_prs":
 			return { kind, missingRepos: list(r.missingRepos, `${path}.missingRepos`, repo) };
+		case "beginning_queue_transaction":
+			return { kind, prs: list(r.prs, `${path}.prs`, ref) };
 		case "waiting_ci":
 			return { kind, reasons: strings(r.reasons, `${path}.reasons`) };
 		case "fixing_ci":

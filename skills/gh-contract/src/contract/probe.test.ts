@@ -4,12 +4,22 @@ import { transitMerge } from "../evidence/publish.ts";
 import type { EvidenceRecord } from "../evidence/record.ts";
 import { renderPack, toPack } from "../evidence/render.ts";
 import { renderHeader } from "../gate.ts";
-import { type Comment, GHC_LABEL, type IssueData, MERGE_QUEUE_LABELS, type MergedPr, type PrData } from "../github.ts";
+import { type Comment, GHC_LABEL, type IssueData, MERGE_QUEUE_LABELS, type MergeQueueMode, type MergedPr, type PrData } from "../github.ts";
 import { parseIssue, type TypedOutcome } from "../issue.ts";
 import type { TreeDeps } from "../merge.ts";
 import type { PatchIds } from "../patch.ts";
 import { type Ref, type Repo, refKey, sameRepo, treeBranch } from "../ref.ts";
-import { assessItem, assessTransit, classifyChecks, classifyItem, classifyReview, type ItemDeps, loadTallyGraph, prMergeQueueState } from "./probe.ts";
+import {
+  assessItem,
+  assessTransit,
+  beginTransitTransaction,
+  classifyChecks,
+  classifyItem,
+  classifyReview,
+  type ItemDeps,
+  loadTallyGraph,
+  prMergeQueueState,
+} from "./probe.ts";
 import type { PrSnapshot, TallyGraph, TallyNodeSpec } from "./protocol.ts";
 
 const repo = { owner: "acme", name: "app" };
@@ -498,6 +508,7 @@ describe("assessTransit judges a transit from its items to the landing", () => {
     readonly libPr?: Partial<PrData>;
     readonly check?: CheckResult;
     readonly tipPatch?: PatchIds;
+    readonly queueMode?: (repo: Repo, pr: PrData) => Promise<MergeQueueMode>;
   };
 
   const setup = (s: Scenario) => {
@@ -536,6 +547,7 @@ describe("assessTransit judges a transit from its items to the landing", () => {
         if (s.check === undefined) throw new Error("evidence must not be judged in this scenario");
         return { check: s.check, problems: [] };
       },
+      ...(s.queueMode !== undefined ? { queueMode: s.queueMode } : {}),
     };
     const graph: TallyGraph = {
       root: root.ref,
@@ -970,5 +982,213 @@ describe("assessTransit judges a transit from its items to the landing", () => {
       treePrs: [{ repo, pr: appPr }],
       repos: [repo],
     });
+  });
+
+  test("prMergeQueueState classifies preparing transaction states: queued_for_turn, transaction_active clean and conflicting, and conflict marker head superseding", () => {
+    expect(
+      prMergeQueueState({
+        ...dummyPr([]),
+        labels: [GHC_LABEL, MERGE_QUEUE_LABELS.preparing, MERGE_QUEUE_LABELS.ready],
+      }),
+    ).toEqual({ kind: "queued_for_turn", mode: "label" });
+
+    expect(
+      prMergeQueueState({
+        ...dummyPr([]),
+        labels: [GHC_LABEL, MERGE_QUEUE_LABELS.preparing],
+      }),
+    ).toEqual({ kind: "idle" });
+
+    expect(
+      prMergeQueueState({
+        ...dummyPr([]),
+        labels: [GHC_LABEL, MERGE_QUEUE_LABELS.preparing, MERGE_QUEUE_LABELS.processing],
+        mergeable: "MERGEABLE",
+      }),
+    ).toEqual({ kind: "transaction_active", mode: "label", conflict: null });
+
+    expect(
+      prMergeQueueState({
+        ...dummyPr([]),
+        labels: [GHC_LABEL, MERGE_QUEUE_LABELS.preparing, MERGE_QUEUE_LABELS.processing],
+        mergeable: "CONFLICTING",
+      }),
+    ).toEqual({
+      kind: "transaction_active",
+      mode: "label",
+      conflict: "acme/app#12 在 merge queue 事务中与目标分支存在合并冲突",
+    });
+
+    const conflictMarkerH1 = `<!-- merge-queue:conflict head=${H1} -->\nAuto-rebase conflict on src/a.ts`;
+    expect(
+      prMergeQueueState({
+        ...dummyPr([comment(1, conflictMarkerH1)]),
+        headRefOid: H1,
+        labels: [GHC_LABEL, MERGE_QUEUE_LABELS.preparing, MERGE_QUEUE_LABELS.processing],
+        mergeable: "MERGEABLE",
+      }),
+    ).toEqual({
+      kind: "transaction_active",
+      mode: "label",
+      conflict: "Auto-rebase conflict on src/a.ts",
+    });
+
+    expect(
+      prMergeQueueState({
+        ...dummyPr([comment(1, conflictMarkerH1)]),
+        headRefOid: H2,
+        labels: [GHC_LABEL, MERGE_QUEUE_LABELS.preparing, MERGE_QUEUE_LABELS.processing],
+        mergeable: "MERGEABLE",
+      }),
+    ).toEqual({
+      kind: "transaction_active",
+      mode: "label",
+      conflict: null,
+    });
+
+    expect(
+      prMergeQueueState({
+        ...dummyPr([comment(1, `<!-- merge-queue:evicted head=${H1} reason=checks_failed -->\nold`)]),
+        headRefOid: H2,
+        labels: [MERGE_QUEUE_LABELS.actionRequired, MERGE_QUEUE_LABELS.preparing, MERGE_QUEUE_LABELS.processing],
+        mergeable: "MERGEABLE",
+      }),
+    ).toEqual({
+      kind: "transaction_active",
+      mode: "label",
+      conflict: null,
+    });
+  });
+
+  test("assessTransit handles transactional label queue: queued_for_turn waits, idle triggers needs_queue_begin, active conflict blocks, and clean active runs CI/evidence/ready_to_land", async () => {
+    const labelQueue = async () => "label" as const;
+
+    const queued = await assess({
+      root: issueData(7, { body: STANDARD }),
+      merged: [7],
+      queueMode: labelQueue,
+      pr: {
+        labels: [GHC_LABEL, MERGE_QUEUE_LABELS.preparing, MERGE_QUEUE_LABELS.ready],
+        checks: [{ name: "test", state: "failure" }],
+      },
+    });
+    expect(queued.res).toEqual({
+      kind: "waiting_merge_queue",
+      prs: [{ pr: appPr, mode: "label", state: "queued_for_turn" }],
+    });
+    expect(queued.judged).toEqual([]);
+
+    const idleNeedsBegin = await assess({
+      root: issueData(7, { body: NO_CODE }),
+      merged: [7],
+      queueMode: labelQueue,
+      pr: { labels: [GHC_LABEL], ...GREEN },
+    });
+    expect(idleNeedsBegin.res).toEqual({
+      kind: "needs_queue_begin",
+      prs: [appPr],
+    });
+
+    const directIdleReady = await assess({
+      root: issueData(7, { body: NO_CODE }),
+      merged: [7],
+      queueMode: async () => "direct",
+      pr: { labels: [GHC_LABEL], ...GREEN },
+    });
+    expect(directIdleReady.res).toEqual({
+      kind: "ready_to_land",
+      treePrs: [{ repo, pr: appPr }],
+      repos: [repo],
+    });
+
+    const activeConflict = await assess({
+      root: issueData(7, { body: STANDARD }),
+      merged: [7],
+      queueMode: labelQueue,
+      pr: {
+        labels: [GHC_LABEL, MERGE_QUEUE_LABELS.preparing, MERGE_QUEUE_LABELS.processing],
+        mergeable: "CONFLICTING",
+        checks: [{ name: "test", state: "failure" }],
+        comments: [comment(1, `<!-- merge-queue:conflict head=${H1} -->\nConflict in src/app.ts`)],
+      },
+    });
+    expect(activeConflict.res.kind).toBe("blocked");
+    if (activeConflict.res.kind === "blocked") {
+      expect(activeConflict.res.problems[0]?.message).toContain("Conflict in src/app.ts");
+    }
+    expect(activeConflict.judged).toEqual([]);
+
+    const activeCiFail = await assess({
+      root: issueData(7, { body: STANDARD }),
+      merged: [7],
+      queueMode: labelQueue,
+      pr: {
+        labels: [GHC_LABEL, MERGE_QUEUE_LABELS.preparing, MERGE_QUEUE_LABELS.processing],
+        checks: [{ name: "test", state: "failure" }],
+      },
+    });
+    expect(activeCiFail.res).toEqual({
+      kind: "ci_failed",
+      head: `acme/app@${H1}`,
+      failedChecks: ["test"],
+      prs: [appPr],
+    });
+
+    const outcome = outcomeOf(STANDARD);
+    const activeNeedsEvidence = await assess({
+      root: issueData(7, { body: STANDARD }),
+      merged: [7],
+      queueMode: labelQueue,
+      check: checkOf(outcome, proofsFor(outcome).missing, { complete: false, reasons: ["no record"], nextActions: ["ghc ev run"] }),
+      pr: {
+        labels: [GHC_LABEL, MERGE_QUEUE_LABELS.preparing, MERGE_QUEUE_LABELS.processing],
+        ...GREEN,
+      },
+    });
+    expect(activeNeedsEvidence.res).toMatchObject({ kind: "needs_evidence", target: appPr });
+
+    const activeReady = await assess({
+      root: issueData(7, { body: NO_CODE }),
+      merged: [7],
+      queueMode: labelQueue,
+      pr: {
+        labels: [GHC_LABEL, MERGE_QUEUE_LABELS.preparing, MERGE_QUEUE_LABELS.processing],
+        ...GREEN,
+      },
+    });
+    expect(activeReady.res).toEqual({
+      kind: "ready_to_land",
+      treePrs: [{ repo, pr: appPr }],
+      repos: [repo],
+    });
+  });
+
+  test("beginTransitTransaction ensures preparing once per repo and atomically applies preparing and ready", async () => {
+    const ensured: { repo: Repo; name: string }[] = [];
+    const added: { ref: Ref; labels: readonly string[] }[] = [];
+    await beginTransitTransaction(
+      [
+        { repo, number: 90 },
+        { repo, number: 91 },
+        { repo: libRepo, number: 12 },
+      ],
+      {
+        ensureLabel: async (r, name) => {
+          ensured.push({ repo: r, name });
+        },
+        addLabels: async (r, labels) => {
+          added.push({ ref: r, labels });
+        },
+      },
+    );
+    expect(ensured).toEqual([
+      { repo, name: MERGE_QUEUE_LABELS.preparing },
+      { repo: libRepo, name: MERGE_QUEUE_LABELS.preparing },
+    ]);
+    expect(added).toEqual([
+      { ref: { repo, number: 90 }, labels: [MERGE_QUEUE_LABELS.preparing, MERGE_QUEUE_LABELS.ready] },
+      { ref: { repo, number: 91 }, labels: [MERGE_QUEUE_LABELS.preparing, MERGE_QUEUE_LABELS.ready] },
+      { ref: { repo: libRepo, number: 12 }, labels: [MERGE_QUEUE_LABELS.preparing, MERGE_QUEUE_LABELS.ready] },
+    ]);
   });
 });

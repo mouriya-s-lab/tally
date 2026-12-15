@@ -12,7 +12,7 @@ import { packComplete, parsePack, renderPack, toPack } from "./evidence/render.t
 import { scanSecrets } from "./evidence/secrets.ts";
 import { clauseText } from "./fetch.ts";
 import { type GateHeader, gateEntries, headerFor, latestValid, parseHeader, renderHeader } from "./gate.ts";
-import { type Comment, GHC_LABEL, hasGhcLabel, type IssueData, MERGE_QUEUE_LABELS, type MergedPr, type PrData, type PrQueueSnapshot, type PrState, repoMergeQueueMode, resetMergeQueueModeCache } from "./github.ts";
+import { type Comment, GHC_LABEL, hasGhcLabel, type IssueData, MERGE_QUEUE_LABELS, type MergedPr, type PrData, type PrQueueSnapshot, type PrState, repoHasLabelMergeQueue, repoMergeQueueMode, resetMergeQueueModeCache } from "./github.ts";
 import { treeOf } from "./git.ts";
 import { codeRepo, type IssueBody, parseIssue, parseRoot, type TypedOutcome } from "./issue.ts";
 import { checkWaitDecision, type LandDeps, landOrder, landPipeline, landPipelineDetailed, landPrDetailed, landTreeDetailed, type Pipeline, readbackTree, type ReadbackDeps, rebaseOnto, type RebaseOutcome, waitMergeable } from "./land.ts";
@@ -2465,6 +2465,77 @@ describe("transit status of a single issue root", () => {
       expect(evictedByMissingLabels).toMatchObject({ kind: "pr_blocked", outcome: { kind: "queue_evicted" } });
     });
 
+    test("label merge queue commit removes preparing without blindly re-adding ready, and adds ready first if preparing stood alone", async () => {
+      const sActive = setup({
+        text: CLI,
+        merged: [7],
+        pr: {
+          labels: [GHC_LABEL, MERGE_QUEUE_LABELS.preparing, MERGE_QUEUE_LABELS.processing],
+          checks: [{ name: "test", state: "success" }],
+        },
+      });
+      const opsActive: string[] = [];
+      const hActive = landHarness({ 7: ["CLOSED"] });
+      const committed = await landTreeDetailed(
+        sActive.root.ref,
+        { ...options, enqueueOnly: true },
+        {
+          ...hActive.deps,
+          queueMode: async () => "label",
+          removeLabel: async (_ref, label) => {
+            opsActive.push(`-${label}`);
+          },
+          addLabel: async (_ref, label) => {
+            opsActive.push(`+${label}`);
+          },
+        },
+        sActive.deps,
+      );
+      expect(committed).toEqual({
+        kind: "queued",
+        queuedPrs: [{ pr: { repo, number: 90 }, mode: "label" }],
+        landedPrs: [],
+      });
+      expect(opsActive).toEqual([`-${MERGE_QUEUE_LABELS.preparing}`]);
+      expect(hActive.calls.lines.join("")).toContain(`已提交事务（移除 ${MERGE_QUEUE_LABELS.preparing}）`);
+
+      const sPreparingOnly = setup({
+        text: CLI,
+        merged: [7],
+        pr: {
+          labels: [GHC_LABEL, MERGE_QUEUE_LABELS.preparing, MERGE_QUEUE_LABELS.actionRequired],
+          checks: [{ name: "test", state: "success" }],
+        },
+      });
+      const opsOnly: string[] = [];
+      const hOnly = landHarness({ 7: ["CLOSED"] });
+      const committedFallback = await landTreeDetailed(
+        sPreparingOnly.root.ref,
+        { ...options, enqueueOnly: true },
+        {
+          ...hOnly.deps,
+          queueMode: async () => "label",
+          removeLabel: async (_ref, label) => {
+            opsOnly.push(`-${label}`);
+          },
+          addLabel: async (_ref, label) => {
+            opsOnly.push(`+${label}`);
+          },
+        },
+        sPreparingOnly.deps,
+      );
+      expect(committedFallback).toEqual({
+        kind: "queued",
+        queuedPrs: [{ pr: { repo, number: 90 }, mode: "label" }],
+        landedPrs: [],
+      });
+      expect(opsOnly).toEqual([
+        `-${MERGE_QUEUE_LABELS.actionRequired}`,
+        `+${MERGE_QUEUE_LABELS.ready}`,
+        `-${MERGE_QUEUE_LABELS.preparing}`,
+      ]);
+    });
+
     test("landTreeDetailed polls initial mergeable = UNKNOWN and retries treeStatus before failing", async () => {
       const s = setup({ text: CLI, merged: [7], pr: { checks: [{ name: "test", state: "success" }] } });
       let prReads = 0;
@@ -2577,7 +2648,15 @@ describe("transit status of a single issue root", () => {
 
       expect(await repoMergeQueueMode(repo, prData({ isMergeQueueEnabled: false, autoMergeEnabled: false }), bothLabels)).toBe("label");
       expect(await repoMergeQueueMode(repo, prData({ isMergeQueueEnabled: false, autoMergeEnabled: false }), bothLabels)).toBe("label");
+      expect(await repoHasLabelMergeQueue(repo, bothLabels)).toBe(true);
       expect(queried).toEqual([MERGE_QUEUE_LABELS.ready, MERGE_QUEUE_LABELS.processing]);
+
+      resetMergeQueueModeCache();
+      expect(
+        await repoHasLabelMergeQueue(repo, {
+          hasLabel: async (_repo, label) => label === MERGE_QUEUE_LABELS.ready || label === MERGE_QUEUE_LABELS.processing,
+        }),
+      ).toBe(true);
 
       resetMergeQueueModeCache();
       expect(

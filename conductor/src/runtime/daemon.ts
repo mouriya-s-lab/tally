@@ -477,6 +477,11 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 					await emit("transit_prs_opened", opened.map((o) => o.url).join(", "), effect.targetKey);
 					return done(null);
 				}
+				case "begin_queue_transaction": {
+					await contract.beginTransitTransaction(effect.prs);
+					await emit("transit_transaction_begun", effect.prs.map(refKey).join(", "), effect.targetKey);
+					return done(null);
+				}
 				case "land_transit": {
 					const outcome = await contract.landTree(effect.rootRef, {
 						pollSeconds: policy.ciPollSeconds,

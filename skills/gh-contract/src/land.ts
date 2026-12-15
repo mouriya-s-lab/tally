@@ -775,11 +775,17 @@ export async function landTreeDetailed(root: Ref, o: TreeLandOptions, deps: Land
         if (labels.includes(MERGE_QUEUE_LABELS.actionRequired)) {
           await (deps.removeLabel ?? removeLabel)(step.pr, MERGE_QUEUE_LABELS.actionRequired);
         }
-        if (!labels.includes(MERGE_QUEUE_LABELS.ready) && !labels.includes(MERGE_QUEUE_LABELS.processing)) {
+        if (labels.includes(MERGE_QUEUE_LABELS.preparing)) {
+          if (!labels.includes(MERGE_QUEUE_LABELS.ready) && !labels.includes(MERGE_QUEUE_LABELS.processing)) {
+            await (deps.addLabel ?? addLabel)(step.pr, MERGE_QUEUE_LABELS.ready);
+          }
+          await (deps.removeLabel ?? removeLabel)(step.pr, MERGE_QUEUE_LABELS.preparing);
+          deps.log(`merge-queue\t${refKey(step.pr)} 已提交事务（移除 ${MERGE_QUEUE_LABELS.preparing}），交由标签 merge queue 落盘\n`);
+        } else if (!labels.includes(MERGE_QUEUE_LABELS.ready) && !labels.includes(MERGE_QUEUE_LABELS.processing)) {
           await (deps.addLabel ?? addLabel)(step.pr, MERGE_QUEUE_LABELS.ready);
           deps.log(`merge-queue\t${refKey(step.pr)} 已打标 ${MERGE_QUEUE_LABELS.ready} 进入标签 merge queue\n`);
         } else {
-          deps.log(`merge-queue\t${refKey(step.pr)} 已在标签 merge queue 中\n`);
+          deps.log(`merge-queue\t${refKey(step.pr)} 已在标签 merge queue 提交中\n`);
         }
         if (o.enqueueOnly) {
           return { kind: "queued", queuedPrs: [{ pr: step.pr, mode: "label" }], landedPrs };

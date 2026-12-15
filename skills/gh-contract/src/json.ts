@@ -23,6 +23,9 @@ export function num(v: unknown, what: string): number {
   if (typeof v !== "number") throw new EnvError(`${what}: expected number`);
   return v;
 }
+export function numOrNull(v: unknown, what: string): number | null {
+  return v === null || v === undefined ? null : num(v, what);
+}
 export function bool(v: unknown, what: string): boolean {
   if (typeof v !== "boolean") throw new EnvError(`${what}: expected boolean`);
   return v;

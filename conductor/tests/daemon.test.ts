@@ -465,6 +465,43 @@ describe("agenda daemon with real git, store, seat host and an omp rpc peer", ()
 		expect(releasedEvent?.detail).toBe("acme/app#30, acme/lib#31");
 	}, 60_000);
 
+	test("adding a fix sub-issue after opening a transit PR automatically syncs missing Closes lines before landing", async () => {
+		const r = rig("transit-sync-closes", "submit");
+		const fixChild = child(21);
+		const tree = treeGraph([child(2), fixChild], null);
+		const syncCalls: string[] = [];
+		let prBody = ["Tree acme/app#1", "", "## 摘要", "", "x", "", "## 关闭", "", "Closes acme/app#2", "Closes acme/app#1", ""].join("\n");
+		let synced = false;
+		let landed = false;
+		const port = contract({
+			loadGraph: async () => tree,
+			assessItem: async () => merged(r),
+			assessTransit: async (): Promise<TransitAssessment> => {
+				if (landed) return { kind: "closed" };
+				if (!synced) return { kind: "needs_transit_pr_sync", prs: [{ pr: ref(30), missing: [fixChild.ref] }] };
+				return { kind: "ready_to_land", treePrs: [{ repo, pr: ref(30) }], repos: [repo] };
+			},
+			syncTreePrCloses: async (rootRef, prs) => {
+				syncCalls.push(`${refKey(rootRef)}:${prs.map(refKey).join(",")}`);
+				prBody = `${prBody}Closes acme/app#21\n`;
+				synced = true;
+				return [{ pr: ref(30), added: [fixChild.ref] }];
+			},
+			landTree: async () => {
+				expect(prBody).toContain("Closes acme/app#21");
+				landed = true;
+				return { kind: "merged", landedPrs: [ref(30)] };
+			},
+		});
+		const result = await run(r, tree.root, port);
+		expect(result.exitCode).toBe(0);
+		expect(result.state.status).toBe("completed");
+		expect(syncCalls).toEqual(["acme/app#1:acme/app#30"]);
+		const syncedEvent = result.events.find((e) => e.kind === "transit_prs_synced");
+		expect(syncedEvent?.target).toBe("transit:acme/app#1");
+		expect(syncedEvent?.detail).toBe("acme/app#30 (+acme/app#21)");
+	}, 60_000);
+
 	test("acceptance evidence for a tree is recorded on the acceptance issue inside a read-only checkout of the transit branch", async () => {
 		const r = rig("acceptance-tree", "acceptance_evidence");
 		const transitSha = r.pushBranch("tree/acme-app-1", "transit.txt");
@@ -856,6 +893,7 @@ const res = await runAgendaDaemon({
 		landPr: async () => { throw new Error("unused"); },
 		landTree: async () => { throw new Error("unused"); },
 		openTreePrs: async () => { throw new Error("unused"); },
+		syncTreePrCloses: async () => [],
 		beginTransitTransaction: async () => { throw new Error("unused"); },
 		releaseTransitTransaction: async () => { throw new Error("unused"); },
 		recordRunEvidence: async () => 0,

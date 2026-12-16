@@ -97,6 +97,7 @@ export type TransitAssessment =
   | { readonly kind: "closed" }
   | { readonly kind: "waiting_items"; readonly unmerged: readonly string[] }
   | { readonly kind: "needs_transit_prs"; readonly missingRepos: readonly Repo[] }
+  | { readonly kind: "needs_transit_pr_sync"; readonly prs: readonly { readonly pr: Ref; readonly missing: readonly Ref[] }[] }
   | { readonly kind: "needs_queue_begin"; readonly prs: readonly Ref[] }
   | { readonly kind: "waiting_merge_queue"; readonly prs: readonly { readonly pr: Ref; readonly mode: "native" | "label"; readonly state: string }[] }
   | { readonly kind: "waiting_ci"; readonly reasons: readonly string[] }

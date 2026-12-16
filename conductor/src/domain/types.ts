@@ -49,6 +49,7 @@ export type ItemStage =
 export type TransitStage =
 	| { readonly kind: "waiting_items"; readonly unmerged: readonly string[] }
 	| { readonly kind: "opening_transit_prs"; readonly missingRepos: readonly Repo[] }
+	| { readonly kind: "syncing_transit_prs"; readonly prs: readonly Ref[]; readonly missing: readonly string[] }
 	| { readonly kind: "beginning_queue_transaction"; readonly prs: readonly Ref[] }
 	| { readonly kind: "releasing_queue_transaction"; readonly prs: readonly Ref[]; readonly reason: string }
 	| { readonly kind: "waiting_ci"; readonly reasons: readonly string[] }
@@ -177,6 +178,13 @@ export type ConductorEffect =
 			readonly targetKey: string;
 			readonly rootRef: Ref;
 			readonly repos: readonly Repo[];
+			readonly mark: string;
+	  }
+	| {
+			readonly kind: "sync_transit_prs";
+			readonly targetKey: string;
+			readonly rootRef: Ref;
+			readonly prs: readonly Ref[];
 			readonly mark: string;
 	  }
 	| {

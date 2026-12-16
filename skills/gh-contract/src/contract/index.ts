@@ -20,7 +20,15 @@ export {
   repoMergeQueueMode,
 } from "../github.ts";
 export type { LandOutcome, TreeLandOutcome } from "../land.ts";
-export { type OpenedTreePr, renderTreePrBody } from "../tree-pr.ts";
+export {
+  appendTreePrCloses,
+  expectedTreePrCloses,
+  missingTreePrCloses,
+  type OpenedTreePr,
+  renderTreePrBody,
+  type SyncedTreePrCloses,
+  syncTreePrCloses,
+} from "../tree-pr.ts";
 export { parseRef, parseRepo, type Ref, type Repo, refKey, repoKey, sameRef, sameRepo, treeBranch } from "../ref.ts";
 export {
   assessItem,
@@ -41,6 +49,7 @@ export {
   publishTargetEvidence,
   releaseTransitTransaction,
   replayTargetEvidence,
+  syncOpenTreePrCloses,
 } from "./probe.ts";
 export type {
   ChecksSummary,

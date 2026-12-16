@@ -159,6 +159,7 @@ function isItemAction(stage: ItemStage): boolean {
 function isTransitAction(stage: TransitStage): boolean {
 	switch (stage.kind) {
 		case "opening_transit_prs":
+		case "syncing_transit_prs":
 		case "beginning_queue_transaction":
 		case "releasing_queue_transaction":
 		case "fixing_ci":
@@ -279,6 +280,13 @@ export function reconcileTransit(rec: TransitRecord, assessment: TransitAssessme
 			break;
 		case "needs_transit_prs":
 			next = { kind: "opening_transit_prs", missingRepos: assessment.missingRepos };
+			break;
+		case "needs_transit_pr_sync":
+			next = {
+				kind: "syncing_transit_prs",
+				prs: assessment.prs.map((p) => p.pr),
+				missing: assessment.prs.flatMap((p) => p.missing.map(refKey)),
+			};
 			break;
 		case "needs_queue_begin":
 			next = { kind: "beginning_queue_transaction", prs: assessment.prs };
@@ -506,6 +514,15 @@ export function planEffects(
 					mark,
 				});
 				break;
+			case "syncing_transit_prs":
+				effects.push({
+					kind: "sync_transit_prs",
+					targetKey: transit.key,
+					rootRef: graph.root,
+					prs: transit.stage.prs,
+					mark,
+				});
+				break;
 			case "beginning_queue_transaction":
 				effects.push({
 					kind: "begin_queue_transaction",
@@ -624,6 +641,7 @@ export function planEffects(
 				break;
 			case "waiting_items":
 			case "opening_transit_prs":
+			case "syncing_transit_prs":
 			case "beginning_queue_transaction":
 			case "releasing_queue_transaction":
 			case "waiting_ci":

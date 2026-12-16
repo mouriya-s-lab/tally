@@ -1315,4 +1315,41 @@ describe("assessTransit judges a transit from its items to the landing", () => {
       { ref: { repo: libRepo, number: 91 }, label: MERGE_QUEUE_LABELS.preparing },
     ]);
   });
+
+  test("assessTransit returns needs_transit_pr_sync when an open transit PR is missing a newly attached sub-issue Closes line", async () => {
+    const sub21 = sub(21);
+    const staleBody = ["Tree acme/app#7", "", "## 摘要", "x", "", "## 关闭", "", "Closes acme/app#7"].join("\n");
+    const missing = await assess({
+      root: issueData(7, { body: NO_CODE }),
+      subs: [sub21],
+      merged: [7, 21],
+      pr: {
+        ...GREEN,
+        body: staleBody,
+        closingIssues: [ref],
+      },
+    });
+    expect(missing.res).toEqual({
+      kind: "needs_transit_pr_sync",
+      prs: [{ pr: appPr, missing: [sub21.ref] }],
+    });
+    expect(missing.judged).toEqual([]);
+
+    const syncedBody = `${staleBody}\nCloses acme/app#21\n`;
+    const synced = await assess({
+      root: issueData(7, { body: NO_CODE }),
+      subs: [sub21],
+      merged: [7, 21],
+      pr: {
+        ...GREEN,
+        body: syncedBody,
+        closingIssues: [ref, sub21.ref],
+      },
+    });
+    expect(synced.res).toEqual({
+      kind: "ready_to_land",
+      treePrs: [{ repo, pr: appPr }],
+      repos: [repo],
+    });
+  });
 });

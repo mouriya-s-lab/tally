@@ -1,0 +1,128 @@
+import { describe, expect, test } from "bun:test";
+import { loadPromptTemplate, renderTemplate } from "../src/domain/prompts.ts";
+import type { SeatRole } from "../src/domain/types.ts";
+
+const WAIT_UPSTREAM_ROLES: readonly SeatRole[] = ["acceptance", "deliver", "ci_fix", "conflict_fix"];
+
+const SAMPLE_VARS: Readonly<Record<SeatRole, Readonly<Record<string, string>>>> = {
+	acceptance: {
+		rootKey: "acme/app#1",
+		targetKey: "acme/app#1",
+		recordIssueKey: "acme/app#2",
+		transitBranch: "tree/acme-app-1",
+		items: "acme/app#2",
+		worktree: "/tmp/wt-acceptance",
+		context: "Transit context",
+		issueBody: "Acceptance body",
+	},
+	deliver: {
+		issueKey: "acme/app#2",
+		issueTitle: "Deliver item",
+		issueUrl: "https://github.com/acme/app/issues/2",
+		codeRepo: "acme/app",
+		targetBase: "tree/acme-app-1",
+		worktree: "/tmp/wt-deliver",
+		stage: "implementing",
+		prSummary: "none yet",
+		context: "Deliver context",
+		issueBody: "Deliver body",
+	},
+	ci_fix: {
+		rootKey: "acme/app#1",
+		rootUrl: "https://github.com/acme/app/issues/1",
+		transitBranch: "tree/acme-app-1",
+		transitPrs: "acme/app#10",
+		head: "acme/app@abc1234",
+		cycle: "1",
+		failedChecks: "test",
+		worktree: "/tmp/wt-ci-fix",
+		context: "CI context",
+	},
+	conflict_fix: {
+		rootKey: "acme/app#1",
+		rootUrl: "https://github.com/acme/app/issues/1",
+		prKey: "acme/app#10",
+		prNumber: "10",
+		prUrl: "https://github.com/acme/app/pull/10",
+		repoKey: "acme/app",
+		baseBranch: "main",
+		headRefName: "tree/acme-app-1",
+		head: "abc1234",
+		cycle: "1",
+		remainingCount: "1",
+		worktree: "/tmp/wt-conflict",
+		items: "acme/app#2",
+		detail: "CONFLICT in src/index.ts",
+		context: "Conflict context",
+		rootBody: "Root body",
+	},
+	review: {
+		issueKey: "acme/app#2",
+		prKey: "acme/app#11",
+		prUrl: "https://github.com/acme/app/pull/11",
+		reviewMode: "initial",
+		worktree: "/tmp/wt-review",
+		context: "Review context",
+		issueBody: "Review body",
+	},
+};
+
+function splitBlockerRulesSection(prompt: string): { readonly protocolPrefix: string; readonly blockerSection: string } {
+	const heading = "## Blocker & Escalation Rules";
+	const index = prompt.indexOf(heading);
+	expect(index).toBeGreaterThan(-1);
+	return {
+		protocolPrefix: prompt.slice(0, index),
+		blockerSection: prompt.slice(index).trim(),
+	};
+}
+
+describe("built-in seat prompt contracts", () => {
+	test("all four non-review seats render cleanly with uniform blocker and escalation rules", async () => {
+		const blockerSections: string[] = [];
+
+		for (const role of WAIT_UPSTREAM_ROLES) {
+			const template = await loadPromptTemplate(role, null);
+			const rendered = renderTemplate(template, SAMPLE_VARS[role]);
+			const { protocolPrefix, blockerSection } = splitBlockerRulesSection(rendered);
+
+			expect(rendered).not.toMatch(/\{\{[A-Za-z0-9_]+\}\}/);
+			expect(protocolPrefix).toContain("tally_wait_upstream");
+			expect(blockerSection).toContain("## Blocker & Escalation Rules");
+			expect(blockerSection).toContain("tally_wait_upstream");
+			expect(blockerSection).toContain('{ issues: ["owner/repo#N", ...], reason }');
+			expect(blockerSection).toContain("NEVER propose scope cuts");
+			expect(blockerSection).toContain("结果 N");
+			expect(blockerSection).toContain("weakening or skipping assertions/oracles");
+			expect(blockerSection).toContain("widening timeouts or lowering concurrency");
+			expect(blockerSection).toContain("landing partial results around unmerged prerequisites");
+			expect(blockerSection).toContain("NEVER call `tally_escalate` for open external issues");
+			expect(blockerSection).toContain("角色：发现");
+			expect(blockerSection).toContain("tally_file_issue");
+			expect(blockerSection).toContain("tally_submit");
+			expect(blockerSection).toContain("product/contract contradiction");
+			expect(blockerSection).toContain("external infra, runner, or permission outage");
+			expect(blockerSection).toContain("## 范围边界");
+			expect(blockerSection).toContain("不在范围");
+			expect(blockerSection).toContain("gh issue list -R <owner/repo> --state open");
+			expect(blockerSection).toContain("NEVER run raw `gh issue create`");
+
+			blockerSections.push(blockerSection);
+		}
+
+		const baseline = blockerSections[0]!;
+		for (const section of blockerSections.slice(1)) {
+			expect(section).toBe(baseline);
+		}
+	});
+
+	test("review seat prompt renders cleanly and never mentions tally_wait_upstream", async () => {
+		const template = await loadPromptTemplate("review", null);
+		const rendered = renderTemplate(template, SAMPLE_VARS.review);
+
+		expect(rendered).not.toMatch(/\{\{[A-Za-z0-9_]+\}\}/);
+		expect(rendered).toContain("tally_verdict");
+		expect(rendered).not.toContain("tally_wait_upstream");
+		expect(rendered).not.toContain("## Blocker & Escalation Rules");
+	});
+});

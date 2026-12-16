@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { GHC_LABEL, type IssueData, MERGE_QUEUE_LABELS, type MergedPr, type PrData } from "./github.ts";
+import { GHC_LABEL, type IssueData, type MergedPr, type PrData } from "./github.ts";
 import { checkTreePr, firstLine } from "./pr.ts";
 import { parseRef, type Ref, type Repo } from "./ref.ts";
 import { appendTreePrCloses, missingTreePrCloses, openTreePrs, renderTreePrBody, syncTreePrCloses, treePrLines } from "./tree-pr.ts";
@@ -154,52 +154,49 @@ describe("tree PR body", () => {
     expect(added).toEqual([]);
   });
 
-  test("openTreePrs atomically applies ghc, preparing, and ready when the repo has a label merge queue, and only ghc otherwise", async () => {
-    const ensuredWithQueue: { repo: Repo; name: string; color?: string; description?: string }[] = [];
-    const atomicCallsWithQueue: { ref: Ref; labels: readonly string[] }[] = [];
+  test("openTreePrs sorts repos by lowercase canonical key and only applies ghc even on label-queue repos", async () => {
+    const zeta = { owner: "Beta", name: "zeta" };
+    const createdOrder: string[] = [];
+    const ensured: { repo: Repo; name: string }[] = [];
+    const atomicCalls: { ref: Ref; labels: readonly string[] }[] = [];
+    let prNum = 90;
     const root = issue(1, { title: "Ship search", body: "## 目标\nx", labels: [GHC_LABEL] });
-    const openedWithQueue = await openTreePrs(root.ref, [repo], {
+    const opened = await openTreePrs(root.ref, [zeta, lib, repo], {
       getIssue: async () => root,
       repoDefaultBranch: async () => "main",
       transitMerge: async () => null,
-      createPr: async () => "https://github.com/acme/app/pull/90\n",
-      ensureLabel: async (r, name, color, description) => {
-        ensuredWithQueue.push({ repo: r, name, color, description });
+      createPr: async ({ repo: r }) => {
+        createdOrder.push(`${r.owner}/${r.name}`);
+        prNum += 1;
+        return `https://github.com/${r.owner}/${r.name}/pull/${prNum}\n`;
+      },
+      ensureLabel: async (r, name) => {
+        ensured.push({ repo: r, name });
       },
       addLabel: async () => {
         throw new Error("addLabel must not be called when addLabels is provided");
       },
       addLabels: async (r, labels) => {
-        atomicCallsWithQueue.push({ ref: r, labels });
+        atomicCalls.push({ ref: r, labels });
       },
       repoHasLabelMergeQueue: async () => true,
     });
-    expect(openedWithQueue).toEqual([{ repo, pr: { repo, number: 90 }, url: "https://github.com/acme/app/pull/90" }]);
-    expect(ensuredWithQueue.map((x) => x.name)).toEqual([GHC_LABEL, MERGE_QUEUE_LABELS.preparing]);
-    expect(atomicCallsWithQueue).toEqual([
-      { ref: { repo, number: 90 }, labels: [GHC_LABEL, MERGE_QUEUE_LABELS.preparing, MERGE_QUEUE_LABELS.ready] },
+    expect(createdOrder).toEqual(["acme/app", "acme/lib", "Beta/zeta"]);
+    expect(opened.map((o) => `${o.repo.owner}/${o.repo.name}#${o.pr.number}`)).toEqual([
+      "acme/app#91",
+      "acme/lib#92",
+      "Beta/zeta#93",
     ]);
-
-    const ensuredWithoutQueue: string[] = [];
-    const atomicCallsWithoutQueue: { ref: Ref; labels: readonly string[] }[] = [];
-    await openTreePrs(root.ref, [repo], {
-      getIssue: async () => root,
-      repoDefaultBranch: async () => "main",
-      transitMerge: async () => null,
-      createPr: async () => "https://github.com/acme/app/pull/91\n",
-      ensureLabel: async (_r, name) => {
-        ensuredWithoutQueue.push(name);
-      },
-      addLabel: async () => {
-        throw new Error("addLabel must not be called when addLabels is provided");
-      },
-      addLabels: async (r, labels) => {
-        atomicCallsWithoutQueue.push({ ref: r, labels });
-      },
-      repoHasLabelMergeQueue: async () => false,
-    });
-    expect(ensuredWithoutQueue).toEqual([GHC_LABEL]);
-    expect(atomicCallsWithoutQueue).toEqual([{ ref: { repo, number: 91 }, labels: [GHC_LABEL] }]);
+    expect(ensured).toEqual([
+      { repo, name: GHC_LABEL },
+      { repo: lib, name: GHC_LABEL },
+      { repo: zeta, name: GHC_LABEL },
+    ]);
+    expect(atomicCalls).toEqual([
+      { ref: { repo, number: 91 }, labels: [GHC_LABEL] },
+      { ref: { repo: lib, number: 92 }, labels: [GHC_LABEL] },
+      { ref: { repo: zeta, number: 93 }, labels: [GHC_LABEL] },
+    ]);
   });
 
   test("missingTreePrCloses and appendTreePrCloses preserve existing sections and idempotently append new sub-issue Closes lines", () => {

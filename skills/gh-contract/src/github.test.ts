@@ -9,6 +9,9 @@ import {
   getIssue,
   getPr,
   issueState,
+  KEEPALIVE_MARKER,
+  postQueueKeepalive,
+  prBehindBy,
   prLabelsRest,
   prMergeableRest,
 } from "./github.ts";
@@ -138,6 +141,7 @@ describe("github lean GraphQL reads, REST helpers, and mutations", () => {
               baseRefName: "tree/acme-app-7",
               baseRefOid: "b".repeat(40),
               mergeable: "MERGEABLE",
+              mergeStateStatus: "CLEAN",
               isMergeQueueEnabled: false,
               isInMergeQueue: false,
               mergeQueueEntry: null,
@@ -146,7 +150,16 @@ describe("github lean GraphQL reads, REST helpers, and mutations", () => {
               headRepository: { name: "app", owner: { login: "acme" } },
               repository: { defaultBranchRef: { name: "main" } },
               commits: {
-                nodes: [{ commit: { oid: "a".repeat(40), tree: { oid: "c".repeat(40) }, statusCheckRollup: null } }],
+                nodes: [
+                  {
+                    commit: {
+                      oid: "a".repeat(40),
+                      committedDate: "2026-12-01T10:00:00Z",
+                      tree: { oid: "c".repeat(40) },
+                      statusCheckRollup: null,
+                    },
+                  },
+                ],
               },
               closingIssuesReferences: {
                 pageInfo: { hasNextPage: false, endCursor: null },
@@ -164,6 +177,10 @@ describe("github lean GraphQL reads, REST helpers, and mutations", () => {
       },
     });
     expect(queries).toHaveLength(1);
+    expect(queries[0]).toContain("mergeStateStatus");
+    expect(queries[0]).toContain("committedDate");
+    expect(pr.mergeStateStatus).toBe("CLEAN");
+    expect(pr.headCommittedAt).toBe("2026-12-01T10:00:00Z");
     expect(pr.closingIssues).toEqual([issueRef]);
     expect(pr.files).toEqual(["src/a.ts"]);
     expect(pr.commits).toEqual(["a".repeat(40)]);
@@ -304,6 +321,39 @@ describe("github lean GraphQL reads, REST helpers, and mutations", () => {
       ["api", "/repos/acme/app/issues/12/labels?per_page=100"],
       ["api", "/repos/acme/app/pulls/12"],
     ]);
+
+    const compareCalls: (readonly string[])[] = [];
+    const behind = await prBehindBy(prRef, "main", "tree/acme-app-7", {
+      ghJson: async (args) => {
+        compareCalls.push(args);
+        return { behind_by: 3 };
+      },
+    });
+    const aligned = await prBehindBy(prRef, "main", "a".repeat(40), {
+      ghJson: async (args) => {
+        compareCalls.push(args);
+        return { behind_by: 0 };
+      },
+    });
+    const missingBehind = await prBehindBy(prRef, "main", "a".repeat(40), {
+      ghJson: async () => ({}),
+    });
+    expect(behind).toBe(3);
+    expect(aligned).toBe(0);
+    expect(missingBehind).toBeNull();
+    expect(compareCalls).toEqual([
+      ["api", "/repos/acme/app/compare/main...tree%2Facme-app-7"],
+      ["api", `/repos/acme/app/compare/main...${"a".repeat(40)}`],
+    ]);
+
+    const posted: { ref: typeof prRef; body: string }[] = [];
+    await postQueueKeepalive(prRef, {
+      postComment: async (r, body) => {
+        posted.push({ ref: r, body });
+        return "https://github.com/acme/app/pull/12#issuecomment-1";
+      },
+    });
+    expect(posted).toEqual([{ ref: prRef, body: KEEPALIVE_MARKER }]);
   });
 
   test("mutation helpers create managed issues, attach sub-issues, and create or update PRs", async () => {

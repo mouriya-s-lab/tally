@@ -23,6 +23,7 @@ export type ConductorPolicy = {
 	readonly landTimeoutSeconds: number;
 	readonly seatIdleTimeoutSeconds: number;
 	readonly waitStallTimeoutSeconds: number;
+	readonly queueWaitStallTimeoutSeconds?: number;
 	readonly maxReviewCycles: number;
 	readonly maxReplayAttempts: number;
 	readonly maxCiFixCycles: number;
@@ -111,6 +112,7 @@ export type TransitRecord = {
 	readonly lastFailedHead: string | null;
 	readonly conflictFixCycles?: number;
 	readonly lastConflictHead?: string | null;
+	readonly openPrHeads?: string | null;
 	readonly runs: RunMark | null;
 	readonly lastError: string | null;
 	readonly lastSessionId: string | null;

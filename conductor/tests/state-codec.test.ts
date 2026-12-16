@@ -114,6 +114,7 @@ describe("state.json through the store", () => {
 					lastFailedHead: "acme/app@abc",
 					conflictFixCycles: 1,
 					lastConflictHead: "acme/app#30@abc",
+					openPrHeads: "acme/app@abc",
 					runs: { mark: "m", count: 2 },
 					lastError: "e",
 					lastSessionId: "sess",
@@ -175,11 +176,13 @@ describe("state.json through the store", () => {
 		const withoutConflictFields = JSON.parse(JSON.stringify(b));
 		delete withoutConflictFields.transit.conflictFixCycles;
 		delete withoutConflictFields.transit.lastConflictHead;
+		delete withoutConflictFields.transit.openPrHeads;
 		const parsedCompat = parseAgendaState(withoutConflictFields);
 		expect(parsedCompat.ok).toBe(true);
 		if (parsedCompat.ok) {
 			expect(parsedCompat.value.transit.conflictFixCycles).toBe(0);
 			expect(parsedCompat.value.transit.lastConflictHead).toBeNull();
+			expect(parsedCompat.value.transit.openPrHeads).toBeNull();
 		}
 	});
 });

@@ -9,6 +9,7 @@ export const DEFAULT_POLICY: ConductorPolicy = {
 	landTimeoutSeconds: 1800,
 	seatIdleTimeoutSeconds: 600,
 	waitStallTimeoutSeconds: 1200,
+	queueWaitStallTimeoutSeconds: 7200,
 	maxReviewCycles: 3,
 	maxReplayAttempts: 2,
 	maxCiFixCycles: 3,
@@ -171,6 +172,12 @@ export function parsePolicyObject(raw: unknown, base: ConductorPolicy = DEFAULT_
 	if (!seatIdleTimeoutSeconds.ok) return seatIdleTimeoutSeconds;
 	const waitStallTimeoutSeconds = positiveInt(rec.value.waitStallTimeoutSeconds, "waitStallTimeoutSeconds", base.waitStallTimeoutSeconds);
 	if (!waitStallTimeoutSeconds.ok) return waitStallTimeoutSeconds;
+	const queueWaitStallTimeoutSeconds = positiveInt(
+		rec.value.queueWaitStallTimeoutSeconds,
+		"queueWaitStallTimeoutSeconds",
+		base.queueWaitStallTimeoutSeconds ?? 7200,
+	);
+	if (!queueWaitStallTimeoutSeconds.ok) return queueWaitStallTimeoutSeconds;
 	const maxReviewCycles = positiveInt(rec.value.maxReviewCycles, "maxReviewCycles", base.maxReviewCycles);
 	if (!maxReviewCycles.ok) return maxReviewCycles;
 	const maxReplayAttempts = positiveInt(rec.value.maxReplayAttempts, "maxReplayAttempts", base.maxReplayAttempts);
@@ -199,6 +206,7 @@ export function parsePolicyObject(raw: unknown, base: ConductorPolicy = DEFAULT_
 			landTimeoutSeconds: landTimeoutSeconds.value,
 			seatIdleTimeoutSeconds: seatIdleTimeoutSeconds.value,
 			waitStallTimeoutSeconds: waitStallTimeoutSeconds.value,
+			queueWaitStallTimeoutSeconds: queueWaitStallTimeoutSeconds.value,
 			maxReviewCycles: maxReviewCycles.value,
 			maxReplayAttempts: maxReplayAttempts.value,
 			maxCiFixCycles: maxCiFixCycles.value,

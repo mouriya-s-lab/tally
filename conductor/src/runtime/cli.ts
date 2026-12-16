@@ -9,7 +9,7 @@ import { lastProgressAt, pauseAgenda, retryAgenda } from "../domain/machine.ts";
 import { type AgendaLaunch, type AgendaState, type ConductorPolicy, EMPTY_LAUNCH, type HarnessSpec } from "../domain/types.ts";
 import { isProcessAlive, killProcessTree, signalProcess } from "../ports/flock.ts";
 import { createSeatHost } from "../ports/seat-host.ts";
-import { createLiveTallyContractPort } from "../ports/tally-contract.ts";
+import { createLiveTallyContractPort, type TallyContractPort } from "../ports/tally-contract.ts";
 import { createWorktreeManager } from "../ports/worktrees.ts";
 import { expandPath, loadConductorConfig } from "./config.ts";
 import { runAgendaDaemon } from "./daemon.ts";
@@ -238,6 +238,7 @@ export async function haltAgenda(options: {
 	readonly mode: "pause" | "stop";
 	readonly force: boolean;
 	readonly graceMs: number;
+	readonly contract?: Pick<TallyContractPort, "loadGraph" | "openHeldTransitPrs" | "releaseTransitTransaction">;
 }): Promise<HaltOutcome> {
 	const rootKey = refKey(options.ref);
 	const agendaId = agendaIdForRef(options.ref);
@@ -297,6 +298,27 @@ export async function haltAgenda(options: {
 			await worktrees.discardStale(worktreeAgendaDir(options.dataDir, agendaId));
 			const loaded = await loadAgendaState(options.dataDir, agendaId);
 			if (loaded.ok && loaded.value !== null && loaded.value.status !== targetStatus) {
+				if (options.mode === "stop" && loaded.value.transit.stage.kind !== "done") {
+					try {
+						const contract = options.contract ?? createLiveTallyContractPort();
+						const graph = await contract.loadGraph(options.ref);
+						const heldPrs = await contract.openHeldTransitPrs(graph);
+						if (heldPrs.length > 0) {
+							await contract.releaseTransitTransaction(heldPrs);
+							await appendAgendaEvent(options.dataDir, agendaId, {
+								kind: "transit_locks_released",
+								target: loaded.value.transit.key,
+								detail: heldPrs.map(refKey).join(", "),
+							});
+						}
+					} catch (error) {
+						await appendAgendaEvent(options.dataDir, agendaId, {
+							kind: "transit_locks_release_failed",
+							target: loaded.value.transit.key,
+							detail: error instanceof Error ? error.message : String(error),
+						});
+					}
+				}
 				const now = Date.now();
 				const next: AgendaState =
 					options.mode === "pause"

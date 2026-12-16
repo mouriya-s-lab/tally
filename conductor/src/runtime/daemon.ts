@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import {
 	createTickCache,
@@ -55,7 +56,7 @@ import {
 } from "../domain/types.ts";
 import type { EvidenceInput, SeatHost, SeatLaunchRequest, SeatOutcome } from "../ports/seat-host.ts";
 import type { TallyContractPort } from "../ports/tally-contract.ts";
-import type { WorktreeSpec } from "../ports/worktrees.ts";
+import type { WorktreeManager, WorktreeSpec } from "../ports/worktrees.ts";
 import { expandPath } from "./config.ts";
 import {
 	type AgendaEvent,
@@ -74,6 +75,7 @@ export type DaemonOptions = {
 	readonly policy: ConductorPolicy;
 	readonly contract: TallyContractPort;
 	readonly seatHost: SeatHost;
+	readonly worktrees?: WorktreeManager;
 	readonly launch?: AgendaLaunch;
 	readonly configLaunch?: AgendaLaunch;
 	readonly once?: boolean;
@@ -270,6 +272,25 @@ function materializedSeatFields(materialized: MaterializedIssueContext | null): 
 		contractRefs: materialized.contractRefs,
 		intent: materialized.intent,
 		sessions: materialized.sessions,
+	};
+}
+
+function seatSpecSummary(spec: TallyNodeSpec): Omit<TallyNodeSpec, "body" | "comments"> {
+	return {
+		ref: spec.ref,
+		key: spec.key,
+		title: spec.title,
+		state: spec.state,
+		kind: spec.kind,
+		parent: spec.parent,
+		codeRepo: spec.codeRepo,
+		targetBase: spec.targetBase,
+		dependsOn: spec.dependsOn,
+		composed: spec.composed,
+		faces: spec.faces,
+		hasExternalFace: spec.hasExternalFace,
+		bodyRev: spec.bodyRev,
+		url: spec.url,
 	};
 }
 
@@ -704,7 +725,6 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 									detail: resolving.detail,
 									remainingCount: resolving.remainingCount,
 									items,
-									body: g.rootBody ?? "",
 									workspace: seatLaunch.workspace,
 									stage: state.transit.stage,
 								}),
@@ -811,7 +831,6 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 								recordIssueKey: recordIssue.key,
 								transitBranch: g.transitBranch,
 								items,
-								body: materialized?.rewrittenBody ?? recordIssue.body ?? "",
 								...materializedSeatFields(materialized),
 								workspace: seatLaunch.workspace,
 								stage: state.transit.stage,
@@ -872,11 +891,10 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 								prKey,
 								prUrl,
 								mode,
-								body: materialized?.rewrittenBody ?? spec.body ?? "",
 								...materializedSeatFields(materialized),
 								workspace: seatLaunch.workspace,
 								stage: state.items[targetKey]?.stage,
-								spec,
+								spec: seatSpecSummary(spec),
 							}),
 						onVerdict: async (input) => {
 							try {
@@ -939,11 +957,10 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 							prKey: currentPrRef !== null ? refKey(currentPrRef) : "none",
 							prUrl: currentPrUrl ?? "none",
 							targetBase: spec.targetBase,
-							body: materialized?.rewrittenBody ?? spec.body ?? "",
 							...materializedSeatFields(materialized),
 							workspace: seatLaunch.workspace,
 							stage: currentItem?.stage,
-							spec,
+							spec: seatSpecSummary(spec),
 						});
 					},
 					onOpenPr: async (input) => {
@@ -977,6 +994,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 		};
 
 		const runAction = async (
+			g: TallyGraph,
 			effect: Exclude<ConductorEffect, { readonly kind: "launch_seat" }>,
 			activePolicy: ConductorPolicy,
 		): Promise<EffectResult> => {
@@ -993,15 +1011,44 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 			});
 			switch (effect.kind) {
 				case "replay_evidence": {
-					const report = await contract.replayEvidence(effect.ref, { staleOnly: true });
-					const failed = report.replayed.filter((r) => !r.ok);
-					if (report.check.complete && failed.length === 0) return done(null);
-					return done(
-						[
-							...failed.map((f) => `${f.sourceRecordId}: ${f.error}`),
-							...report.manual.map((m) => `结果 ${m.outcomeId} 需人工重采：${m.reason}`),
-						].join("；") || "回放后证据仍不齐全",
+					const runReplay = async (checkout?: string): Promise<EffectResult> => {
+						const report = await contract.replayEvidence(
+							effect.ref,
+							checkout === undefined ? { staleOnly: true } : { staleOnly: true, checkout },
+						);
+						const failed = report.replayed.filter((r) => !r.ok);
+						if (report.check.complete && failed.length === 0) return done(null);
+						return done(
+							[
+								...failed.map((f) => `${f.sourceRecordId}: ${f.error}`),
+								...report.manual.map((m) => `结果 ${m.outcomeId} 需人工重采：${m.reason}`),
+							].join("；") || "回放后证据仍不齐全",
+						);
+					};
+					if (options.worktrees === undefined) {
+						return await runReplay();
+					}
+					const targetRepo =
+						(g.integrationNode !== null && sameRef(effect.ref, g.integrationNode.ref)
+							? g.integrationNode.codeRepo
+							: g.nodes.find((n) => sameRef(n.ref, effect.ref))?.codeRepo) ?? effect.ref.repo;
+					const replayDir = join(options.dataDir, "worktrees", agendaId, `replay-${randomUUID().slice(0, 8)}`);
+					const checkoutPath = join(replayDir, "checkout");
+					const prepared = await options.worktrees.prepare(
+						checkoutPath,
+						{ kind: "base_readonly", repo: targetRepo, targetBase: g.transitBranch },
+						{ worktreeDir: replayDir },
 					);
+					if (!prepared.ok) {
+						await options.worktrees.discardStale(replayDir).catch(() => {});
+						return done(`回放证据检出失败：${prepared.error}`);
+					}
+					try {
+						return await runReplay(prepared.value.path);
+					} finally {
+						await options.worktrees.release(prepared.value).catch(() => {});
+						await options.worktrees.discardStale(replayDir).catch(() => {});
+					}
 				}
 				case "publish_evidence": {
 					const published = await contract.publishEvidence(effect.ref);
@@ -1072,7 +1119,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 			inflight.set(effect.targetKey, effect.kind);
 			if (effect.kind !== "launch_seat") {
 				await emit(`${effect.kind}_started`, effect.mark, effect.targetKey);
-				const result = await runAction(effect, activePolicy).catch(
+				const result = await runAction(g, effect, activePolicy).catch(
 					(error): EffectResult => ({
 						kind: "action_finished",
 						targetKey: effect.targetKey,

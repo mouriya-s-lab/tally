@@ -15,6 +15,7 @@ import {
 	type MaterializedIssueContext,
 	type MaterializeIssueInput,
 	MERGE_QUEUE_LABELS,
+	type ReplayOptions,
 	refKey,
 	type TallyGraph,
 	type TallyNodeSpec,
@@ -2383,6 +2384,395 @@ describe("seat supervision", () => {
 		expect(cliReleased).toEqual(["acme/app#30"]);
 		const after = await loadAgendaState(r2.dataDir, agendaIdForRef(tree.root));
 		expect(after.ok && after.value?.status).toBe("stopped");
+	}, 60_000);
+
+	test("seatContext omits duplicated body and spec body/comments for deliver, review, acceptance, and conflict_fix while keeping live fields and preserving ci_fix body", async () => {
+		const r = rig("seat-context-dedup", "submit");
+		const transit = "tree/acme-app-1";
+		const transitSha = r.pushBranch(transit, "transit.txt");
+		const prBranch = "tally/acme-app-2";
+		const prSha = r.pushBranch(prBranch, "pr.txt");
+		git(r.remote, "update-ref", "refs/pull/22/head", prSha);
+		const wsDir = join(r.dir, "ws");
+		mkdirSync(wsDir, { recursive: true });
+
+		const rootBodyText = "## 原始意图\n树根完整正文用于 ci_fix 与 conflict_fix 验证";
+		const childBodyText = "## 预期结果\n- 结果 1 [新]：交付与审查正文去重";
+		const accBodyText = "## 预期结果\n- 结果 1 [新]：验收正文去重";
+		const c2 = child(2, {
+			body: childBodyText,
+			comments: [
+				{
+					id: 201,
+					author: "alice",
+					body: "child comment text",
+					createdAt: "2026-12-01T00:00:00Z",
+					url: "https://github.com/acme/app/issues/2#issuecomment-201",
+				},
+			],
+		});
+		const acc = child(3, {
+			kind: "integration",
+			composed: [c2.ref],
+			body: accBodyText,
+		});
+		const tree: TallyGraph = {
+			...treeGraph([c2], acc),
+			rootBody: rootBodyText,
+		};
+
+		const seatContexts: Record<string, Readonly<Record<string, unknown>>> = {};
+		let deliverDone = false;
+		let verdictDone = false;
+		let landed = false;
+		let transitPhase: "ci" | "conflict" | "acceptance" | "done" = "ci";
+
+		const port = contract({
+			loadGraph: async () => tree,
+			materializeIssue: async (input): Promise<MaterializedIssueContext> => {
+				const sceneDir = join(input.outDir, "scene");
+				const attFile = join(input.outDir, "attachments", "001-shot.png");
+				const intentFile = join(input.outDir, "intent.md");
+				const refFile = join(input.outDir, "refs", "ref-1.md");
+				return {
+					dir: input.outDir,
+					rewrittenBody: `${input.issue.body}\n[rewritten]`,
+					scene: {
+						url: `https://silo.example.invalid/${"b".repeat(64)}.tar.gz`,
+						sha256: "b".repeat(64),
+						from: "acme/app#1",
+						outcome: {
+							kind: "extracted",
+							dir: sceneDir,
+							drift: { same: 1, changed: 0, deleted: 0, unchecked: 0, reference: 0 },
+							changed: [],
+						},
+					},
+					attachments: [{ url: "https://github.com/user-attachments/assets/shot.png", file: attFile, error: null }],
+					contractRefs: [{ ref: "acme/app#1 决策 1 §1", file: refFile, error: null }],
+					intent: { from: "acme/app#1", file: intentFile },
+					sessions: [{ harness: "omp", id: "sess-1", from: "acme/app#1", log: "/tmp/s.jsonl" }],
+					notes: [],
+					warnings: [],
+					lines: [`原始意图：${intentFile}`],
+				};
+			},
+			assessItem: async (): Promise<ItemAssessment> => {
+				if (landed) return merged(r);
+				if (!deliverDone) {
+					if (r.entries().some((e) => e.role === "deliver")) {
+						deliverDone = true;
+					} else {
+						return { kind: "needs_implementation", pr: null, reason: "还没有 PR" };
+					}
+				}
+				const pr = prSnap(22, prSha, { headRefName: prBranch, baseRefName: transit });
+				if (!verdictDone) {
+					return { kind: "needs_review", pr, review: { kind: "missing", reason: "no review" }, mode: "full" };
+				}
+				return { kind: "ready_to_land", pr };
+			},
+			postVerdict: async () => {
+				verdictDone = true;
+				return { header: "Gate", url: "https://github.com/acme/app/pull/22#issuecomment-1", patchId: P1, patchIdU0: P1 };
+			},
+			landPr: async () => {
+				landed = true;
+				return { kind: "merged", head: prSha, rebased: false, patchId: P1 };
+			},
+			assessTransit: async (): Promise<TransitAssessment> => {
+				if (!landed) return { kind: "waiting_items", unmerged: [c2.key] };
+				if (transitPhase === "ci") {
+					if (r.entries().some((e) => e.role === "ci_fix")) {
+						transitPhase = "conflict";
+					} else {
+						return { kind: "ci_failed", head: `acme/app@${transitSha}`, failedChecks: ["test"], prs: [ref(30)] };
+					}
+				}
+				if (transitPhase === "conflict") {
+					if (r.entries().some((e) => e.role === "conflict_fix")) {
+						transitPhase = "acceptance";
+					} else {
+						return {
+							kind: "needs_conflict_resolution",
+							head: `acme/app@${transitSha}`,
+							conflicts: [
+								{
+									pr: ref(30),
+									repo,
+									baseBranch: "main",
+									headRefName: transit,
+									headRefOid: transitSha,
+									detail: "Conflicting files: README.md",
+								},
+							],
+						};
+					}
+				}
+				if (transitPhase === "acceptance") {
+					if (r.entries().some((e) => e.role === "acceptance")) {
+						transitPhase = "done";
+					} else {
+						return {
+							kind: "needs_evidence",
+							target: acc.ref,
+							reasons: ["结果 1 缺少证据"],
+							nextActions: [],
+							check: check(false),
+						};
+					}
+				}
+				return { kind: "closed" };
+			},
+		});
+
+		const baseHost = r.seatHost();
+		const spyHost: SeatHost = {
+			...baseHost,
+			launch(req, onDone) {
+				return baseHost.launch(
+					{
+						...req,
+						brief: async (wt, comps) => {
+							const rendered = await req.brief(wt, comps);
+							seatContexts[req.role] = JSON.parse(await req.seatContext()) as Readonly<Record<string, unknown>>;
+							return rendered;
+						},
+					},
+					onDone,
+				);
+			},
+		};
+
+		const res = await runAgendaDaemon({
+			rootRef: tree.root,
+			dataDir: r.dataDir,
+			policy,
+			contract: port,
+			seatHost: spyHost,
+			launch: { configPath: null, harness: null, promptsDir: null, workspace: wsDir, repos: {}, env: {} },
+			log: () => {},
+		});
+		expect(res.ok).toBe(true);
+		if (!res.ok) return;
+		expect(res.value.state.status).toBe("completed");
+
+		for (const role of ["deliver", "review", "acceptance", "conflict_fix"] as const) {
+			const ctx = seatContexts[role];
+			expect(ctx).toBeDefined();
+			expect("body" in ctx!).toBe(false);
+			expect(ctx?.role).toBe(role);
+			expect(ctx?.workspace).toBe(wsDir);
+			expect(ctx?.stage).toBeDefined();
+		}
+
+		for (const role of ["deliver", "review"] as const) {
+			const ctx = seatContexts[role]!;
+			const specObj = ctx.spec as Readonly<Record<string, unknown>>;
+			expect(specObj).toBeDefined();
+			expect("body" in specObj).toBe(false);
+			expect("comments" in specObj).toBe(false);
+			expect(specObj.key).toBe(c2.key);
+			expect(specObj.title).toBe(c2.title);
+			expect(specObj.targetBase).toBe(transit);
+			expect(typeof ctx.fetchedDir).toBe("string");
+			expect(typeof ctx.sceneDir).toBe("string");
+			expect(Array.isArray(ctx.attachments)).toBe(true);
+			expect(Array.isArray(ctx.contractRefs)).toBe(true);
+			expect(ctx.intent).toBeDefined();
+			expect(Array.isArray(ctx.sessions)).toBe(true);
+		}
+		expect(seatContexts.deliver?.targetBase).toBe(transit);
+		expect(seatContexts.deliver?.prKey).toBe("none");
+		expect(seatContexts.deliver?.prUrl).toBe("none");
+		expect(seatContexts.review?.prKey).toBe("acme/app#22");
+		expect(seatContexts.review?.prUrl).toBe("https://github.com/acme/app/pull/22");
+
+		const accCtx = seatContexts.acceptance!;
+		expect(typeof accCtx.fetchedDir).toBe("string");
+		expect(typeof accCtx.sceneDir).toBe("string");
+		expect(Array.isArray(accCtx.attachments)).toBe(true);
+		expect(Array.isArray(accCtx.contractRefs)).toBe(true);
+		expect(accCtx.intent).toBeDefined();
+		expect(Array.isArray(accCtx.sessions)).toBe(true);
+
+		const conflictCtx = seatContexts.conflict_fix!;
+		expect(conflictCtx.prKey).toBe("acme/app#30");
+		expect(conflictCtx.prUrl).toBe("https://github.com/acme/app/pull/30");
+		expect(conflictCtx.baseBranch).toBe("main");
+		expect(conflictCtx.headRefName).toBe(transit);
+		expect(r.entries().find((e) => e.role === "conflict_fix")?.brief).toContain(rootBodyText);
+
+		const ciCtx = seatContexts.ci_fix;
+		expect(ciCtx).toBeDefined();
+		expect("body" in ciCtx!).toBe(true);
+		expect(ciCtx?.body).toBe(rootBodyText);
+		expect(ciCtx?.transitBranch).toBe(transit);
+		expect(ciCtx?.workspace).toBe(wsDir);
+		expect(ciCtx?.stage).toBeDefined();
+	}, 60_000);
+
+	test("replay_evidence binds a temporary read-only transit checkout from a non-git cwd, cleans up after success and error, and preserves fallback without worktrees", async () => {
+		const transit = "tree/acme-app-1";
+		const acc = child(4, { kind: "integration", composed: [ref(2)] });
+		const tree = treeGraph([child(2)], acc);
+
+		const rOk = rig("replay-checkout-ok", "submit");
+		const transitShaOk = rOk.pushBranch(transit, "transit-ok.txt");
+		const nonGitDir = join(rOk.dir, "non-git-cwd");
+		mkdirSync(nonGitDir, { recursive: true });
+		const prevCwd = process.cwd();
+
+		const okObserved: { opts: ReplayOptions | undefined; checkout: string | null; head: string | null } = {
+			opts: undefined,
+			checkout: null,
+			head: null,
+		};
+		let okCleanedBeforeNextAssess = false;
+		let okReplayed = false;
+
+		process.chdir(nonGitDir);
+		try {
+			expect(Bun.spawnSync(["git", "rev-parse", "--git-dir"], { cwd: process.cwd() }).exitCode).not.toBe(0);
+
+			const portOk = contract({
+				loadGraph: async () => tree,
+				assessItem: async () => merged(rOk),
+				assessTransit: async (): Promise<TransitAssessment> => {
+					if (!okReplayed) {
+						return { kind: "evidence_replayable", target: acc.ref, runnableCount: 1, manualCount: 0, check: check(false) };
+					}
+					okCleanedBeforeNextAssess =
+						okObserved.checkout !== null && !existsSync(okObserved.checkout) && !existsSync(dirname(okObserved.checkout));
+					return { kind: "closed" };
+				},
+				replayEvidence: async (target, opts) => {
+					okObserved.opts = opts;
+					okObserved.checkout = opts?.checkout ?? null;
+					expect(okObserved.checkout).not.toBeNull();
+					expect(existsSync(okObserved.checkout!)).toBe(true);
+					okObserved.head = git(okObserved.checkout!, "rev-parse", "HEAD");
+					okReplayed = true;
+					return {
+						targetRef: refKey(target),
+						issueRef: refKey(target),
+						replayed: [{ sourceRecordId: "rec-1", ok: true, exitCode: 0, command: "bun test" }],
+						manual: [],
+						unpushed: [],
+						check: check(true),
+					};
+				},
+			});
+
+			const resOk = await runAgendaDaemon({
+				rootRef: tree.root,
+				dataDir: rOk.dataDir,
+				policy,
+				contract: portOk,
+				seatHost: rOk.seatHost(),
+				worktrees: rOk.worktrees,
+				log: () => {},
+			});
+			expect(resOk.ok).toBe(true);
+			if (!resOk.ok) return;
+			expect(resOk.value.exitCode).toBe(0);
+			expect(resOk.value.state.status).toBe("completed");
+			expect(okObserved.opts?.staleOnly).toBe(true);
+			expect(okObserved.checkout).not.toBeNull();
+			expect(okObserved.checkout!.startsWith(join(rOk.dataDir, "worktrees", agendaIdForRef(tree.root), "replay-"))).toBe(true);
+			expect(okObserved.head).toBe(transitShaOk);
+			expect(okCleanedBeforeNextAssess).toBe(true);
+			expect(existsSync(okObserved.checkout!)).toBe(false);
+			expect(existsSync(dirname(okObserved.checkout!))).toBe(false);
+
+			const rErr = rig("replay-checkout-throw", "submit");
+			const transitShaErr = rErr.pushBranch(transit, "transit-err.txt");
+			const errObserved: { checkout: string | null; head: string | null } = { checkout: null, head: null };
+			let errCleanedBeforeNextAssess = false;
+			let errAttempted = false;
+			const errEvents: AgendaEvent[] = [];
+
+			const portErr = contract({
+				loadGraph: async () => tree,
+				assessItem: async () => merged(rErr),
+				assessTransit: async (): Promise<TransitAssessment> => {
+					if (!errAttempted) {
+						return { kind: "evidence_replayable", target: acc.ref, runnableCount: 1, manualCount: 0, check: check(false) };
+					}
+					errCleanedBeforeNextAssess =
+						errObserved.checkout !== null && !existsSync(errObserved.checkout) && !existsSync(dirname(errObserved.checkout));
+					return { kind: "closed" };
+				},
+				replayEvidence: async (_target, opts) => {
+					errAttempted = true;
+					errObserved.checkout = opts?.checkout ?? null;
+					expect(errObserved.checkout).not.toBeNull();
+					expect(existsSync(errObserved.checkout!)).toBe(true);
+					errObserved.head = git(errObserved.checkout!, "rev-parse", "HEAD");
+					throw new Error("replay exploded");
+				},
+			});
+
+			const resErr = await runAgendaDaemon({
+				rootRef: tree.root,
+				dataDir: rErr.dataDir,
+				policy,
+				contract: portErr,
+				seatHost: rErr.seatHost(),
+				worktrees: rErr.worktrees,
+				log: () => {},
+				onEvent: (ev) => errEvents.push(ev),
+			});
+			expect(resErr.ok).toBe(true);
+			if (!resErr.ok) return;
+			expect(resErr.value.state.status).toBe("completed");
+			expect(errObserved.head).toBe(transitShaErr);
+			expect(errCleanedBeforeNextAssess).toBe(true);
+			expect(existsSync(errObserved.checkout!)).toBe(false);
+			expect(existsSync(dirname(errObserved.checkout!))).toBe(false);
+			expect(errEvents.some((ev) => ev.kind === "replay_evidence_done" && ev.detail.includes("replay exploded"))).toBe(true);
+
+			const rNoWt = rig("replay-no-worktrees", "submit");
+			let noWtOpts: ReplayOptions | undefined;
+			let noWtReplayed = false;
+			const portNoWt = contract({
+				loadGraph: async () => tree,
+				assessItem: async () => merged(rNoWt),
+				assessTransit: async (): Promise<TransitAssessment> =>
+					noWtReplayed
+						? { kind: "closed" }
+						: { kind: "evidence_replayable", target: acc.ref, runnableCount: 1, manualCount: 0, check: check(false) },
+				replayEvidence: async (target, opts) => {
+					noWtOpts = opts;
+					noWtReplayed = true;
+					return {
+						targetRef: refKey(target),
+						issueRef: refKey(target),
+						replayed: [{ sourceRecordId: "rec-2", ok: true, exitCode: 0, command: "bun test" }],
+						manual: [],
+						unpushed: [],
+						check: check(true),
+					};
+				},
+			});
+
+			const resNoWt = await runAgendaDaemon({
+				rootRef: tree.root,
+				dataDir: rNoWt.dataDir,
+				policy,
+				contract: portNoWt,
+				seatHost: rNoWt.seatHost(),
+				log: () => {},
+			});
+			expect(resNoWt.ok).toBe(true);
+			if (!resNoWt.ok) return;
+			expect(resNoWt.value.exitCode).toBe(0);
+			expect(resNoWt.value.state.status).toBe("completed");
+			expect(noWtOpts).toEqual({ staleOnly: true });
+			expect("checkout" in (noWtOpts ?? {})).toBe(false);
+		} finally {
+			process.chdir(prevCwd);
+		}
 	}, 60_000);
 });
 

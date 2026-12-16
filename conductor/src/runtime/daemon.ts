@@ -1,13 +1,16 @@
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import {
+	collectExternalDependencies,
 	createTickCache,
+	type IssueData,
 	type LandOutcome,
 	type MaterializedIssueContext,
 	type MaterializeIssueSlice,
 	MERGE_QUEUE_LABELS,
 	parseRef,
 	type Ref,
+	type ReplayOptions,
 	type Repo,
 	refKey,
 	repoKey,
@@ -31,13 +34,13 @@ import {
 	lastProgressAt,
 	markItemConflict,
 	newItem,
+	partitionDependencies,
 	pauseAgenda,
 	planEffects,
 	reconcileItem,
 	reconcileTransit,
 	resumeWaitTimestamps,
 	syncGraph,
-	unsatisfiedDependencies,
 	unsettledItems,
 } from "../domain/machine.ts";
 import { loadPromptTemplate, renderTemplate } from "../domain/prompts.ts";
@@ -50,13 +53,14 @@ import {
 	type EffectResult,
 	EMPTY_LAUNCH,
 	type ItemRecord,
+	type ItemStage,
 	type Millis,
 	type Result,
 	type SeatRole,
 } from "../domain/types.ts";
 import type { EvidenceInput, SeatHost, SeatLaunchRequest, SeatOutcome } from "../ports/seat-host.ts";
 import type { TallyContractPort } from "../ports/tally-contract.ts";
-import type { WorktreeManager, WorktreeSpec } from "../ports/worktrees.ts";
+import type { PreparedWorktree, WorktreeManager, WorktreeSpec } from "../ports/worktrees.ts";
 import { expandPath } from "./config.ts";
 import {
 	type AgendaEvent,
@@ -172,6 +176,14 @@ function describeTransitLand(outcome: TreeLandOutcome): string | null {
 function seatResult(outcome: SeatOutcome): Extract<EffectResult, { readonly kind: "seat_finished" }>["result"] {
 	switch (outcome.kind) {
 		case "handed_off":
+			if (outcome.handoff.kind === "wait_upstream") {
+				return {
+					kind: "waiting_external_deps",
+					waitingOn: outcome.handoff.issues.map(refKey),
+					reason: outcome.handoff.reason,
+					sessionId: outcome.sessionId,
+				};
+			}
 			return {
 				kind: "handed_off",
 				submittedPr: outcome.handoff.kind === "submit" ? outcome.handoff.prRef : null,
@@ -182,6 +194,40 @@ function seatResult(outcome: SeatOutcome): Extract<EffectResult, { readonly kind
 		case "aborted":
 			return { kind: "aborted", reason: outcome.reason, sessionId: outcome.sessionId };
 	}
+}
+
+function inTreeKeySet(g: TallyGraph): ReadonlySet<string> {
+	const keys = new Set<string>([g.rootKey]);
+	for (const n of g.nodes) keys.add(n.key);
+	if (g.integrationNode !== null) keys.add(g.integrationNode.key);
+	return keys;
+}
+
+function mergeWaitingKeys(a: readonly string[], b: readonly string[]): readonly string[] {
+	const out: string[] = [];
+	const seen = new Set<string>();
+	for (const key of [...a, ...b]) {
+		if (key === "" || seen.has(key)) continue;
+		seen.add(key);
+		out.push(key);
+	}
+	return out;
+}
+
+function externalOpenDepsForRefs(
+	refs: readonly Ref[],
+	inTreeKeys: ReadonlySet<string>,
+	closedExternalKeys: ReadonlySet<string>,
+): readonly string[] {
+	const out: string[] = [];
+	const seen = new Set<string>();
+	for (const r of refs) {
+		const key = refKey(r);
+		if (inTreeKeys.has(key) || closedExternalKeys.has(key) || seen.has(key)) continue;
+		seen.add(key);
+		out.push(key);
+	}
+	return out;
 }
 
 function deliveredLabel(item: ItemRecord): string | null {
@@ -437,12 +483,53 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 	let needGraphReload = false;
 	const dirtyItems = new Set<string>();
 	let dirtyTransit = false;
+	const externalDepState = new Map<string, "OPEN" | "CLOSED">();
+	const closedExternalKeys = new Set<string>();
+	const openExternalKeys = new Set<string>();
 	let waitingQueuePrs: readonly WaitingQueuePr[] = [];
 	let rateLimitStreak = 0;
 	let rateLimitedSince: Millis | null = null;
 	let rateLimitBackoffMs = 0;
 	let wokeFromExternalTimer = false;
 	let lastTickUnreadable = 0;
+
+	const resolveExternalDeps = async (g: TallyGraph, cache?: TickCache): Promise<void> => {
+		const extRefs = collectExternalDependencies(g);
+		for (const depRef of extRefs) {
+			const lower = refKey(depRef).toLowerCase();
+			if (externalDepState.has(lower)) continue;
+			const cached = cache?.issues.get(refKey(depRef));
+			if (cached !== undefined) {
+				externalDepState.set(lower, cached.state);
+				continue;
+			}
+			const st = await contract.issueState(depRef);
+			externalDepState.set(lower, st);
+		}
+		const inTreeLower = new Set<string>([
+			g.rootKey.toLowerCase(),
+			...g.nodes.map((n) => n.key.toLowerCase()),
+			...(g.integrationNode !== null ? [g.integrationNode.key.toLowerCase()] : []),
+		]);
+		const allRefs: readonly Ref[] = [
+			...(g.rootDependsOn ?? []),
+			...g.nodes.flatMap((n) => n.dependsOn),
+			...(g.integrationNode !== null ? g.integrationNode.dependsOn : []),
+		];
+		for (const depRef of allRefs) {
+			const key = refKey(depRef);
+			const lower = key.toLowerCase();
+			if (inTreeLower.has(lower)) continue;
+			const st = externalDepState.get(lower);
+			if (st === "CLOSED") {
+				closedExternalKeys.add(key);
+				openExternalKeys.delete(key);
+			} else {
+				openExternalKeys.add(key);
+				closedExternalKeys.delete(key);
+			}
+		}
+	};
 
 	const recordGitHubError = async (error: unknown, kind: "graph_error" | "assess_error", target?: string): Promise<boolean> => {
 		if (isGitHubRateLimitError(error)) {
@@ -487,22 +574,35 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 		if (pendingFiledNodes.length === 0) return { state: s, graph: g };
 		let nextGraph = g;
 		const items = { ...s.items };
+		let nextWaitingOn = s.waitingOn;
 		for (const entry of pendingFiledNodes.splice(0)) {
 			nextGraph = insertNodeIntoGraph(nextGraph, entry.node);
 			if (entry.node.kind === "integration") continue;
 			if (items[entry.node.key] !== undefined) continue;
 			const created = newItem(entry.node.key, now());
-			const waitingOn = unsatisfiedDependencies(entry.node, items);
-			items[entry.node.key] = reconcileItem(
-				created,
-				waitingOn.length > 0
-					? { kind: "waiting", waitingOn }
-					: { kind: "assessed", assessment: { kind: "needs_implementation", pr: null, reason: "尚未创建对应 PR" } },
-				activePolicy,
-				now(),
-			);
+			const inTreeKeys = inTreeKeySet(nextGraph);
+			const split = partitionDependencies(entry.node, items, inTreeKeys, closedExternalKeys);
+			if (split.external.length > 0) {
+				const stage: ItemStage = {
+					kind: "waiting_external_deps",
+					waitingOn: split.external,
+					reason: `等待外部前置 issue 关闭：${split.external.join(", ")}`,
+				};
+				items[entry.node.key] = { ...created, stage, revision: created.revision + 1, updatedAt: now() };
+				nextWaitingOn = mergeWaitingKeys(nextWaitingOn, split.external);
+				if (split.external.some((k) => !externalDepState.has(k.toLowerCase()))) needGraphReload = true;
+			} else {
+				items[entry.node.key] = reconcileItem(
+					created,
+					split.inTree.length > 0
+						? { kind: "waiting", waitingOn: split.inTree }
+						: { kind: "assessed", assessment: { kind: "needs_implementation", pr: null, reason: "尚未创建对应 PR" } },
+					activePolicy,
+					now(),
+				);
+			}
 		}
-		let nextState: AgendaState = { ...s, items };
+		let nextState: AgendaState = { ...s, items, waitingOn: nextWaitingOn };
 		const unmerged = unsettledItems(nextState);
 		if (unmerged.length > 0) {
 			nextState = {
@@ -592,6 +692,48 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 				} catch (error) {
 					return { ok: false, error: message(error) };
 				}
+			};
+
+		const waitUpstreamFor =
+			(g: TallyGraph) =>
+			async (input: { readonly issues: readonly Ref[]; readonly reason: string }): Promise<Result<void, string>> => {
+				const currentGraph = graph ?? g;
+				const inTreeLower = new Set<string>([
+					currentGraph.rootKey.toLowerCase(),
+					...currentGraph.nodes.map((n) => n.key.toLowerCase()),
+					...(currentGraph.integrationNode !== null ? [currentGraph.integrationNode.key.toLowerCase()] : []),
+				]);
+				for (const depRef of input.issues) {
+					const key = refKey(depRef);
+					if (inTreeLower.has(key.toLowerCase())) {
+						return {
+							ok: false,
+							error: `Issue ${key} belongs to the current tree; use tally_file_issue or wait for in-tree items instead`,
+						};
+					}
+				}
+				for (const depRef of input.issues) {
+					const key = refKey(depRef);
+					let issue: IssueData;
+					try {
+						issue = await contract.getIssue(depRef);
+					} catch (error) {
+						return { ok: false, error: `Failed to verify upstream issue ${key}: ${message(error)}` };
+					}
+					if (issue.parent !== null && sameRef(issue.parent, currentGraph.root)) {
+						return {
+							ok: false,
+							error: `Issue ${key} belongs to the current tree; use tally_file_issue or wait for in-tree items instead`,
+						};
+					}
+					if (issue.state !== "OPEN") {
+						return {
+							ok: false,
+							error: `Issue ${key} is already CLOSED on GitHub; pull/redeploy latest default branch and continue`,
+						};
+					}
+				}
+				return { ok: true, value: undefined };
 			};
 
 		const resolveLaunchForBody = async (body: string | undefined, targetKey: string): Promise<AgendaLaunch> => {
@@ -732,6 +874,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 							onFileIssue: fileIssueFor(targetKey, resolving.repo, g.root),
 							onVerdict: refuse("Conflict resolution seat cannot submit review verdicts"),
 							onRecordEvidence: refuse("Conflict resolution seat does not record evidence"),
+							onWaitUpstream: waitUpstreamFor(g),
 						},
 					};
 				}
@@ -782,6 +925,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 							onFileIssue: fileIssueFor(targetKey, g.root.repo, g.root),
 							onVerdict: refuse("CI fix seat cannot submit review verdicts"),
 							onRecordEvidence: refuse("CI fix seat does not record evidence"),
+							onWaitUpstream: waitUpstreamFor(g),
 						},
 					};
 				}
@@ -839,6 +983,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 						onFileIssue: fileIssueFor(targetKey, g.root.repo, g.root),
 						onVerdict: refuse("Acceptance seat cannot submit review verdicts"),
 						onRecordEvidence: recordEvidenceOn(recordIssue.ref, seatLaunch.env),
+						onWaitUpstream: waitUpstreamFor(g),
 					},
 				};
 			}
@@ -990,6 +1135,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 					onFileIssue: fileIssueFor(targetKey, spec.ref.repo, g.root),
 					onVerdict: refuse("Deliver seat cannot submit review verdicts"),
 					onRecordEvidence: refuse("Deliver seat does not record evidence; evidence is collected on the transit branch"),
+					onWaitUpstream: waitUpstreamFor(g),
 				},
 			};
 		};
@@ -1012,11 +1158,21 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 			});
 			switch (effect.kind) {
 				case "replay_evidence": {
-					const runReplay = async (checkout?: string): Promise<EffectResult> => {
-						const report = await contract.replayEvidence(
-							effect.ref,
-							checkout === undefined ? { staleOnly: true } : { staleOnly: true, checkout },
-						);
+					const targetNode =
+						(g.integrationNode !== null && sameRef(effect.ref, g.integrationNode.ref)
+							? g.integrationNode
+							: g.nodes.find((n) => sameRef(n.ref, effect.ref))) ?? null;
+					const targetRepo = targetNode?.codeRepo ?? effect.ref.repo;
+					const seatLaunch = await resolveLaunchForBody(targetNode?.body, effect.targetKey);
+					const timeoutSeconds = activePolicy.seatToolTimeoutSeconds ?? activePolicy.seatIdleTimeoutSeconds * 3;
+					const runReplay = async (checkouts?: readonly string[]): Promise<EffectResult> => {
+						const replayOpts: ReplayOptions = {
+							staleOnly: true,
+							timeoutSeconds,
+							env: seatLaunch.env,
+							...(checkouts !== undefined && checkouts.length > 0 ? { checkout: checkouts[0], checkouts } : {}),
+						};
+						const report = await contract.replayEvidence(effect.ref, replayOpts);
 						const failed = report.replayed.filter((r) => !r.ok);
 						if (report.check.complete && failed.length === 0) return done(null);
 						return done(
@@ -1029,26 +1185,49 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 					if (options.worktrees === undefined) {
 						return await runReplay();
 					}
-					const targetRepo =
-						(g.integrationNode !== null && sameRef(effect.ref, g.integrationNode.ref)
-							? g.integrationNode.codeRepo
-							: g.nodes.find((n) => sameRef(n.ref, effect.ref))?.codeRepo) ?? effect.ref.repo;
+					const worktrees = options.worktrees;
 					const replayDir = join(options.dataDir, "worktrees", agendaId, `replay-${randomUUID().slice(0, 8)}`);
 					const checkoutPath = join(replayDir, "checkout");
-					const prepared = await options.worktrees.prepare(
+					const prepared = await worktrees.prepare(
 						checkoutPath,
 						{ kind: "base_readonly", repo: targetRepo, targetBase: g.transitBranch },
 						{ worktreeDir: replayDir },
 					);
 					if (!prepared.ok) {
-						await options.worktrees.discardStale(replayDir).catch(() => {});
+						await worktrees.discardStale(replayDir).catch(() => {});
 						return done(`回放证据检出失败：${prepared.error}`);
 					}
+					const companions: PreparedWorktree[] = [];
+					const companionPaths: Record<string, string> = {};
+					const companionSpecs = companionSpecsFor(g.repos, targetRepo, g.transitBranch);
+					const companionBase = companionSpecs.length > 0 ? join(replayDir, "companions") : null;
 					try {
-						return await runReplay(prepared.value.path);
+						for (const compSpec of companionSpecs) {
+							const key = repoKey(compSpec.repo);
+							const compPath = join(companionBase!, `${compSpec.repo.owner}__${compSpec.repo.name}`.toLowerCase());
+							const preparedComp = await worktrees.prepare(compPath, compSpec, { worktreeDir: companionBase! });
+							if (!preparedComp.ok) {
+								return done(`回放证据伴随仓库检出失败（${key}）：${preparedComp.error}`);
+							}
+							companions.push(preparedComp.value);
+							companionPaths[key] = preparedComp.value.path;
+						}
+						await worktrees
+							.linkWorkspaceSiblings(replayDir, {
+								currentRepo: targetRepo,
+								workspace: seatLaunch.workspace,
+								explicitRepos: seatLaunch.repos,
+								companions: companionPaths,
+							})
+							.catch(() => {});
+						return await runReplay([prepared.value.path, ...companions.map((c) => c.path)]);
 					} finally {
-						await options.worktrees.release(prepared.value).catch(() => {});
-						await options.worktrees.discardStale(replayDir).catch(() => {});
+						await worktrees.release(prepared.value).catch(() => {});
+						for (const comp of companions) {
+							await worktrees.release(comp).catch(() => {});
+						}
+						if (companionBase !== null) await worktrees.discardStale(companionBase).catch(() => {});
+						await worktrees.discardStale(replayDir).catch(() => {});
 					}
 				}
 				case "publish_evidence": {
@@ -1232,7 +1411,11 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 				const prevItemKeys = new Set(Object.keys(state.items));
 				tickCache = createTickCache();
 				try {
-					graph = await contract.loadGraph(options.rootRef, tickCache);
+					const loadedGraph = await contract.loadGraph(options.rootRef, tickCache);
+					if (loadedGraph.lintErrors.length === 0) {
+						await resolveExternalDeps(loadedGraph, tickCache);
+					}
+					graph = loadedGraph;
 					needInitialSync = false;
 					needGraphReload = false;
 					if (graph.rootBody !== undefined) {
@@ -1303,9 +1486,14 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 								}
 							} else if (result.result.kind === "aborted") {
 								dirtyTransit = true;
+							} else if (result.result.kind === "waiting_external_deps") {
+								dirtyTransit = false;
+								waitingQueuePrs = [];
 							}
 						} else if (result.result.kind === "handed_off" || result.result.kind === "aborted") {
 							dirtyItems.add(result.targetKey);
+						} else if (result.result.kind === "waiting_external_deps") {
+							dirtyItems.delete(result.targetKey);
 						}
 					} else if (result.kind === "launch_failed") {
 						if (result.targetKey === s.transit.key) dirtyTransit = true;
@@ -1368,7 +1556,11 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 					tickCache = createTickCache();
 					try {
 						const prevItemKeys = new Set(Object.keys(s.items));
-						graph = await contract.loadGraph(options.rootRef, tickCache);
+						const loadedGraph = await contract.loadGraph(options.rootRef, tickCache);
+						if (loadedGraph.lintErrors.length === 0) {
+							await resolveExternalDeps(loadedGraph, tickCache);
+						}
+						graph = loadedGraph;
 						needGraphReload = false;
 						s = syncGraph(s, graph, now());
 						const syncedItems = { ...s.items };
@@ -1443,13 +1635,44 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 					}
 				}
 
+				const inTreeKeys = inTreeKeySet(graph);
+				const rootExternalWaiting =
+					s.graphErrors.length === 0 && graph.rootState !== "CLOSED"
+						? externalOpenDepsForRefs(graph.rootDependsOn ?? [], inTreeKeys, closedExternalKeys)
+						: [];
 				const items = { ...s.items };
+				let nextWaitingOn = s.waitingOn;
 				for (const node of itemNodes(graph)) {
 					const item = items[node.key];
 					if (item === undefined) continue;
-					const waitingOn = unsatisfiedDependencies(node, items);
-					if (waitingOn.length > 0) {
-						items[node.key] = reconcileItem(item, { kind: "waiting", waitingOn }, activePolicy, now());
+					if (item.stage.kind === "done" || item.stage.kind === "merged_to_transit" || node.state === "CLOSED") continue;
+					if (rootExternalWaiting.length > 0) {
+						if (item.stage.kind !== "blocked" && item.stage.kind !== "awaiting_human" && item.stage.kind !== "waiting_external_deps") {
+							const stage: ItemStage = {
+								kind: "waiting_external_deps",
+								waitingOn: rootExternalWaiting,
+								reason: `等待外部前置 issue 关闭：${rootExternalWaiting.join(", ")}`,
+							};
+							items[node.key] = { ...item, stage, revision: item.revision + 1, updatedAt: now() };
+						}
+						nextWaitingOn = mergeWaitingKeys(nextWaitingOn, rootExternalWaiting);
+						dirtyItems.delete(node.key);
+						continue;
+					}
+					const split = partitionDependencies(node, items, inTreeKeys, closedExternalKeys);
+					if (split.external.length > 0) {
+						if (item.stage.kind !== "blocked" && item.stage.kind !== "awaiting_human" && item.stage.kind !== "waiting_external_deps") {
+							const stage: ItemStage = {
+								kind: "waiting_external_deps",
+								waitingOn: split.external,
+								reason: `等待外部前置 issue 关闭：${split.external.join(", ")}`,
+							};
+							items[node.key] = { ...item, stage, revision: item.revision + 1, updatedAt: now() };
+						}
+						nextWaitingOn = mergeWaitingKeys(nextWaitingOn, split.external);
+						dirtyItems.delete(node.key);
+					} else if (split.inTree.length > 0) {
+						items[node.key] = reconcileItem(item, { kind: "waiting", waitingOn: split.inTree }, activePolicy, now());
 						dirtyItems.delete(node.key);
 					} else if (item.stage.kind === "pending_deps") {
 						dirtyItems.add(node.key);
@@ -1457,7 +1680,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 				}
 
 				if (s.graphErrors.length === 0) {
-					const toAssess = itemNodes(graph).filter((n) => dirtyItems.has(n.key));
+					const toAssess = itemNodes(graph).filter((n) => dirtyItems.has(n.key) && items[n.key]?.stage.kind !== "waiting_external_deps");
 					if (toAssess.length > 0) {
 						tickCache ??= createTickCache();
 						for (const node of toAssess) {
@@ -1478,7 +1701,34 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 					}
 				}
 
-				s = { ...s, items };
+				s = { ...s, items, waitingOn: nextWaitingOn };
+
+				if (rootExternalWaiting.length > 0 && s.transit.stage.kind !== "done") {
+					if (
+						s.transit.stage.kind !== "blocked" &&
+						s.transit.stage.kind !== "awaiting_human" &&
+						s.transit.stage.kind !== "waiting_external_deps"
+					) {
+						s = {
+							...s,
+							waitingOn: mergeWaitingKeys(s.waitingOn, rootExternalWaiting),
+							transit: {
+								...s.transit,
+								stage: {
+									kind: "waiting_external_deps",
+									waitingOn: rootExternalWaiting,
+									reason: `等待外部前置 issue 关闭：${rootExternalWaiting.join(", ")}`,
+								},
+								revision: s.transit.revision + 1,
+								updatedAt: now(),
+							},
+						};
+					} else {
+						s = { ...s, waitingOn: mergeWaitingKeys(s.waitingOn, rootExternalWaiting) };
+					}
+					waitingQueuePrs = [];
+					dirtyTransit = false;
+				}
 
 				const unmerged = unsettledItems(s);
 				if (unmerged.length > 0) {
@@ -1486,16 +1736,50 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 					waitingQueuePrs = [];
 					dirtyTransit = false;
 				} else if (s.graphErrors.length === 0) {
-					if (s.transit.stage.kind === "waiting_items") dirtyTransit = true;
-					if (dirtyTransit) {
-						try {
-							const assessment: TransitAssessment = await contract.assessTransit(graph, tickCache);
-							dirtyTransit = false;
-							waitingQueuePrs = assessment.kind === "waiting_merge_queue" ? assessment.prs : [];
-							s = { ...s, transit: reconcileTransit(s.transit, assessment, activePolicy, now()) };
-						} catch (error) {
-							unreadable += 1;
-							if (await recordGitHubError(error, "assess_error", s.transit.key)) rateLimitHitThisTick = true;
+					const integrationExternal =
+						graph.integrationNode !== null && graph.integrationNode.state !== "CLOSED"
+							? partitionDependencies(graph.integrationNode, s.items, inTreeKeys, closedExternalKeys).external
+							: [];
+					if (integrationExternal.length > 0 && graph.rootState !== "CLOSED" && s.transit.stage.kind !== "done") {
+						if (
+							s.transit.stage.kind !== "blocked" &&
+							s.transit.stage.kind !== "awaiting_human" &&
+							s.transit.stage.kind !== "waiting_external_deps"
+						) {
+							s = {
+								...s,
+								waitingOn: mergeWaitingKeys(s.waitingOn, integrationExternal),
+								transit: {
+									...s.transit,
+									stage: {
+										kind: "waiting_external_deps",
+										waitingOn: integrationExternal,
+										reason: `等待外部前置 issue 关闭：${integrationExternal.join(", ")}`,
+									},
+									revision: s.transit.revision + 1,
+									updatedAt: now(),
+								},
+							};
+						} else {
+							s = { ...s, waitingOn: mergeWaitingKeys(s.waitingOn, integrationExternal) };
+						}
+						waitingQueuePrs = [];
+						dirtyTransit = false;
+					} else if (s.transit.stage.kind === "waiting_external_deps") {
+						waitingQueuePrs = [];
+						dirtyTransit = false;
+					} else {
+						if (s.transit.stage.kind === "waiting_items") dirtyTransit = true;
+						if (dirtyTransit) {
+							try {
+								const assessment: TransitAssessment = await contract.assessTransit(graph, tickCache);
+								dirtyTransit = false;
+								waitingQueuePrs = assessment.kind === "waiting_merge_queue" ? assessment.prs : [];
+								s = { ...s, transit: reconcileTransit(s.transit, assessment, activePolicy, now()) };
+							} catch (error) {
+								unreadable += 1;
+								if (await recordGitHubError(error, "assess_error", s.transit.key)) rateLimitHitThisTick = true;
+							}
 						}
 					}
 				}
@@ -1511,7 +1795,8 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 				s = { ...s, activeSeats: Object.fromEntries(seats), updatedAt: now() };
 				const status = deriveAgendaStatus(s, graph, activePolicy, inflight);
 				const unsettled = unreadable > 0 || results.length > 0 || pendingFiledNodes.length > 0 || pendingPrOpens.length > 0;
-				s = { ...s, status: status === "blocked" && unsettled && s.graphErrors.length === 0 ? "running" : status };
+				const keepRunning = (status === "blocked" || status === "waiting_external_deps") && unsettled && s.graphErrors.length === 0;
+				s = { ...s, status: keepRunning ? "running" : status };
 				if (s.status === "running" && !unsettled && !options.once) {
 					const stall = detectWaitStall(s, graph, activePolicy, inflight, now());
 					if (stall !== null) {
@@ -1539,6 +1824,17 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 					return { ok: true, value: { state: s, exitCode: 0 } };
 				}
 				if (s.graphErrors.length > 0) await emit("graph_invalid", s.graphErrors.join("；"));
+				if (s.status === "waiting_external_deps") {
+					if (!options.once) await releaseHeldTransitLocks(s, graph);
+					await persist(s);
+					await emit(
+						"daemon_waiting_external_deps",
+						`agenda ${rootKey} waiting on external dependencies: ${s.waitingOn.join(", ")}`,
+						undefined,
+						{ waitingOn: s.waitingOn },
+					);
+					return { ok: true, value: { state: s, exitCode: 0 } };
+				}
 				if (s.status === "blocked") {
 					if (!options.once) await releaseHeldTransitLocks(s, graph);
 					await persist(s);

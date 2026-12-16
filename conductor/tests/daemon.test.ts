@@ -15,6 +15,7 @@ import {
 	type MaterializedIssueContext,
 	type MaterializeIssueInput,
 	MERGE_QUEUE_LABELS,
+	type Ref,
 	type ReplayOptions,
 	refKey,
 	type TallyGraph,
@@ -23,7 +24,7 @@ import {
 } from "../../skills/gh-contract/src/contract/index.ts";
 import { DEFAULT_POLICY } from "../src/domain/dsl.ts";
 import { initAgenda, initPendingAgenda, pauseAgenda, retryAgenda } from "../src/domain/machine.ts";
-import type { ActiveSeat, ConductorPolicy } from "../src/domain/types.ts";
+import { type ActiveSeat, type ConductorPolicy, EMPTY_LAUNCH } from "../src/domain/types.ts";
 import { isProcessAlive } from "../src/ports/flock.ts";
 import { createSeatHost, type SeatHost, type SeatOutcome } from "../src/ports/seat-host.ts";
 import type { TallyContractPort } from "../src/ports/tally-contract.ts";
@@ -43,7 +44,7 @@ import {
 	worktreeAgendaDir,
 } from "../src/runtime/store.ts";
 import type { FakeLogEntry, FakeScenario } from "./fake-omp.ts";
-import { check, child, contract, node, P1, prSnap, ref, repo, standaloneGraph, treeGraph } from "./fixtures.ts";
+import { check, child, contract, issueData, node, P1, prSnap, ref, repo, standaloneGraph, treeGraph } from "./fixtures.ts";
 
 const root = realpathSync(mkdtempSync("/tmp/tally-conductor-daemon-"));
 afterAll(() => rmSync(root, { recursive: true, force: true }));
@@ -2768,10 +2769,420 @@ describe("seat supervision", () => {
 			if (!resNoWt.ok) return;
 			expect(resNoWt.value.exitCode).toBe(0);
 			expect(resNoWt.value.state.status).toBe("completed");
-			expect(noWtOpts).toEqual({ staleOnly: true });
+			expect(noWtOpts).toEqual({
+				staleOnly: true,
+				timeoutSeconds: policy.seatToolTimeoutSeconds ?? policy.seatIdleTimeoutSeconds * 3,
+				env: {},
+			});
 			expect("checkout" in (noWtOpts ?? {})).toBe(false);
+			expect("checkouts" in (noWtOpts ?? {})).toBe(false);
 		} finally {
 			process.chdir(prevCwd);
+		}
+	}, 60_000);
+
+	test("external Depends on still OPEN at root, item, or integration level parks in waiting_external_deps with exitCode 0 and zero lock acquisition", async () => {
+		const extRepo = { owner: "acme", name: "upstream" };
+		const extRoot: Ref = { repo: extRepo, number: 101 };
+		const extItem: Ref = { repo: extRepo, number: 102 };
+		const extInt: Ref = { repo: extRepo, number: 103 };
+
+		const rRoot = rig("ext-dep-root-open", "submit");
+		const rootTree: TallyGraph = { ...treeGraph([child(2)], null), rootDependsOn: [extRoot] };
+		const rootStateCalls: string[] = [];
+		let rootAssessItemCalls = 0;
+		let rootAssessTransitCalls = 0;
+		const rootReleased: string[] = [];
+		const rootRes = await run(
+			rRoot,
+			rootTree.root,
+			contract({
+				loadGraph: async () => rootTree,
+				issueState: async (r) => {
+					rootStateCalls.push(refKey(r));
+					return "OPEN";
+				},
+				assessItem: async () => {
+					rootAssessItemCalls += 1;
+					return { kind: "closed" };
+				},
+				assessTransit: async () => {
+					rootAssessTransitCalls += 1;
+					return { kind: "closed" };
+				},
+				openHeldTransitPrs: async () => [ref(30)],
+				releaseTransitTransaction: async (prs) => {
+					rootReleased.push(...prs.map(refKey));
+				},
+			}),
+		);
+		expect(rootRes.exitCode).toBe(0);
+		expect(rootRes.state.status).toBe("waiting_external_deps");
+		expect(rootRes.state.waitingOn).toEqual(["acme/upstream#101"]);
+		expect(rootRes.state.transit.stage.kind).toBe("waiting_external_deps");
+		expect(rootRes.state.items["acme/app#2"]?.stage.kind).toBe("waiting_external_deps");
+		expect(rootStateCalls).toEqual(["acme/upstream#101"]);
+		expect(rootAssessItemCalls).toBe(0);
+		expect(rootAssessTransitCalls).toBe(0);
+		expect(rootReleased).toEqual(["acme/app#30"]);
+		const rootWaitEv = rootRes.events.find((e) => e.kind === "daemon_waiting_external_deps");
+		expect(rootWaitEv?.data).toEqual({ waitingOn: ["acme/upstream#101"] });
+		const rootPersisted = await loadAgendaState(rRoot.dataDir, agendaIdForRef(rootTree.root));
+		expect(rootPersisted.ok && rootPersisted.value?.status).toBe("waiting_external_deps");
+		expect(rootPersisted.ok && rootPersisted.value?.waitingOn).toEqual(["acme/upstream#101"]);
+
+		const rItem = rig("ext-dep-item-open", "submit");
+		const cBlocked = child(2, { dependsOn: [extItem] });
+		const cFree = child(3);
+		const itemTree = treeGraph([cBlocked, cFree], null);
+		const itemStateCalls: string[] = [];
+		const assessedItems: string[] = [];
+		let itemAssessTransitCalls = 0;
+		const itemRes = await run(
+			rItem,
+			itemTree.root,
+			contract({
+				loadGraph: async () => itemTree,
+				issueState: async (r) => {
+					itemStateCalls.push(refKey(r));
+					return "OPEN";
+				},
+				assessItem: async (n) => {
+					assessedItems.push(n.key);
+					return merged(rItem);
+				},
+				assessTransit: async () => {
+					itemAssessTransitCalls += 1;
+					return { kind: "closed" };
+				},
+			}),
+		);
+		expect(itemRes.exitCode).toBe(0);
+		expect(itemRes.state.status).toBe("waiting_external_deps");
+		expect(itemRes.state.waitingOn).toEqual(["acme/upstream#102"]);
+		expect(itemRes.state.items[cBlocked.key]?.stage.kind).toBe("waiting_external_deps");
+		expect(itemRes.state.items[cFree.key]?.stage.kind).toBe("merged_to_transit");
+		expect(assessedItems).toEqual([cFree.key]);
+		expect(itemStateCalls).toEqual(["acme/upstream#102"]);
+		expect(itemAssessTransitCalls).toBe(0);
+		expect(itemRes.events.some((e) => e.kind === "daemon_waiting_external_deps")).toBe(true);
+
+		const rInt = rig("ext-dep-integration-open", "submit");
+		const cDone = child(2);
+		const accWithExt = child(4, { kind: "integration", composed: [cDone.ref], dependsOn: [extInt] });
+		const intTree = treeGraph([cDone], accWithExt);
+		const intStateCalls: string[] = [];
+		let intAssessTransitCalls = 0;
+		let beginLockCalls = 0;
+		const intRes = await run(
+			rInt,
+			intTree.root,
+			contract({
+				loadGraph: async () => intTree,
+				issueState: async (r) => {
+					intStateCalls.push(refKey(r));
+					return "OPEN";
+				},
+				assessItem: async () => merged(rInt),
+				assessTransit: async () => {
+					intAssessTransitCalls += 1;
+					return { kind: "needs_queue_begin", prs: [ref(30)] };
+				},
+				beginTransitTransaction: async () => {
+					beginLockCalls += 1;
+				},
+			}),
+		);
+		expect(intRes.exitCode).toBe(0);
+		expect(intRes.state.status).toBe("waiting_external_deps");
+		expect(intRes.state.waitingOn).toEqual(["acme/upstream#103"]);
+		expect(intRes.state.items[cDone.key]?.stage.kind).toBe("merged_to_transit");
+		expect(intRes.state.transit.stage.kind).toBe("waiting_external_deps");
+		expect(intStateCalls).toEqual(["acme/upstream#103"]);
+		expect(intAssessTransitCalls).toBe(0);
+		expect(beginLockCalls).toBe(0);
+		const intWaitEv = intRes.events.find((e) => e.kind === "daemon_waiting_external_deps");
+		expect(intWaitEv?.data).toEqual({ waitingOn: ["acme/upstream#103"] });
+	}, 60_000);
+
+	test("external Depends on already CLOSED proceeds normally without parking and queries each external ref at most once", async () => {
+		const extRepo = { owner: "acme", name: "upstream" };
+		const extA: Ref = { repo: extRepo, number: 201 };
+		const extB: Ref = { repo: extRepo, number: 202 };
+		const r = rig("ext-dep-closed", "submit");
+		const c2 = child(2, { dependsOn: [extA] });
+		const acc = child(4, { kind: "integration", composed: [c2.ref], dependsOn: [extA, extB] });
+		const tree: TallyGraph = { ...treeGraph([c2], acc), rootDependsOn: [extA] };
+		const stateCalls: string[] = [];
+		const result = await run(
+			r,
+			tree.root,
+			contract({
+				loadGraph: async () => tree,
+				issueState: async (depRef) => {
+					stateCalls.push(refKey(depRef));
+					return "CLOSED";
+				},
+				assessItem: async () => merged(r),
+				assessTransit: closed,
+			}),
+		);
+		expect(result.exitCode).toBe(0);
+		expect(result.state.status).toBe("completed");
+		expect(stateCalls).toEqual(["acme/upstream#201", "acme/upstream#202"]);
+		expect(result.events.some((e) => e.kind === "daemon_waiting_external_deps")).toBe(false);
+	}, 60_000);
+
+	test("tally_wait_upstream rejects same-tree, newly-attached child, closed, and missing refs so seat continues, then parks on open external ref with lock release and exit 0", async () => {
+		const r = rig("wait-upstream-tool", "submit");
+		r.pushBranch("tree/acme-app-1", "transit.txt");
+		const c2 = child(2);
+		const acc = child(4, { kind: "integration", composed: [c2.ref] });
+		const tree = treeGraph([c2], acc);
+		const tracePath = join(r.dir, "wait-upstream-trace.json");
+		const customOmp = join(r.dir, "omp-wait-upstream");
+		writeFileSync(
+			customOmp,
+			`#!/usr/bin/env bun
+import { mkdirSync, realpathSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+const write = (obj: unknown) => process.stdout.write(JSON.stringify(obj) + "\\n");
+const tracePath = ${JSON.stringify(tracePath)};
+const trace: Array<Record<string, unknown>> = [];
+const steps = [
+	{ id: "tc-1", issues: ["acme/app#1"], reason: "root in tree" },
+	{ id: "tc-2", issues: ["acme/app#2"], reason: "child in tree" },
+	{ id: "tc-3", issues: ["acme/app#99"], reason: "newly attached child" },
+	{ id: "tc-4", issues: ["acme/upstream#50"], reason: "closed upstream" },
+	{ id: "tc-5", issues: ["acme/upstream#404"], reason: "missing upstream" },
+	{ id: "tc-6", issues: ["acme/upstream#77"], reason: "open upstream bug" },
+];
+let stepIdx = 0;
+let promptId = "";
+let buf = "";
+const dec = new TextDecoder();
+const sendNext = () => {
+	const step = steps[stepIdx++];
+	if (step === undefined) return;
+	write({
+		type: "host_tool_call",
+		id: step.id,
+		toolCallId: step.id,
+		toolName: "tally_wait_upstream",
+		arguments: { issues: step.issues, reason: step.reason },
+	});
+};
+for await (const chunk of Bun.stdin.stream()) {
+	buf += dec.decode(chunk, { stream: true });
+	for (let idx = buf.indexOf("\\n"); idx !== -1; idx = buf.indexOf("\\n")) {
+		const line = buf.slice(0, idx).trim();
+		buf = buf.slice(idx + 1);
+		if (line === "") continue;
+		const msg = JSON.parse(line);
+		if (msg.type === "set_host_tools") {
+			write({ id: msg.id, type: "response", command: "set_host_tools", success: true });
+		} else if (msg.type === "get_state") {
+			write({ id: msg.id, type: "response", command: "get_state", success: true, data: { sessionId: "sess-wu", sessionFile: join(process.cwd(), "wu.jsonl") } });
+		} else if (msg.type === "prompt" && typeof msg.message === "string" && msg.message.startsWith("/wt ")) {
+			const br = msg.message.slice(4).trim();
+			const wtBase = process.env.OMP_WORKTREE_DIR ?? "/tmp";
+			mkdirSync(wtBase, { recursive: true });
+			const target = join(wtBase, "wt-wu-" + process.pid);
+			const res = Bun.spawnSync(["git", "-C", process.cwd(), "worktree", "add", "-b", br, "--quiet", target, "HEAD"]);
+			if (res.exitCode !== 0) throw new Error(res.stderr.toString());
+			const realWt = realpathSync(target);
+			process.chdir(realWt);
+			write({ type: "command_output", text: "Moved to worktree " + realWt + " on branch " + br + " (started)." });
+			write({ id: msg.id, type: "response", command: "prompt", success: true, data: { agentInvoked: false } });
+		} else if (msg.type === "prompt") {
+			promptId = msg.id;
+			write({ id: msg.id, type: "response", command: "prompt", success: true });
+			sendNext();
+		} else if (msg.type === "host_tool_result") {
+			const text = msg.result?.content?.[0]?.text ?? "";
+			trace.push({ id: msg.id, isError: Boolean(msg.isError), text });
+			writeFileSync(tracePath, JSON.stringify(trace));
+			if (msg.isError) sendNext();
+		} else if (msg.type === "abort") {
+			write({ id: msg.id, type: "response", command: "abort", success: true });
+			write({ type: "prompt_result", id: promptId, agentInvoked: true, status: "aborted", sessionSettled: true });
+		}
+	}
+}
+`,
+		);
+		chmodSync(customOmp, 0o755);
+
+		const released: string[] = [];
+		const port = contract({
+			loadGraph: async () => tree,
+			assessItem: async () => merged(r),
+			assessTransit: async (): Promise<TransitAssessment> => ({
+				kind: "needs_evidence",
+				target: acc.ref,
+				reasons: ["结果 1 缺少证据"],
+				nextActions: [],
+				check: check(false),
+			}),
+			getIssue: async (target) => {
+				const k = refKey(target);
+				if (k === "acme/app#99") return issueData(target, { parent: tree.root, state: "OPEN" });
+				if (k === "acme/upstream#50") return issueData(target, { state: "CLOSED" });
+				if (k === "acme/upstream#404") throw new Error("gh: HTTP 404 Not Found");
+				if (k === "acme/upstream#77") return issueData(target, { state: "OPEN" });
+				throw new Error(`unexpected getIssue ${k}`);
+			},
+			openHeldTransitPrs: async () => [ref(30)],
+			releaseTransitTransaction: async (prs) => {
+				released.push(...prs.map(refKey));
+			},
+		});
+
+		const result = await run(r, tree.root, port, r.seatHost(customOmp));
+		expect(result.exitCode).toBe(0);
+		expect(result.state.status).toBe("waiting_external_deps");
+		expect(result.state.waitingOn).toEqual(["acme/upstream#77"]);
+		expect(result.state.transit.stage).toEqual({
+			kind: "waiting_external_deps",
+			waitingOn: ["acme/upstream#77"],
+			reason: "open upstream bug",
+		});
+		expect(released).toEqual(["acme/app#30"]);
+		const trace = JSON.parse(readFileSync(tracePath, "utf8")) as Array<{ id: string; isError: boolean; text: string }>;
+		expect(trace.map((t) => ({ id: t.id, isError: t.isError }))).toEqual([
+			{ id: "tc-1", isError: true },
+			{ id: "tc-2", isError: true },
+			{ id: "tc-3", isError: true },
+			{ id: "tc-4", isError: true },
+			{ id: "tc-5", isError: true },
+			{ id: "tc-6", isError: false },
+		]);
+		expect(trace[0]?.text).toContain("belongs to the current tree");
+		expect(trace[1]?.text).toContain("belongs to the current tree");
+		expect(trace[2]?.text).toContain("belongs to the current tree");
+		expect(trace[3]?.text).toContain("already CLOSED");
+		expect(trace[4]?.text).toContain("HTTP 404");
+		const kinds = result.events.map((e) => e.kind);
+		const releasedIdx = kinds.indexOf("transit_locks_released");
+		const waitingIdx = kinds.indexOf("daemon_waiting_external_deps");
+		expect(releasedIdx).toBeGreaterThanOrEqual(0);
+		expect(waitingIdx).toBeGreaterThan(releasedIdx);
+		const persisted = await loadAgendaState(r.dataDir, agendaIdForRef(tree.root));
+		expect(persisted.ok && persisted.value?.status).toBe("waiting_external_deps");
+		expect(persisted.ok && persisted.value?.waitingOn).toEqual(["acme/upstream#77"]);
+
+		const rDeliver = rig("wait-upstream-deliver", "submit");
+		const deliverTree = standaloneGraph(spec);
+		const deliverPort = contract({
+			loadGraph: async () => deliverTree,
+			assessItem: async () => ({ kind: "needs_implementation", pr: null, reason: "还没有 PR" }),
+			getIssue: async (target) => {
+				const k = refKey(target);
+				if (k === "acme/app#99") return issueData(target, { parent: deliverTree.root, state: "OPEN" });
+				if (k === "acme/upstream#50") return issueData(target, { state: "CLOSED" });
+				if (k === "acme/upstream#404") throw new Error("gh: HTTP 404 Not Found");
+				if (k === "acme/upstream#77") return issueData(target, { state: "OPEN" });
+				return issueData(target, { state: "CLOSED" });
+			},
+		});
+		const deliverRes = await run(rDeliver, deliverTree.root, deliverPort, rDeliver.seatHost(customOmp));
+		expect(deliverRes.exitCode).toBe(0);
+		expect(deliverRes.state.status).toBe("waiting_external_deps");
+		expect(deliverRes.state.waitingOn).toEqual(["acme/upstream#77"]);
+		expect(deliverRes.state.items[spec.key]?.stage).toEqual({
+			kind: "waiting_external_deps",
+			waitingOn: ["acme/upstream#77"],
+			reason: "open upstream bug",
+		});
+		expect(deliverRes.events.some((e) => e.kind === "daemon_waiting_external_deps")).toBe(true);
+	}, 60_000);
+
+	test("multi-repo replay_evidence prepares primary and companion transit checkouts, passes checkouts, timeoutSeconds, and env, and cleans up all worktrees", async () => {
+		const transit = "tree/acme-app-1";
+		const libRepo = { owner: "acme", name: "lib" };
+		const r = rig("replay-multi-repo", "submit");
+		const appTransitSha = r.pushBranch(transit, "app-transit.txt");
+
+		const libRemote = join(r.dir, "lib-origin.git");
+		const libSeed = join(r.dir, "lib-seed");
+		const libPrimary = join(r.dir, "repos", "acme__lib");
+		mkdirSync(libRemote, { recursive: true });
+		mkdirSync(libSeed, { recursive: true });
+		git(libRemote, "init", "--quiet", "--bare", "-b", "main");
+		git(libSeed, "init", "--quiet", "-b", "main");
+		writeFileSync(join(libSeed, "lib.txt"), "v1\n");
+		git(libSeed, "add", "-A");
+		git(libSeed, "-c", "commit.gpgsign=false", "commit", "--quiet", "-m", "lib init");
+		git(libSeed, "remote", "add", "origin", libRemote);
+		git(libSeed, "push", "--quiet", "origin", "main");
+		git(libSeed, "checkout", "--quiet", "-b", transit);
+		writeFileSync(join(libSeed, "lib-transit.txt"), "lib-transit\n");
+		git(libSeed, "add", "-A");
+		git(libSeed, "-c", "commit.gpgsign=false", "commit", "--quiet", "-m", "lib transit");
+		git(libSeed, "push", "--quiet", "origin", transit);
+		const libTransitSha = git(libSeed, "rev-parse", "HEAD");
+		git(r.dir, "clone", "--quiet", libRemote, libPrimary);
+
+		const acc = child(4, { kind: "integration", composed: [ref(2)] });
+		const multiTree: TallyGraph = { ...treeGraph([child(2)], acc), repos: [repo, libRepo] };
+		const observed: { opts?: ReplayOptions; heads: string[]; paths: string[] } = { heads: [], paths: [] };
+		let cleanedBeforeNextAssess = false;
+		let replayed = false;
+
+		const customPolicy: ConductorPolicy = { ...policy, seatToolTimeoutSeconds: 900 };
+		const port = contract({
+			loadGraph: async () => multiTree,
+			assessItem: async () => merged(r),
+			assessTransit: async (): Promise<TransitAssessment> => {
+				if (!replayed) {
+					return { kind: "evidence_replayable", target: acc.ref, runnableCount: 1, manualCount: 0, check: check(false) };
+				}
+				cleanedBeforeNextAssess =
+					observed.paths.length === 2 && observed.paths.every((p) => !existsSync(p)) && !existsSync(dirname(observed.paths[0]!));
+				return { kind: "closed" };
+			},
+			replayEvidence: async (target, opts) => {
+				observed.opts = opts;
+				observed.paths = [...(opts?.checkouts ?? [])];
+				for (const p of observed.paths) {
+					expect(existsSync(p)).toBe(true);
+					observed.heads.push(git(p, "rev-parse", "HEAD"));
+				}
+				replayed = true;
+				return {
+					targetRef: refKey(target),
+					issueRef: refKey(target),
+					replayed: [{ sourceRecordId: "rec-multi", ok: true, exitCode: 0, command: "bun test" }],
+					manual: [],
+					unpushed: [],
+					check: check(true),
+				};
+			},
+		});
+
+		const res = await runAgendaDaemon({
+			rootRef: multiTree.root,
+			dataDir: r.dataDir,
+			policy: customPolicy,
+			contract: port,
+			seatHost: r.seatHost(),
+			worktrees: r.worktrees,
+			launch: { ...EMPTY_LAUNCH, env: { PEPGENT_DESIGN_DIR: "/design/path", EXTRA_FLAG: "1" } },
+			log: () => {},
+		});
+		expect(res.ok).toBe(true);
+		if (!res.ok) return;
+		expect(res.value.exitCode).toBe(0);
+		expect(res.value.state.status).toBe("completed");
+		expect(observed.opts?.staleOnly).toBe(true);
+		expect(observed.opts?.timeoutSeconds).toBe(900);
+		expect(observed.opts?.env).toEqual({ PEPGENT_DESIGN_DIR: "/design/path", EXTRA_FLAG: "1" });
+		expect(observed.paths).toHaveLength(2);
+		expect(observed.opts?.checkout).toBe(observed.paths[0]);
+		expect(observed.heads).toEqual([appTransitSha, libTransitSha]);
+		expect(cleanedBeforeNextAssess).toBe(true);
+		for (const p of observed.paths) {
+			expect(existsSync(p)).toBe(false);
 		}
 	}, 60_000);
 });

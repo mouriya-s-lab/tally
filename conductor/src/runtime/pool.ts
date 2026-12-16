@@ -119,7 +119,10 @@ const POOL_STATUSES: readonly PoolEntryStatus[] = ["queued", "running", "paused_
 const TRANSIT_STAGE_KINDS: readonly TransitStage["kind"][] = [
 	"waiting_items",
 	"opening_transit_prs",
+	"syncing_transit_prs",
 	"beginning_queue_transaction",
+	"releasing_queue_transaction",
+	"resolving_conflicts",
 	"waiting_ci",
 	"fixing_ci",
 	"replaying_evidence",

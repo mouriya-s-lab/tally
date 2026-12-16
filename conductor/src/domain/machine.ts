@@ -72,6 +72,7 @@ export function newTransit(rootKey: string, now: Millis): TransitRecord {
 		lastFailedHead: null,
 		conflictFixCycles: 0,
 		lastConflictHead: null,
+		openPrHeads: null,
 		runs: null,
 		lastError: null,
 		lastSessionId: null,
@@ -295,6 +296,13 @@ function withTransitStage(rec: TransitRecord, stage: TransitStage, now: Millis):
 	return sameJson(rec.stage, stage) ? rec : { ...rec, stage, revision: rec.revision + 1, updatedAt: now };
 }
 
+function transitHeadFingerprint(assessment: TransitAssessment, prev: string | null): string | null {
+	if ("openPrHeads" in assessment && assessment.openPrHeads !== undefined) return assessment.openPrHeads;
+	if (assessment.kind === "ci_failed" || assessment.kind === "needs_conflict_resolution") return assessment.head;
+	if (assessment.kind === "waiting_items" || assessment.kind === "needs_transit_prs" || assessment.kind === "closed") return null;
+	return prev;
+}
+
 export function reconcileTransit(rec: TransitRecord, assessment: TransitAssessment, policy: ConductorPolicy, now: Millis): TransitRecord {
 	if (assessment.kind === "closed") return withTransitStage(rec, { kind: "done" }, now);
 	if (rec.stage.kind === "blocked") return rec;
@@ -302,6 +310,7 @@ export function reconcileTransit(rec: TransitRecord, assessment: TransitAssessme
 	let { ciFixCycles, lastFailedHead } = rec;
 	let conflictFixCycles = rec.conflictFixCycles ?? 0;
 	let lastConflictHead = rec.lastConflictHead ?? null;
+	const openPrHeads = transitHeadFingerprint(assessment, rec.openPrHeads ?? null);
 	let next: TransitStage;
 	switch (assessment.kind) {
 		case "waiting_items":
@@ -318,11 +327,6 @@ export function reconcileTransit(rec: TransitRecord, assessment: TransitAssessme
 			};
 			break;
 		case "needs_conflict_resolution": {
-			if (assessment.releaseQueuePrs !== undefined && assessment.releaseQueuePrs.length > 0) {
-				const reason = assessment.conflicts.map((c) => `${refKey(c.pr)}: ${c.detail}`).join("；");
-				next = { kind: "releasing_queue_transaction", prs: assessment.releaseQueuePrs, reason };
-				break;
-			}
 			const target = assessment.conflicts[0]!;
 			const targetPrKey = refKey(target.pr);
 			const targetKey = `${targetPrKey}@${target.headRefOid}`;
@@ -350,6 +354,9 @@ export function reconcileTransit(rec: TransitRecord, assessment: TransitAssessme
 						};
 			break;
 		}
+		case "needs_queue_release":
+			next = { kind: "releasing_queue_transaction", prs: assessment.prs, reason: assessment.reason };
+			break;
 		case "needs_queue_begin":
 			next = { kind: "beginning_queue_transaction", prs: assessment.prs };
 			break;
@@ -382,7 +389,7 @@ export function reconcileTransit(rec: TransitRecord, assessment: TransitAssessme
 			const target = refKey(assessment.target);
 			const replay: TransitStage = { kind: "replaying_evidence", target, runnableCount: assessment.runnableCount };
 			next =
-				policy.autoReplayEvidence && runsAt(rec.runs, stageMark(replay, null)) < policy.maxReplayAttempts
+				policy.autoReplayEvidence && runsAt(rec.runs, stageMark(replay, openPrHeads)) < policy.maxReplayAttempts
 					? replay
 					: { kind: "collecting_evidence", target, reasons: assessment.check.reasons, nextActions: assessment.check.nextActions };
 			break;
@@ -421,9 +428,9 @@ export function reconcileTransit(rec: TransitRecord, assessment: TransitAssessme
 	}
 
 	if (isTransitAction(next)) {
-		const runs = runsAt(rec.runs, stageMark(next, null));
+		const runs = runsAt(rec.runs, stageMark(next, openPrHeads));
 		if (runs >= policy.maxRunsWithoutProgress) {
-			next = { kind: "blocked", reason: noProgressReason(next.kind, runs, null, rec.lastError) };
+			next = { kind: "blocked", reason: noProgressReason(next.kind, runs, openPrHeads, rec.lastError) };
 		}
 	}
 
@@ -436,7 +443,8 @@ export function reconcileTransit(rec: TransitRecord, assessment: TransitAssessme
 		lastFailedHead,
 		conflictFixCycles,
 		lastConflictHead,
-		runs: queued ? null : rec.runs,
+		openPrHeads,
+		runs: rec.runs,
 		lastError: queued ? null : rec.lastError,
 		revision: changed ? rec.revision + 1 : rec.revision,
 		updatedAt: changed ? now : rec.updatedAt,
@@ -531,6 +539,7 @@ export function retryAgenda(state: AgendaState, now: Millis): AgendaState {
 		lastFailedHead: null,
 		conflictFixCycles: 0,
 		lastConflictHead: null,
+		openPrHeads: null,
 		runs: null,
 		lastError: null,
 		updatedAt: now,
@@ -568,8 +577,9 @@ export function planEffects(
 
 	const transit = state.transit;
 	const transitIdle = !busy.has(transit.key);
+	const transitHead = transit.openPrHeads ?? null;
 	if (transitIdle) {
-		const mark = stageMark(transit.stage, null);
+		const mark = stageMark(transit.stage, transitHead);
 		switch (transit.stage.kind) {
 			case "opening_transit_prs":
 				effects.push({
@@ -684,7 +694,7 @@ export function planEffects(
 	}
 
 	if (seatSlots > 0 && transitIdle) {
-		const mark = stageMark(transit.stage, null);
+		const mark = stageMark(transit.stage, transitHead);
 		switch (transit.stage.kind) {
 			case "resolving_conflicts":
 				effects.push({
@@ -837,12 +847,13 @@ export function detectWaitStall(
 
 	const progressAt = lastProgressAt(state);
 	const stalledMs = Math.max(0, now - progressAt);
-	const thresholdMs = policy.waitStallTimeoutSeconds * 1000;
+	const thresholdSeconds = stage === "waiting_merge_queue" ? (policy.queueWaitStallTimeoutSeconds ?? 7200) : policy.waitStallTimeoutSeconds;
+	const thresholdMs = thresholdSeconds * 1000;
 	if (stalledMs < thresholdMs) return null;
 
 	const stalledSeconds = Math.floor(stalledMs / 1000);
 	const detail = reasons.length > 0 ? reasons.join("；") : prs.join(", ");
-	const reason = `等待态 ${stage} 无进展已达 ${stalledSeconds}s（阈值 ${policy.waitStallTimeoutSeconds}s）${detail === "" ? "" : `：${detail}`}`;
+	const reason = `等待态 ${stage} 无进展已达 ${stalledSeconds}s（阈值 ${thresholdSeconds}s）${detail === "" ? "" : `：${detail}`}`;
 	return {
 		targetKey,
 		stage,
@@ -850,7 +861,7 @@ export function detectWaitStall(
 		reasons,
 		lastProgressAt: progressAt,
 		stalledSeconds,
-		thresholdSeconds: policy.waitStallTimeoutSeconds,
+		thresholdSeconds,
 		reason,
 	};
 }

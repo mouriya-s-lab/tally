@@ -295,8 +295,7 @@ function labelsStillMatchQueueState(queueState: string, labels: readonly string[
 	const hasActionRequired = labels.includes(MERGE_QUEUE_LABELS.actionRequired);
 	if (hasActionRequired) return false;
 	if (queueState === "queued_for_turn") return hasPreparing && hasReady && !hasProcessing;
-	if (queueState === "ready") return hasReady && !hasProcessing;
-	if (queueState === "processing") return hasProcessing;
+	if (queueState === "ready") return hasReady && !hasProcessing && !hasPreparing;
 	return false;
 }
 
@@ -676,6 +675,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 									rootKey: g.rootKey,
 									rootUrl,
 									prKey,
+									prNumber: String(resolving.pr.number),
 									prUrl,
 									repoKey: repoKey(resolving.repo),
 									baseBranch: resolving.baseBranch,
@@ -1143,7 +1143,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 		};
 
 		const releaseHeldTransitLocks = async (s: AgendaState, g: TallyGraph): Promise<void> => {
-			if (s.transit.stage.kind === "waiting_items" || s.transit.stage.kind === "done") return;
+			if (s.transit.stage.kind === "done") return;
 			try {
 				const heldPrs = await contract.openHeldTransitPrs(g);
 				if (heldPrs.length === 0) return;
@@ -1159,6 +1159,9 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 			await options.seatHost.cancelAll(isPause ? "" : "daemon received stop signal");
 			state = applyPendingPrOpens(state);
 			for (const result of results.splice(0)) state = applyResult(state, result, now());
+			if (!isPause && graph !== null) {
+				await releaseHeldTransitLocks(state, graph);
+			}
 			state = isPause ? pauseAgenda(state, now()) : { ...state, status: "stopped", activeSeats: {}, updatedAt: now() };
 			await persist(state);
 			await emit(isPause ? "daemon_paused" : "daemon_stopped", isPause ? "received pause signal" : "received signal");
@@ -1345,16 +1348,17 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 				}
 
 				if (fromExternalTimer && drained.length === 0 && !rateLimitHitThisTick) {
-					const thresholdMs = activePolicy.waitStallTimeoutSeconds * 1000;
 					const pausedSoFarMs = rateLimitedSince !== null ? Math.max(0, now() - rateLimitedSince) : 0;
 					const effectiveElapsedMs = Math.max(0, now() - lastProgressAt(s) - pausedSoFarMs);
-					const deadlineReached = effectiveElapsedMs >= thresholdMs;
+					const itemDeadlineReached = effectiveElapsedMs >= activePolicy.waitStallTimeoutSeconds * 1000;
+					const queueThresholdMs = (activePolicy.queueWaitStallTimeoutSeconds ?? 7200) * 1000;
+					const queueDeadlineReached = effectiveElapsedMs >= queueThresholdMs;
 
 					for (const item of Object.values(s.items)) {
 						if (item.stage.kind !== "waiting_mergeable" || item.prRef === null || inflight.has(item.key)) continue;
 						try {
 							const mergeable = await contract.prMergeable(item.prRef);
-							if (mergeable !== "UNKNOWN" || deadlineReached) {
+							if (mergeable !== "UNKNOWN" || itemDeadlineReached) {
 								dirtyItems.add(item.key);
 							}
 						} catch (error) {
@@ -1366,9 +1370,12 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 					if (s.transit.stage.kind === "waiting_ci" && !inflight.has(s.transit.key)) {
 						dirtyTransit = true;
 					} else if (s.transit.stage.kind === "waiting_merge_queue" && !inflight.has(s.transit.key)) {
-						if (deadlineReached) {
+						if (queueDeadlineReached) {
 							dirtyTransit = true;
-						} else if (waitingQueuePrs.length > 0 && waitingQueuePrs.every((p) => p.mode === "label")) {
+						} else if (
+							waitingQueuePrs.length > 0 &&
+							waitingQueuePrs.every((p) => p.mode === "label" && (p.state === "queued_for_turn" || p.state === "ready"))
+						) {
 							for (const waited of waitingQueuePrs) {
 								try {
 									const labels = await contract.prLabels(waited.pr);
@@ -1521,13 +1528,13 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 					]);
 					wokeFromExternalTimer = winner === "timer";
 				} else if (hasWaitingMergeable || hasTransitExternalWait) {
-					const thresholdMs = activePolicy.waitStallTimeoutSeconds * 1000;
+					const thresholdMs =
+						!hasWaitingMergeable && state.transit.stage.kind === "waiting_merge_queue"
+							? (activePolicy.queueWaitStallTimeoutSeconds ?? 7200) * 1000
+							: activePolicy.waitStallTimeoutSeconds * 1000;
 					const elapsedMs = Math.max(0, now() - lastProgressAt(state));
 					const remainingWaitStallMs = Math.max(10, thresholdMs - elapsedMs);
-					const pollSeconds =
-						hasWaitingMergeable || state.transit.stage.kind === "waiting_ci"
-							? Math.min(activePolicy.ciPollSeconds, activePolicy.recomputeIntervalSeconds)
-							: activePolicy.recomputeIntervalSeconds;
+					const pollSeconds = Math.min(activePolicy.ciPollSeconds, activePolicy.recomputeIntervalSeconds);
 					const sleepMs = Math.min(pollSeconds * 1000, remainingWaitStallMs);
 					const winner = await Promise.race([wakeup.promise.then(() => "wake" as const), Bun.sleep(sleepMs).then(() => "timer" as const)]);
 					wokeFromExternalTimer = winner === "timer";

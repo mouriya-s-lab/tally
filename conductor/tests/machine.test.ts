@@ -330,8 +330,13 @@ describe("transit closure", () => {
 		expect(planEffects(state, graph, policy, none)).toEqual([]);
 	});
 
-	test("waiting_merge_queue clears landing runs and lastError, plans no effects, and keeps the agenda running", () => {
-		const ready: TransitAssessment = { kind: "ready_to_land", treePrs: [{ repo, pr: ref(30) }], repos: [repo] };
+	test("waiting_merge_queue preserves runs, clears lastError, plans no effects, and keeps the agenda running", () => {
+		const ready: TransitAssessment = {
+			kind: "ready_to_land",
+			treePrs: [{ repo, pr: ref(30) }],
+			repos: [repo],
+			openPrHeads: `acme/app@${H1}`,
+		};
 		let state = step(settleItems(initAgenda("t", tree, 0)), ready, 1);
 		const [land] = planEffects(state, tree, DEFAULT_POLICY, none);
 		expect(land?.kind).toBe("land_transit");
@@ -345,13 +350,14 @@ describe("transit closure", () => {
 				{ pr: ref(30), mode: "native", state: "QUEUED" },
 				{ pr: { repo: { owner: "acme", name: "lib" }, number: 31 }, mode: "label", state: "processing" },
 			],
+			openPrHeads: `acme/app@${H1}`,
 		};
 		state = step(state, queued, 3);
 		expect(state.transit.stage).toEqual({
 			kind: "waiting_merge_queue",
 			prs: ["acme/app#30 (native:QUEUED)", "acme/lib#31 (label:processing)"],
 		});
-		expect(state.transit.runs).toBeNull();
+		expect(state.transit.runs).toEqual({ mark: land!.mark, count: 1 });
 		expect(state.transit.lastError).toBeNull();
 		expect(planEffects(state, tree, DEFAULT_POLICY, none)).toEqual([]);
 		expect(deriveAgendaStatus(state, tree, DEFAULT_POLICY, none)).toBe("running");
@@ -362,46 +368,63 @@ describe("transit closure", () => {
 		expect(state.transit.updatedAt).toBe(3);
 	});
 
-	test("repeated enqueue -> waiting_merge_queue -> eviction -> fix -> re-enqueue cycles never trip maxRunsWithoutProgress on landing", () => {
+	test("transit runs bind to openPrHeads so distinct HEAD cycles succeed while same-HEAD loops block after maxRunsWithoutProgress", () => {
 		const policy = { ...DEFAULT_POLICY, maxRunsWithoutProgress: 2, maxCiFixCycles: 10 };
-		const ready: TransitAssessment = { kind: "ready_to_land", treePrs: [{ repo, pr: ref(30) }], repos: [repo] };
-		const queued: TransitAssessment = { kind: "waiting_merge_queue", prs: [{ pr: ref(30), mode: "label", state: "ready" }] };
 		let state = settleItems(initAgenda("t", tree, 0));
 
 		for (let cycle = 1; cycle <= 4; cycle += 1) {
+			const sha = String(cycle).padStart(40, "0");
+			const heads = `acme/app@${sha}`;
+			const ready: TransitAssessment = { kind: "ready_to_land", treePrs: [{ repo, pr: ref(30) }], repos: [repo], openPrHeads: heads };
+			const queued: TransitAssessment = {
+				kind: "waiting_merge_queue",
+				prs: [{ pr: ref(30), mode: "label", state: "ready" }],
+				openPrHeads: heads,
+			};
 			state = step(state, ready, cycle * 10, policy);
 			expect(state.transit.stage).toEqual({ kind: "landing", treePrs: ["acme/app#30"] });
 			const [land] = planEffects(state, tree, policy, none);
 			expect(land?.kind).toBe("land_transit");
+			expect(land?.mark).toContain(heads);
 			state = applyResult(state, { kind: "action_finished", targetKey: treeKey, mark: land!.mark, note: null }, cycle * 10 + 1);
 
 			state = step(state, queued, cycle * 10 + 2, policy);
 			expect(state.transit.stage.kind).toBe("waiting_merge_queue");
-			expect(state.transit.runs).toBeNull();
+			expect(state.transit.runs).toEqual({ mark: land!.mark, count: 1 });
 			expect(state.transit.lastError).toBeNull();
 
-			const sha = String(cycle).padStart(40, "0");
-			state = step(state, ciFailed(`acme/app@${sha}`), cycle * 10 + 3, policy);
+			state = step(state, ciFailed(heads), cycle * 10 + 3, policy);
 			expect(state.transit.stage.kind).toBe("fixing_ci");
-			state = step(state, { kind: "waiting_ci", reasons: ["acme/app#30 test：pending"] }, cycle * 10 + 4, policy);
+			state = step(state, { kind: "waiting_ci", reasons: ["acme/app#30 test：pending"], openPrHeads: heads }, cycle * 10 + 4, policy);
 			expect(state.transit.stage.kind).toBe("waiting_ci");
 		}
 
-		state = step(state, ready, 99, policy);
+		const sameHead = `acme/app@${"9".repeat(40)}`;
+		const sameReady: TransitAssessment = {
+			kind: "ready_to_land",
+			treePrs: [{ repo, pr: ref(30) }],
+			repos: [repo],
+			openPrHeads: sameHead,
+		};
+		const sameQueued: TransitAssessment = {
+			kind: "waiting_merge_queue",
+			prs: [{ pr: ref(30), mode: "label", state: "ready" }],
+			openPrHeads: sameHead,
+		};
+		state = step(state, sameReady, 99, policy);
 		expect(state.transit.stage).toEqual({ kind: "landing", treePrs: ["acme/app#30"] });
-		expect(planEffects(state, tree, policy, none).map((e) => e.kind)).toEqual(["land_transit"]);
-
-		for (let fail = 0; fail < 2; fail += 1) {
+		for (let loop = 0; loop < 2; loop += 1) {
 			const [land] = planEffects(state, tree, policy, none);
-			state = applyResult(state, { kind: "action_finished", targetKey: treeKey, mark: land!.mark, note: "merge refused" }, 100 + fail);
-			state = step(state, ready, 110 + fail, policy);
+			state = applyResult(state, { kind: "action_finished", targetKey: treeKey, mark: land!.mark, note: null }, 100 + loop * 3);
+			state = step(state, sameQueued, 101 + loop * 3, policy);
+			state = step(state, sameReady, 102 + loop * 3, policy);
 		}
 		expect(state.transit.stage.kind).toBe("blocked");
 	});
 
-	test("needs_queue_begin plans begin_queue_transaction, clears runs on waiting_merge_queue, and bounds retries on failure", () => {
+	test("needs_queue_begin plans begin_queue_transaction, preserves runs across waiting_merge_queue, and bounds retries on failure", () => {
 		const policy = { ...DEFAULT_POLICY, maxRunsWithoutProgress: 2 };
-		const begin: TransitAssessment = { kind: "needs_queue_begin", prs: [ref(30)] };
+		const begin: TransitAssessment = { kind: "needs_queue_begin", prs: [ref(30)], openPrHeads: `acme/app@${H1}` };
 		let state = step(settleItems(initAgenda("t", tree, 0)), begin, 1, policy);
 		expect(state.transit.stage).toEqual({ kind: "beginning_queue_transaction", prs: [ref(30)] });
 		const [effect] = planEffects(state, tree, policy, none);
@@ -409,17 +432,22 @@ describe("transit closure", () => {
 			kind: "begin_queue_transaction",
 			targetKey: treeKey,
 			prs: [ref(30)],
-			mark: stageMark(state.transit.stage, null),
+			mark: stageMark(state.transit.stage, `acme/app@${H1}`),
 		});
 		expect(deriveAgendaStatus(state, tree, policy, none)).toBe("running");
 
 		state = applyResult(state, { kind: "action_finished", targetKey: treeKey, mark: effect!.mark, note: null }, 2);
-		state = step(state, { kind: "waiting_merge_queue", prs: [{ pr: ref(30), mode: "label", state: "queued_for_turn" }] }, 3, policy);
+		state = step(
+			state,
+			{ kind: "waiting_merge_queue", prs: [{ pr: ref(30), mode: "label", state: "queued_for_turn" }], openPrHeads: `acme/app@${H1}` },
+			3,
+			policy,
+		);
 		expect(state.transit.stage).toEqual({
 			kind: "waiting_merge_queue",
 			prs: ["acme/app#30 (label:queued_for_turn)"],
 		});
-		expect(state.transit.runs).toBeNull();
+		expect(state.transit.runs).toEqual({ mark: effect!.mark, count: 1 });
 		expect(state.transit.lastError).toBeNull();
 
 		let stuck = step(settleItems(initAgenda("t", tree, 0)), begin, 10, policy);
@@ -736,7 +764,7 @@ describe("pause and pending persistence", () => {
 });
 
 describe("wait-state stall detection and lastProgressAt", () => {
-	const stallPolicy = { ...DEFAULT_POLICY, waitStallTimeoutSeconds: 60 };
+	const stallPolicy = { ...DEFAULT_POLICY, waitStallTimeoutSeconds: 60, queueWaitStallTimeoutSeconds: 180 };
 
 	test("lastProgressAt follows authoritative state transitions and ignores poll updatedAt heartbeats", () => {
 		let state = initAgenda("acme__app__7", graph, 1000);
@@ -775,26 +803,28 @@ describe("wait-state stall detection and lastProgressAt", () => {
 		expect(lastProgressAt(state)).toBe(5000);
 	});
 
-	test("detectWaitStall escalates waiting_merge_queue, waiting_ci, and waiting_mergeable only when seatless and past threshold", () => {
+	test("detectWaitStall escalates waiting_merge_queue using queueWaitStallTimeoutSeconds and waiting_ci/waiting_mergeable using waitStallTimeoutSeconds", () => {
 		const c2 = child(2);
 		const tree = treeGraph([c2], null);
 		let mq = settleItems(initAgenda("t", tree, 1000));
 		mq = step(mq, { kind: "waiting_merge_queue", prs: [{ pr: ref(30), mode: "label", state: "queued_for_turn" }] }, 10_000, stallPolicy);
-		expect(detectWaitStall(mq, tree, stallPolicy, none, 69_999)).toBeNull();
-		expect(detectWaitStall(mq, tree, stallPolicy, new Map([[mq.transit.key, "land_transit"]]), 100_000)).toBeNull();
-		const mqStall = detectWaitStall(mq, tree, stallPolicy, none, 70_000);
+		expect(detectWaitStall(mq, tree, stallPolicy, none, 70_000)).toBeNull();
+		expect(detectWaitStall(mq, tree, stallPolicy, none, 189_999)).toBeNull();
+		expect(detectWaitStall(mq, tree, stallPolicy, new Map([[mq.transit.key, "land_transit"]]), 300_000)).toBeNull();
+		const mqStall = detectWaitStall(mq, tree, stallPolicy, none, 190_000);
 		expect(mqStall).not.toBeNull();
 		expect(mqStall?.stage).toBe("waiting_merge_queue");
 		expect(mqStall?.prs).toEqual(["acme/app#30 (label:queued_for_turn)"]);
-		expect(mqStall?.stalledSeconds).toBe(60);
+		expect(mqStall?.stalledSeconds).toBe(180);
+		expect(mqStall?.thresholdSeconds).toBe(180);
 		expect(mqStall?.lastProgressAt).toBe(10_000);
-		const blockedMq = escalateWaitStall(mq, mqStall!, 70_000);
+		const blockedMq = escalateWaitStall(mq, mqStall!, 190_000);
 		expect(blockedMq.status).toBe("blocked");
 		expect(blockedMq.transit.stage.kind).toBe("blocked");
 		expect(deriveAgendaStatus(blockedMq, tree, stallPolicy, none)).toBe("blocked");
 
-		const resumedMq = resumeWaitTimestamps(mq, 65_000);
-		expect(detectWaitStall(resumedMq, tree, stallPolicy, none, 70_000)).toBeNull();
+		const resumedMq = resumeWaitTimestamps(mq, 185_000);
+		expect(detectWaitStall(resumedMq, tree, stallPolicy, none, 190_000)).toBeNull();
 
 		let ci = settleItems(initAgenda("t", tree, 1000));
 		ci = step(ci, { kind: "waiting_ci", reasons: ["acme/app#30 test：pending"] }, 10_000, stallPolicy);
@@ -833,7 +863,7 @@ describe("autonomous transit conflict resolution and delivery land conflicts", (
 		detail,
 	});
 
-	test("needs_conflict_resolution releases held locks first, launches conflict_fix seats across 4 distinct PRs without tripping per-PR budget, and stops a single PR after maxConflictFixCycles", () => {
+	test("needs_queue_release releases high-rank locks, while needs_conflict_resolution launches conflict_fix directly inside held locks and bounds per-PR cycles", () => {
 		const c1 = conflictFor(repo, 30, H1, "src/app.ts");
 		const c2Pr = conflictFor(libRepo, 31, H1, "src/lib.ts");
 		const c3Pr = conflictFor(webRepo, 32, H1, "src/web.ts");
@@ -843,14 +873,17 @@ describe("autonomous transit conflict resolution and delivery land conflicts", (
 		state = step(
 			state,
 			{
-				kind: "needs_conflict_resolution",
-				head: `acme/app@${H1}`,
-				conflicts: [c1, c2Pr, c3Pr, c4Pr],
-				releaseQueuePrs: [c1.pr, c2Pr.pr],
+				kind: "needs_queue_release",
+				prs: [c2Pr.pr],
+				reason: "rank inversion release",
 			},
 			1,
 		);
-		expect(state.transit.stage.kind).toBe("releasing_queue_transaction");
+		expect(state.transit.stage).toEqual({
+			kind: "releasing_queue_transaction",
+			prs: [c2Pr.pr],
+			reason: "rank inversion release",
+		});
 		const [relEffect] = planEffects(state, tree, DEFAULT_POLICY, none);
 		expect(relEffect?.kind).toBe("release_queue_transaction");
 

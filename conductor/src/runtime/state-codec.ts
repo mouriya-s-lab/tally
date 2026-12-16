@@ -218,6 +218,7 @@ function transit(v: unknown, path: string): TransitRecord {
 		lastFailedHead: strOrNull(r.lastFailedHead, `${path}.lastFailedHead`),
 		conflictFixCycles: r.conflictFixCycles === undefined ? 0 : int(r.conflictFixCycles, `${path}.conflictFixCycles`),
 		lastConflictHead: r.lastConflictHead === undefined ? null : strOrNull(r.lastConflictHead, `${path}.lastConflictHead`),
+		openPrHeads: r.openPrHeads === undefined ? null : strOrNull(r.openPrHeads, `${path}.openPrHeads`),
 		runs: runs(r.runs, `${path}.runs`),
 		lastError: strOrNull(r.lastError, `${path}.lastError`),
 		lastSessionId: strOrNull(r.lastSessionId, `${path}.lastSessionId`),

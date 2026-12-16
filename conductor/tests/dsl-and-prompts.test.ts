@@ -20,9 +20,11 @@ describe("semantic DSL, config, and prompt templates", () => {
 
 	test("parses concise YAML policy and resolves role overrides", () => {
 		expect(DEFAULT_POLICY.waitStallTimeoutSeconds).toBe(1200);
+		expect(DEFAULT_POLICY.queueWaitStallTimeoutSeconds).toBe(7200);
 		const yaml = `
 maxConcurrentSeats: 4
 waitStallTimeoutSeconds: 900
+queueWaitStallTimeoutSeconds: 3600
 maxReviewCycles: 2
 maxConflictFixCycles: 4
 autoReplayEvidence: true
@@ -42,6 +44,7 @@ routing:
 		if (!parsed.ok) return;
 		expect(parsed.value.maxConcurrentSeats).toBe(4);
 		expect(parsed.value.waitStallTimeoutSeconds).toBe(900);
+		expect(parsed.value.queueWaitStallTimeoutSeconds).toBe(3600);
 		expect(parsed.value.maxConflictFixCycles).toBe(4);
 		expect(harnessForRole(parsed.value, "deliver")).toEqual({ kind: "omp", profile: "tally" });
 		expect(harnessForRole(parsed.value, "review")).toEqual({ kind: "oar", runtime: "antigravity" });
@@ -49,6 +52,7 @@ routing:
 		expect(harnessForRole(parsed.value, "conflict_fix")).toEqual({ kind: "omp", profile: "rebaser" });
 		expect(harnessForRole(parsed.value, "acceptance")).toEqual({ kind: "omp", profile: "tally" });
 		expect(parsePolicyYaml("waitStallTimeoutSeconds: 0").ok).toBe(false);
+		expect(parsePolicyYaml("queueWaitStallTimeoutSeconds: 0").ok).toBe(false);
 	});
 
 	test("rejects the retired integration role and unknown roles in routing", () => {

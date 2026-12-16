@@ -21,7 +21,7 @@ import {
 	type TransitAssessment,
 } from "../../skills/gh-contract/src/contract/index.ts";
 import { DEFAULT_POLICY } from "../src/domain/dsl.ts";
-import { initPendingAgenda, pauseAgenda, retryAgenda } from "../src/domain/machine.ts";
+import { initAgenda, initPendingAgenda, pauseAgenda, retryAgenda } from "../src/domain/machine.ts";
 import type { ActiveSeat, ConductorPolicy } from "../src/domain/types.ts";
 import { isProcessAlive } from "../src/ports/flock.ts";
 import { createSeatHost, type SeatHost, type SeatOutcome } from "../src/ports/seat-host.ts";
@@ -552,7 +552,7 @@ describe("agenda daemon with real git, store, seat host and an omp rpc peer", ()
 	test("wait_stalled during waiting_merge_queue releases held merge-queue locks and emits transit_locks_released before daemon_blocked", async () => {
 		const r = rig("wait-stall-mq-release-locks", "submit");
 		const tree = treeGraph([child(2)], null);
-		const stallPolicy: ConductorPolicy = { ...policy, waitStallTimeoutSeconds: 60 };
+		const stallPolicy: ConductorPolicy = { ...policy, waitStallTimeoutSeconds: 60, queueWaitStallTimeoutSeconds: 60 };
 		let clock = 1_000_000;
 		let polls = 0;
 		const prLabels = new Set<string>([GHC_LABEL, MERGE_QUEUE_LABELS.preparing, MERGE_QUEUE_LABELS.ready]);
@@ -603,11 +603,11 @@ describe("agenda daemon with real git, store, seat host and an omp rpc peer", ()
 		expect(events[releasedIdx]?.detail).toBe("acme/app#30");
 	}, 60_000);
 
-	test("waiting_items blocked does not invoke releaseTransitTransaction or openHeldTransitPrs", async () => {
-		const r = rig("waiting-items-no-release", "escalate");
+	test("waiting_items blocked releases held uncommitted transit locks so child fix failures never leak locks", async () => {
+		const r = rig("waiting-items-release", "escalate");
 		const tree = treeGraph([child(2)], null);
 		let probeCalls = 0;
-		let releaseCalls = 0;
+		const released: string[] = [];
 		const port = contract({
 			loadGraph: async () => tree,
 			assessItem: async () => ({ kind: "needs_implementation", pr: null, reason: "还没有 PR" }),
@@ -615,17 +615,17 @@ describe("agenda daemon with real git, store, seat host and an omp rpc peer", ()
 				probeCalls += 1;
 				return [ref(30)];
 			},
-			releaseTransitTransaction: async () => {
-				releaseCalls += 1;
+			releaseTransitTransaction: async (prs) => {
+				released.push(...prs.map(refKey));
 			},
 		});
 		const result = await run(r, tree.root, port);
 		expect(result.exitCode).toBe(1);
 		expect(result.state.status).toBe("blocked");
 		expect(result.state.transit.stage.kind).toBe("waiting_items");
-		expect(probeCalls).toBe(0);
-		expect(releaseCalls).toBe(0);
-		expect(result.events.some((e) => e.kind === "transit_locks_released")).toBe(false);
+		expect(probeCalls).toBe(1);
+		expect(released).toEqual(["acme/app#30"]);
+		expect(result.events.some((e) => e.kind === "transit_locks_released" && e.detail === "acme/app#30")).toBe(true);
 	}, 60_000);
 
 	test("retry after blocked lock release cleanly re-enters beginning_queue_transaction and completes", async () => {
@@ -783,7 +783,7 @@ describe("agenda daemon with real git, store, seat host and an omp rpc peer", ()
 	test("stalled waiting_merge_queue emits wait_stalled, blocks the agenda, and preserves lastProgressAt separately from poll updatedAt", async () => {
 		const r = rig("wait-stall-mq", "submit");
 		const tree = treeGraph([child(2)], null);
-		const stallPolicy: ConductorPolicy = { ...policy, waitStallTimeoutSeconds: 60 };
+		const stallPolicy: ConductorPolicy = { ...policy, waitStallTimeoutSeconds: 60, queueWaitStallTimeoutSeconds: 60 };
 		let clock = 1_000_000;
 		let polls = 0;
 		let summaryDuringWait: { updatedAt: number; lastProgressAt: number } | null = null;
@@ -1346,7 +1346,7 @@ describe("agenda daemon with real git, store, seat host and an omp rpc peer", ()
 	test("external waits use REST prLabels and prMergeable with zero loadGraph/assessItem churn and fire wait_stalled on deadline", async () => {
 		const r = rig("rest-external-wait", "submit");
 		const tree = treeGraph([child(2)], null);
-		const stallPolicy: ConductorPolicy = { ...policy, waitStallTimeoutSeconds: 60 };
+		const stallPolicy: ConductorPolicy = { ...policy, waitStallTimeoutSeconds: 60, queueWaitStallTimeoutSeconds: 60 };
 		let clock = 1_000_000;
 		let loadGraphCalls = 0;
 		let assessItemCalls = 0;
@@ -1427,7 +1427,7 @@ describe("agenda daemon with real git, store, seat host and an omp rpc peer", ()
 	test("rate-limit errors back off exponentially and do not falsely trigger wait_stalled", async () => {
 		const r = rig("rate-limit-backoff", "submit");
 		const tree = treeGraph([child(2)], null);
-		const rlPolicy: ConductorPolicy = { ...policy, waitStallTimeoutSeconds: 60 };
+		const rlPolicy: ConductorPolicy = { ...policy, waitStallTimeoutSeconds: 60, queueWaitStallTimeoutSeconds: 60 };
 		let clock = 1_000_000;
 		let labelChecks = 0;
 		let done = false;
@@ -2225,7 +2225,7 @@ describe("seat supervision", () => {
 		expect(result.events.some((ev) => ev.kind === "materialize_error" && ev.detail.includes("silo unreachable"))).toBe(true);
 	}, 60_000);
 
-	test("transit conflict releases held queue locks, launches conflict_fix seat to rebase and force-push, then re-enters queue and completes", async () => {
+	test("transit conflict launches conflict_fix seat inside held lock without releasing locks, rebases and force-pushes, and completes", async () => {
 		const r = rig("transit-conflict-resolve", "resolve_conflict");
 		const transit = "tree/acme-app-1";
 		const tree = treeGraph([child(2)], null);
@@ -2244,18 +2244,12 @@ describe("seat supervision", () => {
 		git(r.seed, "push", "--quiet", "origin", "main");
 		const newMainHead = git(r.remote, "rev-parse", "main");
 
-		let locksHeld = true;
-		let begun = false;
 		const released: string[] = [];
 		const port = contract({
 			loadGraph: async () => tree,
 			assessItem: async () => merged(r),
 			releaseTransitTransaction: async (prs) => {
 				released.push(...prs.map(refKey));
-				locksHeld = false;
-			},
-			beginTransitTransaction: async () => {
-				begun = true;
 			},
 			assessTransit: async (): Promise<TransitAssessment> => {
 				const currentHead = git(r.remote, "rev-parse", transit);
@@ -2273,10 +2267,9 @@ describe("seat supervision", () => {
 								detail: "Conflicting files: README.md",
 							},
 						],
-						...(locksHeld ? { releaseQueuePrs: [ref(30)] } : {}),
+						openPrHeads: `acme/app@${oldTransitHead}`,
 					};
 				}
-				if (!begun) return { kind: "needs_queue_begin", prs: [ref(30)] };
 				return { kind: "closed" };
 			},
 		});
@@ -2284,8 +2277,7 @@ describe("seat supervision", () => {
 		const result = await run(r, tree.root, port);
 		expect(result.exitCode).toBe(0);
 		expect(result.state.status).toBe("completed");
-		expect(released).toEqual(["acme/app#30"]);
-		expect(begun).toBe(true);
+		expect(released).toEqual([]);
 		const entries = r.entries();
 		expect(entries).toHaveLength(1);
 		expect(entries[0]?.role).toBe("conflict_fix");
@@ -2296,6 +2288,101 @@ describe("seat supervision", () => {
 		const ancestorCheck = Bun.spawnSync(["git", "-C", r.remote, "merge-base", "--is-ancestor", newMainHead, finalHead]);
 		expect(ancestorCheck.exitCode).toBe(0);
 		expect(git(r.remote, "show", `${finalHead}:README.md`)).toBe("resolved-both-sides");
+	}, 60_000);
+
+	test("waiting_merge_queue always runs assessTransit for rebasing, settling, and processing without REST label short-circuit", async () => {
+		const r = rig("mq-no-short-circuit", "submit");
+		const tree = treeGraph([child(2)], null);
+		let labelChecks = 0;
+		let polls = 0;
+		const states = ["rebasing", "settling", "processing"] as const;
+		const port = contract({
+			loadGraph: async () => tree,
+			assessItem: async () => merged(r),
+			prLabels: async () => {
+				labelChecks += 1;
+				return [GHC_LABEL, MERGE_QUEUE_LABELS.preparing, MERGE_QUEUE_LABELS.processing];
+			},
+			assessTransit: async (): Promise<TransitAssessment> => {
+				const st = states[polls];
+				polls += 1;
+				if (st === undefined) return { kind: "closed" };
+				return { kind: "waiting_merge_queue", prs: [{ pr: ref(30), mode: "label", state: st }] };
+			},
+		});
+		const result = await run(r, tree.root, port);
+		expect(result.exitCode).toBe(0);
+		expect(result.state.status).toBe("completed");
+		expect(polls).toBe(4);
+		expect(labelChecks).toBe(0);
+	}, 60_000);
+
+	test("graceful stop releases held uncommitted transit locks before persisting stopped, and force-stop haltAgenda releases via contract", async () => {
+		const r = rig("stop-releases-locks", "submit");
+		const tree = treeGraph([child(2)], null);
+		const released: string[] = [];
+		const events: AgendaEvent[] = [];
+		let sentStop = false;
+		const port = contract({
+			loadGraph: async () => tree,
+			assessItem: async () => merged(r),
+			openHeldTransitPrs: async () => [ref(30)],
+			releaseTransitTransaction: async (prs) => {
+				released.push(...prs.map(refKey));
+			},
+			assessTransit: async (): Promise<TransitAssessment> => {
+				if (!sentStop) {
+					sentStop = true;
+					setTimeout(() => {
+						process.emit("SIGTERM");
+					}, 30);
+				}
+				return { kind: "waiting_merge_queue", prs: [{ pr: ref(30), mode: "label", state: "queued_for_turn" }] };
+			},
+		});
+		const res = await runAgendaDaemon({
+			rootRef: tree.root,
+			dataDir: r.dataDir,
+			policy: { ...policy, recomputeIntervalSeconds: 60, ciPollSeconds: 60 },
+			contract: port,
+			seatHost: r.seatHost(),
+			log: () => {},
+			onEvent: (ev) => events.push(ev),
+		});
+		expect(res.ok).toBe(true);
+		if (!res.ok) return;
+		expect(res.value.state.status).toBe("stopped");
+		expect(released).toEqual(["acme/app#30"]);
+		expect(events.some((e) => e.kind === "transit_locks_released" && e.detail === "acme/app#30")).toBe(true);
+
+		const r2 = rig("cli-force-stop-releases", "submit");
+		const initial = initAgenda(agendaIdForRef(tree.root), tree, 100);
+		await saveAgendaState(r2.dataDir, {
+			...initial,
+			transit: {
+				...initial.transit,
+				stage: { kind: "waiting_merge_queue", prs: ["acme/app#30 (label:queued_for_turn)"] },
+			},
+		});
+		const cliReleased: string[] = [];
+		const halted = await haltAgenda({
+			dataDir: r2.dataDir,
+			ref: tree.root,
+			mode: "stop",
+			force: true,
+			graceMs: 500,
+			contract: {
+				loadGraph: async () => tree,
+				openHeldTransitPrs: async () => [ref(30)],
+				releaseTransitTransaction: async (prs) => {
+					cliReleased.push(...prs.map(refKey));
+				},
+			},
+		});
+		expect(halted.kind).toBe("stopped");
+		expect(cliReleased).toEqual(["acme/app#30"]);
+		const after = await loadAgendaState(r2.dataDir, agendaIdForRef(tree.root));
+		expect(after.ok && after.value?.status).toBe("stopped");
 	}, 60_000);
 });
 

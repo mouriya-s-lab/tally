@@ -7,9 +7,13 @@ import { scanSecrets } from "../evidence/secrets.ts";
 import { gateEntries, headerFor, latestValid, type Verdict, verdictText } from "../gate.ts";
 import {
   addLabels,
+  attachSubIssueOnGitHub,
   type Check,
   type Comment,
+  createManagedIssueOnGitHub,
+  createOrUpdatePrOnGitHub,
   ensureLabel,
+  GHC_LABEL,
   getIssue,
   getPr,
   hasGhcLabel,
@@ -31,7 +35,7 @@ import { missingTreePrCloses, type OpenedTreePr, openTreePrs, type SyncedTreePrC
 import { type Diagnostic, err, proofOf } from "../model.ts";
 import { type PatchId, type PatchIds, prPatchIds } from "../patch.ts";
 import { checkBody, checkIdentity, checkNoCode, checkPlacement, firstLine } from "../pr.ts";
-import { ghJson } from "../proc.ts";
+import { ghJson, UsageError } from "../proc.ts";
 import { arr, field, num, obj, str } from "../json.ts";
 import { type Ref, type Repo, refKey, repoKey, sameRef, sameRepo, treeBranch } from "../ref.ts";
 import type {
@@ -178,6 +182,15 @@ function nodeSpecOf(issue: IssueData): TallyNodeSpec {
 
 export type GraphDeps = { readonly getIssue: (ref: Ref) => Promise<IssueData> };
 
+export type TickCache = {
+  readonly issues: Map<string, IssueData>;
+  readonly mergedPrs: Map<string, MergedPr[]>;
+};
+
+export function createTickCache(): TickCache {
+  return { issues: new Map<string, IssueData>(), mergedPrs: new Map<string, MergedPr[]>() };
+}
+
 const GRAPH_DEPS: GraphDeps = { getIssue };
 
 function reposOf(first: Repo, specs: readonly TallyNodeSpec[]): Repo[] {
@@ -188,15 +201,23 @@ function reposOf(first: Repo, specs: readonly TallyNodeSpec[]): Repo[] {
   return repos;
 }
 
-export async function loadTallyGraph(rootRef: Ref, deps: GraphDeps = GRAPH_DEPS): Promise<TallyGraph> {
-  const rootIssue = await deps.getIssue(rootRef);
+export async function loadTallyGraph(rootRef: Ref, deps: GraphDeps = GRAPH_DEPS, cache?: TickCache): Promise<TallyGraph> {
+  const readIssue = async (ref: Ref): Promise<IssueData> => {
+    const key = refKey(ref);
+    const hit = cache?.issues.get(key);
+    if (hit !== undefined) return hit;
+    const loaded = await deps.getIssue(ref);
+    cache?.issues.set(key, loaded);
+    return loaded;
+  };
+  const rootIssue = await readIssue(rootRef);
   const rootKey = refKey(rootIssue.ref);
   const isTree = isRootText(rootIssue.body);
   const lintErrors: string[] = [];
   if (rootIssue.parent !== null) {
     lintErrors.push(`${rootKey} 挂在 ${refKey(rootIssue.parent)} 下：只有顶层 issue 是中转根`);
   }
-  const children = await Promise.all(rootIssue.subIssues.map((s) => deps.getIssue(s.ref)));
+  const children = await Promise.all(rootIssue.subIssues.map((s) => readIssue(s.ref)));
   const childSpecs = children.map((child) => nodeSpecOf(child));
 
   if (!isTree) {
@@ -289,10 +310,17 @@ export type ItemDeps = {
 
 const ITEM_DEPS: ItemDeps = { getIssue, getPr, findOpenPr: findOpenPrForIssue, transitMerge, patchIds: prPatchIds };
 
-export async function assessItem(node: TallyNodeSpec, knownPr?: Ref | null, deps: ItemDeps = ITEM_DEPS): Promise<ItemAssessment> {
-  const issue = await deps.getIssue(node.ref);
+export async function assessItem(
+  node: TallyNodeSpec,
+  knownPr?: Ref | null,
+  deps: ItemDeps = ITEM_DEPS,
+  cache?: TickCache,
+): Promise<ItemAssessment> {
+  const cachedIssue = cache?.issues.get(refKey(node.ref));
+  const issue = cachedIssue ?? (await deps.getIssue(node.ref));
+  if (cachedIssue === undefined) cache?.issues.set(refKey(node.ref), issue);
   if (issue.state === "CLOSED") return { kind: "closed" };
-  const merged = await deps.transitMerge(issue, new Map<string, MergedPr[]>());
+  const merged = await deps.transitMerge(issue, cache?.mergedPrs ?? new Map<string, MergedPr[]>());
   if (merged !== null) {
     return classifyItem({
       issueState: issue.state,
@@ -357,7 +385,7 @@ export async function assessItem(node: TallyNodeSpec, knownPr?: Ref | null, deps
 
 type IntegrationBody = Extract<IssueBody, { kind: "integration" }>;
 
-function memoized(deps: TreeDeps): TreeDeps {
+function memoized(deps: TreeDeps, tickCache?: TickCache): TreeDeps {
   const issues = new Map<string, Promise<IssueData>>();
   const prs = new Map<string, Promise<PrData>>();
   const merges = new Map<string, Promise<MergedPr | null>>();
@@ -372,9 +400,19 @@ function memoized(deps: TreeDeps): TreeDeps {
   };
   return {
     ...deps,
-    getIssue: (ref) => once(issues, refKey(ref), () => deps.getIssue(ref)),
+    getIssue: (ref) => {
+      const key = refKey(ref);
+      const cached = tickCache?.issues.get(key);
+      if (cached !== undefined) return Promise.resolve(cached);
+      return once(issues, key, async () => {
+        const loaded = await deps.getIssue(ref);
+        tickCache?.issues.set(key, loaded);
+        return loaded;
+      });
+    },
     getPr: (ref) => once(prs, refKey(ref), () => deps.getPr(ref)),
-    transitMerge: (child, cache) => once(merges, refKey(child.ref), () => deps.transitMerge(child, cache)),
+    transitMerge: (child, cache) =>
+      once(merges, refKey(child.ref), () => deps.transitMerge(child, tickCache?.mergedPrs ?? cache)),
     branchPatchIds: (repo, head) => once(patches, `${repoKey(repo)} ${head}`, () => deps.branchPatchIds(repo, head)),
     runCheck: (t) => once(checks, t.kind === "pr" ? `pr ${refKey(t.pr.ref)}` : `issue ${refKey(t.issue.ref)}`, () => deps.runCheck(t)),
   };
@@ -531,8 +569,12 @@ async function rootEvidence(root: IssueData, treePrs: TreeStatus["treePrs"], dep
   return packProblems.length === 0 ? null : { kind: "needs_evidence_publish", target: pr.ref, reason: packProblems.map((p) => p.message).join("；") };
 }
 
-export async function assessTransit(graph: TallyGraph, deps: TreeDeps = TREE_DEPS): Promise<TransitAssessment> {
-  const d = memoized(deps);
+export async function assessTransit(
+  graph: TallyGraph,
+  deps: TreeDeps = TREE_DEPS,
+  tickCache?: TickCache,
+): Promise<TransitAssessment> {
+  const d = memoized(deps, tickCache);
   const root = await d.getIssue(graph.root);
   if (root.state === "CLOSED" && root.subIssues.every((s) => s.state === "CLOSED")) return { kind: "closed" };
 
@@ -545,7 +587,7 @@ export async function assessTransit(graph: TallyGraph, deps: TreeDeps = TREE_DEP
       })
     : [];
   const items = [...(isTree ? [] : [root]), ...subs.filter((s) => !acceptances.some((a) => sameRef(a.issue.ref, s.ref)))];
-  const cache = new Map<string, MergedPr[]>();
+  const cache = tickCache?.mergedPrs ?? new Map<string, MergedPr[]>();
   const unmerged: string[] = [];
   for (const item of items) {
     if (item.state === "CLOSED") continue;
@@ -851,4 +893,227 @@ export function outcomeCountSummary(check: CheckResult): { readonly linked: numb
     linked: check.outcomes.filter((x) => outcomeVerdict(x) === "linked").length,
     total: check.expectedOutcomeCount,
   };
+}
+
+export type CreateChildIssueInput = {
+  readonly parent: Ref;
+  readonly repo: Repo;
+  readonly title: string;
+  readonly body: string;
+  readonly parentNodeId?: string;
+};
+
+export type CreateChildIssueDeps = {
+  readonly getIssue: (ref: Ref) => Promise<IssueData>;
+  readonly ensureLabel: (repo: Repo, name: string, color?: string, description?: string) => Promise<void>;
+  readonly createIssue: (
+    repo: Repo,
+    title: string,
+    body: string,
+    labels: readonly string[],
+  ) => Promise<{ readonly ref: Ref; readonly nodeId: string; readonly url: string }>;
+  readonly attachSubIssue: (parentNodeId: string, childNodeId: string) => Promise<void>;
+};
+
+const CREATE_CHILD_ISSUE_DEPS: CreateChildIssueDeps = {
+  getIssue,
+  ensureLabel,
+  createIssue: createManagedIssueOnGitHub,
+  attachSubIssue: attachSubIssueOnGitHub,
+};
+
+export async function createChildIssue(
+  input: CreateChildIssueInput,
+  deps: CreateChildIssueDeps = CREATE_CHILD_ISSUE_DEPS,
+): Promise<{ readonly issue: IssueData; readonly node: TallyNodeSpec }> {
+  const title = input.title.trim();
+  if (title === "") throw new UsageError("issue title 不能为空");
+  if (input.body.trim() === "") throw new UsageError("issue body 不能为空");
+  if (isRootText(input.body)) {
+    throw new UsageError("子 issue 正文不能使用树根模板（树形：）");
+  }
+  const parsed = parseIssue(input.body, { repo: input.repo, hasParent: true });
+  const errors = parsed.diagnostics.filter((d) => d.severity === "error");
+  if (errors.length > 0 || parsed.value === null) {
+    const diagnostics =
+      errors.length > 0
+        ? errors.map((d) => `${d.where}: ${d.message}`)
+        : ["正文未能解析为合法的 child issue 契约"];
+    throw new UsageError(`child issue 契约检查失败（${diagnostics.length} 个错误）：${diagnostics.join("；")}`, {
+      diagnostics,
+      nextSteps: ["按 ghc template --role <角色> --scene <场景> 补齐正文后重试"],
+    });
+  }
+  const parentNodeId = input.parentNodeId ?? (await deps.getIssue(input.parent)).nodeId;
+  await deps.ensureLabel(input.repo, GHC_LABEL);
+  const created = await deps.createIssue(input.repo, title, input.body, [GHC_LABEL]);
+  await deps.attachSubIssue(parentNodeId, created.nodeId);
+  const createdAt = new Date().toISOString();
+  const issue: IssueData = {
+    ref: created.ref,
+    nodeId: created.nodeId,
+    title,
+    state: "OPEN",
+    stateReason: null,
+    body: input.body,
+    createdAt,
+    bodyRev: createdAt,
+    url: created.url,
+    parent: input.parent,
+    subIssues: [],
+    comments: [],
+    labels: [GHC_LABEL],
+  };
+  return { issue, node: nodeSpecOf(issue) };
+}
+
+export type CreateManagedIssueInput = {
+  readonly repo: Repo;
+  readonly title: string;
+  readonly body: string;
+  readonly parent?: Ref | null;
+};
+
+export async function createManagedIssue(
+  input: CreateManagedIssueInput,
+  deps: CreateChildIssueDeps = CREATE_CHILD_ISSUE_DEPS,
+): Promise<{ readonly issue: IssueData; readonly node: TallyNodeSpec | null }> {
+  if (input.parent != null) {
+    return createChildIssue({ parent: input.parent, repo: input.repo, title: input.title, body: input.body }, deps);
+  }
+  const title = input.title.trim();
+  if (title === "") throw new UsageError("issue title 不能为空");
+  if (input.body.trim() === "") throw new UsageError("issue body 不能为空");
+  const isRoot = isRootText(input.body);
+  const diags = isRoot
+    ? parseRoot(input.body, input.repo).diagnostics
+    : parseIssue(input.body, { repo: input.repo, hasParent: false }).diagnostics;
+  const errors = diags.filter((d) => d.severity === "error");
+  if (errors.length > 0) {
+    const diagnostics = errors.map((d) => `${d.where}: ${d.message}`);
+    throw new UsageError(`issue 契约检查失败（${diagnostics.length} 个错误）：${diagnostics.join("；")}`, {
+      diagnostics,
+      nextSteps: ["按 ghc template 修正正文并通过 ghc lint --file 检查后重试"],
+    });
+  }
+  await deps.ensureLabel(input.repo, GHC_LABEL);
+  const created = await deps.createIssue(input.repo, title, input.body, [GHC_LABEL]);
+  const createdAt = new Date().toISOString();
+  const issue: IssueData = {
+    ref: created.ref,
+    nodeId: created.nodeId,
+    title,
+    state: "OPEN",
+    stateReason: null,
+    body: input.body,
+    createdAt,
+    bodyRev: createdAt,
+    url: created.url,
+    parent: null,
+    subIssues: [],
+    comments: [],
+    labels: [GHC_LABEL],
+  };
+  return { issue, node: isRoot ? null : nodeSpecOf(issue) };
+}
+
+export type OpenDeliveryPrInput = {
+  readonly issue: Ref;
+  readonly repo: Repo;
+  readonly head: string;
+  readonly base: string;
+  readonly title: string;
+  readonly body: string;
+  readonly existingPr?: Ref | null;
+  readonly issueBody?: string | null;
+  readonly issueParent?: Ref | null;
+};
+
+export type OpenDeliveryPrDeps = {
+  readonly getIssue: (ref: Ref) => Promise<IssueData>;
+  readonly ensureLabel: (repo: Repo, name: string, color?: string, description?: string) => Promise<void>;
+  readonly createOrUpdatePr: (args: {
+    readonly repo: Repo;
+    readonly head: string;
+    readonly base: string;
+    readonly title: string;
+    readonly body: string;
+    readonly labels: readonly string[];
+    readonly existingPr?: Ref | null;
+  }) => Promise<{ readonly ref: Ref; readonly url: string }>;
+};
+
+const OPEN_DELIVERY_PR_DEPS: OpenDeliveryPrDeps = {
+  getIssue,
+  ensureLabel,
+  createOrUpdatePr: createOrUpdatePrOnGitHub,
+};
+
+export async function openDeliveryPr(
+  input: OpenDeliveryPrInput,
+  deps: OpenDeliveryPrDeps = OPEN_DELIVERY_PR_DEPS,
+): Promise<{ readonly ref: Ref; readonly url: string }> {
+  const title = input.title.trim();
+  const head = input.head.trim();
+  const base = input.base.trim();
+  if (title === "") throw new UsageError("PR title 不能为空");
+  if (head === "" || base === "") throw new UsageError("PR head 与 base 分支不能为空");
+  if (head === base) throw new UsageError(`PR head 与 base 不能相同（${head}）`);
+  if (input.body.trim() === "") throw new UsageError("PR body 不能为空");
+  const syntheticPr: PrData = {
+    ref: input.existingPr ?? { repo: input.repo, number: 0 },
+    title,
+    state: "OPEN",
+    isDraft: false,
+    body: input.body,
+    url: "",
+    headRefOid: "",
+    headRefName: head,
+    headRepo: input.repo,
+    baseRefName: base,
+    baseRefOid: "",
+    mergeable: "UNKNOWN",
+    defaultBranch: "",
+    checks: [],
+    closingIssues: [input.issue],
+    files: [],
+    commits: [],
+    comments: [],
+    labels: [GHC_LABEL],
+  };
+  const diags: Diagnostic[] = [...checkIdentity(syntheticPr, input.issue).diagnostics];
+  let parsedBody: IssueBody | null = null;
+  if (input.issueBody != null) {
+    parsedBody = parseIssue(input.issueBody, { repo: input.issue.repo, hasParent: input.issueParent != null }).value;
+  } else {
+    const loaded = await deps.getIssue(input.issue);
+    parsedBody = parseIssue(loaded.body, { repo: loaded.ref.repo, hasParent: loaded.parent !== null }).value;
+  }
+  const bodyRule: IssueBody = parsedBody ?? {
+    kind: "standard",
+    outcomes: [],
+    scope: { faces: [], packReason: null },
+    form: "e2e",
+    contractRefs: [],
+    deps: { dependsOn: [] },
+  };
+  diags.push(...checkBody(syntheticPr, bodyRule));
+  const errors = diags.filter((d) => d.severity === "error");
+  if (errors.length > 0) {
+    const diagnostics = errors.map((d) => `${d.where}: ${d.message}`);
+    throw new UsageError(`交付 PR 正文契约检查失败（${diagnostics.length} 个错误）：${diagnostics.join("；")}`, {
+      diagnostics,
+      nextSteps: [`第一行写 Closes ${refKey(input.issue)}，正文包含必需段落后重试`],
+    });
+  }
+  await deps.ensureLabel(input.repo, GHC_LABEL);
+  return deps.createOrUpdatePr({
+    repo: input.repo,
+    head,
+    base,
+    title,
+    body: input.body,
+    labels: [GHC_LABEL],
+    existingPr: input.existingPr ?? null,
+  });
 }

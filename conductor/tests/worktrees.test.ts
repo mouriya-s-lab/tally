@@ -247,6 +247,8 @@ if (args[0] === "new") {
 			const refuse = async (): Promise<{ readonly ok: false; readonly error: string }> => ({ ok: false, error: "unused" });
 			const handlers: SeatToolHandlers = {
 				seat: async () => ({ ok: true, value: "{}" }),
+				openPr: refuse,
+				fileIssue: refuse,
 				submit: refuse,
 				verdict: refuse,
 				recordEvidence: refuse,

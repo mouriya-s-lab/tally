@@ -16,10 +16,19 @@ export type FakeLogEntry = {
 	readonly env?: Readonly<Record<string, string | null>>;
 	readonly siblings?: readonly string[];
 };
-export type FakeScenario = "submit" | "push" | "stall_once" | "stall_forever" | "acceptance_evidence" | "escalate";
+export type FakeScenario =
+	| "submit"
+	| "push"
+	| "slow_submit"
+	| "open_pr_and_submit"
+	| "file_issue_and_submit"
+	| "stall_once"
+	| "stall_forever"
+	| "acceptance_evidence"
+	| "escalate";
 
 type FakeCall = { readonly tool: string; readonly args: Readonly<Record<string, unknown>> };
-type FakePlan = { readonly kind: "calls"; readonly calls: readonly FakeCall[] } | { readonly kind: "stall" };
+type FakePlan = { readonly kind: "calls"; readonly calls: readonly FakeCall[]; readonly delayMs?: number } | { readonly kind: "stall" };
 
 function git(cwd: string, ...args: string[]): string {
 	const r = Bun.spawnSync(["git", "-C", cwd, ...args]);
@@ -92,6 +101,43 @@ function plan(scenario: FakeScenario, role: FakeRole, cwd: string, argv: readonl
 			git(cwd, "push", "--quiet", "origin", `HEAD:refs/heads/${branch}`);
 			return { kind: "calls", calls: [{ tool: "tally_submit", args: { summary: "pushed", pr: "acme/app#12" } }] };
 		}
+		case "slow_submit":
+			return {
+				kind: "calls",
+				delayMs: Number(process.env.FAKE_OMP_DELAY_MS ?? "250"),
+				calls: [{ tool: "tally_submit", args: { summary: "slow done" } }],
+			};
+		case "open_pr_and_submit": {
+			const branch = git(cwd, "symbolic-ref", "--short", "HEAD");
+			writeFileSync(join(cwd, `change-${process.pid}.txt`), `${process.pid}\n`);
+			git(cwd, "add", "-A");
+			git(cwd, "-c", "commit.gpgsign=false", "commit", "--quiet", "-m", `seat ${process.pid}`);
+			git(cwd, "push", "--quiet", "origin", `HEAD:refs/heads/${branch}`);
+			return {
+				kind: "calls",
+				calls: [
+					{
+						tool: "tally_open_pr",
+						args: {
+							title: "Deliver issue via ghc",
+							body: "Closes acme/app#3\n\n## 摘要\n\nImplemented\n\n## 实现说明\n\nAdded change",
+						},
+					},
+					{ tool: "tally_submit", args: { summary: "opened pr and handed off" } },
+				],
+			};
+		}
+		case "file_issue_and_submit":
+			if (role === "ci_fix" || role === "acceptance") {
+				return {
+					kind: "calls",
+					calls: [
+						{ tool: "tally_file_issue", args: { title: "Fix CI check", body: "child body" } },
+						{ tool: "tally_submit", args: { summary: "filed fix sub-issue" } },
+					],
+				};
+			}
+			return { kind: "calls", calls: [{ tool: "tally_submit", args: { summary: "delivered filed child" } }] };
 		case "stall_once":
 			return argv.includes("--resume")
 				? { kind: "calls", calls: [{ tool: "tally_submit", args: { summary: "resumed" } }] }
@@ -206,6 +252,9 @@ if (import.meta.main) {
 				writeFileSync(process.env.FAKE_OMP_SPAWN_GRANDCHILD_PID_FILE, String(child.pid));
 			}
 			return;
+		}
+		if (next.delayMs !== undefined && next.delayMs > 0) {
+			await Bun.sleep(next.delayMs);
 		}
 		for (const call of next.calls) {
 			const toolId = `tc-${++nextTool}`;

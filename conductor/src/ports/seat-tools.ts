@@ -1,7 +1,15 @@
-import { parseRef, parseVerdict, type Ref, type Verdict } from "../../../skills/gh-contract/src/contract/index.ts";
+import { parseRef, parseRepo, parseVerdict, type Ref, type Repo, type Verdict } from "../../../skills/gh-contract/src/contract/index.ts";
 import type { Result, SeatRole } from "../domain/types.ts";
 
-export type SeatToolName = "tally_seat" | "tally_submit" | "tally_verdict" | "tally_record_evidence" | "tally_ask" | "tally_escalate";
+export type SeatToolName =
+	| "tally_seat"
+	| "tally_open_pr"
+	| "tally_file_issue"
+	| "tally_submit"
+	| "tally_verdict"
+	| "tally_record_evidence"
+	| "tally_ask"
+	| "tally_escalate";
 
 export type SeatToolDefinition = {
 	readonly name: SeatToolName;
@@ -16,6 +24,8 @@ export type SeatHandoff =
 
 export type SeatToolHandlers = {
 	seat(): Promise<Result<string, string>>;
+	openPr(input: { readonly title: string; readonly body: string }): Promise<Result<string, string>>;
+	fileIssue(input: { readonly repo: Repo | null; readonly title: string; readonly body: string }): Promise<Result<string, string>>;
 	submit(input: { readonly prRef: Ref | null; readonly summary: string }): Promise<Result<string, string>>;
 	verdict(input: { readonly verdict: Verdict; readonly body: string; readonly design: string | null }): Promise<Result<string, string>>;
 	recordEvidence(input: {
@@ -37,6 +47,35 @@ const ALL_DEFINITIONS: Readonly<Record<SeatToolName, SeatToolDefinition>> = {
 		name: "tally_seat",
 		description: "Read the current bound tally seat context, issue/PR snapshot, target base branch, and worktree.",
 		parameters: { type: "object", properties: {}, additionalProperties: false },
+	},
+	tally_open_pr: {
+		name: "tally_open_pr",
+		description:
+			"Create or update the managed delivery PR for this issue via ghc (validates Closes line and body sections, applies ghc label, targets the transit branch).",
+		parameters: {
+			type: "object",
+			properties: {
+				title: { type: "string", description: "Pull request title." },
+				body: { type: "string", description: "Pull request markdown body starting with Closes owner/repo#N and required sections." },
+			},
+			required: ["title", "body"],
+			additionalProperties: false,
+		},
+	},
+	tally_file_issue: {
+		name: "tally_file_issue",
+		description:
+			"Validate and create a managed child issue via ghc (with ghc label), attach it under the root issue, and register it immediately in tally-conductor.",
+		parameters: {
+			type: "object",
+			properties: {
+				repo: { type: "string", description: "Optional repository in owner/repo format (defaults to current issue/root repo)." },
+				title: { type: "string", description: "Issue title." },
+				body: { type: "string", description: "Full child issue markdown body passing ghc lint." },
+			},
+			required: ["title", "body"],
+			additionalProperties: false,
+		},
 	},
 	tally_submit: {
 		name: "tally_submit",
@@ -111,10 +150,10 @@ const ALL_DEFINITIONS: Readonly<Record<SeatToolName, SeatToolDefinition>> = {
 };
 
 const ROLE_TOOLS: Readonly<Record<SeatRole, readonly SeatToolName[]>> = {
-	deliver: ["tally_seat", "tally_submit", "tally_ask", "tally_escalate"],
+	deliver: ["tally_seat", "tally_open_pr", "tally_file_issue", "tally_submit", "tally_ask", "tally_escalate"],
 	review: ["tally_seat", "tally_verdict", "tally_ask", "tally_escalate"],
-	ci_fix: ["tally_seat", "tally_submit", "tally_ask", "tally_escalate"],
-	acceptance: ["tally_seat", "tally_submit", "tally_record_evidence", "tally_ask", "tally_escalate"],
+	ci_fix: ["tally_seat", "tally_file_issue", "tally_submit", "tally_ask", "tally_escalate"],
+	acceptance: ["tally_seat", "tally_file_issue", "tally_submit", "tally_record_evidence", "tally_ask", "tally_escalate"],
 };
 
 export function seatToolDefinitions(role: SeatRole): readonly SeatToolDefinition[] {
@@ -144,6 +183,27 @@ export async function dispatchSeatTool(
 	switch (name as SeatToolName) {
 		case "tally_seat":
 			return handlers.seat();
+		case "tally_open_pr": {
+			const title = asString(args.title, "title");
+			if (!title.ok) return title;
+			const body = asString(args.body, "body");
+			if (!body.ok) return body;
+			return handlers.openPr({ title: title.value, body: body.value });
+		}
+		case "tally_file_issue": {
+			const title = asString(args.title, "title");
+			if (!title.ok) return title;
+			const body = asString(args.body, "body");
+			if (!body.ok) return body;
+			const repoText = asOptionalString(args.repo, "repo");
+			if (!repoText.ok) return repoText;
+			let repo: Repo | null = null;
+			if (repoText.value !== null) {
+				repo = parseRepo(repoText.value);
+				if (repo === null) return { ok: false, error: `repo "${repoText.value}" is not a valid owner/repo reference` };
+			}
+			return handlers.fileIssue({ repo, title: title.value, body: body.value });
+		}
 		case "tally_submit": {
 			const summary = asString(args.summary, "summary");
 			if (!summary.ok) return summary;

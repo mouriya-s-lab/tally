@@ -2,19 +2,27 @@ import {
 	assessItem,
 	assessTransit,
 	beginTransitTransaction,
+	type CreateChildIssueInput,
+	createChildIssue,
 	evAttach,
 	evRun,
+	type IssueData,
 	type ItemAssessment,
 	type LandOutcome,
 	landIssueTree,
 	landItemPr,
 	loadTallyGraph,
+	type OpenDeliveryPrInput,
 	type OpenedTreePr,
+	openDeliveryPr,
 	openHeldTransitPrs,
 	openMissingTreePrs,
 	type PostedVerdict,
+	type PrData,
 	type PublishEvidenceResult,
 	postReviewVerdict,
+	prLabelsRest,
+	prMergeableRest,
 	publishTargetEvidence,
 	type Ref,
 	type ReplayOptions,
@@ -26,15 +34,20 @@ import {
 	syncOpenTreePrCloses,
 	type TallyGraph,
 	type TallyNodeSpec,
+	type TickCache,
 	type TransitAssessment,
 	type TreeLandOutcome,
 	type Verdict,
 } from "../../../skills/gh-contract/src/contract/index.ts";
 
 export type TallyContractPort = {
-	loadGraph(rootRef: Ref): Promise<TallyGraph>;
-	assessItem(node: TallyNodeSpec, knownPr?: Ref | null): Promise<ItemAssessment>;
-	assessTransit(graph: TallyGraph): Promise<TransitAssessment>;
+	loadGraph(rootRef: Ref, cache?: TickCache): Promise<TallyGraph>;
+	assessItem(node: TallyNodeSpec, knownPr?: Ref | null, cache?: TickCache): Promise<ItemAssessment>;
+	assessTransit(graph: TallyGraph, cache?: TickCache): Promise<TransitAssessment>;
+	createChildIssue(input: CreateChildIssueInput): Promise<{ readonly issue: IssueData; readonly node: TallyNodeSpec }>;
+	openDeliveryPr(input: OpenDeliveryPrInput): Promise<{ readonly ref: Ref; readonly url: string }>;
+	prLabels(ref: Ref): Promise<readonly string[]>;
+	prMergeable(ref: Ref): Promise<PrData["mergeable"]>;
 	replayEvidence(target: Ref, opts?: ReplayOptions): Promise<ReplayReport>;
 	publishEvidence(target: Ref): Promise<PublishEvidenceResult>;
 	postVerdict(prRef: Ref, verdict: Verdict, body: string, design?: string | null): Promise<PostedVerdict>;
@@ -58,9 +71,13 @@ export type TallyContractPort = {
 
 export function createLiveTallyContractPort(): TallyContractPort {
 	return {
-		loadGraph: loadTallyGraph,
-		assessItem,
-		assessTransit,
+		loadGraph: (rootRef, cache) => loadTallyGraph(rootRef, undefined, cache),
+		assessItem: (node, knownPr, cache) => assessItem(node, knownPr, undefined, cache),
+		assessTransit: (graph, cache) => assessTransit(graph, undefined, cache),
+		createChildIssue: (input) => createChildIssue(input),
+		openDeliveryPr: (input) => openDeliveryPr(input),
+		prLabels: (ref) => prLabelsRest(ref),
+		prMergeable: (ref) => prMergeableRest(ref),
 		replayEvidence: replayTargetEvidence,
 		publishEvidence: publishTargetEvidence,
 		postVerdict: postReviewVerdict,

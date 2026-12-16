@@ -1159,6 +1159,306 @@ describe("agenda daemon with real git, store, seat host and an omp rpc peer", ()
 		expect(recorded[0]?.heads).toEqual([appTransitSha, libTransitSha]);
 		expect(existsSync(agendaDir(r.dataDir, agendaIdForRef(multiTree.root)))).toBe(false);
 	}, 60_000);
+
+	test("zero blind polling while a local seat runs >3x recomputeIntervalSeconds and full issue body is injected into prompts", async () => {
+		const r = rig("zero-blind-polling-seat", "slow_submit");
+		const issueBodyText = "## 预期结果\n- 结果 1 [新]：事件驱动无盲轮询";
+		const specWithBody = node(7, { body: issueBodyText });
+		const bodyGraph = standaloneGraph(specWithBody);
+		let loadGraphCalls = 0;
+		let assessItemCalls = 0;
+		let assessItemCallsDuringSeat = 0;
+		let seatRunning = false;
+		const port = contract({
+			loadGraph: async () => {
+				loadGraphCalls += 1;
+				return bodyGraph;
+			},
+			assessItem: async (): Promise<ItemAssessment> => {
+				assessItemCalls += 1;
+				if (seatRunning) assessItemCallsDuringSeat += 1;
+				if (r.entries().length > 0) return merged(r);
+				return { kind: "needs_implementation", pr: null, reason: "还没有 PR" };
+			},
+			assessTransit: closed,
+		});
+		const fastPolicy: ConductorPolicy = { ...policy, recomputeIntervalSeconds: 0.05 };
+		const events: AgendaEvent[] = [];
+		const res = await runAgendaDaemon({
+			rootRef: specWithBody.ref,
+			dataDir: r.dataDir,
+			policy: fastPolicy,
+			contract: port,
+			seatHost: r.seatHost(),
+			log: () => {},
+			onEvent: (ev) => {
+				events.push(ev);
+				if (ev.kind === "seat_launched") seatRunning = true;
+				if (ev.kind === "seat_handed_off") seatRunning = false;
+			},
+		});
+		expect(res.ok).toBe(true);
+		if (!res.ok) return;
+		expect(res.value.state.status).toBe("completed");
+		expect(loadGraphCalls).toBe(1);
+		expect(assessItemCallsDuringSeat).toBe(0);
+		expect(assessItemCalls).toBe(2);
+		const [deliver] = r.entries();
+		expect(deliver?.brief).toContain(issueBodyText);
+	}, 60_000);
+
+	test("deliver uses tally_open_pr + tally_submit to verify only its own item, and land_pr merged transitions directly without re-assessing", async () => {
+		const r = rig("targeted-open-pr-direct-land", "open_pr_and_submit");
+		const settledChild = child(2, { body: "child 2 body" });
+		const activeChild = child(3, { body: "child 3 unique body" });
+		const tree = treeGraph([settledChild, activeChild], null);
+		const branch3 = "tally/acme-app-3";
+		let loadGraphCalls = 0;
+		const assessedKeys: string[] = [];
+		const openedPrInputs: { issue: string; head: string; base: string; title: string }[] = [];
+		let verdictPosted = false;
+		let landed = false;
+		const port = contract({
+			loadGraph: async () => {
+				loadGraphCalls += 1;
+				return tree;
+			},
+			openDeliveryPr: async (input) => {
+				openedPrInputs.push({ issue: refKey(input.issue), head: input.head, base: input.base, title: input.title });
+				return { ref: ref(12), url: "https://github.com/acme/app/pull/12" };
+			},
+			assessItem: async (n, knownPr): Promise<ItemAssessment> => {
+				assessedKeys.push(n.key);
+				if (n.key === settledChild.key) return merged(r);
+				if (landed) throw new Error("assessItem must not be called after land_pr merged");
+				const head = r.branchSha(branch3);
+				if (head === null || knownPr === null || knownPr === undefined) {
+					return { kind: "needs_implementation", pr: null, reason: "还没有 PR" };
+				}
+				git(r.remote, "update-ref", "refs/pull/12/head", head);
+				const pr = prSnap(12, head, { headRefName: branch3, baseRefName: "tree/acme-app-1" });
+				if (!verdictPosted) {
+					return { kind: "needs_review", pr, review: { kind: "missing", reason: "no review" }, mode: "full" };
+				}
+				return { kind: "ready_to_land", pr };
+			},
+			postVerdict: async () => {
+				verdictPosted = true;
+				return { header: "Gate", url: "https://github.com/acme/app/pull/12#issuecomment-1", patchId: P1, patchIdU0: P1 };
+			},
+			landPr: async () => {
+				landed = true;
+				return { kind: "merged", head: r.branchSha(branch3) ?? r.mainSha, rebased: false, patchId: P1 };
+			},
+			assessTransit: closed,
+		});
+		const result = await run(r, tree.root, port);
+		expect(result.state.status).toBe("completed");
+		expect(loadGraphCalls).toBe(1);
+		expect(openedPrInputs).toEqual([{ issue: "acme/app#3", head: branch3, base: "tree/acme-app-1", title: "Deliver issue via ghc" }]);
+		expect(assessedKeys).toEqual(["acme/app#2", "acme/app#3", "acme/app#3", "acme/app#3"]);
+		const [deliver, review] = r.entries();
+		expect(deliver?.brief).toContain("child 3 unique body");
+		expect(review?.brief).toContain("child 3 unique body");
+	}, 60_000);
+
+	test("tally_file_issue adds new child straight into local graph and schedules deliver without reloading the whole tree", async () => {
+		const r = rig("file-issue-immediate-deliver", "file_issue_and_submit");
+		const transitSha = r.pushBranch("tree/acme-app-1", "transit.txt");
+		const c2 = child(2);
+		const tree = treeGraph([c2], null);
+		const filedChild = child(21, { title: "Fix CI check", body: "child body" });
+		let loadGraphCalls = 0;
+		const assessedKeys: string[] = [];
+		const createdCalls: { parent: string; title: string }[] = [];
+		let filedDelivered = false;
+		const port = contract({
+			loadGraph: async () => {
+				loadGraphCalls += 1;
+				return tree;
+			},
+			createChildIssue: async (input) => {
+				createdCalls.push({ parent: refKey(input.parent), title: input.title });
+				return {
+					issue: {
+						ref: filedChild.ref,
+						nodeId: "I_21",
+						title: input.title,
+						state: "OPEN",
+						stateReason: null,
+						body: input.body,
+						createdAt: "2026-12-01T00:00:00Z",
+						bodyRev: "2026-12-01T00:00:00Z",
+						url: filedChild.url,
+						parent: input.parent,
+						subIssues: [],
+						comments: [],
+						labels: [GHC_LABEL],
+					},
+					node: filedChild,
+				};
+			},
+			assessItem: async (n): Promise<ItemAssessment> => {
+				assessedKeys.push(n.key);
+				if (n.key === c2.key) return merged(r);
+				if (n.key === filedChild.key) {
+					filedDelivered = true;
+					return merged(r);
+				}
+				return { kind: "closed" };
+			},
+			assessTransit: async (): Promise<TransitAssessment> => {
+				if (filedDelivered) return { kind: "closed" };
+				return { kind: "ci_failed", head: `acme/app@${transitSha}`, failedChecks: ["test"], prs: [ref(30)] };
+			},
+		});
+		const result = await run(r, tree.root, port);
+		expect(result.state.status).toBe("completed");
+		expect(loadGraphCalls).toBe(1);
+		expect(createdCalls).toEqual([{ parent: "acme/app#1", title: "Fix CI check" }]);
+		expect(assessedKeys).toEqual(["acme/app#2", "acme/app#21"]);
+		expect(result.events.some((e) => e.kind === "child_issue_filed" && e.detail === "acme/app#21")).toBe(true);
+		expect(r.entries().map((e) => e.role)).toEqual(["ci_fix", "deliver"]);
+		expect(r.entries()[1]?.brief).toContain("acme/app#21");
+	}, 60_000);
+
+	test("external waits use REST prLabels and prMergeable with zero loadGraph/assessItem churn and fire wait_stalled on deadline", async () => {
+		const r = rig("rest-external-wait", "submit");
+		const tree = treeGraph([child(2)], null);
+		const stallPolicy: ConductorPolicy = { ...policy, waitStallTimeoutSeconds: 60 };
+		let clock = 1_000_000;
+		let loadGraphCalls = 0;
+		let assessItemCalls = 0;
+		let assessTransitCalls = 0;
+		let labelChecks = 0;
+		const events: AgendaEvent[] = [];
+		const port = contract({
+			loadGraph: async () => {
+				loadGraphCalls += 1;
+				return tree;
+			},
+			assessItem: async () => {
+				assessItemCalls += 1;
+				return merged(r);
+			},
+			prLabels: async () => {
+				labelChecks += 1;
+				clock += 25_000;
+				return [GHC_LABEL, MERGE_QUEUE_LABELS.preparing, MERGE_QUEUE_LABELS.ready];
+			},
+			assessTransit: async (): Promise<TransitAssessment> => {
+				assessTransitCalls += 1;
+				return { kind: "waiting_merge_queue", prs: [{ pr: ref(30), mode: "label", state: "queued_for_turn" }] };
+			},
+		});
+		const res = await runAgendaDaemon({
+			rootRef: tree.root,
+			dataDir: r.dataDir,
+			policy: stallPolicy,
+			contract: port,
+			seatHost: r.seatHost(),
+			now: () => clock,
+			log: () => {},
+			onEvent: (ev) => events.push(ev),
+		});
+		expect(res.ok).toBe(true);
+		if (!res.ok) return;
+		expect(res.value.exitCode).toBe(1);
+		expect(res.value.state.status).toBe("blocked");
+		expect(loadGraphCalls).toBe(1);
+		expect(assessItemCalls).toBe(1);
+		expect(labelChecks).toBe(3);
+		expect(assessTransitCalls).toBe(1);
+		expect(events.some((e) => e.kind === "wait_stalled")).toBe(true);
+
+		const r2 = rig("rest-waiting-mergeable", "submit");
+		let mergeableGraphCalls = 0;
+		let mergeableAssessCalls = 0;
+		let mergeableRestCalls = 0;
+		let resolved = false;
+		const port2 = contract({
+			loadGraph: async () => {
+				mergeableGraphCalls += 1;
+				return graph;
+			},
+			prMergeable: async () => {
+				mergeableRestCalls += 1;
+				if (mergeableRestCalls < 3) return "UNKNOWN";
+				resolved = true;
+				return "MERGEABLE";
+			},
+			assessItem: async (): Promise<ItemAssessment> => {
+				mergeableAssessCalls += 1;
+				return resolved
+					? { kind: "ready_to_land", pr: prSnap(12) }
+					: { kind: "waiting_mergeable", pr: prSnap(12, undefined, { mergeable: "UNKNOWN" }) };
+			},
+			landPr: async () => ({ kind: "merged", head: r2.mainSha, rebased: false, patchId: P1 }),
+			assessTransit: closed,
+		});
+		const res2 = await run(r2, spec.ref, port2);
+		expect(res2.state.status).toBe("completed");
+		expect(mergeableGraphCalls).toBe(1);
+		expect(mergeableRestCalls).toBe(3);
+		expect(mergeableAssessCalls).toBe(2);
+	}, 60_000);
+
+	test("rate-limit errors back off exponentially and do not falsely trigger wait_stalled", async () => {
+		const r = rig("rate-limit-backoff", "submit");
+		const tree = treeGraph([child(2)], null);
+		const rlPolicy: ConductorPolicy = { ...policy, waitStallTimeoutSeconds: 60 };
+		let clock = 1_000_000;
+		let labelChecks = 0;
+		let done = false;
+		const events: AgendaEvent[] = [];
+		const port = contract({
+			loadGraph: async () => tree,
+			assessItem: async () => merged(r),
+			prLabels: async () => {
+				labelChecks += 1;
+				if (labelChecks === 1) {
+					clock += 10_000;
+					throw new Error("gh api failed: HTTP 429 API rate limit exceeded");
+				}
+				if (labelChecks === 2) {
+					clock += 120_000;
+					throw new Error("gh api failed: HTTP 429 API rate limit exceeded");
+				}
+				if (labelChecks === 3) {
+					clock += 240_000;
+					return [GHC_LABEL, MERGE_QUEUE_LABELS.preparing, MERGE_QUEUE_LABELS.ready];
+				}
+				clock += 10_000;
+				done = true;
+				return [GHC_LABEL, MERGE_QUEUE_LABELS.preparing, MERGE_QUEUE_LABELS.processing];
+			},
+			assessTransit: async (): Promise<TransitAssessment> => {
+				if (done) return { kind: "closed" };
+				return { kind: "waiting_merge_queue", prs: [{ pr: ref(30), mode: "label", state: "queued_for_turn" }] };
+			},
+		});
+		const res = await runAgendaDaemon({
+			rootRef: tree.root,
+			dataDir: r.dataDir,
+			policy: rlPolicy,
+			contract: port,
+			seatHost: r.seatHost(),
+			now: () => clock,
+			rateLimitBaseBackoffMs: 20,
+			rateLimitMaxBackoffMs: 80,
+			log: () => {},
+			onEvent: (ev) => events.push(ev),
+		});
+		expect(res.ok).toBe(true);
+		if (!res.ok) return;
+		expect(res.value.exitCode).toBe(0);
+		expect(res.value.state.status).toBe("completed");
+		expect(events.some((e) => e.kind === "wait_stalled")).toBe(false);
+		const rlEvents = events.filter((e) => e.kind === "rate_limited");
+		expect(rlEvents).toHaveLength(2);
+		expect(rlEvents.map((e) => e.data?.streak)).toEqual([1, 2]);
+		expect(rlEvents.map((e) => e.data?.backoffMs)).toEqual([20, 40]);
+	}, 60_000);
 });
 
 describe("pause, force-kill, resume, and per-tree purge", () => {
@@ -1273,6 +1573,10 @@ const res = await runAgendaDaemon({
 						review: { kind: "failed", verdictText: "FAIL@Gate2", verdictUrl: "https://github.com/acme/app/pull/12#c1", gate: 2, verdict: { kind: "fail", gate: 2 } },
 					},
 		assessTransit: async () => ({ kind: "closed" }),
+		createChildIssue: async () => { throw new Error("unused"); },
+		openDeliveryPr: async () => { throw new Error("unused"); },
+		prLabels: async () => [],
+		prMergeable: async () => "MERGEABLE",
 		replayEvidence: async () => { throw new Error("unused"); },
 		publishEvidence: async () => { throw new Error("unused"); },
 		postVerdict: async () => { throw new Error("unused"); },

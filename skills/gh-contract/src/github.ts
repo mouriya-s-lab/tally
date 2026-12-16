@@ -3,7 +3,7 @@
 import { tmpdir } from "node:os";
 import { arr, bool, field, num, numOrNull, type Obj, obj, objOrNull, str, strOrNull } from "./json.ts";
 import { EnvError, ghJson, graphql, run, runOk } from "./proc.ts";
-import { type Ref, type Repo, repoKey } from "./ref.ts";
+import { type Ref, type Repo, repoKey, sameRepo } from "./ref.ts";
 
 export type Comment = {
   readonly id: number;
@@ -223,17 +223,22 @@ function parseComment(n: unknown): Comment {
   };
 }
 
-/** Follow one connection to the end. `pick` extracts the connection object from a response. */
-async function paginate(query: string, vars: Record<string, string | number | null>, pick: (data: unknown) => Obj): Promise<unknown[]> {
-  const out: unknown[] = [];
-  let after: string | null = null;
-  for (;;) {
-    const conn = pick(await graphql(query, { ...vars, after }));
+async function paginateAfter(
+  initial: Obj,
+  query: string,
+  vars: Record<string, string | number | null>,
+  pick: (data: unknown) => Obj,
+  gql: typeof graphql = graphql,
+): Promise<unknown[]> {
+  const out: unknown[] = [...arr(field(initial, "nodes"), "nodes")];
+  let page = obj(field(initial, "pageInfo"), "pageInfo");
+  while (bool(field(page, "hasNextPage"), "hasNextPage")) {
+    const after = str(field(page, "endCursor"), "endCursor");
+    const conn = pick(await gql(query, { ...vars, after }));
     out.push(...arr(field(conn, "nodes"), "nodes"));
-    const page = obj(field(conn, "pageInfo"), "pageInfo");
-    if (!bool(field(page, "hasNextPage"), "hasNextPage")) return out;
-    after = str(field(page, "endCursor"), "endCursor");
+    page = obj(field(conn, "pageInfo"), "pageInfo");
   }
+  return out;
 }
 
 const node = (data: unknown, kind: "issue" | "pullRequest"): Obj =>
@@ -253,38 +258,49 @@ export async function objectKind(ref: Ref): Promise<"Issue" | "PullRequest"> {
 
 const COMMENT_FIELDS = "nodes { databaseId author { login } body createdAt url }";
 
-export async function issueState(ref: Ref): Promise<"OPEN" | "CLOSED"> {
-  const data = await graphql(
-    `query($o:String!,$n:String!,$num:Int!){repository(owner:$o,name:$n){issue(number:$num){state}}}`,
-    { o: ref.repo.owner, n: ref.repo.name, num: ref.number },
-  );
-  return state2(field(node(data, "issue"), "state"), "issue.state");
+export async function issueState(
+  ref: Ref,
+  deps?: { readonly ghJson?: typeof ghJson },
+): Promise<"OPEN" | "CLOSED"> {
+  const fetchJson = deps?.ghJson ?? ghJson;
+  const data = obj(await fetchJson(["api", `/repos/${repoKey(ref.repo)}/issues/${ref.number}`]), "issue");
+  return state2(str(field(data, "state"), "issue.state").toUpperCase(), "issue.state");
 }
 
-export async function getIssue(ref: Ref): Promise<IssueData> {
+export async function getIssue(
+  ref: Ref,
+  deps?: { readonly graphql?: typeof graphql },
+): Promise<IssueData> {
+  const gql = deps?.graphql ?? graphql;
   const v = { o: ref.repo.owner, n: ref.repo.name, num: ref.number };
   const core = node(
-    await graphql(
+    await gql(
       `query($o:String!,$n:String!,$num:Int!){repository(owner:$o,name:$n){issue(number:$num){
         id title state stateReason body createdAt lastEditedAt url
         labels(first:100){ nodes { name } }
         parent { number repository { name owner { login } } }
+        comments(first:100){ ${PAGE} ${COMMENT_FIELDS} }
+        subIssues(first:100){ ${PAGE} nodes { number state title repository { name owner { login } } } }
       }}}`,
       v,
     ),
     "issue",
   );
-  const comments = await paginate(
+  const comments = await paginateAfter(
+    obj(field(core, "comments"), "comments"),
     `query($o:String!,$n:String!,$num:Int!,$after:String){repository(owner:$o,name:$n){issue(number:$num){
       comments(first:100, after:$after){ ${PAGE} ${COMMENT_FIELDS} } }}}`,
     v,
     (d) => obj(field(node(d, "issue"), "comments"), "comments"),
+    gql,
   );
-  const subs = await paginate(
+  const subs = await paginateAfter(
+    obj(field(core, "subIssues"), "subIssues"),
     `query($o:String!,$n:String!,$num:Int!,$after:String){repository(owner:$o,name:$n){issue(number:$num){
       subIssues(first:100, after:$after){ ${PAGE} nodes { number state title repository { name owner { login } } } } }}}`,
     v,
     (d) => obj(field(node(d, "issue"), "subIssues"), "subIssues"),
+    gql,
   );
   const parent = objOrNull(field(core, "parent"), "parent");
   const createdAt = str(field(core, "createdAt"), "createdAt");
@@ -310,10 +326,14 @@ export async function getIssue(ref: Ref): Promise<IssueData> {
   };
 }
 
-export async function getPr(ref: Ref): Promise<PrData> {
+export async function getPr(
+  ref: Ref,
+  deps?: { readonly graphql?: typeof graphql },
+): Promise<PrData> {
+  const gql = deps?.graphql ?? graphql;
   const v = { o: ref.repo.owner, n: ref.repo.name, num: ref.number };
   const core = node(
-    await graphql(
+    await gql(
       `query($o:String!,$n:String!,$num:Int!){repository(owner:$o,name:$n){pullRequest(number:$num){
         id title state isDraft body url headRefOid headRefName baseRefName baseRefOid mergeable
         isMergeQueueEnabled isInMergeQueue mergeQueueEntry { state } autoMergeRequest { mergeMethod }
@@ -323,35 +343,47 @@ export async function getPr(ref: Ref): Promise<PrData> {
         commits(last:1){ nodes { commit { oid tree { oid } statusCheckRollup { contexts(last:100){ nodes { __typename
           ... on CheckRun { databaseId name status conclusion startedAt completedAt checkSuite { workflowRun { workflow { name } } } }
           ... on StatusContext { context state createdAt } } } } } } }
+        closingIssuesReferences(first:100){ ${PAGE} nodes { number repository { name owner { login } } } }
+        files(first:100){ ${PAGE} nodes { path } }
+        allCommits: commits(first:100){ ${PAGE} nodes { commit { oid } } }
+        comments(first:100){ ${PAGE} ${COMMENT_FIELDS} }
       }}}`,
       v,
     ),
     "pullRequest",
   );
   const pick = (k: string) => (d: unknown) => obj(field(node(d, "pullRequest"), k), k);
-  const closing = await paginate(
+  const closing = await paginateAfter(
+    obj(field(core, "closingIssuesReferences"), "closingIssuesReferences"),
     `query($o:String!,$n:String!,$num:Int!,$after:String){repository(owner:$o,name:$n){pullRequest(number:$num){
-      closingIssuesReferences(first:50, after:$after){ ${PAGE} nodes { number repository { name owner { login } } } } }}}`,
+      closingIssuesReferences(first:100, after:$after){ ${PAGE} nodes { number repository { name owner { login } } } } }}}`,
     v,
     pick("closingIssuesReferences"),
+    gql,
   );
-  const files = await paginate(
+  const files = await paginateAfter(
+    obj(field(core, "files"), "files"),
     `query($o:String!,$n:String!,$num:Int!,$after:String){repository(owner:$o,name:$n){pullRequest(number:$num){
       files(first:100, after:$after){ ${PAGE} nodes { path } } }}}`,
     v,
     pick("files"),
+    gql,
   );
-  const commits = await paginate(
+  const commits = await paginateAfter(
+    obj(field(core, "allCommits") ?? field(core, "commits"), "commits"),
     `query($o:String!,$n:String!,$num:Int!,$after:String){repository(owner:$o,name:$n){pullRequest(number:$num){
       commits(first:100, after:$after){ ${PAGE} nodes { commit { oid } } } }}}`,
     v,
     pick("commits"),
+    gql,
   );
-  const comments = await paginate(
+  const comments = await paginateAfter(
+    obj(field(core, "comments"), "comments"),
     `query($o:String!,$n:String!,$num:Int!,$after:String){repository(owner:$o,name:$n){pullRequest(number:$num){
       comments(first:100, after:$after){ ${PAGE} ${COMMENT_FIELDS} } }}}`,
     v,
     pick("comments"),
+    gql,
   );
   const state = str(field(core, "state"), "state");
   if (state !== "OPEN" && state !== "CLOSED" && state !== "MERGED") throw new EnvError(`unexpected PR state ${state}`);
@@ -716,4 +748,125 @@ export async function prMergeable(ref: Ref): Promise<PrData["mergeable"]> {
     throw new EnvError(`unexpected mergeable ${mergeable}`);
   }
   return mergeable;
+}
+
+export async function prLabelsRest(
+  ref: Ref,
+  deps?: { readonly ghJson?: typeof ghJson },
+): Promise<readonly string[]> {
+  const fetchJson = deps?.ghJson ?? ghJson;
+  const rows = arr(await fetchJson(["api", `/repos/${repoKey(ref.repo)}/issues/${ref.number}/labels?per_page=100`]), "labels");
+  return rows.map((row) => str(field(obj(row, "label"), "name"), "label.name"));
+}
+
+export async function prMergeableRest(
+  ref: Ref,
+  deps?: { readonly ghJson?: typeof ghJson },
+): Promise<PrData["mergeable"]> {
+  const fetchJson = deps?.ghJson ?? ghJson;
+  const data = obj(await fetchJson(["api", `/repos/${repoKey(ref.repo)}/pulls/${ref.number}`]), "pull");
+  const raw = field(data, "mergeable");
+  if (raw === true) return "MERGEABLE";
+  if (raw === false) return "CONFLICTING";
+  if (raw === null || raw === undefined) return "UNKNOWN";
+  throw new EnvError(`pull.mergeable: unexpected value ${String(raw)}`);
+}
+
+export async function createManagedIssueOnGitHub(
+  repo: Repo,
+  title: string,
+  body: string,
+  labels: readonly string[],
+  deps?: { readonly ghJson?: typeof ghJson },
+): Promise<{ readonly ref: Ref; readonly nodeId: string; readonly url: string }> {
+  const fetchJson = deps?.ghJson ?? ghJson;
+  const res = obj(
+    await fetchJson(
+      ["api", "-X", "POST", `/repos/${repoKey(repo)}/issues`, "--input", "-"],
+      JSON.stringify({ title, body, labels }),
+    ),
+    "issue",
+  );
+  return {
+    ref: { repo, number: num(field(res, "number"), "issue.number") },
+    nodeId: str(field(res, "node_id"), "issue.node_id"),
+    url: str(field(res, "html_url"), "issue.html_url"),
+  };
+}
+
+export async function attachSubIssueOnGitHub(
+  parentNodeId: string,
+  childNodeId: string,
+  deps?: { readonly graphql?: typeof graphql },
+): Promise<void> {
+  const gql = deps?.graphql ?? graphql;
+  await gql(
+    "mutation($parentId:ID!,$childId:ID!){ addSubIssue(input:{issueId:$parentId,subIssueId:$childId}){ issue { id } subIssue { id } } }",
+    { parentId: parentNodeId, childId: childNodeId },
+  );
+}
+
+export async function createOrUpdatePrOnGitHub(
+  args: {
+    readonly repo: Repo;
+    readonly head: string;
+    readonly base: string;
+    readonly title: string;
+    readonly body: string;
+    readonly labels: readonly string[];
+    readonly existingPr?: Ref | null;
+  },
+  deps?: {
+    readonly ghJson?: typeof ghJson;
+    readonly addLabels?: typeof addLabels;
+  },
+): Promise<{ readonly ref: Ref; readonly url: string }> {
+  const fetchJson = deps?.ghJson ?? ghJson;
+  const applyLabels = deps?.addLabels ?? addLabels;
+  const repoSlug = repoKey(args.repo);
+  let targetNumber: number | null = null;
+  if (args.existingPr != null && sameRepo(args.existingPr.repo, args.repo)) {
+    const current = obj(await fetchJson(["api", `/repos/${repoSlug}/pulls/${args.existingPr.number}`]), "pull");
+    if (str(field(current, "state"), "pull.state").toLowerCase() === "open") {
+      targetNumber = args.existingPr.number;
+    }
+  }
+  if (targetNumber === null) {
+    const existing = arr(
+      await fetchJson([
+        "api",
+        `/repos/${repoSlug}/pulls?state=open&head=${encodeURIComponent(`${args.repo.owner}:${args.head}`)}&base=${encodeURIComponent(args.base)}&per_page=10`,
+      ]),
+      "pulls",
+    );
+    const first = existing[0];
+    if (first !== undefined) {
+      targetNumber = num(field(obj(first, "pull"), "number"), "pull.number");
+    }
+  }
+  let prRef: Ref;
+  let url: string;
+  if (targetNumber !== null) {
+    const updated = obj(
+      await fetchJson(
+        ["api", "-X", "PATCH", `/repos/${repoSlug}/pulls/${targetNumber}`, "--input", "-"],
+        JSON.stringify({ title: args.title, body: args.body, base: args.base }),
+      ),
+      "pull",
+    );
+    prRef = { repo: args.repo, number: num(field(updated, "number"), "pull.number") };
+    url = str(field(updated, "html_url"), "pull.html_url");
+  } else {
+    const created = obj(
+      await fetchJson(
+        ["api", "-X", "POST", `/repos/${repoSlug}/pulls`, "--input", "-"],
+        JSON.stringify({ title: args.title, body: args.body, head: args.head, base: args.base, draft: false }),
+      ),
+      "pull",
+    );
+    prRef = { repo: args.repo, number: num(field(created, "number"), "pull.number") };
+    url = str(field(created, "html_url"), "pull.html_url");
+  }
+  if (args.labels.length > 0) await applyLabels(prRef, args.labels);
+  return { ref: prRef, url };
 }

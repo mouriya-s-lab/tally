@@ -478,8 +478,21 @@ async function main(): Promise<number> {
 				`${state.rootKey} (${state.status}) daemon=${holder !== null ? `pid:${holder.pid}` : "stopped"} lastProgress=${new Date(progressAt).toISOString()}${state.launch.workspace ? ` workspace=${state.launch.workspace}` : ""}\n`,
 			);
 			for (const error of state.graphErrors) process.stdout.write(`  issue lint: ${error}\n`);
-			const detail = (stage: { readonly kind: string; readonly reason?: string }, lastError: string | null): string =>
-				`${stage.kind}${stage.reason !== undefined ? `: ${stage.reason}` : lastError !== null ? ` (last: ${lastError})` : ""}`;
+			const detail = (
+				stage: {
+					readonly kind: string;
+					readonly reason?: string;
+					readonly pr?: Ref;
+					readonly remainingCount?: number;
+					readonly cycle?: number;
+				},
+				lastError: string | null,
+			): string => {
+				if (stage.kind === "resolving_conflicts" && stage.pr !== undefined) {
+					return `${stage.kind}: ${refKey(stage.pr)} (剩余 ${stage.remainingCount ?? 1} 个冲突 PR, 第 ${stage.cycle ?? 1} 轮)`;
+				}
+				return `${stage.kind}${stage.reason !== undefined ? `: ${stage.reason}` : lastError !== null ? ` (last: ${lastError})` : ""}`;
+			};
 			for (const item of Object.values(state.items)) {
 				process.stdout.write(
 					`  item ${item.key}${item.prRef ? ` (PR #${item.prRef.number})` : ""}: ${detail(item.stage, item.lastError)}\n`,

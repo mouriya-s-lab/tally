@@ -121,6 +121,7 @@ function transitStage(v: unknown, path: string): TransitStage {
 		"syncing_transit_prs",
 		"beginning_queue_transaction",
 		"releasing_queue_transaction",
+		"resolving_conflicts",
 		"waiting_ci",
 		"fixing_ci",
 		"replaying_evidence",
@@ -143,6 +144,18 @@ function transitStage(v: unknown, path: string): TransitStage {
 			return { kind, prs: list(r.prs, `${path}.prs`, ref) };
 		case "releasing_queue_transaction":
 			return { kind, prs: list(r.prs, `${path}.prs`, ref), reason: str(r.reason, `${path}.reason`) };
+		case "resolving_conflicts":
+			return {
+				kind,
+				pr: ref(r.pr, `${path}.pr`),
+				repo: repo(r.repo, `${path}.repo`),
+				baseBranch: str(r.baseBranch, `${path}.baseBranch`),
+				headRefName: str(r.headRefName, `${path}.headRefName`),
+				head: str(r.head, `${path}.head`),
+				detail: str(r.detail, `${path}.detail`),
+				remainingCount: int(r.remainingCount, `${path}.remainingCount`),
+				cycle: int(r.cycle, `${path}.cycle`),
+			};
 		case "waiting_ci":
 			return { kind, reasons: strings(r.reasons, `${path}.reasons`) };
 		case "fixing_ci":
@@ -203,6 +216,8 @@ function transit(v: unknown, path: string): TransitRecord {
 		revision: int(r.revision, `${path}.revision`),
 		ciFixCycles: int(r.ciFixCycles, `${path}.ciFixCycles`),
 		lastFailedHead: strOrNull(r.lastFailedHead, `${path}.lastFailedHead`),
+		conflictFixCycles: r.conflictFixCycles === undefined ? 0 : int(r.conflictFixCycles, `${path}.conflictFixCycles`),
+		lastConflictHead: r.lastConflictHead === undefined ? null : strOrNull(r.lastConflictHead, `${path}.lastConflictHead`),
 		runs: runs(r.runs, `${path}.runs`),
 		lastError: strOrNull(r.lastError, `${path}.lastError`),
 		lastSessionId: strOrNull(r.lastSessionId, `${path}.lastSessionId`),
@@ -227,7 +242,7 @@ function seat(v: unknown, path: string): ActiveSeat {
 	return {
 		seatId: str(r.seatId, `${path}.seatId`),
 		targetKey: str(r.targetKey, `${path}.targetKey`),
-		role: oneOf<SeatRole>(r.role, `${path}.role`, ["deliver", "review", "ci_fix", "acceptance"]),
+		role: oneOf<SeatRole>(r.role, `${path}.role`, ["deliver", "review", "ci_fix", "conflict_fix", "acceptance"]),
 		harness: harness(r.harness, `${path}.harness`),
 		worktree: str(r.worktree, `${path}.worktree`),
 		sessionId: strOrNull(r.sessionId, `${path}.sessionId`),

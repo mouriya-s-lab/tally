@@ -153,6 +153,7 @@ const ROLE_TOOLS: Readonly<Record<SeatRole, readonly SeatToolName[]>> = {
 	deliver: ["tally_seat", "tally_open_pr", "tally_file_issue", "tally_submit", "tally_ask", "tally_escalate"],
 	review: ["tally_seat", "tally_verdict", "tally_ask", "tally_escalate"],
 	ci_fix: ["tally_seat", "tally_file_issue", "tally_submit", "tally_ask", "tally_escalate"],
+	conflict_fix: ["tally_seat", "tally_file_issue", "tally_submit", "tally_ask", "tally_escalate"],
 	acceptance: ["tally_seat", "tally_file_issue", "tally_submit", "tally_record_evidence", "tally_ask", "tally_escalate"],
 };
 

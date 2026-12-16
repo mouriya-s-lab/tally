@@ -29,6 +29,17 @@ const TRANSIT_STAGES: Record<TransitStage["kind"], TransitStage> = {
 	syncing_transit_prs: { kind: "syncing_transit_prs", prs: [{ repo, number: 30 }], missing: ["acme/app#21"] },
 	beginning_queue_transaction: { kind: "beginning_queue_transaction", prs: [{ repo, number: 30 }] },
 	releasing_queue_transaction: { kind: "releasing_queue_transaction", prs: [{ repo, number: 30 }], reason: "conflict" },
+	resolving_conflicts: {
+		kind: "resolving_conflicts",
+		pr: { repo, number: 30 },
+		repo,
+		baseBranch: "main",
+		headRefName: "tree/acme-app-1",
+		head: "a".repeat(40),
+		detail: "conflict in src/a.ts",
+		remainingCount: 2,
+		cycle: 1,
+	},
 	waiting_ci: { kind: "waiting_ci", reasons: ["acme/app#30 check：pending"] },
 	fixing_ci: { kind: "fixing_ci", head: `acme/app@${"a".repeat(40)}`, failedChecks: ["check", "lint"], prs: ["acme/app#30"], cycle: 2 },
 	replaying_evidence: { kind: "replaying_evidence", target: "acme/app#30", runnableCount: 3 },
@@ -46,7 +57,7 @@ const TRANSIT_STAGES: Record<TransitStage["kind"], TransitStage> = {
 	blocked: { kind: "blocked", reason: "no progress" },
 };
 
-const ROLES: Record<SeatRole, null> = { deliver: null, review: null, ci_fix: null, acceptance: null };
+const ROLES: Record<SeatRole, null> = { deliver: null, review: null, ci_fix: null, conflict_fix: null, acceptance: null };
 
 function base(): AgendaState {
 	return initAgenda("acme__app__1", treeGraph([child(2)], null), 1);
@@ -68,7 +79,7 @@ describe("state.json through the store", () => {
 				`s${i}`,
 				{
 					seatId: `s${i}`,
-					targetKey: role === "ci_fix" || role === "acceptance" ? "transit:acme/app#1" : "acme/app#2",
+					targetKey: role === "ci_fix" || role === "conflict_fix" || role === "acceptance" ? "transit:acme/app#1" : "acme/app#2",
 					role: role as SeatRole,
 					harness: { kind: "omp" as const, profile: "tally" },
 					worktree: `/w/${role}`,
@@ -101,6 +112,8 @@ describe("state.json through the store", () => {
 					stage,
 					ciFixCycles: 2,
 					lastFailedHead: "acme/app@abc",
+					conflictFixCycles: 1,
+					lastConflictHead: "acme/app#30@abc",
 					runs: { mark: "m", count: 2 },
 					lastError: "e",
 					lastSessionId: "sess",
@@ -158,5 +171,15 @@ describe("state.json through the store", () => {
 		const noPausedAt = JSON.parse(JSON.stringify(b));
 		delete noPausedAt.pausedAt;
 		expect(parseAgendaState(noPausedAt)).toEqual({ ok: false, error: "state.pausedAt: expected integer" });
+
+		const withoutConflictFields = JSON.parse(JSON.stringify(b));
+		delete withoutConflictFields.transit.conflictFixCycles;
+		delete withoutConflictFields.transit.lastConflictHead;
+		const parsedCompat = parseAgendaState(withoutConflictFields);
+		expect(parsedCompat.ok).toBe(true);
+		if (parsedCompat.ok) {
+			expect(parsedCompat.value.transit.conflictFixCycles).toBe(0);
+			expect(parsedCompat.value.transit.lastConflictHead).toBeNull();
+		}
 	});
 });

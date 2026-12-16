@@ -24,12 +24,14 @@ describe("semantic DSL, config, and prompt templates", () => {
 maxConcurrentSeats: 4
 waitStallTimeoutSeconds: 900
 maxReviewCycles: 2
+maxConflictFixCycles: 4
 autoReplayEvidence: true
 routing:
   default: omp:tally
   roles:
     review: agy
     ci_fix: omp:fixer
+    conflict_fix: omp:rebaser
     acceptance:
       kind: omp
       profile: tally
@@ -40,9 +42,11 @@ routing:
 		if (!parsed.ok) return;
 		expect(parsed.value.maxConcurrentSeats).toBe(4);
 		expect(parsed.value.waitStallTimeoutSeconds).toBe(900);
+		expect(parsed.value.maxConflictFixCycles).toBe(4);
 		expect(harnessForRole(parsed.value, "deliver")).toEqual({ kind: "omp", profile: "tally" });
 		expect(harnessForRole(parsed.value, "review")).toEqual({ kind: "oar", runtime: "antigravity" });
 		expect(harnessForRole(parsed.value, "ci_fix")).toEqual({ kind: "omp", profile: "fixer" });
+		expect(harnessForRole(parsed.value, "conflict_fix")).toEqual({ kind: "omp", profile: "rebaser" });
 		expect(harnessForRole(parsed.value, "acceptance")).toEqual({ kind: "omp", profile: "tally" });
 		expect(parsePolicyYaml("waitStallTimeoutSeconds: 0").ok).toBe(false);
 	});
@@ -113,6 +117,10 @@ launcher:
 		const ciFix = await loadPromptTemplate("ci_fix", null);
 		expect(ciFix).toContain("{{failedChecks}}");
 		expect(ciFix).toContain("{{head}}");
+		const conflictFix = await loadPromptTemplate("conflict_fix", null);
+		expect(conflictFix).toContain("{{baseBranch}}");
+		expect(conflictFix).toContain("{{headRefName}}");
+		expect(conflictFix).toContain("{{prKey}}");
 		const acceptance = await loadPromptTemplate("acceptance", null);
 		expect(acceptance).toContain("{{recordIssueKey}}");
 		expect(acceptance).toContain("{{targetKey}}");

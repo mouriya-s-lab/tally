@@ -28,6 +28,7 @@ import {
 	initPendingAgenda,
 	itemNodes,
 	lastProgressAt,
+	markItemConflict,
 	newItem,
 	pauseAgenda,
 	planEffects,
@@ -396,6 +397,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 	const pendingPrOpens: PendingPrOpen[] = [];
 	const pendingFiledNodes: PendingFiledNode[] = [];
 	const knownPrByTarget = new Map<string, { readonly prRef: Ref; readonly prUrl: string; readonly prBranch: string }>();
+	const landConflictDispatchedHead = new Map<string, string>();
 	const seatFiledIssue = new Set<string>();
 	const inflight = new Map<string, ConductorEffect["kind"]>();
 	const seats = new Map<string, ActiveSeat>();
@@ -632,7 +634,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 			reason: string,
 		): Promise<Result<SeatLaunchRequest, string>> => {
 			const s = state;
-			if (role === "ci_fix" || role === "acceptance") {
+			if (role === "ci_fix" || role === "conflict_fix" || role === "acceptance") {
 				const transit = s.transit;
 				if (targetKey !== transit.key) return { ok: false, error: `Unknown transit target ${targetKey}` };
 				const targetBody = role === "acceptance" ? g.integrationNode?.body : undefined;
@@ -642,6 +644,76 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 				const template = await loadPromptTemplate(role, seatPolicy.routing.promptsDir);
 				const context = transit.lastError === null ? reason : `${reason}\n\n上一轮：${transit.lastError}`;
 				const rootUrl = `https://github.com/${repoKey(g.root.repo)}/issues/${g.root.number}`;
+
+				if (role === "conflict_fix") {
+					const resolving = transit.stage;
+					if (resolving.kind !== "resolving_conflicts") {
+						return { ok: false, error: `Transit stage ${resolving.kind} has no conflict to resolve` };
+					}
+					const prKey = refKey(resolving.pr);
+					const prUrl = `https://github.com/${repoKey(resolving.repo)}/pull/${resolving.pr.number}`;
+					const items = deliveredItems(s);
+					return {
+						ok: true,
+						value: {
+							agendaId,
+							targetKey,
+							role,
+							revision,
+							harness,
+							worktreeSpec: {
+								kind: "branch",
+								repo: resolving.repo,
+								targetBase: resolving.baseBranch,
+								branchName: resolving.headRefName,
+							},
+							companionSpecs: companionSpecsFor(g.repos, resolving.repo, g.transitBranch),
+							workspace: seatLaunch.workspace,
+							repos: seatLaunch.repos,
+							env: seatLaunch.env,
+							brief: (worktree, companions) =>
+								renderTemplate(template, {
+									rootKey: g.rootKey,
+									rootUrl,
+									prKey,
+									prUrl,
+									repoKey: repoKey(resolving.repo),
+									baseBranch: resolving.baseBranch,
+									headRefName: resolving.headRefName,
+									head: resolving.head,
+									detail: resolving.detail,
+									remainingCount: String(resolving.remainingCount),
+									cycle: String(resolving.cycle),
+									items,
+									rootBody: g.rootBody ?? "",
+									context: `${context}${formatCompanions(companions)}`,
+									worktree,
+								}),
+							priorSessionId: null,
+							seatContext: async () =>
+								JSON.stringify({
+									role,
+									targetKey,
+									rootKey: g.rootKey,
+									prKey,
+									prUrl,
+									repo: repoKey(resolving.repo),
+									baseBranch: resolving.baseBranch,
+									headRefName: resolving.headRefName,
+									head: resolving.head,
+									detail: resolving.detail,
+									remainingCount: resolving.remainingCount,
+									items,
+									body: g.rootBody ?? "",
+									workspace: seatLaunch.workspace,
+									stage: state.transit.stage,
+								}),
+							onFileIssue: fileIssueFor(targetKey, resolving.repo, g.root),
+							onVerdict: refuse("Conflict resolution seat cannot submit review verdicts"),
+							onRecordEvidence: refuse("Conflict resolution seat does not record evidence"),
+						},
+					};
+				}
 
 				if (role === "ci_fix") {
 					const failing = transit.stage;
@@ -946,6 +1018,9 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 					if (outcome.kind === "merged") {
 						return done(null, { landed: { mergeCommit: outcome.head, prNumber: effect.prRef.number } });
 					}
+					if (outcome.kind === "conflict") {
+						return done(describeLand(outcome), { conflictFiles: outcome.files });
+					}
 					return done(describeLand(outcome));
 				}
 				case "open_transit_prs": {
@@ -1211,6 +1286,21 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 									};
 								}
 								if (unsettledItems(s).length === 0) dirtyTransit = true;
+							} else if (result.conflictFiles !== undefined) {
+								const item = s.items[result.targetKey];
+								const headKey = item?.prHead ?? "-";
+								if (item !== undefined && landConflictDispatchedHead.get(result.targetKey) !== headKey) {
+									landConflictDispatchedHead.set(result.targetKey, headKey);
+									s = {
+										...s,
+										items: {
+											...s.items,
+											[result.targetKey]: markItemConflict(item, result.conflictFiles, activePolicy, now()),
+										},
+									};
+								} else {
+									dirtyItems.add(result.targetKey);
+								}
 							} else {
 								dirtyItems.add(result.targetKey);
 							}
@@ -1434,7 +1524,11 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 					const thresholdMs = activePolicy.waitStallTimeoutSeconds * 1000;
 					const elapsedMs = Math.max(0, now() - lastProgressAt(state));
 					const remainingWaitStallMs = Math.max(10, thresholdMs - elapsedMs);
-					const sleepMs = Math.min(activePolicy.recomputeIntervalSeconds * 1000, remainingWaitStallMs);
+					const pollSeconds =
+						hasWaitingMergeable || state.transit.stage.kind === "waiting_ci"
+							? Math.min(activePolicy.ciPollSeconds, activePolicy.recomputeIntervalSeconds)
+							: activePolicy.recomputeIntervalSeconds;
+					const sleepMs = Math.min(pollSeconds * 1000, remainingWaitStallMs);
 					const winner = await Promise.race([wakeup.promise.then(() => "wake" as const), Bun.sleep(sleepMs).then(() => "timer" as const)]);
 					wokeFromExternalTimer = winner === "timer";
 				} else {

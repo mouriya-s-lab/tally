@@ -89,10 +89,12 @@ export type {
   PrMergeQueueState,
   PrSnapshot,
   PublishEvidenceResult,
+  QueueEvictReason,
   ReviewAssessment,
   SubjectFingerprint,
   TallyGraph,
   TallyNodeKind,
   TallyNodeSpec,
   TransitAssessment,
+  TransitConflict,
 } from "./protocol.ts";

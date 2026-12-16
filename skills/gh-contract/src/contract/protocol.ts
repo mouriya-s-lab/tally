@@ -88,18 +88,49 @@ export type ItemAssessment =
   | { readonly kind: "waiting_mergeable"; readonly pr: PrSnapshot }
   | { readonly kind: "ready_to_land"; readonly pr: PrSnapshot };
 
+export type QueueEvictReason =
+  | "conflict"
+  | "patch_changed"
+  | "checks_failed"
+  | "checks_cancelled"
+  | "stale"
+  | "stale-transaction"
+  | "fork_pr"
+  | "review_blocked"
+  | "update_failed";
+
 export type PrMergeQueueState =
   | { readonly kind: "idle" }
   | { readonly kind: "queued_for_turn"; readonly mode: "label" }
   | { readonly kind: "transaction_active"; readonly mode: "label"; readonly conflict: string | null }
   | { readonly kind: "in_queue"; readonly mode: "native" | "label"; readonly state: string }
-  | { readonly kind: "evicted"; readonly detail: string };
+  | {
+      readonly kind: "evicted";
+      readonly detail: string;
+      readonly reason: QueueEvictReason | null;
+      readonly attemptsAtHead: number;
+    };
+
+export type TransitConflict = {
+  readonly pr: Ref;
+  readonly repo: Repo;
+  readonly baseBranch: string;
+  readonly headRefName: string;
+  readonly headRefOid: string;
+  readonly detail: string;
+};
 
 export type TransitAssessment =
   | { readonly kind: "closed" }
   | { readonly kind: "waiting_items"; readonly unmerged: readonly string[] }
   | { readonly kind: "needs_transit_prs"; readonly missingRepos: readonly Repo[] }
   | { readonly kind: "needs_transit_pr_sync"; readonly prs: readonly { readonly pr: Ref; readonly missing: readonly Ref[] }[] }
+  | {
+      readonly kind: "needs_conflict_resolution";
+      readonly head: string;
+      readonly conflicts: readonly TransitConflict[];
+      readonly releaseQueuePrs?: readonly Ref[];
+    }
   | { readonly kind: "needs_queue_begin"; readonly prs: readonly Ref[] }
   | { readonly kind: "waiting_merge_queue"; readonly prs: readonly { readonly pr: Ref; readonly mode: "native" | "label"; readonly state: string }[] }
   | { readonly kind: "waiting_ci"; readonly reasons: readonly string[] }

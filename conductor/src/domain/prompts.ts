@@ -13,6 +13,8 @@ function promptFilename(role: SeatRole): string {
 			return "review.md";
 		case "ci_fix":
 			return "ci-fix.md";
+		case "conflict_fix":
+			return "conflict-fix.md";
 		case "acceptance":
 			return "acceptance.md";
 	}

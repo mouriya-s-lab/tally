@@ -4,7 +4,7 @@ export type Millis = number;
 
 export type Result<T, E> = { readonly ok: true; readonly value: T } | { readonly ok: false; readonly error: E };
 
-export type SeatRole = "deliver" | "review" | "ci_fix" | "acceptance";
+export type SeatRole = "deliver" | "review" | "ci_fix" | "conflict_fix" | "acceptance";
 
 export type HarnessSpec =
 	| { readonly kind: "omp"; readonly profile: string; readonly model?: string; readonly effort?: string }
@@ -26,6 +26,7 @@ export type ConductorPolicy = {
 	readonly maxReviewCycles: number;
 	readonly maxReplayAttempts: number;
 	readonly maxCiFixCycles: number;
+	readonly maxConflictFixCycles: number;
 	readonly maxRunsWithoutProgress: number;
 	readonly autoReplayEvidence: boolean;
 	readonly autoPublishEvidence: boolean;
@@ -53,6 +54,17 @@ export type TransitStage =
 	| { readonly kind: "syncing_transit_prs"; readonly prs: readonly Ref[]; readonly missing: readonly string[] }
 	| { readonly kind: "beginning_queue_transaction"; readonly prs: readonly Ref[] }
 	| { readonly kind: "releasing_queue_transaction"; readonly prs: readonly Ref[]; readonly reason: string }
+	| {
+			readonly kind: "resolving_conflicts";
+			readonly pr: Ref;
+			readonly repo: Repo;
+			readonly baseBranch: string;
+			readonly headRefName: string;
+			readonly head: string;
+			readonly detail: string;
+			readonly remainingCount: number;
+			readonly cycle: number;
+	  }
 	| { readonly kind: "waiting_ci"; readonly reasons: readonly string[] }
 	| {
 			readonly kind: "fixing_ci";
@@ -97,6 +109,8 @@ export type TransitRecord = {
 	readonly revision: number;
 	readonly ciFixCycles: number;
 	readonly lastFailedHead: string | null;
+	readonly conflictFixCycles?: number;
+	readonly lastConflictHead?: string | null;
 	readonly runs: RunMark | null;
 	readonly lastError: string | null;
 	readonly lastSessionId: string | null;
@@ -224,6 +238,7 @@ export type EffectResult =
 			readonly note: string | null;
 			readonly action?: Exclude<ConductorEffect["kind"], "launch_seat">;
 			readonly landed?: { readonly mergeCommit: string; readonly prNumber: number };
+			readonly conflictFiles?: readonly string[];
 			readonly landTransitMerged?: boolean;
 	  }
 	| { readonly kind: "action_blocked"; readonly targetKey: string; readonly reason: string };

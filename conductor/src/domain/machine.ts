@@ -676,3 +676,135 @@ export function deriveAgendaStatus(
 		state.transit.stage.kind === "waiting_merge_queue";
 	return waiting ? "running" : "blocked";
 }
+
+export function lastProgressAt(state: AgendaState): Millis {
+	let latest = state.createdAt;
+	for (const item of Object.values(state.items)) {
+		if (item.updatedAt > latest) latest = item.updatedAt;
+	}
+	if (state.transit.updatedAt > latest) latest = state.transit.updatedAt;
+	for (const seat of Object.values(state.activeSeats)) {
+		if (seat.startedAt > latest) latest = seat.startedAt;
+	}
+	return latest;
+}
+
+export function resumeWaitTimestamps(state: AgendaState, now: Millis): AgendaState {
+	const items: Record<string, ItemRecord> = {};
+	for (const item of Object.values(state.items)) {
+		items[item.key] = item.stage.kind === "waiting_mergeable" ? { ...item, updatedAt: now } : item;
+	}
+	const transitWaiting = state.transit.stage.kind === "waiting_ci" || state.transit.stage.kind === "waiting_merge_queue";
+	return {
+		...state,
+		items,
+		transit: transitWaiting ? { ...state.transit, updatedAt: now } : state.transit,
+	};
+}
+
+export type WaitStallInfo = {
+	readonly targetKey: string;
+	readonly stage: "waiting_merge_queue" | "waiting_ci" | "waiting_mergeable";
+	readonly prs: readonly string[];
+	readonly reasons: readonly string[];
+	readonly lastProgressAt: Millis;
+	readonly stalledSeconds: number;
+	readonly thresholdSeconds: number;
+	readonly reason: string;
+};
+
+const LEADING_PR_REF = /^([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+#\d+)\b/;
+
+export function detectWaitStall(
+	state: AgendaState,
+	graph: TallyGraph,
+	policy: ConductorPolicy,
+	inflight: InflightEffects,
+	now: Millis,
+): WaitStallInfo | null {
+	if (state.status === "stopped" || state.status === "paused") return null;
+	if (state.graphErrors.length > 0) return null;
+	if (inflight.size > 0 || Object.keys(state.activeSeats).length > 0) return null;
+	if (planEffects(state, graph, policy, inflight).length > 0) return null;
+
+	let targetKey: string;
+	let stage: WaitStallInfo["stage"];
+	let prs: readonly string[];
+	let reasons: readonly string[];
+
+	if (state.transit.stage.kind === "waiting_merge_queue") {
+		targetKey = state.transit.key;
+		stage = "waiting_merge_queue";
+		prs = state.transit.stage.prs;
+		reasons = state.transit.stage.prs;
+	} else if (state.transit.stage.kind === "waiting_ci") {
+		targetKey = state.transit.key;
+		stage = "waiting_ci";
+		reasons = state.transit.stage.reasons;
+		prs = [
+			...new Set(
+				reasons.flatMap((r) => {
+					const m = LEADING_PR_REF.exec(r);
+					return m?.[1] !== undefined ? [m[1]] : [];
+				}),
+			),
+		];
+	} else {
+		const waitingItems = Object.values(state.items).filter((i) => i.stage.kind === "waiting_mergeable");
+		if (waitingItems.length === 0) return null;
+		targetKey = waitingItems[0]!.key;
+		stage = "waiting_mergeable";
+		prs = waitingItems.map((i) => (i.stage.kind === "waiting_mergeable" ? i.stage.prKey : i.key));
+		reasons = prs.map((p) => `${p} mergeable=UNKNOWN`);
+	}
+
+	const progressAt = lastProgressAt(state);
+	const stalledMs = Math.max(0, now - progressAt);
+	const thresholdMs = policy.waitStallTimeoutSeconds * 1000;
+	if (stalledMs < thresholdMs) return null;
+
+	const stalledSeconds = Math.floor(stalledMs / 1000);
+	const detail = reasons.length > 0 ? reasons.join("；") : prs.join(", ");
+	const reason = `等待态 ${stage} 无进展已达 ${stalledSeconds}s（阈值 ${policy.waitStallTimeoutSeconds}s）${detail === "" ? "" : `：${detail}`}`;
+	return {
+		targetKey,
+		stage,
+		prs,
+		reasons,
+		lastProgressAt: progressAt,
+		stalledSeconds,
+		thresholdSeconds: policy.waitStallTimeoutSeconds,
+		reason,
+	};
+}
+
+export function escalateWaitStall(state: AgendaState, stall: WaitStallInfo, now: Millis): AgendaState {
+	if (stall.targetKey === state.transit.key) {
+		return {
+			...state,
+			status: "blocked",
+			transit: {
+				...state.transit,
+				stage: { kind: "blocked", reason: stall.reason },
+				lastError: stall.reason,
+				revision: state.transit.revision + 1,
+				updatedAt: now,
+			},
+			updatedAt: now,
+		};
+	}
+	const items: Record<string, ItemRecord> = {};
+	for (const item of Object.values(state.items)) {
+		items[item.key] =
+			item.stage.kind === "waiting_mergeable"
+				? {
+						...item,
+						stage: { kind: "blocked", reason: stall.reason },
+						lastError: stall.reason,
+						revision: item.revision + 1,
+						updatedAt: now,
+					}
+				: item;
+	}
+	return { ...state, status: "blocked", items, updatedAt: now };
+}

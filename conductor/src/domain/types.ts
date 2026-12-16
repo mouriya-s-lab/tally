@@ -22,6 +22,7 @@ export type ConductorPolicy = {
 	readonly ciPollSeconds: number;
 	readonly landTimeoutSeconds: number;
 	readonly seatIdleTimeoutSeconds: number;
+	readonly waitStallTimeoutSeconds: number;
 	readonly maxReviewCycles: number;
 	readonly maxReplayAttempts: number;
 	readonly maxCiFixCycles: number;

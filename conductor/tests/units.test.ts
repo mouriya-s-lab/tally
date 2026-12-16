@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { utcInstantFromDate } from "@botiverse/oar";
 import { DEFAULT_POLICY } from "../src/domain/dsl.ts";
 import { applyMetaToLaunch, mergeAgendaLaunch, parseIssueConductorMeta } from "../src/domain/issue-meta.ts";
-import { applyResult, initAgenda, reconcileItem } from "../src/domain/machine.ts";
+import { applyResult, initAgenda, lastProgressAt, reconcileItem } from "../src/domain/machine.ts";
 import { DEFAULT_RECOVERY, planRecovery, ZERO_COUNTS } from "../src/domain/recovery.ts";
 import { type AgendaState, EMPTY_LAUNCH, type TransitStage } from "../src/domain/types.ts";
 import { decideIssuesEvent } from "../src/launcher/trigger.ts";
@@ -234,6 +234,8 @@ describe("state.json codec", () => {
 		}
 		const blocked = applyResult(state, { kind: "action_blocked", targetKey: "acme/app#5", reason: "secrets" }, 5);
 		expect(parseAgendaState(JSON.parse(JSON.stringify(blocked)))).toEqual({ ok: true, value: blocked });
+		expect(blocked.version).toBe(3);
+		expect(lastProgressAt({ ...blocked, updatedAt: 999_999 })).toBe(5);
 	});
 
 	test("rejects older versions and malformed stages with the offending path", () => {

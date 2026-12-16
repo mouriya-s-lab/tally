@@ -1,7 +1,7 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { DEFAULT_OMP_PROFILE, harnessForRole, parseHarnessSpec, parsePolicyYaml } from "../src/domain/dsl.ts";
+import { DEFAULT_OMP_PROFILE, DEFAULT_POLICY, harnessForRole, parseHarnessSpec, parsePolicyYaml } from "../src/domain/dsl.ts";
 import { loadPromptTemplate, renderTemplate } from "../src/domain/prompts.ts";
 import { loadConductorConfig } from "../src/runtime/config.ts";
 
@@ -19,8 +19,10 @@ describe("semantic DSL, config, and prompt templates", () => {
 	});
 
 	test("parses concise YAML policy and resolves role overrides", () => {
+		expect(DEFAULT_POLICY.waitStallTimeoutSeconds).toBe(1200);
 		const yaml = `
 maxConcurrentSeats: 4
+waitStallTimeoutSeconds: 900
 maxReviewCycles: 2
 autoReplayEvidence: true
 routing:
@@ -37,10 +39,12 @@ routing:
 		expect(parsed.ok).toBe(true);
 		if (!parsed.ok) return;
 		expect(parsed.value.maxConcurrentSeats).toBe(4);
+		expect(parsed.value.waitStallTimeoutSeconds).toBe(900);
 		expect(harnessForRole(parsed.value, "deliver")).toEqual({ kind: "omp", profile: "tally" });
 		expect(harnessForRole(parsed.value, "review")).toEqual({ kind: "oar", runtime: "antigravity" });
 		expect(harnessForRole(parsed.value, "ci_fix")).toEqual({ kind: "omp", profile: "fixer" });
 		expect(harnessForRole(parsed.value, "acceptance")).toEqual({ kind: "omp", profile: "tally" });
+		expect(parsePolicyYaml("waitStallTimeoutSeconds: 0").ok).toBe(false);
 	});
 
 	test("rejects the retired integration role and unknown roles in routing", () => {

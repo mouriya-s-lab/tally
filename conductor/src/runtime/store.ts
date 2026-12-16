@@ -1,6 +1,7 @@
 import { appendFile, mkdir, open, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { Ref } from "../../../skills/gh-contract/src/contract/index.ts";
+import { lastProgressAt } from "../domain/machine.ts";
 import type { AgendaState, Millis, Result } from "../domain/types.ts";
 import { currentProcessGroup, tryLockExclusive } from "../ports/flock.ts";
 import { parseAgendaState } from "./state-codec.ts";
@@ -190,6 +191,7 @@ export type AgendaSummary = {
 	readonly workspace: string | null;
 	readonly activeSeatCount: number;
 	readonly itemCount: number;
+	readonly lastProgressAt: Millis;
 	readonly updatedAt: Millis;
 };
 
@@ -214,6 +216,7 @@ export async function listAgendas(dataDir: string): Promise<readonly AgendaSumma
 			workspace: state.launch.workspace,
 			activeSeatCount: Object.keys(state.activeSeats).length,
 			itemCount: Object.keys(state.items).length,
+			lastProgressAt: lastProgressAt(state),
 			updatedAt: state.updatedAt,
 		});
 	}

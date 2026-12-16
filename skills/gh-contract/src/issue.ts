@@ -127,16 +127,26 @@ const at = (line: number): string => `body:${line}`;
 
 const KIND_MARKERS: Record<string, IssueKind> = { 无代码变更: "no-code", 总体验收: "integration" };
 
-function roleSections(role: Role): readonly string[] {
+const DEPENDENCY_SECTION = "依赖关系";
+
+function roleLayout(role: Role): { readonly sections: readonly string[]; readonly requiredSections: readonly string[] } {
   switch (role) {
-    case "owner":
-      return ["必须先读", "现场", "目标", "上下文", "责任", "预期结果", "范围边界", "影响范围", "测试形态", "依赖关系"];
-    case "跟随":
-      return ["必须先读", "现场", "目标", "上下文", "预期结果", "范围边界", "影响范围", "测试形态", "依赖关系"];
-    case "迁移":
-      return ["必须先读", "现场", "目标", "上下文", "预期结果", "范围边界", "影响范围", "测试形态"];
-    case "发现":
-      return ["必须先读", "现场", "目标", "上下文", "原因", "预期结果", "范围边界", "影响范围", "测试形态"];
+    case "owner": {
+      const required = ["必须先读", "现场", "目标", "上下文", "责任", "预期结果", "范围边界", "影响范围", "测试形态", DEPENDENCY_SECTION];
+      return { sections: required, requiredSections: required };
+    }
+    case "跟随": {
+      const required = ["必须先读", "现场", "目标", "上下文", "预期结果", "范围边界", "影响范围", "测试形态", DEPENDENCY_SECTION];
+      return { sections: required, requiredSections: required };
+    }
+    case "迁移": {
+      const required = ["必须先读", "现场", "目标", "上下文", "预期结果", "范围边界", "影响范围", "测试形态"];
+      return { sections: [...required, DEPENDENCY_SECTION], requiredSections: required };
+    }
+    case "发现": {
+      const required = ["必须先读", "现场", "目标", "上下文", "原因", "预期结果", "范围边界", "影响范围", "测试形态"];
+      return { sections: [...required, DEPENDENCY_SECTION], requiredSections: required };
+    }
   }
 }
 
@@ -157,20 +167,62 @@ export function shapeSections(shape: Shape): readonly string[] {
 
 const STANDALONE_SECTIONS = ["原始意图", "现场", "目标", "上下文", "原因", "预期结果", "范围边界", "影响范围", "测试形态"] as const;
 const CHILD_COMMON = ["必须先读", "现场", "目标", "上下文", "预期结果", "范围边界", "影响范围", "测试形态"] as const;
+const NO_CODE_CHILD_SECTIONS = ["必须先读", "现场", "目标", "范围", "预期结果", "范围边界"] as const;
+const NO_CODE_STANDALONE_SECTIONS = ["原始意图", "现场", "目标", "范围", "预期结果", "范围边界"] as const;
+const INTEGRATION_SECTIONS = ["目标", "组合对象", "影响范围", "预期结果", DEPENDENCY_SECTION] as const;
 
-export type Layout = { readonly sections: readonly string[]; readonly fields: readonly string[]; readonly requiredFields: readonly string[] };
+export type Layout = {
+  readonly sections: readonly string[];
+  readonly requiredSections: readonly string[];
+  readonly fields: readonly string[];
+  readonly requiredFields: readonly string[];
+};
 
 export function layoutOf(kind: IssueKind, hasParent: boolean, role: Role | null): Layout {
   switch (kind) {
     case "standard":
-      if (!hasParent) return { sections: STANDALONE_SECTIONS, fields: ["场景", "Session", "现场包"], requiredFields: ["场景", "Session"] };
-      return { sections: role === null ? CHILD_COMMON : roleSections(role), fields: ["角色", "场景", "Session"], requiredFields: ["角色", "场景", "Session"] };
+      if (!hasParent) {
+        return {
+          sections: [...STANDALONE_SECTIONS, DEPENDENCY_SECTION],
+          requiredSections: STANDALONE_SECTIONS,
+          fields: ["场景", "Session", "现场包"],
+          requiredFields: ["场景", "Session"],
+        };
+      }
+      if (role === null) {
+        return {
+          sections: [...CHILD_COMMON, DEPENDENCY_SECTION],
+          requiredSections: CHILD_COMMON,
+          fields: ["角色", "场景", "Session"],
+          requiredFields: ["角色", "场景", "Session"],
+        };
+      }
+      return {
+        ...roleLayout(role),
+        fields: ["角色", "场景", "Session"],
+        requiredFields: ["角色", "场景", "Session"],
+      };
     case "no-code":
       return hasParent
-        ? { sections: ["必须先读", "现场", "目标", "范围", "预期结果", "范围边界"], fields: ["类型", "Session"], requiredFields: ["类型", "Session"] }
-        : { sections: ["原始意图", "现场", "目标", "范围", "预期结果", "范围边界"], fields: ["类型", "Session", "现场包"], requiredFields: ["类型", "Session"] };
+        ? {
+            sections: [...NO_CODE_CHILD_SECTIONS, DEPENDENCY_SECTION],
+            requiredSections: NO_CODE_CHILD_SECTIONS,
+            fields: ["类型", "Session"],
+            requiredFields: ["类型", "Session"],
+          }
+        : {
+            sections: [...NO_CODE_STANDALONE_SECTIONS, DEPENDENCY_SECTION],
+            requiredSections: NO_CODE_STANDALONE_SECTIONS,
+            fields: ["类型", "Session", "现场包"],
+            requiredFields: ["类型", "Session"],
+          };
     case "integration":
-      return { sections: ["目标", "组合对象", "影响范围", "预期结果", "依赖关系"], fields: ["类型", "Session"], requiredFields: ["类型", "Session"] };
+      return {
+        sections: INTEGRATION_SECTIONS,
+        requiredSections: INTEGRATION_SECTIONS,
+        fields: ["类型", "Session"],
+        requiredFields: ["类型", "Session"],
+      };
   }
 }
 
@@ -193,7 +245,7 @@ function checkPreamble(doc: Doc, fields: readonly string[], required: readonly s
   for (const f of required) if (!seen.has(f)) d.push(err("body", `头部缺少「${f}：」行`));
 }
 
-function checkSections(doc: Doc, expected: readonly string[], d: Diagnostic[]): void {
+function checkSections(doc: Doc, expected: readonly string[], required: readonly string[], d: Diagnostic[]): void {
   const present: string[] = [];
   for (const s of doc.sections) {
     if (!expected.includes(s.title)) {
@@ -204,7 +256,7 @@ function checkSections(doc: Doc, expected: readonly string[], d: Diagnostic[]): 
     else present.push(s.title);
     if (nonEmpty(s.lines).length === 0) d.push(err(at(s.line), `「## ${s.title}」是空的`));
   }
-  for (const title of expected) if (!present.includes(title)) d.push(err("body", `缺少「## ${title}」段`));
+  for (const title of required) if (!present.includes(title)) d.push(err("body", `缺少「## ${title}」段`));
   const order = expected.filter((t) => present.includes(t));
   if (order.join("|") !== present.join("|")) d.push(err("body", `段落顺序应为 ${order.join(" → ")}`));
 }
@@ -488,7 +540,7 @@ export function parseIssue(text: string, ctx: IssueContext): Parsed<IssueBody> {
   const role = k.kind === "standard" && ctx.hasParent ? enumField(doc, "角色", ROLES, d) : null;
   const layout = layoutOf(k.kind, ctx.hasParent, role);
   checkPreamble(doc, layout.fields, layout.requiredFields, d);
-  checkSections(doc, layout.sections, d);
+  checkSections(doc, layout.sections, layout.requiredSections, d);
   checkMeta(doc, d);
   const scene = k.kind === "standard" ? enumField(doc, "场景", SCENES, d) : null;
   if (k.kind === "integration" && !ctx.hasParent) d.push(err("body", "总体验收 issue 只在树里：挂到树根下"));
@@ -560,7 +612,7 @@ export function codeRepo(text: string, repo: Repo): Repo {
   return repo;
 }
 
-export type RootBody = { readonly shape: Shape; readonly meta: IssueMeta };
+export type RootBody = { readonly shape: Shape; readonly meta: IssueMeta; readonly deps: Deps };
 
 export function parseRoot(text: string, repo: Repo): Parsed<RootBody> {
   const doc = parseDoc(text);
@@ -569,7 +621,9 @@ export function parseRoot(text: string, repo: Repo): Parsed<RootBody> {
   const shape = enumField(doc, "树形", SHAPES, d);
   const meta = checkMeta(doc, d);
   if (shape === null) return { value: null, diagnostics: d };
-  checkSections(doc, shapeSections(shape), d);
+  const required = shapeSections(shape);
+  const allowed = shape === "追溯" ? required : [...required, DEPENDENCY_SECTION];
+  checkSections(doc, allowed, required, d);
   const sceneSec = findSection(doc, "现场");
   if (sceneSec !== undefined) checkObservations(sceneSec, false, d);
   const scopeSec = findSection(doc, "范围");
@@ -578,5 +632,6 @@ export function parseRoot(text: string, repo: Repo): Parsed<RootBody> {
       if (scanRefs(l.text, repo).length > 0) d.push(err(at(l.n), "树根的范围按责任单元列 child，不写 issue 编号：child 以 sub-issue 关系挂到树根，树根发布后不再回填"));
     }
   }
-  return { value: { shape, meta }, diagnostics: d };
+  const deps = shape === "追溯" ? { dependsOn: [] } : parseDeps(findSection(doc, DEPENDENCY_SECTION), repo, d);
+  return { value: { shape, meta, deps }, diagnostics: d };
 }

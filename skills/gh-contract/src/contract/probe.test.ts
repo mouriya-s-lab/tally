@@ -16,6 +16,7 @@ import {
   classifyChecks,
   classifyItem,
   classifyReview,
+  collectExternalDependencies,
   createChildIssue,
   createTickCache,
   type ItemDeps,
@@ -378,6 +379,109 @@ describe("loadTallyGraph shapes a transit around its root", () => {
     const root = issueData(7, { body: issueText(false), subIssues: [asSub(bad)] });
     const graph = await loadTallyGraph(ref, { getIssue: loader([root, bad]) });
     expect(graph.lintErrors.some((e) => e.startsWith("acme/app#21 "))).toBe(true);
+  });
+
+  test("loadTallyGraph enforces ghc label on root and children and exposes rootDependsOn", async () => {
+    const rootWithDepsBody = [
+      "树形：发现成组",
+      SESSION,
+      "",
+      "## 原始意图",
+      "x",
+      "",
+      "## 现场",
+      "### 观察 1",
+      "- 入口：x",
+      "- 看到：`a`",
+      "- 本该：b",
+      "",
+      "## 守则",
+      "- 保持一致",
+      "",
+      "## 范围",
+      "- 模块 A：发现",
+      "",
+      "## 不在范围内",
+      "- 无",
+      "",
+      "## 依赖关系",
+      "- Depends on: ext/core#9",
+      "",
+    ].join("\n");
+    const childWithDeps = issueData(21, {
+      body: `${issueText(true)}\n## 依赖关系\n- Depends on: ext/core#9, ext/sdk#4\n`,
+      parent: ref,
+    });
+    const integ = issueData(22, {
+      body: [
+        "类型：总体验收",
+        SESSION,
+        "## 目标",
+        "x",
+        "## 组合对象",
+        "- acme/app#21",
+        "## 影响范围",
+        "- cli",
+        "## 预期结果",
+        "- 结果 1 [新]；经由 acme/app#21：ok",
+        "## 依赖关系",
+        "- Depends on: acme/app#21, ext/deploy#3",
+      ].join("\n"),
+      parent: ref,
+    });
+    const treeRoot = issueData(7, {
+      body: rootWithDepsBody,
+      subIssues: [asSub(childWithDeps), asSub(integ)],
+    });
+    const graph = await loadTallyGraph(ref, { getIssue: loader([treeRoot, childWithDeps, integ]) });
+    expect(graph.lintErrors).toEqual([]);
+    expect(graph.rootDependsOn).toEqual([{ repo: { owner: "ext", name: "core" }, number: 9 }]);
+    expect(collectExternalDependencies(graph).map(refKey)).toEqual(["ext/core#9", "ext/sdk#4", "ext/deploy#3"]);
+
+    const unlabeledRoot = issueData(7, { body: issueText(false), labels: [] });
+    const unlabeledGraph = await loadTallyGraph(ref, { getIssue: loader([unlabeledRoot]) });
+    expect(unlabeledGraph.lintErrors).toContain("acme/app#7 缺少 ghc 标签：受管 issue 必须打 ghc 标签");
+
+    const unlabeledChild = issueData(21, { body: issueText(true), parent: ref, labels: [] });
+    const rootWithUnlabeledChild = issueData(7, { body: issueText(false), subIssues: [asSub(unlabeledChild)] });
+    const childErrGraph = await loadTallyGraph(ref, { getIssue: loader([rootWithUnlabeledChild, unlabeledChild]) });
+    expect(childErrGraph.lintErrors).toContain("acme/app#21 缺少 ghc 标签：受管 issue 必须打 ghc 标签");
+
+    const singleWithDeps = issueData(7, { body: `${issueText(false)}\n## 依赖关系\n- Depends on: ext/api#11\n` });
+    const singleGraph = await loadTallyGraph(ref, { getIssue: loader([singleWithDeps]) });
+    expect(singleGraph.lintErrors).toEqual([]);
+    expect(singleGraph.rootDependsOn).toEqual([{ repo: { owner: "ext", name: "api" }, number: 11 }]);
+    expect(collectExternalDependencies(singleGraph).map(refKey)).toEqual(["ext/api#11"]);
+  });
+
+  test("collectExternalDependencies deduplicates across root, nodes, and integrationNode while excluding in-tree refs case-insensitively", () => {
+    const extA: Ref = { repo: { owner: "Ext", name: "Core" }, number: 1 };
+    const extADup: Ref = { repo: { owner: "ext", name: "core" }, number: 1 };
+    const extB: Ref = { repo: { owner: "ext", name: "other" }, number: 2 };
+    const inTreeChildRef: Ref = { repo: { owner: "Acme", name: "App" }, number: 8 };
+    const inTreeRootRef: Ref = { repo: { owner: "Acme", name: "App" }, number: 7 };
+    const childNode: TallyNodeSpec = { ...node, ref: { repo, number: 8 }, key: "acme/app#8", dependsOn: [inTreeRootRef, extADup] };
+    const integNode: TallyNodeSpec = {
+      ...node,
+      ref: { repo, number: 9 },
+      key: "acme/app#9",
+      kind: "integration",
+      dependsOn: [inTreeChildRef, extB],
+    };
+    const graph: TallyGraph = {
+      root: ref,
+      rootKey: "acme/app#7",
+      rootTitle: "root",
+      rootState: "OPEN",
+      rootDependsOn: [extA, inTreeChildRef],
+      isTree: true,
+      transitBranch: TRANSIT,
+      repos: [repo],
+      nodes: [childNode],
+      integrationNode: integNode,
+      lintErrors: [],
+    };
+    expect(collectExternalDependencies(graph).map(refKey)).toEqual(["Ext/Core#1", "ext/other#2"]);
   });
 });
 

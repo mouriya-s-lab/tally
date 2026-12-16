@@ -2,12 +2,12 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { checkoutPatch, evAttach, evRun } from "./evidence/capture.ts";
+import { type RunOptions, checkoutPatch, evAttach, evRun } from "./evidence/capture.ts";
 import { type CheckResult, checkEvidence, describe as describeCheck, hasReplayedPrSubject, type OutcomeStatus, outcomeVerdict, type Proof, type StepStatus } from "./evidence/check.ts";
 import { evPlan } from "./evidence/plan.ts";
 import { evCheck, evPublish, integrationMerges, resolve, type ResolveDeps, transitMerge } from "./evidence/publish.ts";
 import { type EvidenceRecord, loadRecords, loadRecordsDetailed, missingQuotes } from "./evidence/record.ts";
-import { evReplay, selectReplayCandidates } from "./evidence/replay.ts";
+import { evReplay, replayEvidence, selectReplayCandidates } from "./evidence/replay.ts";
 import { packComplete, parsePack, renderPack, toPack } from "./evidence/render.ts";
 import { scanSecrets } from "./evidence/secrets.ts";
 import { clauseText } from "./fetch.ts";
@@ -130,12 +130,68 @@ describe("issue contract", () => {
   });
 
   test("a template is closed: a section it does not list, a missing one, or a reordered one is an error", () => {
-    expect(errors(`${standard()}\n## 约束\nx`)).toContain("「## 约束」不在这份模板里：这份模板的段落是 原始意图、现场、目标、上下文、原因、预期结果、范围边界、影响范围、测试形态");
+    expect(errors(`${standard()}\n## 约束\nx`)).toContain("「## 约束」不在这份模板里：这份模板的段落是 原始意图、现场、目标、上下文、原因、预期结果、范围边界、影响范围、测试形态、依赖关系");
     expect(errors(`${standard()}\n## 验收标准\n| a |`)).toHaveLength(1);
     expect(errors(standard().replace("## 原因\nx\n", ""))).toEqual(["缺少「## 原因」段"]);
-    expect(errors(standard({ role: "迁移" }).replace("## 现场", "## 原因\nx\n## 现场"), true)).toContain("「## 原因」不在这份模板里：这份模板的段落是 必须先读、现场、目标、上下文、预期结果、范围边界、影响范围、测试形态");
+    expect(errors(standard({ role: "迁移" }).replace("## 现场", "## 原因\nx\n## 现场"), true)).toContain("「## 原因」不在这份模板里：这份模板的段落是 必须先读、现场、目标、上下文、预期结果、范围边界、影响范围、测试形态、依赖关系");
     const swapped = standard().replace("## 目标\nx\n", "").replace("## 原因\nx", "## 原因\nx\n## 目标\nx");
     expect(errors(swapped)).toEqual(["段落顺序应为 原始意图 → 现场 → 目标 → 上下文 → 原因 → 预期结果 → 范围边界 → 影响范围 → 测试形态"]);
+  });
+
+  test("optional trailing 依赖关系 is accepted on standalone, no-code, and 迁移/发现 children, while staying required on owner/跟随/integration", () => {
+    const standaloneWithDeps = `${standard()}\n## 依赖关系\n- Depends on: other/repo#42`;
+    const parsedStandalone = parseIssue(standaloneWithDeps, { repo, hasParent: false });
+    expect(parsedStandalone.diagnostics).toEqual([]);
+    expect(parsedStandalone.value?.deps.dependsOn).toEqual([{ repo: { owner: "other", name: "repo" }, number: 42 }]);
+
+    const misplacedStandalone = standard().replace("## 测试形态", "## 依赖关系\n- Depends on: other/repo#42\n## 测试形态");
+    expect(errors(misplacedStandalone)).toEqual([
+      "段落顺序应为 原始意图 → 现场 → 目标 → 上下文 → 原因 → 预期结果 → 范围边界 → 影响范围 → 测试形态 → 依赖关系",
+    ]);
+    expect(errors(`${standard()}\n## 依赖关系\n`)).toEqual(["「## 依赖关系」是空的"]);
+    expect(errors(`${standard()}\n## 依赖关系\n- Blocks: other/repo#42`)).toEqual([
+      "不写 Blocks：依赖只由下游 issue 的 Depends on 表达，发布时不回填上游",
+    ]);
+
+    for (const role of ["迁移", "发现"] as const) {
+      const childWithDeps = `${standard({ role })}\n## 依赖关系\n- Depends on: other/repo#9`;
+      const parsedChild = parseIssue(childWithDeps, { repo, hasParent: true });
+      expect(parsedChild.diagnostics).toEqual([]);
+      expect(parsedChild.value?.deps.dependsOn).toEqual([{ repo: { owner: "other", name: "repo" }, number: 9 }]);
+    }
+
+    expect(errors(standard({ role: "owner" }).replace("\n## 依赖关系\n- Depends on: 无", ""), true)).toContain("缺少「## 依赖关系」段");
+    expect(errors(standard({ role: "跟随" }).replace("\n## 依赖关系\n- Depends on: #12", ""), true)).toContain("缺少「## 依赖关系」段");
+    expect(errors(integrationText(["#12"], "#12", "#12").replace("\n## 依赖关系\n- Depends on: #12", ""), true)).toContain("缺少「## 依赖关系」段");
+
+    const noCodeBase = (hasParent: boolean) =>
+      [
+        "类型：无代码变更",
+        SESSION,
+        hasParent ? "## 必须先读" : "## 原始意图",
+        "x",
+        "## 现场",
+        "### 观察 1",
+        "- 入口：读 docs/a.md",
+        "- 看到：",
+        "  > 旧说法",
+        "- 本该：新说法",
+        "## 目标",
+        "x",
+        "## 范围",
+        "- docs/a.md",
+        "## 预期结果",
+        "- 结果 1：x",
+        "## 范围边界",
+        "x",
+      ].join("\n");
+    for (const hasParent of [false, true]) {
+      expect(errors(noCodeBase(hasParent), hasParent)).toEqual([]);
+      const withDeps = `${noCodeBase(hasParent)}\n## 依赖关系\n- Depends on: other/docs#3`;
+      const parsed = parseIssue(withDeps, { repo, hasParent });
+      expect(parsed.diagnostics).toEqual([]);
+      expect(parsed.value?.deps.dependsOn).toEqual([{ repo: { owner: "other", name: "docs" }, number: 3 }]);
+    }
   });
 
   test("the head names the route and the session: missing, misplaced or unknown lines are errors", () => {
@@ -250,8 +306,21 @@ describe("issue contract", () => {
 describe("tree root contract", () => {
   test("each shape has its own closed template", () => {
     for (const shape of ["根因扩散", "外部变更", "新能力", "发现成组", "追溯"]) expect([shape, rootErrors(rootText(shape))]).toEqual([shape, []]);
-    expect(rootErrors(`${rootText("外部变更")}\n## 契约\nx`)).toEqual(["「## 契约」不在这份模板里：这份模板的段落是 原始意图、现场、原因、范围、不在范围内"]);
+    expect(rootErrors(`${rootText("外部变更")}\n## 契约\nx`)).toEqual(["「## 契约」不在这份模板里：这份模板的段落是 原始意图、现场、原因、范围、不在范围内、依赖关系"]);
     expect(rootErrors(`${rootText("根因扩散")}\n## 总体验收\nacme/app#9`)).toHaveLength(1);
+  });
+
+  test("non-retroactive root shapes accept optional trailing 依赖关系 while 追溯 rejects it", () => {
+    for (const shape of ["根因扩散", "外部变更", "新能力", "发现成组"]) {
+      const parsed = parseRoot(`${rootText(shape)}\n## 依赖关系\n- Depends on: ext/lib#5`, repo);
+      expect(parsed.diagnostics).toEqual([]);
+      expect(parsed.value?.deps.dependsOn).toEqual([{ repo: { owner: "ext", name: "lib" }, number: 5 }]);
+    }
+    const misplaced = rootText("发现成组").replace("## 不在范围内", "## 依赖关系\n- Depends on: ext/lib#5\n## 不在范围内");
+    expect(rootErrors(misplaced)).toEqual(["段落顺序应为 原始意图 → 现场 → 守则 → 范围 → 不在范围内 → 依赖关系"]);
+    const retroactive = parseRoot(`${rootText("追溯")}\n## 依赖关系\n- Depends on: ext/lib#5`, repo);
+    expect(retroactive.diagnostics.map((d) => d.message)).toEqual(["「## 依赖关系」不在这份模板里：这份模板的段落是 原始意图、范围、时间线"]);
+    expect(retroactive.value?.deps.dependsOn).toEqual([]);
   });
 
   test("the root never names its children's numbers, so it is never edited after publishing", () => {
@@ -3273,6 +3342,124 @@ describe("evidence equivalence, secret shift-left and replay", () => {
     expect(sel.runnable.map((r) => r.id)).toEqual(["r1"]);
     expect(sel.manual.map((m) => m.recordId)).toEqual(["r2"]);
     expect(sel.unpushed).toEqual([]);
+  });
+
+  test("replayEvidence forces cwd to checkouts[0], passes multi-repo checkouts and env, and falls back to capture.cwd only when omitted", async () => {
+    const text = standard({ faces: ["agent-config"], outcomes: ["- 结果 1 [新]：cli ok"] });
+    const body = standardBody(text);
+    const issue = issueData(text);
+    const oldCwd = mkdtempSync(join(tmpdir(), "ghc-replay-old-"));
+    const primaryWt = mkdtempSync(join(tmpdir(), "ghc-replay-primary-"));
+    const companionWt = mkdtempSync(join(tmpdir(), "ghc-replay-companion-"));
+    try {
+      const rec = recordFor(body.outcomes[0]!, {
+        id: "r-multi",
+        face: "agent-config",
+        step: "session",
+        startedAt: "2026-11-02T00:00:00Z",
+        capture: {
+          kind: "run",
+          command: "echo ok",
+          shell: "/bin/sh",
+          cwd: oldCwd,
+          completion: { kind: "exited", code: 0 },
+          stdoutLines: 1,
+          stderrLines: 0,
+          quotes: ["ok"],
+        },
+        checkouts: [{ repo: "acme/app", path: oldCwd, head: "a".repeat(40), patchId: null, cleanBefore: true, cleanAfter: true }],
+      });
+      const staleCheck: CheckResult = {
+        issue,
+        modeKind: "local",
+        complete: false,
+        testState: "deferred",
+        recordsLoaded: 1,
+        declaredFaces: ["agent-config"],
+        expectedOutcomeCount: 1,
+        skippedOutcomes: [],
+        patch: null,
+        base: null,
+        heads: [],
+        outcomes: [
+          {
+            outcome: body.outcomes[0]!,
+            face: "agent-config",
+            kind: "新",
+            proof: {
+              kind: "records",
+              orderProblem: null,
+              steps: [
+                {
+                  rule: { step: "session", needsImage: false },
+                  status: {
+                    kind: "stale",
+                    record: rec,
+                    reason: "code changed",
+                    staleReason: { kind: "code_changed_replayable", fromHead: "a".repeat(40), toHead: "b".repeat(40), changedFiles: ["a.ts"] },
+                  },
+                },
+              ],
+            },
+          },
+        ],
+        unseenFaces: [],
+        reasons: ["stale"],
+        warnings: [],
+        nextActions: [],
+      };
+      const cleanCheck: CheckResult = { ...staleCheck, complete: true, reasons: [] };
+
+      const runCheckArgs: (string | null | undefined)[] = [];
+      const evRunCalls: RunOptions[] = [];
+      let checkCount = 0;
+      const deps = {
+        resolve: async () => ({ kind: "issue" as const, issue, body }),
+        runCheck: async (_t: unknown, o?: { readonly checkout?: string | null }) => {
+          runCheckArgs.push(o?.checkout);
+          checkCount += 1;
+          return { check: checkCount === 1 ? staleCheck : cleanCheck, problems: [] };
+        },
+        evRun: async (o: RunOptions) => {
+          evRunCalls.push(o);
+          return 0;
+        },
+      };
+
+      const multiReport = await replayEvidence(
+        issue.ref,
+        { checkouts: [primaryWt, companionWt], timeoutSeconds: 90, env: { CUSTOM_FLAG: "yes" } },
+        deps,
+      );
+      expect(multiReport.replayed).toEqual([{ sourceRecordId: "r-multi", ok: true, exitCode: 0, command: "echo ok" }]);
+      expect(evRunCalls).toHaveLength(1);
+      expect(evRunCalls[0]?.checkouts).toEqual([primaryWt, companionWt]);
+      expect(evRunCalls[0]?.cwd).toBe(primaryWt);
+      expect(evRunCalls[0]?.env).toEqual({ CUSTOM_FLAG: "yes" });
+      expect(evRunCalls[0]?.timeoutSeconds).toBe(90);
+      expect(runCheckArgs).toEqual([primaryWt, primaryWt]);
+
+      checkCount = 0;
+      evRunCalls.length = 0;
+      runCheckArgs.length = 0;
+      await replayEvidence(issue.ref, { checkout: primaryWt }, deps);
+      expect(evRunCalls[0]?.checkouts).toEqual([primaryWt]);
+      expect(evRunCalls[0]?.cwd).toBe(primaryWt);
+      expect(evRunCalls[0]?.env).toBeUndefined();
+      expect(runCheckArgs).toEqual([primaryWt, primaryWt]);
+
+      checkCount = 0;
+      evRunCalls.length = 0;
+      runCheckArgs.length = 0;
+      await replayEvidence(issue.ref, {}, deps);
+      expect(evRunCalls[0]?.checkouts).toEqual([oldCwd]);
+      expect(evRunCalls[0]?.cwd).toBe(oldCwd);
+      expect(runCheckArgs).toEqual([undefined, undefined]);
+    } finally {
+      rmSync(oldCwd, { recursive: true, force: true });
+      rmSync(primaryWt, { recursive: true, force: true });
+      rmSync(companionWt, { recursive: true, force: true });
+    }
   });
 });
 

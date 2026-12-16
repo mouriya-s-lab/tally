@@ -62,6 +62,7 @@ export {
   classifyChecks,
   classifyItem,
   classifyReview,
+  collectExternalDependencies,
   createChildIssue,
   type CreateChildIssueInput,
   createManagedIssue,

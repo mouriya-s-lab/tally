@@ -138,15 +138,15 @@ function sectionBody(title: string, spec: IssueTemplateSpec): string[] {
 function sectionsOf(spec: IssueTemplateSpec): readonly string[] {
   switch (spec.kind) {
     case "standalone":
-      return layoutOf("standard", false, null).sections;
+      return layoutOf("standard", false, null).requiredSections;
     case "child":
-      return layoutOf("standard", true, spec.role).sections;
+      return layoutOf("standard", true, spec.role).requiredSections;
     case "root":
       return shapeSections(spec.shape);
     case "no-code":
-      return layoutOf("no-code", spec.child, null).sections;
+      return layoutOf("no-code", spec.child, null).requiredSections;
     case "integration":
-      return layoutOf("integration", true, null).sections;
+      return layoutOf("integration", true, null).requiredSections;
   }
 }
 

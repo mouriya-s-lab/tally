@@ -218,10 +218,18 @@ export async function loadTallyGraph(rootRef: Ref, deps: GraphDeps = GRAPH_DEPS,
   const rootKey = refKey(rootIssue.ref);
   const isTree = isRootText(rootIssue.body);
   const lintErrors: string[] = [];
+  if (rootIssue.labels !== undefined && !hasGhcLabel(rootIssue.labels)) {
+    lintErrors.push(`${rootKey} 缺少 ghc 标签：受管 issue 必须打 ghc 标签`);
+  }
   if (rootIssue.parent !== null) {
     lintErrors.push(`${rootKey} 挂在 ${refKey(rootIssue.parent)} 下：只有顶层 issue 是中转根`);
   }
   const children = await Promise.all(rootIssue.subIssues.map((s) => readIssue(s.ref)));
+  for (const child of children) {
+    if (child.labels !== undefined && !hasGhcLabel(child.labels)) {
+      lintErrors.push(`${refKey(child.ref)} 缺少 ghc 标签：受管 issue 必须打 ghc 标签`);
+    }
+  }
   const childSpecs = children.map((child) => nodeSpecOf(child));
 
   if (!isTree) {
@@ -243,6 +251,7 @@ export async function loadTallyGraph(rootRef: Ref, deps: GraphDeps = GRAPH_DEPS,
       rootState: rootIssue.state,
       rootBody: rootIssue.body,
       rootComments: rootIssue.comments,
+      rootDependsOn: rootSpec.dependsOn,
       isTree: false,
       transitBranch: treeBranch(rootIssue.ref),
       repos: reposOf(rootSpec.codeRepo, childSpecs),
@@ -268,6 +277,7 @@ export async function loadTallyGraph(rootRef: Ref, deps: GraphDeps = GRAPH_DEPS,
     rootState: rootIssue.state,
     rootBody: rootIssue.body,
     rootComments: rootIssue.comments,
+    rootDependsOn: rootParsed.value?.deps.dependsOn ?? [],
     isTree: true,
     transitBranch: treeBranch(rootIssue.ref),
     repos: reposOf(rootIssue.ref.repo, childSpecs),
@@ -275,6 +285,28 @@ export async function loadTallyGraph(rootRef: Ref, deps: GraphDeps = GRAPH_DEPS,
     integrationNode: childSpecs.find((n) => n.kind === "integration") ?? null,
     lintErrors,
   };
+}
+
+export function collectExternalDependencies(graph: TallyGraph): readonly Ref[] {
+  const inTreeKeys = new Set<string>([
+    graph.rootKey.toLowerCase(),
+    ...graph.nodes.map((n) => n.key.toLowerCase()),
+    ...(graph.integrationNode !== null ? [graph.integrationNode.key.toLowerCase()] : []),
+  ]);
+  const seen = new Set<string>();
+  const out: Ref[] = [];
+  const add = (refs: readonly Ref[]): void => {
+    for (const ref of refs) {
+      const key = refKey(ref).toLowerCase();
+      if (inTreeKeys.has(key) || seen.has(key)) continue;
+      seen.add(key);
+      out.push(ref);
+    }
+  };
+  add(graph.rootDependsOn ?? []);
+  for (const node of graph.nodes) add(node.dependsOn);
+  if (graph.integrationNode !== null) add(graph.integrationNode.dependsOn);
+  return out;
 }
 
 export async function findOpenPrForIssue(node: TallyNodeSpec): Promise<Ref | null> {

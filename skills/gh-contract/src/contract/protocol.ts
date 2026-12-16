@@ -35,6 +35,7 @@ export type TallyGraph = {
   readonly rootState: "OPEN" | "CLOSED";
   readonly rootBody?: string;
   readonly rootComments?: readonly Comment[];
+  readonly rootDependsOn?: readonly Ref[];
   readonly isTree: boolean;
   readonly transitBranch: string;
   readonly repos: readonly Repo[];

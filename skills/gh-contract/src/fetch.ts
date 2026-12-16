@@ -97,13 +97,21 @@ async function prExtras(ref: Ref): Promise<Record<string, unknown>> {
 
 const ATTACHMENT = /https:\/\/(?:github\.com\/user-attachments\/(?:assets|files)\/[^\s)"'<>]+|(?:private-)?user-images\.githubusercontent\.com\/[^\s)"'<>]+)/g;
 
-async function downloadAttachments(texts: readonly string[], dir: string): Promise<{ url: string; file: string | null; error: string | null }[]> {
+export type AttachmentReport = { readonly url: string; readonly file: string | null; readonly error: string | null };
+export type ContractRefReport = { readonly ref: string; readonly file: string | null; readonly error: string | null };
+
+async function downloadAttachments(texts: readonly string[], dir: string): Promise<AttachmentReport[]> {
   const urls = [...new Set(texts.flatMap((t) => [...t.matchAll(ATTACHMENT)].map((m) => m[0])))];
-  const out: { url: string; file: string | null; error: string | null }[] = [];
+  const out: AttachmentReport[] = [];
   if (urls.length > 0) await mkdir(dir, { recursive: true });
   for (const [i, url] of urls.entries()) {
     const name = `${String(i + 1).padStart(3, "0")}-${url.split("/").at(-1)?.split("?")[0] ?? "file"}`;
     const file = join(dir, name);
+    const existing = Bun.file(file);
+    if ((await existing.exists()) && existing.size > 0) {
+      out.push({ url, file, error: null });
+      continue;
+    }
     const r = await run(["curl", "-fsSL", "--max-time", "60", "-o", file, url]);
     out.push(r.code === 0 ? { url, file, error: null } : { url, file: null, error: r.stderr.trim() || `curl exit ${r.code}` });
   }
@@ -126,10 +134,13 @@ export function clauseText(body: string, k: number): string | null {
   return lines.slice(start, end).join("\n").trim();
 }
 
-async function expandRefs(issue: IssueData, dir: string): Promise<{ ref: string; file: string | null; error: string | null }[]> {
+async function expandRefs(
+  issue: { readonly ref: Ref; readonly body: string; readonly parent: Ref | null },
+  dir: string,
+): Promise<ContractRefReport[]> {
   const parsed = parseIssue(issue.body, { repo: issue.ref.repo, hasParent: issue.parent !== null });
   const refs = parsed.value?.contractRefs ?? [];
-  const out: { ref: string; file: string | null; error: string | null }[] = [];
+  const out: ContractRefReport[] = [];
   if (refs.length > 0) await mkdir(dir, { recursive: true });
   for (const c of refs) {
     const label = `${refKey(c.issue)} 决策 ${c.commentId} §${c.clause}`;
@@ -232,10 +243,16 @@ export async function fetchScene(args: {
     try {
       await mkdir(dir, { recursive: true });
       const tarPath = join(dir, "scene.tar.gz");
-      const got = await run(["curl", "-fsSL", "--max-time", "120", "-o", tarPath, bundle.url]);
-      if (got.code !== 0) throw new EnvError(`下载现场包失败：${got.stderr.trim() || `curl exit ${got.code}`}`);
-      const actual = new Bun.CryptoHasher("sha256").update(await Bun.file(tarPath).bytes()).digest("hex");
-      if (actual !== bundle.sha256) throw new EnvError(`现场包 sha256 ${actual} 与链接声明的 ${bundle.sha256} 不符，未解包`);
+      const tarFile = Bun.file(tarPath);
+      const cached =
+        (await tarFile.exists()) &&
+        new Bun.CryptoHasher("sha256").update(await tarFile.bytes()).digest("hex") === bundle.sha256;
+      if (!cached) {
+        const got = await run(["curl", "-fsSL", "--max-time", "120", "-o", tarPath, bundle.url]);
+        if (got.code !== 0) throw new EnvError(`下载现场包失败：${got.stderr.trim() || `curl exit ${got.code}`}`);
+        const actual = new Bun.CryptoHasher("sha256").update(await Bun.file(tarPath).bytes()).digest("hex");
+        if (actual !== bundle.sha256) throw new EnvError(`现场包 sha256 ${actual} 与链接声明的 ${bundle.sha256} 不符，未解包`);
+      }
       await assertSafeTar(tarPath);
       const sceneDir = join(dir, "scene");
       await rm(sceneDir, { recursive: true, force: true });
@@ -452,13 +469,13 @@ export async function fetchWithReport(ref: Ref, outDir: string | null, checkoutP
   };
 }
 
-export function sceneWarnings(report: FetchReport): string[] {
+export function sceneWarnings(report: Pick<FetchReport, "notes" | "scene">): string[] {
   const out = [...report.notes];
   if (report.scene?.outcome.kind === "failed") out.push(`现场包 ${report.scene.url} 未能展开：${report.scene.outcome.error}`);
   return out;
 }
 
-export function sceneLines(report: FetchReport): string[] {
+export function sceneLines(report: Pick<FetchReport, "intent" | "scene" | "sessions">): string[] {
   const lines: string[] = [];
   if (report.intent !== null) lines.push(`原始意图：${report.intent.file}（来自 ${report.intent.from}）`);
   const s = report.scene;
@@ -473,6 +490,150 @@ export function sceneLines(report: FetchReport): string[] {
     else lines.push(`Session ${x.harness} ${x.id}（来自 ${x.from}）：${x.log}`);
   }
   return lines;
+}
+
+export type MaterializeIssueSlice = {
+  readonly ref: Ref;
+  readonly body: string;
+  readonly parent: Ref | null;
+  readonly comments: readonly Comment[];
+};
+
+export type MaterializeIssueInput = {
+  readonly issue: MaterializeIssueSlice;
+  readonly parentIssues?: readonly MaterializeIssueSlice[];
+  readonly outDir: string;
+  readonly checkouts?: readonly string[];
+};
+
+export type MaterializeIssueDeps = {
+  readonly fetchScene: typeof fetchScene;
+  readonly downloadAttachments: (texts: readonly string[], dir: string) => Promise<AttachmentReport[]>;
+  readonly expandRefs: (
+    issue: { readonly ref: Ref; readonly body: string; readonly parent: Ref | null },
+    dir: string,
+  ) => Promise<ContractRefReport[]>;
+  readonly resolveCheckouts: (paths: readonly string[]) => Promise<Checkout[]>;
+  readonly reportSessions: (chain: readonly Held[]) => Promise<SessionReport[]>;
+};
+
+export type MaterializedIssueContext = {
+  readonly dir: string;
+  readonly rewrittenBody: string;
+  readonly scene: SceneReport | null;
+  readonly attachments: readonly AttachmentReport[];
+  readonly contractRefs: readonly ContractRefReport[];
+  readonly intent: IntentReport | null;
+  readonly sessions: readonly SessionReport[];
+  readonly notes: readonly string[];
+  readonly warnings: readonly string[];
+  readonly lines: readonly string[];
+};
+
+export function rewriteBodyLocalPaths(
+  body: string,
+  opts: {
+    readonly attachments: readonly { readonly url: string; readonly file: string | null }[];
+    readonly scene: SceneReport | null;
+  },
+): string {
+  let rewritten = body;
+  const pairs: { readonly from: string; readonly to: string }[] = [];
+  if (opts.scene !== null && opts.scene.outcome.kind === "extracted") {
+    pairs.push({ from: opts.scene.url, to: opts.scene.outcome.dir });
+  }
+  for (const a of opts.attachments) {
+    if (a.file !== null) pairs.push({ from: a.url, to: a.file });
+  }
+  pairs.sort((a, b) => b.from.length - a.from.length);
+  for (const pair of pairs) {
+    if (pair.from !== "") rewritten = rewritten.replaceAll(pair.from, pair.to);
+  }
+  return rewritten;
+}
+
+function metaChainFromSlices(slices: readonly MaterializeIssueSlice[]): { readonly chain: readonly Held[]; readonly notes: readonly string[] } {
+  const chain: Held[] = [];
+  const notes: string[] = [];
+  const seen = new Set<string>();
+  for (const slice of slices) {
+    const key = refKey(slice.ref);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const parsed = parseMeta(slice.body);
+    for (const d of parsed.diagnostics) notes.push(`${key} ${d.where}：${d.message}`);
+    if (parsed.value !== null) chain.push({ from: key, meta: parsed.value });
+  }
+  return { chain, notes };
+}
+
+async function resolveMaterializeCheckouts(paths: readonly string[], notes: string[]): Promise<Checkout[]> {
+  const out: Checkout[] = [];
+  for (const p of paths) {
+    try {
+      out.push(await checkoutAt(p));
+    } catch (e) {
+      notes.push(`检出 ${p} 未用于现场包漂移核对：${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
+  return out;
+}
+
+export async function materializeIssueContext(
+  input: MaterializeIssueInput,
+  deps: Partial<MaterializeIssueDeps> = {},
+): Promise<MaterializedIssueContext> {
+  const dir = input.outDir;
+  await mkdir(dir, { recursive: true });
+  const walked = metaChainFromSlices([input.issue, ...(input.parentIssues ?? [])]);
+  const notes = [...walked.notes];
+  const intent = await writeIntent(walked.chain, dir);
+  const held = walked.chain.find((h) => h.meta.scene !== null);
+  let scene: SceneReport | null = null;
+  if (held?.meta.scene) {
+    const checkoutPaths = input.checkouts ?? [];
+    const checkouts = deps.resolveCheckouts
+      ? await deps.resolveCheckouts(checkoutPaths)
+      : await resolveMaterializeCheckouts(checkoutPaths, notes);
+    scene = await (deps.fetchScene ?? fetchScene)({ bundle: held.meta.scene, from: held.from, dir, checkouts });
+  }
+  const sessions = await (deps.reportSessions ?? reportSessions)(walked.chain);
+  const texts = [input.issue.body, ...input.issue.comments.map((c) => c.body)];
+  const attachments = await (deps.downloadAttachments ?? downloadAttachments)(texts, join(dir, "attachments"));
+  const contractRefs = await (deps.expandRefs ?? expandRefs)(input.issue, join(dir, "refs"));
+  const rewrittenBody = rewriteBodyLocalPaths(input.issue.body, { attachments, scene });
+  await Bun.write(join(dir, "body.md"), `${rewrittenBody}\n`);
+  const commentsDir = join(dir, "comments");
+  if (input.issue.comments.length > 0) {
+    const rewrittenComments = input.issue.comments.map((c) => ({
+      ...c,
+      body: rewriteBodyLocalPaths(c.body, { attachments, scene }),
+    }));
+    await writeComments(commentsDir, rewrittenComments);
+  }
+  const warnings = [
+    ...attachments.filter((a) => a.error !== null).map((a) => `附件下载失败：${a.url}（${a.error}）`),
+    ...contractRefs.filter((c) => c.error !== null).map((c) => `契约引用展开失败：${c.ref}（${c.error}）`),
+    ...sceneWarnings({ notes, scene }),
+  ];
+  const lines = [
+    ...sceneLines({ intent, scene, sessions }),
+    ...contractRefs.filter((c) => c.file !== null).map((c) => `决策条款 ${c.ref}：${c.file}`),
+    ...attachments.filter((a) => a.file !== null).map((a) => `附件 ${a.file}（原链接 ${a.url}）`),
+    ...(input.issue.comments.length > 0 ? [`评论（${input.issue.comments.length} 条）：${commentsDir}`] : []),
+  ];
+  return {
+    dir,
+    rewrittenBody,
+    scene,
+    attachments,
+    contractRefs,
+    intent,
+    sessions,
+    notes,
+    warnings,
+    lines,
+  };
 }
 
 export async function fetchAll(ref: Ref, outDir: string | null): Promise<string> {

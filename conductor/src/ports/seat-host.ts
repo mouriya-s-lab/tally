@@ -24,7 +24,7 @@ export type SeatLaunchRequest = {
 	readonly workspace?: string | null;
 	readonly repos?: Readonly<Record<string, string>>;
 	readonly env?: Readonly<Record<string, string>>;
-	readonly brief: (worktree: string, companions: Readonly<Record<string, string>>) => string;
+	readonly brief: (worktree: string, companions: Readonly<Record<string, string>>) => string | Promise<string>;
 	readonly priorSessionId?: string | null;
 	readonly seatContext: () => Promise<string>;
 	readonly onOpenPr?: (input: { readonly title: string; readonly body: string }) => Promise<Result<string, string>>;
@@ -392,13 +392,13 @@ export function createSeatHost(options: SeatHostOptions): SeatHost {
 
 			const supervise = async (): Promise<void> => {
 				let counts = ZERO_COUNTS;
-				let nextPrompt = req.brief(worktree.path, companionPaths);
 				let outcome: SeatOutcome | null = null;
 				const onAbort = () => {
 					void session.abort();
 				};
 				abort.signal.addEventListener("abort", onAbort, { once: true });
 				try {
+					let nextPrompt = await req.brief(worktree.path, companionPaths);
 					for (;;) {
 						if (abort.signal.aborted) {
 							outcome = { kind: "aborted", reason: String(abort.signal.reason ?? "cancelled"), sessionId: session.sessionId() };

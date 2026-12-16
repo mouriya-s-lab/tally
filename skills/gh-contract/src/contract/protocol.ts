@@ -1,6 +1,6 @@
 import type { CheckResult } from "../evidence/check.ts";
 import type { Verdict } from "../gate.ts";
-import type { Check, PrData } from "../github.ts";
+import type { Check, Comment, PrData } from "../github.ts";
 import type { Diagnostic, Face } from "../model.ts";
 import type { PatchId } from "../patch.ts";
 import type { Ref, Repo } from "../ref.ts";
@@ -22,6 +22,7 @@ export type TallyNodeSpec = {
   readonly hasExternalFace: boolean;
   readonly bodyRev: string;
   readonly body?: string;
+  readonly comments?: readonly Comment[];
   readonly url: string;
 };
 
@@ -31,6 +32,7 @@ export type TallyGraph = {
   readonly rootTitle: string;
   readonly rootState: "OPEN" | "CLOSED";
   readonly rootBody?: string;
+  readonly rootComments?: readonly Comment[];
   readonly isTree: boolean;
   readonly transitBranch: string;
   readonly repos: readonly Repo[];

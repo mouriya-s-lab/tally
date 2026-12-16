@@ -12,6 +12,8 @@ import {
 import {
 	GHC_LABEL,
 	type ItemAssessment,
+	type MaterializedIssueContext,
+	type MaterializeIssueInput,
 	MERGE_QUEUE_LABELS,
 	refKey,
 	type TallyGraph,
@@ -1973,6 +1975,235 @@ describe("seat supervision", () => {
 		expect(r.wtAdds()).toHaveLength(1);
 		expect(r.wtAdds()[0]?.branchName).toBe(branch);
 		expect(r.wtAdds()[0]?.ompWorktreeDir).toStartWith(join(r.dataDir, "worktrees", "acme__app__7", "seat-"));
+	}, 60_000);
+
+	test("deliver, review, and acceptance seats receive materialized rewrittenBody, local scene/drift/attachment paths against their prepared worktree, and seatContext fields", async () => {
+		const r = rig("materialize-seats", "submit");
+		const transitSha = r.pushBranch("tree/acme-app-1", "transit.txt");
+		const prBranch = "tally/acme-app-2";
+		const prSha = r.pushBranch(prBranch, "pr.txt");
+		git(r.remote, "update-ref", "refs/pull/22/head", prSha);
+
+		const sceneUrl = `https://silo.example.invalid/${"a".repeat(64)}.tar.gz`;
+		const childAttUrl = "https://github.com/user-attachments/assets/child-shot.png";
+		const accAttUrl = "https://github.com/user-attachments/assets/acc-shot.png";
+		const c2 = child(2, {
+			body: `现场包：${sceneUrl}\n\n## 预期结果\n- 结果 1 [新]：对照 ${childAttUrl}`,
+			comments: [
+				{
+					id: 101,
+					author: "bob",
+					body: "child comment",
+					createdAt: "2026-12-01T00:00:00Z",
+					url: "https://github.com/acme/app/issues/2#issuecomment-101",
+				},
+			],
+		});
+		const acc = child(3, {
+			kind: "integration",
+			composed: [c2.ref],
+			body: `## 预期结果\n- 结果 1 [新]：总体验收图 ${accAttUrl}`,
+		});
+		const tree: TallyGraph = {
+			...treeGraph([c2], acc),
+			rootBody: `现场包：${sceneUrl}\n\n## 原始意图\n树根意图`,
+			rootComments: [
+				{
+					id: 99,
+					author: "root",
+					body: "root comment",
+					createdAt: "2026-12-01T00:00:00Z",
+					url: "https://github.com/acme/app/issues/1#issuecomment-99",
+				},
+			],
+		};
+
+		const matCalls: MaterializeIssueInput[] = [];
+		const seatContexts: Record<string, Readonly<Record<string, unknown>>> = {};
+		let deliverDone = false;
+		let verdictDone = false;
+		let landed = false;
+		let acceptanceDone = false;
+
+		const port = contract({
+			loadGraph: async () => tree,
+			materializeIssue: async (input): Promise<MaterializedIssueContext> => {
+				matCalls.push(input);
+				const sceneDir = join(input.outDir, "scene");
+				const attUrl = input.issue.ref.number === 2 ? childAttUrl : accAttUrl;
+				const attFile = join(input.outDir, "attachments", input.issue.ref.number === 2 ? "001-child-shot.png" : "001-acc-shot.png");
+				const intentFile = join(input.outDir, "intent.md");
+				const refFile = join(input.outDir, "refs", "acme-app-1-42-s1.md");
+				const diffFile = join(sceneDir, "drift", "acme-app", "src/a.ts.diff");
+				const rewrittenBody = input.issue.body.replaceAll(sceneUrl, sceneDir).replaceAll(attUrl, attFile);
+				return {
+					dir: input.outDir,
+					rewrittenBody,
+					scene: {
+						url: sceneUrl,
+						sha256: "a".repeat(64),
+						from: "acme/app#1",
+						outcome: {
+							kind: "extracted",
+							dir: sceneDir,
+							drift: { same: 1, changed: 1, deleted: 0, unchecked: 0, reference: 0 },
+							changed: [{ label: "acme/app:src/a.ts", diffFile }],
+						},
+					},
+					attachments: [{ url: attUrl, file: attFile, error: null }],
+					contractRefs: [{ ref: "acme/app#1 决策 42 §1", file: refFile, error: null }],
+					intent: { from: "acme/app#1", file: intentFile },
+					sessions: [{ harness: "omp", id: "01a2426c-b9b9-732e-a936-0f577e60011f", from: "acme/app#1", log: "/tmp/s.jsonl" }],
+					notes: [],
+					warnings: [],
+					lines: [
+						`原始意图：${intentFile}（来自 acme/app#1）`,
+						`现场包：${sceneDir}（来自 acme/app#1；与检出对比：相同 1、改动 1、已删 0、未核对 0，参考文件 0；明细 ${join(sceneDir, "drift.json")}）`,
+						`  改动 acme/app:src/a.ts：${diffFile}`,
+						`决策条款 acme/app#1 决策 42 §1：${refFile}`,
+						`附件 ${attFile}（原链接 ${attUrl}）`,
+					],
+				};
+			},
+			assessItem: async (): Promise<ItemAssessment> => {
+				if (landed) return merged(r);
+				if (!deliverDone) {
+					if (r.entries().some((e) => e.role === "deliver")) {
+						deliverDone = true;
+					} else {
+						return { kind: "needs_implementation", pr: null, reason: "还没有 PR" };
+					}
+				}
+				const pr = prSnap(22, prSha, { headRefName: prBranch, baseRefName: "tree/acme-app-1" });
+				if (!verdictDone) {
+					return { kind: "needs_review", pr, review: { kind: "missing", reason: "no review" }, mode: "full" };
+				}
+				return { kind: "ready_to_land", pr };
+			},
+			postVerdict: async () => {
+				verdictDone = true;
+				return { header: "Gate", url: "https://github.com/acme/app/pull/22#issuecomment-1", patchId: P1, patchIdU0: P1 };
+			},
+			landPr: async () => {
+				landed = true;
+				return { kind: "merged", head: prSha, rebased: false, patchId: P1 };
+			},
+			assessTransit: async (): Promise<TransitAssessment> => {
+				if (!landed) return { kind: "waiting_items", unmerged: ["acme/app#2"] };
+				if (!acceptanceDone) {
+					if (r.entries().some((e) => e.role === "acceptance")) {
+						acceptanceDone = true;
+					} else {
+						return {
+							kind: "needs_evidence",
+							target: acc.ref,
+							reasons: ["结果 1 缺少证据"],
+							nextActions: [],
+							check: check(false),
+						};
+					}
+				}
+				expect(transitSha).toBeTruthy();
+				return { kind: "closed" };
+			},
+		});
+
+		const baseHost = r.seatHost();
+		const spyHost: SeatHost = {
+			...baseHost,
+			launch(req, onDone) {
+				return baseHost.launch(
+					{
+						...req,
+						brief: async (wt, comps) => {
+							const rendered = await req.brief(wt, comps);
+							seatContexts[req.role] = JSON.parse(await req.seatContext()) as Readonly<Record<string, unknown>>;
+							return rendered;
+						},
+					},
+					onDone,
+				);
+			},
+		};
+
+		const result = await run(r, tree.root, port, spyHost);
+		expect(result.state.status).toBe("completed");
+
+		const deliverEntry = r.entries().find((e) => e.role === "deliver");
+		const reviewEntry = r.entries().find((e) => e.role === "review");
+		const accEntry = r.entries().find((e) => e.role === "acceptance");
+		expect(deliverEntry).toBeDefined();
+		expect(reviewEntry).toBeDefined();
+		expect(accEntry).toBeDefined();
+		expect(matCalls).toHaveLength(3);
+
+		const [deliverMat, reviewMat, accMat] = matCalls;
+		expect(deliverMat?.checkouts).toEqual([deliverEntry!.cwd]);
+		expect(reviewMat?.checkouts).toEqual([reviewEntry!.cwd]);
+		expect(accMat?.checkouts).toEqual([accEntry!.cwd]);
+		expect(deliverMat?.parentIssues?.map((p) => refKey(p.ref))).toEqual(["acme/app#1"]);
+		expect(deliverMat?.parentIssues?.[0]?.body).toContain("树根意图");
+		expect(deliverMat?.issue.comments).toHaveLength(1);
+		expect(accMat?.parentIssues?.map((p) => refKey(p.ref))).toEqual(["acme/app#1"]);
+
+		const issueBodySection = (brief: string): string => {
+			const start = brief.indexOf("## Issue Body");
+			const end = brief.indexOf("## Protocol");
+			return brief.slice(start, end);
+		};
+
+		for (const [role, entry, mat, attName] of [
+			["deliver", deliverEntry!, deliverMat!, "001-child-shot.png"],
+			["review", reviewEntry!, reviewMat!, "001-child-shot.png"],
+			["acceptance", accEntry!, accMat!, "001-acc-shot.png"],
+		] as const) {
+			const sceneDir = join(mat.outDir, "scene");
+			const attFile = join(mat.outDir, "attachments", attName);
+			const bodyBlock = issueBodySection(entry.brief);
+			expect(bodyBlock).toContain(attFile);
+			expect(bodyBlock).not.toContain(childAttUrl);
+			expect(bodyBlock).not.toContain(accAttUrl);
+			if (role !== "acceptance") {
+				expect(bodyBlock).toContain(`现场包：${sceneDir}`);
+				expect(bodyBlock).not.toContain(sceneUrl);
+			}
+			expect(entry.brief).toContain("Materialized local context:");
+			expect(entry.brief).toContain(join(sceneDir, "drift.json"));
+			expect(entry.brief).toContain(join(sceneDir, "drift", "acme-app", "src/a.ts.diff"));
+			expect(entry.brief).toContain(join(mat.outDir, "refs", "acme-app-1-42-s1.md"));
+			expect(entry.brief).toContain(join(mat.outDir, "intent.md"));
+			expect(entry.brief).toContain("do NOT run `ghc fetch");
+
+			const ctx = seatContexts[role];
+			expect(ctx?.fetchedDir).toBe(mat.outDir);
+			expect(ctx?.sceneDir).toBe(sceneDir);
+			expect(Array.isArray(ctx?.attachments)).toBe(true);
+			expect(Array.isArray(ctx?.contractRefs)).toBe(true);
+			expect(ctx?.intent).toEqual({ from: "acme/app#1", file: join(mat.outDir, "intent.md") });
+			expect(Array.isArray(ctx?.sessions)).toBe(true);
+		}
+	}, 60_000);
+
+	test("materializeIssue failure falls back cleanly to raw issue body with warning and materialize_error event", async () => {
+		const r = rig("materialize-fallback", "submit");
+		const rawBody = "raw fallback body text";
+		const specWithBody = node(7, { body: rawBody });
+		const g = standaloneGraph(specWithBody);
+		const port = contract({
+			loadGraph: async () => g,
+			materializeIssue: async () => {
+				throw new Error("silo unreachable");
+			},
+			assessItem: async (): Promise<ItemAssessment> =>
+				r.entries().length > 0 ? merged(r) : { kind: "needs_implementation", pr: null, reason: "还没有 PR" },
+			assessTransit: closed,
+		});
+		const result = await run(r, specWithBody.ref, port);
+		expect(result.state.status).toBe("completed");
+		const [deliver] = r.entries();
+		expect(deliver?.brief).toContain(rawBody);
+		expect(deliver?.brief).toContain("WARN issue materialization failed (silo unreachable); injected raw issue body");
+		expect(result.events.some((ev) => ev.kind === "materialize_error" && ev.detail.includes("silo unreachable"))).toBe(true);
 	}, 60_000);
 });
 

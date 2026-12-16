@@ -1,12 +1,16 @@
+import { join } from "node:path";
 import {
 	createTickCache,
 	type LandOutcome,
+	type MaterializedIssueContext,
+	type MaterializeIssueSlice,
 	MERGE_QUEUE_LABELS,
 	parseRef,
 	type Ref,
 	type Repo,
 	refKey,
 	repoKey,
+	sameRef,
 	sameRepo,
 	type TallyGraph,
 	type TallyNodeSpec,
@@ -55,6 +59,7 @@ import { expandPath } from "./config.ts";
 import {
 	type AgendaEvent,
 	acquireAgendaLock,
+	agendaDir,
 	agendaIdForRef,
 	appendAgendaEvent,
 	loadAgendaState,
@@ -205,6 +210,66 @@ function formatCompanions(companions: Readonly<Record<string, string>>): string 
 	const entries = Object.entries(companions);
 	if (entries.length === 0) return "";
 	return `\n\nCompanion transit checkouts:\n${entries.map(([r, p]) => `- ${r}: \`${p}\``).join("\n")}`;
+}
+
+function issueSlug(ref: Ref): string {
+	return `${ref.repo.owner}-${ref.repo.name}-${ref.number}`.replace(/[^A-Za-z0-9._-]+/g, "-");
+}
+
+function parentIssuesFor(g: TallyGraph, spec: TallyNodeSpec): readonly MaterializeIssueSlice[] {
+	const out: MaterializeIssueSlice[] = [];
+	const seen = new Set<string>([spec.key]);
+	let cur = spec.parent;
+	for (let depth = 0; depth < 5 && cur !== null; depth += 1) {
+		const key = refKey(cur);
+		if (seen.has(key)) break;
+		seen.add(key);
+		const node = g.nodes.find((n) => sameRef(n.ref, cur!));
+		if (node !== undefined) {
+			out.push({
+				ref: node.ref,
+				body: node.body ?? "",
+				parent: node.parent,
+				comments: node.comments ?? [],
+			});
+			cur = node.parent;
+			continue;
+		}
+		if (sameRef(cur, g.root)) {
+			out.push({
+				ref: g.root,
+				body: g.rootBody ?? "",
+				parent: null,
+				comments: g.rootComments ?? [],
+			});
+		}
+		break;
+	}
+	return out;
+}
+
+function formatMaterialized(materialized: MaterializedIssueContext | null, warning: string | null): string {
+	const items: string[] = [];
+	if (materialized !== null) {
+		items.push(...materialized.lines);
+		for (const w of materialized.warnings) items.push(`WARN ${w}`);
+	} else if (warning !== null) {
+		items.push(`WARN ${warning}`);
+	}
+	if (items.length === 0) return "";
+	return `\n\nMaterialized local context:\n${items.map((l) => `- ${l}`).join("\n")}`;
+}
+
+function materializedSeatFields(materialized: MaterializedIssueContext | null): Readonly<Record<string, unknown>> {
+	if (materialized === null) return {};
+	return {
+		fetchedDir: materialized.dir,
+		sceneDir: materialized.scene?.outcome.kind === "extracted" ? materialized.scene.outcome.dir : null,
+		attachments: materialized.attachments,
+		contractRefs: materialized.contractRefs,
+		intent: materialized.intent,
+		sessions: materialized.sessions,
+	};
 }
 
 function companionSpecsFor(repos: readonly Repo[], primary: Repo, transitBranch: string): readonly WorktreeSpec[] {
@@ -516,6 +581,49 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 			return expandLaunchPaths(mergeAgendaLaunch(applyMetaToLaunch(rootEffectiveLaunch, parsed.value), cliLaunch));
 		};
 
+		const materializeForSeat = async (
+			g: TallyGraph,
+			spec: TallyNodeSpec,
+			targetKey: string,
+			worktree: string,
+			companions: Readonly<Record<string, string>>,
+		): Promise<{
+			readonly body: string;
+			readonly materialized: MaterializedIssueContext | null;
+			readonly warning: string | null;
+		}> => {
+			const rawBody = spec.body ?? "";
+			if (contract.materializeIssue === undefined) {
+				return {
+					body: rawBody,
+					materialized: null,
+					warning: "issue materialization unavailable; injected raw issue body",
+				};
+			}
+			try {
+				const result = await contract.materializeIssue({
+					issue: {
+						ref: spec.ref,
+						body: rawBody,
+						parent: spec.parent,
+						comments: spec.comments ?? [],
+					},
+					parentIssues: parentIssuesFor(g, spec),
+					outDir: join(agendaDir(options.dataDir, agendaId), "fetched", issueSlug(spec.ref)),
+					checkouts: [worktree, ...Object.values(companions)],
+				});
+				return { body: result.rewrittenBody, materialized: result, warning: null };
+			} catch (error) {
+				const detail = message(error);
+				await emit("materialize_error", detail, targetKey);
+				return {
+					body: rawBody,
+					materialized: null,
+					warning: `issue materialization failed (${detail}); injected raw issue body`,
+				};
+			}
+		};
+
 		const buildLaunchRequest = async (
 			g: TallyGraph,
 			targetKey: string,
@@ -593,6 +701,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 				if (recordIssue === undefined) return { ok: false, error: `No issue records evidence for ${g.rootKey}` };
 				const items = deliveredItems(s);
 				const primaryRepo = recordIssue.codeRepo;
+				let materialized: MaterializedIssueContext | null = null;
 				return {
 					ok: true,
 					value: {
@@ -606,17 +715,20 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 						workspace: seatLaunch.workspace,
 						repos: seatLaunch.repos,
 						env: seatLaunch.env,
-						brief: (worktree, companions) =>
-							renderTemplate(template, {
+						brief: async (worktree, companions) => {
+							const mat = await materializeForSeat(g, recordIssue, targetKey, worktree, companions);
+							materialized = mat.materialized;
+							return renderTemplate(template, {
 								rootKey: g.rootKey,
 								targetKey: collecting.target,
 								recordIssueKey: recordIssue.key,
 								transitBranch: g.transitBranch,
 								items,
-								issueBody: recordIssue.body ?? "",
-								context: `${context}${formatCompanions(companions)}`,
+								issueBody: mat.body,
+								context: `${context}${formatCompanions(companions)}${formatMaterialized(mat.materialized, mat.warning)}`,
 								worktree,
-							}),
+							});
+						},
 						priorSessionId: transit.lastSessionId,
 						seatContext: async () =>
 							JSON.stringify({
@@ -627,7 +739,8 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 								recordIssueKey: recordIssue.key,
 								transitBranch: g.transitBranch,
 								items,
-								body: recordIssue.body ?? "",
+								body: materialized?.rewrittenBody ?? recordIssue.body ?? "",
+								...materializedSeatFields(materialized),
 								workspace: seatLaunch.workspace,
 								stage: state.transit.stage,
 							}),
@@ -654,6 +767,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 				if (item.prRef === null) return { ok: false, error: `Cannot launch review seat for ${targetKey} without PR` };
 				const prRef = item.prRef;
 				const mode = item.stage.kind === "reviewing" ? item.stage.mode : "full";
+				let materialized: MaterializedIssueContext | null = null;
 				return {
 					ok: true,
 					value: {
@@ -666,16 +780,19 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 						workspace: seatLaunch.workspace,
 						repos: seatLaunch.repos,
 						env: seatLaunch.env,
-						brief: (worktree) =>
-							renderTemplate(template, {
+						brief: async (worktree, companions) => {
+							const mat = await materializeForSeat(g, spec, targetKey, worktree, companions);
+							materialized = mat.materialized;
+							return renderTemplate(template, {
 								issueKey: spec.key,
 								prKey,
 								prUrl,
 								reviewMode: mode,
-								issueBody: spec.body ?? "",
-								context,
+								issueBody: mat.body,
+								context: `${context}${formatMaterialized(mat.materialized, mat.warning)}`,
 								worktree,
-							}),
+							});
+						},
 						seatContext: async () =>
 							JSON.stringify({
 								role,
@@ -683,7 +800,8 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 								prKey,
 								prUrl,
 								mode,
-								body: spec.body ?? "",
+								body: materialized?.rewrittenBody ?? spec.body ?? "",
+								...materializedSeatFields(materialized),
 								workspace: seatLaunch.workspace,
 								stage: state.items[targetKey]?.stage,
 								spec,
@@ -708,6 +826,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 				targetBase: spec.targetBase,
 				branchName,
 			};
+			let materialized: MaterializedIssueContext | null = null;
 			return {
 				ok: true,
 				value: {
@@ -720,8 +839,10 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 					workspace: seatLaunch.workspace,
 					repos: seatLaunch.repos,
 					env: seatLaunch.env,
-					brief: (worktree) =>
-						renderTemplate(template, {
+					brief: async (worktree, companions) => {
+						const mat = await materializeForSeat(g, spec, targetKey, worktree, companions);
+						materialized = mat.materialized;
+						return renderTemplate(template, {
 							issueKey: spec.key,
 							issueTitle: spec.title,
 							issueUrl: spec.url,
@@ -729,10 +850,11 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 							targetBase: spec.targetBase,
 							stage: item.stage.kind,
 							prSummary: item.prRef !== null ? `${prKey} (${prUrl})` : "none yet",
-							issueBody: spec.body ?? "",
-							context,
+							issueBody: mat.body,
+							context: `${context}${formatMaterialized(mat.materialized, mat.warning)}`,
 							worktree,
-						}),
+						});
+					},
 					priorSessionId: item.lastSessionId,
 					seatContext: async () => {
 						const livePr = knownPrByTarget.get(targetKey);
@@ -745,7 +867,8 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 							prKey: currentPrRef !== null ? refKey(currentPrRef) : "none",
 							prUrl: currentPrUrl ?? "none",
 							targetBase: spec.targetBase,
-							body: spec.body ?? "",
+							body: materialized?.rewrittenBody ?? spec.body ?? "",
+							...materializedSeatFields(materialized),
 							workspace: seatLaunch.workspace,
 							stage: currentItem?.stage,
 							spec,

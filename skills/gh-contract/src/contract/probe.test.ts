@@ -1614,4 +1614,31 @@ describe("assessTransit judges a transit from its items to the landing", () => {
     expect(issueGets).toEqual([7, 2, 3]);
     expect(mergedListCalls).toBe(1);
   });
+
+  test("loadTallyGraph populates rootComments and node.comments from fetched IssueData with 0 extra getIssue calls", async () => {
+    const rootComment = comment(10, "root note");
+    const childComment = comment(20, "child note");
+    const sub2 = issueData(2, { parent: ref, body: NO_CODE, comments: [childComment] });
+    const root = issueData(7, {
+      body: "树形：顺序\n\n## 目标\nTest\n",
+      subIssues: [{ ref: sub2.ref, state: "OPEN", title: "sub2" }],
+      comments: [rootComment],
+    });
+    const issues = new Map<number, IssueData>([
+      [7, root],
+      [2, sub2],
+    ]);
+    let calls = 0;
+    const g = await loadTallyGraph(ref, {
+      getIssue: async (r) => {
+        calls += 1;
+        const found = issues.get(r.number);
+        if (!found) throw new Error(`missing ${r.number}`);
+        return found;
+      },
+    });
+    expect(calls).toBe(2);
+    expect(g.rootComments).toEqual([rootComment]);
+    expect(g.nodes[0]?.comments).toEqual([childComment]);
+  });
 });

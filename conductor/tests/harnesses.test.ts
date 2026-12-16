@@ -1,10 +1,13 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { refKey } from "../../skills/gh-contract/src/contract/index.ts";
 import { startConductorMcpServer } from "../src/ports/mcp-server.ts";
 import { buildOarSessionOptions } from "../src/ports/oar-host.ts";
 import { buildOmpRpcArgv, openOmpRpcSession, parseOmpWorktreeOutput } from "../src/ports/omp-rpc-host.ts";
+import { createSeatHost, type SeatOutcome } from "../src/ports/seat-host.ts";
 import type { SeatToolHandlers } from "../src/ports/seat-tools.ts";
+import type { WorktreeManager } from "../src/ports/worktrees.ts";
 
 const tempRoot = mkdtempSync("/tmp/tally-conductor-harness-");
 afterAll(() => rmSync(tempRoot, { recursive: true, force: true }));
@@ -39,10 +42,47 @@ function makeHandlers(calls: string[]): SeatToolHandlers {
 			calls.push(`ask:${input.question}`);
 			return { ok: true, value: "resolve from repo" };
 		},
+		async waitUpstream(input) {
+			calls.push(`waitUpstream:${input.issues.map(refKey).join(",")}:${input.reason}`);
+			return { ok: true, value: JSON.stringify({ ok: true }) };
+		},
 		async escalate(input) {
 			calls.push(`escalate:${input.reason}`);
 			return { ok: true, value: JSON.stringify({ ok: true }) };
 		},
+	};
+}
+
+function makeStubWorktrees(repoRoot: string): WorktreeManager {
+	mkdirSync(repoRoot, { recursive: true });
+	return {
+		async withPrimaryCheckout(_spec, branch, work) {
+			return work({ repoRoot, head: "a".repeat(40), baseRef: "origin/main", branch });
+		},
+		async prepare(worktreePath, spec) {
+			mkdirSync(worktreePath, { recursive: true });
+			return {
+				ok: true,
+				value: {
+					repoRoot,
+					path: worktreePath,
+					head: "a".repeat(40),
+					baseRef: `origin/${spec.targetBase}`,
+					localBranch: spec.kind === "branch" ? spec.branchName : null,
+					isolation: { kind: "omp_git" },
+				},
+			};
+		},
+		async linkWorkspaceSiblings() {
+			return [];
+		},
+		async resolveOvnfsCommand() {
+			return "ovnfs";
+		},
+		async release() {
+			return { ok: true, value: null };
+		},
+		async discardStale() {},
 	};
 }
 
@@ -248,6 +288,462 @@ for await (const chunk of Bun.stdin.stream()) {
 			expect(calls).toEqual(["verdict:pass"]);
 		} finally {
 			await server.close();
+		}
+	});
+
+	test("omp-rpc dispose does not hang when a grandchild inherits stdout and stderr pipes", async () => {
+		const pidFile = join(tempRoot, "grandchild.pid");
+		const fakeOmp = join(tempRoot, "fake-omp-grandchild");
+		writeFileSync(
+			fakeOmp,
+			`#!/usr/bin/env bun
+import { writeFileSync } from "node:fs";
+const write = (obj: unknown) => process.stdout.write(JSON.stringify(obj) + "\\n");
+const grandchild = Bun.spawn(["sleep", "60"], { stdin: "ignore", stdout: "inherit", stderr: "inherit" });
+writeFileSync(${JSON.stringify(pidFile)}, String(grandchild.pid));
+let buf = "";
+const dec = new TextDecoder();
+for await (const chunk of Bun.stdin.stream()) {
+	buf += dec.decode(chunk, { stream: true });
+	for (;;) {
+		const idx = buf.indexOf("\\n");
+		if (idx === -1) break;
+		const line = buf.slice(0, idx).trim();
+		buf = buf.slice(idx + 1);
+		if (!line) continue;
+		const msg = JSON.parse(line);
+		if (msg.type === "set_host_tools") {
+			write({ id: msg.id, type: "response", command: "set_host_tools", success: true });
+		} else if (msg.type === "get_state") {
+			write({ id: msg.id, type: "response", command: "get_state", success: true, data: { sessionId: "sess-gc", sessionFile: "/tmp/gc.jsonl" } });
+		}
+	}
+}
+`,
+		);
+		chmodSync(fakeOmp, 0o755);
+
+		const opened = await openOmpRpcSession({
+			harness: { kind: "omp", profile: "tally" },
+			role: "deliver",
+			cwd: tempRoot,
+			sessionDir: join(tempRoot, "sessions-gc"),
+			handlers: makeHandlers([]),
+			worktree: { kind: "resumed", worktreeDir: join(tempRoot, "wt-gc"), resume: null },
+			ompBin: fakeOmp,
+		});
+		expect(opened.ok).toBe(true);
+		if (!opened.ok) return;
+
+		let grandchildPid: number | null = null;
+		try {
+			grandchildPid = Number(readFileSync(pidFile, "utf8").trim());
+			expect(Number.isInteger(grandchildPid) && grandchildPid > 0).toBe(true);
+			const startedAt = Date.now();
+			await opened.value.dispose();
+			const elapsedMs = Date.now() - startedAt;
+			expect(elapsedMs).toBeLessThan(2_500);
+		} finally {
+			if (grandchildPid !== null && Number.isInteger(grandchildPid) && grandchildPid > 0) {
+				try {
+					process.kill(grandchildPid, "SIGKILL");
+				} catch {}
+			}
+		}
+	});
+
+	test("seat host verifies onWaitUpstream before committing wait_upstream handoff and aborts trailing generation", async () => {
+		const fakeOmp = join(tempRoot, "fake-omp-wait-upstream");
+		const tracePath = join(tempRoot, "wait-upstream-trace.json");
+		writeFileSync(
+			fakeOmp,
+			`#!/usr/bin/env bun
+import { writeFileSync } from "node:fs";
+const write = (obj: unknown) => process.stdout.write(JSON.stringify(obj) + "\\n");
+const trace: Array<Record<string, unknown>> = [];
+let buf = "";
+let promptId = "";
+const dec = new TextDecoder();
+for await (const chunk of Bun.stdin.stream()) {
+	buf += dec.decode(chunk, { stream: true });
+	for (;;) {
+		const idx = buf.indexOf("\\n");
+		if (idx === -1) break;
+		const line = buf.slice(0, idx).trim();
+		buf = buf.slice(idx + 1);
+		if (!line) continue;
+		const msg = JSON.parse(line);
+		if (msg.type === "set_host_tools") {
+			write({ id: msg.id, type: "response", command: "set_host_tools", success: true });
+		} else if (msg.type === "get_state") {
+			write({ id: msg.id, type: "response", command: "get_state", success: true, data: { sessionId: "sess-wu", sessionFile: "/tmp/wu.jsonl" } });
+		} else if (msg.type === "prompt" && typeof msg.message === "string" && msg.message.startsWith("/wt ")) {
+			const branch = msg.message.slice(4).trim();
+			const wtPath = (process.env.OMP_WORKTREE_DIR ?? "/tmp") + "/wt-wu";
+			write({ type: "command_output", text: "Moved to worktree " + wtPath + " on branch " + branch + " (started)." });
+			write({ id: msg.id, type: "response", command: "prompt", success: true, data: { agentInvoked: false } });
+		} else if (msg.type === "prompt") {
+			promptId = msg.id;
+			write({ id: msg.id, type: "response", command: "prompt", success: true });
+			write({
+				type: "host_tool_call",
+				id: "tc-1",
+				toolCallId: "c1",
+				toolName: "tally_wait_upstream",
+				arguments: { issues: ["acme/app#1"], reason: "closed or in-tree" },
+			});
+		} else if (msg.type === "host_tool_result" && msg.id === "tc-1") {
+			trace.push({ id: msg.id, isError: msg.isError });
+			write({
+				type: "host_tool_call",
+				id: "tc-2",
+				toolCallId: "c2",
+				toolName: "tally_wait_upstream",
+				arguments: { issues: ["other/lib#7", "other/lib#7", "other/api#3"], reason: "upstream bug open" },
+			});
+		} else if (msg.type === "host_tool_result" && msg.id === "tc-2") {
+			trace.push({ id: msg.id, isError: msg.isError });
+			writeFileSync(${JSON.stringify(tracePath)}, JSON.stringify(trace));
+		} else if (msg.type === "abort") {
+			trace.push({ aborted: true });
+			writeFileSync(${JSON.stringify(tracePath)}, JSON.stringify(trace));
+			write({ id: msg.id, type: "response", command: "abort", success: true });
+			if (promptId !== "") {
+				write({ type: "prompt_result", id: promptId, agentInvoked: true, status: "aborted", sessionSettled: true });
+				promptId = "";
+			}
+		}
+	}
+}
+`,
+		);
+		chmodSync(fakeOmp, 0o755);
+
+		const dataDir = join(tempRoot, "seat-host-wu");
+		const host = createSeatHost({
+			dataDir,
+			worktrees: makeStubWorktrees(join(dataDir, "repo")),
+			idleTimeoutMs: 5_000,
+			ompBin: fakeOmp,
+			abortGraceMs: 500,
+		});
+		const seenCalls: Array<{ readonly issues: readonly string[]; readonly reason: string }> = [];
+		const done = Promise.withResolvers<SeatOutcome>();
+		try {
+			const launched = await host.launch(
+				{
+					agendaId: "agenda-wu",
+					targetKey: "acme/app#2",
+					role: "deliver",
+					revision: 1,
+					harness: { kind: "omp", profile: "tally" },
+					worktreeSpec: { kind: "branch", repo: { owner: "acme", name: "app" }, targetBase: "main", branchName: "tally/wu" },
+					brief: () => "deliver",
+					seatContext: async () => "{}",
+					onVerdict: async () => ({ ok: false, error: "unused" }),
+					onRecordEvidence: async () => ({ ok: false, error: "unused" }),
+					onWaitUpstream: async (input) => {
+						seenCalls.push({ issues: input.issues.map(refKey), reason: input.reason });
+						if (input.issues.some((r) => refKey(r) === "acme/app#1")) {
+							return { ok: false, error: "Issue acme/app#1 is inside the current tree" };
+						}
+						return { ok: true, value: undefined };
+					},
+				},
+				(_seat, outcome) => done.resolve(outcome),
+			);
+			expect(launched.ok).toBe(true);
+			const outcome = await done.promise;
+			expect(outcome).toEqual({
+				kind: "handed_off",
+				handoff: {
+					kind: "wait_upstream",
+					issues: [
+						{ repo: { owner: "other", name: "lib" }, number: 7 },
+						{ repo: { owner: "other", name: "api" }, number: 3 },
+					],
+					reason: "upstream bug open",
+				},
+				sessionId: "sess-wu",
+			});
+			expect(seenCalls).toEqual([
+				{ issues: ["acme/app#1"], reason: "closed or in-tree" },
+				{ issues: ["other/lib#7", "other/api#3"], reason: "upstream bug open" },
+			]);
+			const trace = JSON.parse(readFileSync(tracePath, "utf8")) as Array<Record<string, unknown>>;
+			expect(trace).toEqual([{ id: "tc-1", isError: true }, { id: "tc-2", isError: false }, { aborted: true }]);
+		} finally {
+			await host.dispose();
+		}
+	});
+
+	test("seat host rejects tally_wait_upstream cleanly when onWaitUpstream is absent and lets seat continue", async () => {
+		const fakeOmp = join(tempRoot, "fake-omp-wu-absent");
+		writeFileSync(
+			fakeOmp,
+			`#!/usr/bin/env bun
+const write = (obj: unknown) => process.stdout.write(JSON.stringify(obj) + "\\n");
+let buf = "";
+let promptId = "";
+const dec = new TextDecoder();
+for await (const chunk of Bun.stdin.stream()) {
+	buf += dec.decode(chunk, { stream: true });
+	for (;;) {
+		const idx = buf.indexOf("\\n");
+		if (idx === -1) break;
+		const line = buf.slice(0, idx).trim();
+		buf = buf.slice(idx + 1);
+		if (!line) continue;
+		const msg = JSON.parse(line);
+		if (msg.type === "set_host_tools") {
+			write({ id: msg.id, type: "response", command: "set_host_tools", success: true });
+		} else if (msg.type === "get_state") {
+			write({ id: msg.id, type: "response", command: "get_state", success: true, data: { sessionId: "sess-wua", sessionFile: "/tmp/wua.jsonl" } });
+		} else if (msg.type === "prompt" && typeof msg.message === "string" && msg.message.startsWith("/wt ")) {
+			const branch = msg.message.slice(4).trim();
+			const wtPath = (process.env.OMP_WORKTREE_DIR ?? "/tmp") + "/wt-wua";
+			write({ type: "command_output", text: "Moved to worktree " + wtPath + " on branch " + branch + " (started)." });
+			write({ id: msg.id, type: "response", command: "prompt", success: true, data: { agentInvoked: false } });
+		} else if (msg.type === "prompt") {
+			promptId = msg.id;
+			write({ id: msg.id, type: "response", command: "prompt", success: true });
+			write({
+				type: "host_tool_call",
+				id: "tc-1",
+				toolCallId: "c1",
+				toolName: "tally_wait_upstream",
+				arguments: { issues: ["other/lib#7"], reason: "blocked" },
+			});
+		} else if (msg.type === "host_tool_result" && msg.id === "tc-1") {
+			const text = msg.result?.content?.[0]?.text ?? "";
+			write({
+				type: "host_tool_call",
+				id: "tc-2",
+				toolCallId: "c2",
+				toolName: "tally_submit",
+				arguments: { summary: "recovered:" + String(msg.isError) + ":" + text },
+			});
+		} else if (msg.type === "host_tool_result" && msg.id === "tc-2") {
+			write({ type: "prompt_result", id: promptId, agentInvoked: true, status: "completed", sessionSettled: true });
+		}
+	}
+}
+`,
+		);
+		chmodSync(fakeOmp, 0o755);
+
+		const dataDir = join(tempRoot, "seat-host-wua");
+		const host = createSeatHost({
+			dataDir,
+			worktrees: makeStubWorktrees(join(dataDir, "repo")),
+			idleTimeoutMs: 5_000,
+			ompBin: fakeOmp,
+			abortGraceMs: 500,
+		});
+		const done = Promise.withResolvers<SeatOutcome>();
+		try {
+			const launched = await host.launch(
+				{
+					agendaId: "agenda-wua",
+					targetKey: "acme/app#2",
+					role: "deliver",
+					revision: 1,
+					harness: { kind: "omp", profile: "tally" },
+					worktreeSpec: { kind: "branch", repo: { owner: "acme", name: "app" }, targetBase: "main", branchName: "tally/wua" },
+					brief: () => "deliver",
+					seatContext: async () => "{}",
+					onVerdict: async () => ({ ok: false, error: "unused" }),
+					onRecordEvidence: async () => ({ ok: false, error: "unused" }),
+				},
+				(_seat, outcome) => done.resolve(outcome),
+			);
+			expect(launched.ok).toBe(true);
+			const outcome = await done.promise;
+			expect(outcome).toEqual({
+				kind: "handed_off",
+				handoff: {
+					kind: "submit",
+					prRef: null,
+					summary: "recovered:true:tally_wait_upstream is not available for this seat",
+				},
+				sessionId: "sess-wua",
+			});
+		} finally {
+			await host.dispose();
+		}
+	});
+
+	test("seat host escalates when maxRuntimeMs wall-clock cap is exceeded even while events keep arriving", async () => {
+		const fakeOmp = join(tempRoot, "fake-omp-chatter");
+		writeFileSync(
+			fakeOmp,
+			`#!/usr/bin/env bun
+const write = (obj: unknown) => process.stdout.write(JSON.stringify(obj) + "\\n");
+let buf = "";
+let promptId = "";
+let ticker: ReturnType<typeof setInterval> | null = null;
+const dec = new TextDecoder();
+for await (const chunk of Bun.stdin.stream()) {
+	buf += dec.decode(chunk, { stream: true });
+	for (;;) {
+		const idx = buf.indexOf("\\n");
+		if (idx === -1) break;
+		const line = buf.slice(0, idx).trim();
+		buf = buf.slice(idx + 1);
+		if (!line) continue;
+		const msg = JSON.parse(line);
+		if (msg.type === "set_host_tools") {
+			write({ id: msg.id, type: "response", command: "set_host_tools", success: true });
+		} else if (msg.type === "get_state") {
+			write({ id: msg.id, type: "response", command: "get_state", success: true, data: { sessionId: "sess-cap", sessionFile: "/tmp/cap.jsonl" } });
+		} else if (msg.type === "prompt" && typeof msg.message === "string" && msg.message.startsWith("/wt ")) {
+			const branch = msg.message.slice(4).trim();
+			const wtPath = (process.env.OMP_WORKTREE_DIR ?? "/tmp") + "/wt-cap";
+			write({ type: "command_output", text: "Moved to worktree " + wtPath + " on branch " + branch + " (started)." });
+			write({ id: msg.id, type: "response", command: "prompt", success: true, data: { agentInvoked: false } });
+		} else if (msg.type === "prompt") {
+			promptId = msg.id;
+			write({ id: msg.id, type: "response", command: "prompt", success: true });
+			ticker = setInterval(() => {
+				write({ type: "message_update", text: "still spinning" });
+			}, 25);
+		} else if (msg.type === "abort") {
+			if (ticker !== null) {
+				clearInterval(ticker);
+				ticker = null;
+			}
+			write({ id: msg.id, type: "response", command: "abort", success: true });
+			if (promptId !== "") {
+				write({ type: "prompt_result", id: promptId, agentInvoked: true, status: "aborted", sessionSettled: true });
+				promptId = "";
+			}
+		}
+	}
+}
+`,
+		);
+		chmodSync(fakeOmp, 0o755);
+
+		const dataDir = join(tempRoot, "seat-host-cap");
+		const host = createSeatHost({
+			dataDir,
+			worktrees: makeStubWorktrees(join(dataDir, "repo")),
+			idleTimeoutMs: 10_000,
+			maxRuntimeMs: 180,
+			ompBin: fakeOmp,
+			abortGraceMs: 500,
+		});
+		const done = Promise.withResolvers<SeatOutcome>();
+		const startedAt = Date.now();
+		try {
+			const launched = await host.launch(
+				{
+					agendaId: "agenda-cap",
+					targetKey: "acme/app#3",
+					role: "deliver",
+					revision: 1,
+					harness: { kind: "omp", profile: "tally" },
+					worktreeSpec: { kind: "branch", repo: { owner: "acme", name: "app" }, targetBase: "main", branchName: "tally/cap" },
+					brief: () => "deliver",
+					seatContext: async () => "{}",
+					onVerdict: async () => ({ ok: false, error: "unused" }),
+					onRecordEvidence: async () => ({ ok: false, error: "unused" }),
+				},
+				(_seat, outcome) => done.resolve(outcome),
+			);
+			expect(launched.ok).toBe(true);
+			const outcome = await done.promise;
+			const elapsedMs = Date.now() - startedAt;
+			expect(elapsedMs).toBeLessThan(2_500);
+			expect(outcome.kind).toBe("escalated");
+			if (outcome.kind === "escalated") {
+				expect(outcome.reason).toContain("Seat exceeded maximum wall-clock runtime");
+				expect(outcome.sessionId).toBe("sess-cap");
+			}
+		} finally {
+			await host.dispose();
+		}
+	});
+
+	test("seat host grants toolTimeoutMs while an RPC tool is executing without tripping shorter idleTimeoutMs", async () => {
+		const fakeOmp = join(tempRoot, "fake-omp-tool-timeout");
+		writeFileSync(
+			fakeOmp,
+			`#!/usr/bin/env bun
+const write = (obj: unknown) => process.stdout.write(JSON.stringify(obj) + "\\n");
+let buf = "";
+let promptId = "";
+const dec = new TextDecoder();
+for await (const chunk of Bun.stdin.stream()) {
+	buf += dec.decode(chunk, { stream: true });
+	for (;;) {
+		const idx = buf.indexOf("\\n");
+		if (idx === -1) break;
+		const line = buf.slice(0, idx).trim();
+		buf = buf.slice(idx + 1);
+		if (!line) continue;
+		const msg = JSON.parse(line);
+		if (msg.type === "set_host_tools") {
+			write({ id: msg.id, type: "response", command: "set_host_tools", success: true });
+		} else if (msg.type === "get_state") {
+			write({ id: msg.id, type: "response", command: "get_state", success: true, data: { sessionId: "sess-tt", sessionFile: "/tmp/tt.jsonl" } });
+		} else if (msg.type === "prompt" && typeof msg.message === "string" && msg.message.startsWith("/wt ")) {
+			const branch = msg.message.slice(4).trim();
+			const wtPath = (process.env.OMP_WORKTREE_DIR ?? "/tmp") + "/wt-tt";
+			write({ type: "command_output", text: "Moved to worktree " + wtPath + " on branch " + branch + " (started)." });
+			write({ id: msg.id, type: "response", command: "prompt", success: true, data: { agentInvoked: false } });
+		} else if (msg.type === "prompt") {
+			promptId = msg.id;
+			write({ id: msg.id, type: "response", command: "prompt", success: true });
+			write({ type: "tool_execution_start", toolCallId: "tool-long", toolName: "bash" });
+			setTimeout(() => {
+				write({ type: "tool_execution_end", toolCallId: "tool-long", toolName: "bash" });
+				write({ type: "host_tool_call", id: "tc-1", toolCallId: "c1", toolName: "tally_submit", arguments: { summary: "tool-finished" } });
+			}, 260);
+		} else if (msg.type === "host_tool_result" && msg.id === "tc-1") {
+			write({ type: "prompt_result", id: promptId, agentInvoked: true, status: "completed", sessionSettled: true });
+		}
+	}
+}
+`,
+		);
+		chmodSync(fakeOmp, 0o755);
+
+		const dataDir = join(tempRoot, "seat-host-tt");
+		const host = createSeatHost({
+			dataDir,
+			worktrees: makeStubWorktrees(join(dataDir, "repo")),
+			idleTimeoutMs: 120,
+			toolTimeoutMs: 2_000,
+			ompBin: fakeOmp,
+			abortGraceMs: 500,
+		});
+		const done = Promise.withResolvers<SeatOutcome>();
+		try {
+			const launched = await host.launch(
+				{
+					agendaId: "agenda-tt",
+					targetKey: "acme/app#4",
+					role: "deliver",
+					revision: 1,
+					harness: { kind: "omp", profile: "tally" },
+					worktreeSpec: { kind: "branch", repo: { owner: "acme", name: "app" }, targetBase: "main", branchName: "tally/tt" },
+					brief: () => "deliver",
+					seatContext: async () => "{}",
+					onVerdict: async () => ({ ok: false, error: "unused" }),
+					onRecordEvidence: async () => ({ ok: false, error: "unused" }),
+				},
+				(_seat, outcome) => done.resolve(outcome),
+			);
+			expect(launched.ok).toBe(true);
+			const outcome = await done.promise;
+			expect(outcome).toEqual({
+				kind: "handed_off",
+				handoff: { kind: "submit", prRef: null, summary: "tool-finished" },
+				sessionId: "sess-tt",
+			});
+		} finally {
+			await host.dispose();
 		}
 	});
 });

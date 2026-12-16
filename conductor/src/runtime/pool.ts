@@ -103,6 +103,7 @@ export type PoolSchedulerOptions = {
 	readonly pidWatchIntervalMs?: number;
 	readonly debounceMs?: number;
 	readonly rootClosedCheckIntervalMs?: number;
+	readonly externalAfterCheckIntervalMs?: number;
 	readonly log?: (entry: Readonly<Record<string, unknown>>) => void;
 };
 
@@ -628,21 +629,46 @@ export async function reconcilePool(options: PoolReconcileOptions): Promise<Resu
 	const snap = await loadPoolState(options.dataDir, now).catch(() => null);
 	if (snap?.ok && snap.value.entries.length > 0) {
 		const summariesSnap = await listAgendas(options.dataDir).catch(() => []);
+		const summaryById = new Map(summariesSnap.map((s) => [s.agendaId, s]));
 		const aliveSnap = new Set(summariesSnap.filter((s) => s.daemonAlive).map((s) => s.agendaId));
+		for (const entry of snap.value.entries) {
+			const ref = parseRef(entry.rootKey);
+			if (ref === null) continue;
+			const agendaId = agendaIdForRef(ref);
+			if (!aliveSnap.has(agendaId) && !summaryById.has(agendaId) && (entry.status === "running" || entry.startedAt !== null)) {
+				const holder = await agendaLockHolder(options.dataDir, agendaId).catch(() => null);
+				if (holder !== null) aliveSnap.add(agendaId);
+			}
+		}
 		const hasFreeSlot = aliveSnap.size < snap.value.maxParallel;
-		const refsToCheck = new Map<string, Ref>();
+		const localActiveRootKeysSnap = new Set<string>();
 		for (const entry of snap.value.entries) {
 			const ref = parseRef(entry.rootKey);
 			if (ref === null) continue;
 			const agendaId = agendaIdForRef(ref);
 			const alive = aliveSnap.has(agendaId);
-			if (!alive && (checkClosedRoots || (entry.status === "queued" && hasFreeSlot))) {
+			const summary = summaryById.get(agendaId) ?? null;
+			if (!alive && summary === null && (entry.status === "running" || entry.startedAt !== null)) continue;
+			if (!alive && summary !== null && summary.status === "completed") continue;
+			localActiveRootKeysSnap.add(entry.rootKey);
+		}
+		const refsToCheck = new Map<string, Ref>();
+		for (const entry of snap.value.entries) {
+			if (!localActiveRootKeysSnap.has(entry.rootKey)) continue;
+			const ref = parseRef(entry.rootKey);
+			if (ref === null) continue;
+			const agendaId = agendaIdForRef(ref);
+			const alive = aliveSnap.has(agendaId);
+			if (!alive && checkClosedRoots) {
 				refsToCheck.set(entry.rootKey, ref);
 			}
 			if (!alive && entry.status === "queued" && hasFreeSlot) {
-				for (const depKey of entry.after) {
-					const depRef = parseRef(depKey);
-					if (depRef !== null) refsToCheck.set(depKey, depRef);
+				const hasLocalBlocker = entry.after.some((depKey) => localActiveRootKeysSnap.has(depKey));
+				if (!hasLocalBlocker) {
+					for (const depKey of entry.after) {
+						const depRef = parseRef(depKey);
+						if (depRef !== null) refsToCheck.set(depKey, depRef);
+					}
 				}
 			}
 		}
@@ -945,6 +971,7 @@ export async function reconcilePool(options: PoolReconcileOptions): Promise<Resu
 			}
 		}
 
+		const localActiveRootKeys = new Set(entries.map((e) => e.rootKey));
 		const finalEntries: PoolEntry[] = [];
 		for (const entry of entries) {
 			if (entry.status !== "queued") {
@@ -961,12 +988,10 @@ export async function reconcilePool(options: PoolReconcileOptions): Promise<Resu
 				continue;
 			}
 
-			if (!checkClosedRoots) {
-				const closed = await checkClosed(ref);
-				if (closed === true) {
-					emit({ kind: "removed", rootKey: entry.rootKey, reason: "issue_closed" });
-					continue;
-				}
+			const localWaitingAfter = entry.after.filter((depKey) => localActiveRootKeys.has(depKey));
+			if (localWaitingAfter.length > 0) {
+				finalEntries.push(updateEntry(entry, { lastReason: `waiting on after: ${localWaitingAfter.join(", ")}` }, ts));
+				continue;
 			}
 
 			const waitingAfter: string[] = [];
@@ -1077,32 +1102,33 @@ function isRelevantWatchEvent(filename: string | null): boolean {
 }
 
 export function startPoolScheduler(options: PoolSchedulerOptions): PoolScheduler {
-	const fallbackIntervalMs = options.fallbackIntervalMs ?? 5_000;
+	const fallbackIntervalMs = options.fallbackIntervalMs ?? 30_000;
 	const pidWatchIntervalMs = options.pidWatchIntervalMs ?? 250;
 	const debounceMs = options.debounceMs ?? 50;
-	const rootClosedCheckIntervalMs = options.rootClosedCheckIntervalMs ?? 30_000;
+	const externalAfterCheckIntervalMs = options.externalAfterCheckIntervalMs ?? 300_000;
 	const now = options.now ?? Date.now;
 	const log = options.log ?? (() => {});
+	const baseIsIssueClosed = options.isIssueClosed ?? isGitHubIssueClosed;
 	const issueClosedCache = new Map<string, { readonly closed: boolean; readonly at: Millis }>();
-	const makeIssueClosedChecker = (bypassCache: boolean): ((ref: Ref) => Promise<boolean>) =>
-		options.isIssueClosed ??
-		(async (ref: Ref): Promise<boolean> => {
+	const makeIssueClosedChecker = (bypassCache: boolean): ((ref: Ref) => Promise<boolean>) => {
+		return async (ref: Ref): Promise<boolean> => {
 			const key = refKey(ref);
 			const cached = issueClosedCache.get(key);
 			const current = now();
-			if (!bypassCache && cached !== undefined && (cached.closed || current - cached.at < rootClosedCheckIntervalMs)) {
+			if (!bypassCache && cached !== undefined && (cached.closed || current - cached.at < externalAfterCheckIntervalMs)) {
 				return cached.closed;
 			}
-			const closed = await isGitHubIssueClosed(ref);
+			const closed = await baseIsIssueClosed(ref);
 			issueClosedCache.set(key, { closed, at: now() });
 			return closed;
-		});
+		};
+	};
 
 	let closed = false;
 	let inFlight: Promise<PoolReconcileResult | null> | null = null;
 	let rerunRequested = false;
 	let rerunForceRootCheck = false;
-	let lastRootClosedCheckAt = 0;
+	let initialRootCheckDone = false;
 	let debounceTimer: ReturnType<typeof setTimeout> | null = null;
 	let trackedPids = new Map<string, number>();
 	const watchers: FSWatcher[] = [];
@@ -1132,9 +1158,8 @@ export function startPoolScheduler(options: PoolSchedulerOptions): PoolScheduler
 
 	const runOnce = async (forceRootClosedCheck: boolean): Promise<PoolReconcileResult | null> => {
 		if (closed) return null;
-		const ts = now();
-		const checkClosedRoots = forceRootClosedCheck || ts - lastRootClosedCheckAt >= rootClosedCheckIntervalMs;
-		if (checkClosedRoots) lastRootClosedCheckAt = ts;
+		const checkClosedRoots = forceRootClosedCheck || !initialRootCheckDone;
+		initialRootCheckDone = true;
 
 		const res = await reconcilePool({
 			dataDir: options.dataDir,
@@ -1148,6 +1173,9 @@ export function startPoolScheduler(options: PoolSchedulerOptions): PoolScheduler
 		if (!res.ok) {
 			log({ at: new Date().toISOString(), source: "pool", outcome: "error", detail: res.error });
 			return null;
+		}
+		for (const entry of res.value.state.entries) {
+			issueClosedCache.delete(entry.rootKey);
 		}
 		for (const action of res.value.actions) {
 			log({ at: new Date().toISOString(), source: "pool", ...action });

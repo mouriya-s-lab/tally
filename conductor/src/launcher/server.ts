@@ -23,6 +23,7 @@ export type LinkServerPoolOptions = {
 	readonly pidWatchIntervalMs?: number;
 	readonly debounceMs?: number;
 	readonly rootClosedCheckIntervalMs?: number;
+	readonly externalAfterCheckIntervalMs?: number;
 	readonly isIssueClosed?: (ref: Ref) => Promise<boolean>;
 	readonly spawn?: PoolSpawner;
 	readonly pause?: PoolPauser;
@@ -120,6 +121,7 @@ export async function serveLauncher(options: LinkServerOptions): Promise<LinkSer
 					pidWatchIntervalMs: options.pool?.pidWatchIntervalMs,
 					debounceMs: options.pool?.debounceMs,
 					rootClosedCheckIntervalMs: options.pool?.rootClosedCheckIntervalMs,
+					externalAfterCheckIntervalMs: options.pool?.externalAfterCheckIntervalMs,
 					log,
 				});
 

@@ -915,8 +915,8 @@ export function deriveAgendaStatus(
 	inflight: InflightEffects,
 ): AgendaStatus {
 	if (state.status === "stopped" || state.status === "paused") return state.status;
-	if (state.graphErrors.length > 0) return "blocked";
 	if (Object.values(state.items).every(isSettled) && state.transit.stage.kind === "done") return "completed";
+	if (state.graphErrors.length > 0) return "blocked";
 	if (inflight.size > 0 || Object.keys(state.activeSeats).length > 0) return "running";
 	if (planEffects(state, graph, policy, inflight).length > 0) return "running";
 	const waiting =

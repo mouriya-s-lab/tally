@@ -7,7 +7,15 @@ import { mergeAgendaLaunch } from "../domain/issue-meta.ts";
 import { clearAgendaExternalWait, parkAgendaForExternalDeps } from "../domain/machine.ts";
 import { type AgendaLaunch, type AgendaState, EMPTY_LAUNCH, type HarnessSpec, type Millis, type Result } from "../domain/types.ts";
 import { isProcessAlive, lockExclusive } from "../ports/flock.ts";
-import { acquireAgendaLock, agendaIdForRef, agendaLockHolder, listAgendas, loadAgendaState, saveAgendaState } from "./store.ts";
+import {
+	acquireAgendaLock,
+	agendaIdForRef,
+	agendaLockHolder,
+	listAgendas,
+	loadAgendaState,
+	purgeAgenda,
+	saveAgendaState,
+} from "./store.ts";
 
 export { parseResourceSpec, type ResourceSpec, TRANSIT_STAGE_KINDS };
 
@@ -674,7 +682,7 @@ export async function reconcilePool(options: PoolReconcileOptions): Promise<Resu
 			const agendaId = agendaIdForRef(ref);
 			const alive = aliveSnap.has(agendaId);
 			const summary = summaryById.get(agendaId) ?? null;
-			if (!alive && (checkClosedRoots || options.knownClosedKeys?.has(entry.rootKey))) {
+			if (!alive && (checkClosedRoots || entry.status === "running" || options.knownClosedKeys?.has(entry.rootKey))) {
 				refsToCheck.set(entry.rootKey, ref);
 			}
 			const hasLocalBlocker = entry.after.some((depKey) => localActiveRootKeysSnap.has(depKey));
@@ -774,9 +782,12 @@ export async function reconcilePool(options: PoolReconcileOptions): Promise<Resu
 				emit({ kind: "removed", rootKey: entry.rootKey, reason: "completed" });
 				continue;
 			}
-			if (!alive && (checkClosedRoots || options.knownClosedKeys?.has(entry.rootKey))) {
+			if (!alive && (checkClosedRoots || entry.status === "running" || options.knownClosedKeys?.has(entry.rootKey))) {
 				const closed = await checkClosed(ref);
 				if (closed === true) {
+					if ((await agendaLockHolder(options.dataDir, agendaId).catch(() => null)) === null) {
+						await purgeAgenda(options.dataDir, agendaId).catch(() => {});
+					}
 					emit({ kind: "removed", rootKey: entry.rootKey, reason: "issue_closed" });
 					continue;
 				}

@@ -373,6 +373,58 @@ describe("tree check", () => {
   test("a retroactive tree checks only its root", () => {
     expect(treeErrors("追溯", [[2, "不合任何模板"]])).toEqual([]);
   });
+
+  test("executable trees accept dynamically filed 发现 fix sub-issues without editing 总体验收, while keeping strict checks on 发现成组 and invalid roles", () => {
+    for (const [shape, planned] of [
+      ["新能力", [[2, standard({ role: "owner" })], [3, standard({ role: "跟随", deps: ["- Depends on: #2"] })]] as [number, string][]],
+      ["根因扩散", [[2, standard({ role: "owner" })], [3, standard({ role: "跟随", deps: ["- Depends on: #2"] })]] as [number, string][]],
+      ["外部变更", [[2, standard({ role: "迁移" })], [3, standard({ role: "迁移" })]] as [number, string][]],
+    ] as const) {
+      expect(
+        treeErrors(shape, [
+          ...planned,
+          [4, integrationText(["#2", "#3"], "#2 #3", "#2, #3")],
+          [5, standard({ role: "发现" })],
+          [6, standard({ role: "发现", deps: ["- Depends on: #2"] })],
+        ]),
+      ).toEqual([]);
+      expect(
+        treeErrors(shape, [
+          ...planned,
+          [4, integrationText(["#2", "#3", "#5"], "#2 #3", "#2, #3")],
+          [5, standard({ role: "发现" })],
+        ]),
+      ).toEqual([]);
+    }
+
+    expect(
+      treeErrors("新能力", [
+        [2, standard({ role: "owner" })],
+        [3, integrationText(["#2"], "#2", "#2")],
+        [4, standard({ role: "发现" }).replace("## 原因\nx\n", "")],
+      ]),
+    ).toEqual(["#4 缺少「## 原因」段"]);
+
+    expect(
+      treeErrors("外部变更", [
+        [2, standard({ role: "owner" })],
+        [3, integrationText(["#2"], "#2", "#2")],
+        [4, standard({ role: "发现" })],
+      ]),
+    ).toEqual(["#2 树形 外部变更 的 child 角色只能是 迁移（当前 owner）"]);
+
+    expect(
+      treeErrors("发现成组", [
+        [2, standard({ role: "发现" })],
+        [3, standard({ role: "发现" })],
+        [4, integrationText(["#2"], "#2", "#2")],
+      ]),
+    ).toEqual([
+      "#4 Depends on 缺少 #3：总体验收要排在所有 child 之后",
+      "#4 组合对象缺少 #3",
+      "#4 #3 不在总体验收任何一条结果的「经由」里：每个实现 child 都要由某项功能 e2e 覆盖",
+    ]);
+  });
 });
 
 describe("draft lint", () => {

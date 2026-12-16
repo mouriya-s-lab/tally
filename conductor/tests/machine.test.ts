@@ -171,6 +171,15 @@ describe("item routing", () => {
 		expect(deriveAgendaStatus(state, g, DEFAULT_POLICY, none)).toBe("blocked");
 	});
 
+	test("deriveAgendaStatus returns completed even when graphErrors is non-empty once all items are settled and transit is done", () => {
+		const g = standaloneGraph(spec, ["历史树 lint 错误"]);
+		const completedWithErrors: AgendaState = {
+			...step(settleItems(initAgenda("x", g, 0)), { kind: "closed" }, 1),
+			graphErrors: ["历史树 lint 错误"],
+		};
+		expect(deriveAgendaStatus(completedWithErrors, g, DEFAULT_POLICY, none)).toBe("completed");
+	});
+
 	test("syncGraph keeps item and transit records of surviving issues, adds new items and drops removed ones", () => {
 		const a = node(7);
 		const b = node(8);

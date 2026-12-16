@@ -1395,6 +1395,50 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 			return { ok: true, value: { state, exitCode: 0 } };
 		};
 
+		const applyLoadedGraph = (
+			prevState: AgendaState,
+			loadedGraph: TallyGraph,
+			activePolicy: ConductorPolicy,
+			isBootSync: boolean,
+		): AgendaState => {
+			const prevItemKeys = new Set(Object.keys(prevState.items));
+			let next = syncGraph(prevState, loadedGraph, now());
+			const syncedItems = { ...next.items };
+			for (const node of itemNodes(loadedGraph)) {
+				const item = syncedItems[node.key];
+				if (item === undefined) continue;
+				const isNew = !prevItemKeys.has(node.key);
+				if (node.state === "CLOSED" && (loadedGraph.rootState === "CLOSED" || item.stage.kind === "merged_to_transit")) {
+					syncedItems[node.key] = reconcileItem(item, { kind: "assessed", assessment: { kind: "closed" } }, activePolicy, now());
+					dirtyItems.delete(node.key);
+					continue;
+				}
+				if (item.stage.kind === "merged_to_transit") {
+					continue;
+				}
+				if (item.stage.kind === "done") {
+					if (node.state === "OPEN") dirtyItems.add(node.key);
+					continue;
+				}
+				if (isBootSync || isNew) {
+					dirtyItems.add(node.key);
+				}
+			}
+			next = { ...next, items: syncedItems };
+			if (loadedGraph.rootState === "CLOSED") {
+				next = {
+					...next,
+					graphErrors: [],
+					transit: reconcileTransit(next.transit, { kind: "closed" }, activePolicy, now()),
+				};
+				waitingQueuePrs = [];
+				dirtyTransit = false;
+			} else if (isBootSync && unsettledItems(next).length === 0) {
+				dirtyTransit = true;
+			}
+			return next;
+		};
+
 		for (;;) {
 			wakeup = Promise.withResolvers<void>();
 			if (stopMode !== "none") return await handleStopOrPause();
@@ -1408,11 +1452,10 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 			const shouldLoadGraph = graph === null || needInitialSync || needGraphReload;
 			if (shouldLoadGraph) {
 				const isBootSync = needInitialSync;
-				const prevItemKeys = new Set(Object.keys(state.items));
 				tickCache = createTickCache();
 				try {
 					const loadedGraph = await contract.loadGraph(options.rootRef, tickCache);
-					if (loadedGraph.lintErrors.length === 0) {
+					if (loadedGraph.lintErrors.length === 0 && loadedGraph.rootState !== "CLOSED") {
 						await resolveExternalDeps(loadedGraph, tickCache);
 					}
 					graph = loadedGraph;
@@ -1433,30 +1476,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 						}
 					}
 					const activePolicy = policyWithLaunch(basePolicy, rootEffectiveLaunch);
-					state = syncGraph({ ...state, launch: rootEffectiveLaunch }, graph, now());
-					const syncedItems = { ...state.items };
-					for (const node of itemNodes(graph)) {
-						const item = syncedItems[node.key];
-						if (item === undefined) continue;
-						const isNew = !prevItemKeys.has(node.key);
-						if (item.stage.kind === "merged_to_transit") {
-							if (node.state === "CLOSED") {
-								syncedItems[node.key] = reconcileItem(item, { kind: "assessed", assessment: { kind: "closed" } }, activePolicy, now());
-							}
-							continue;
-						}
-						if (item.stage.kind === "done") {
-							if (node.state === "OPEN") dirtyItems.add(node.key);
-							continue;
-						}
-						if (isBootSync || isNew) {
-							dirtyItems.add(node.key);
-						}
-					}
-					state = { ...state, items: syncedItems };
-					if (isBootSync && unsettledItems(state).length === 0) {
-						dirtyTransit = true;
-					}
+					state = applyLoadedGraph({ ...state, launch: rootEffectiveLaunch }, graph, activePolicy, isBootSync);
 				} catch (error) {
 					unreadable += 1;
 					if (await recordGitHubError(error, "graph_error")) rateLimitHitThisTick = true;
@@ -1555,32 +1575,13 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 				if (needGraphReload) {
 					tickCache = createTickCache();
 					try {
-						const prevItemKeys = new Set(Object.keys(s.items));
 						const loadedGraph = await contract.loadGraph(options.rootRef, tickCache);
-						if (loadedGraph.lintErrors.length === 0) {
+						if (loadedGraph.lintErrors.length === 0 && loadedGraph.rootState !== "CLOSED") {
 							await resolveExternalDeps(loadedGraph, tickCache);
 						}
 						graph = loadedGraph;
 						needGraphReload = false;
-						s = syncGraph(s, graph, now());
-						const syncedItems = { ...s.items };
-						for (const node of itemNodes(graph)) {
-							const item = syncedItems[node.key];
-							if (item === undefined) continue;
-							const isNew = !prevItemKeys.has(node.key);
-							if (item.stage.kind === "merged_to_transit") {
-								if (node.state === "CLOSED") {
-									syncedItems[node.key] = reconcileItem(item, { kind: "assessed", assessment: { kind: "closed" } }, activePolicy, now());
-								}
-								continue;
-							}
-							if (item.stage.kind === "done") {
-								if (node.state === "OPEN") dirtyItems.add(node.key);
-								continue;
-							}
-							if (isNew) dirtyItems.add(node.key);
-						}
-						s = { ...s, items: syncedItems };
+						s = applyLoadedGraph(s, graph, activePolicy, false);
 					} catch (error) {
 						unreadable += 1;
 						if (await recordGitHubError(error, "graph_error")) rateLimitHitThisTick = true;

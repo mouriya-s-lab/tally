@@ -9,10 +9,14 @@ Worktree (read-only checkout of PR HEAD): `{{worktree}}`
 
 {{context}}
 
+## Issue Body
+
+{{issueBody}}
+
 ## Protocol
 
 1. Call `tally_seat` first to inspect your bound PR fingerprint and issue snapshot.
-2. Run `ghc fetch {{prKey}}` and `ghc fetch {{issueKey}}`. Inspect the PR diff first (`diff.patch` saved by `ghc fetch {{prKey}}`, or `git diff origin/<base>...HEAD` in `{{worktree}}`). Only read surrounding files or lines when strictly needed to understand a diff hunk.
+2. The full issue text is already injected above (no need to re-fetch the issue from GitHub unless checking external scene pack attachments). Inspect the PR diff first (`git diff origin/<base>...HEAD` in `{{worktree}}`, or `diff.patch` via `ghc fetch {{prKey}}` if needed). Only read surrounding files or lines when strictly needed to understand a diff hunk.
 3. Judge strictly against the issue's functional requirements (`## 预期结果`, `## 范围边界`, `## 目标`) following `review-pr`:
    - **ONLY these concrete defects may trigger `FAIL`**:
      1. The diff fails an expected outcome, violates a scope boundary (including leftover items marked 「不应残留」), or introduces a concrete functional bug, regression, broken contract, or secret leak;

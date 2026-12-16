@@ -15,6 +15,14 @@ function makeHandlers(calls: string[]): SeatToolHandlers {
 			calls.push("seat");
 			return { ok: true, value: JSON.stringify({ targetKey: "acme/app#7", role: "deliver" }) };
 		},
+		async openPr(input) {
+			calls.push(`openPr:${input.title}`);
+			return { ok: true, value: JSON.stringify({ prKey: "acme/app#12", url: "https://github.com/acme/app/pull/12" }) };
+		},
+		async fileIssue(input) {
+			calls.push(`fileIssue:${input.title}`);
+			return { ok: true, value: JSON.stringify({ issueKey: "acme/app#99", url: "https://github.com/acme/app/issues/99" }) };
+		},
 		async submit(input) {
 			calls.push(`submit:${input.summary}`);
 			return { ok: true, value: JSON.stringify({ ok: true }) };

@@ -9,6 +9,7 @@ import { decideIssuesEvent } from "../src/launcher/trigger.ts";
 import { mapOarFailure } from "../src/ports/oar-host.ts";
 import { classifyRpcError } from "../src/ports/omp-rpc-host.ts";
 import { dispatchSeatTool, type SeatToolHandlers } from "../src/ports/seat-tools.ts";
+import { isGitHubRateLimitError } from "../src/runtime/daemon.ts";
 import { parseAgendaState } from "../src/runtime/state-codec.ts";
 import { child, node, prSnap, repo, treeGraph } from "./fixtures.ts";
 
@@ -76,6 +77,14 @@ describe("seat tool dispatch", () => {
 	const calls: string[] = [];
 	const handlers: SeatToolHandlers = {
 		seat: async () => ({ ok: true, value: "{}" }),
+		openPr: async (input) => {
+			calls.push(`openPr ${input.title}`);
+			return { ok: true, value: "ok" };
+		},
+		fileIssue: async (input) => {
+			calls.push(`fileIssue ${input.repo === null ? "default" : `${input.repo.owner}/${input.repo.name}`} ${input.title}`);
+			return { ok: true, value: "ok" };
+		},
 		submit: async (input) => {
 			calls.push(`submit ${input.prRef === null ? "none" : `${input.prRef.repo.name}#${input.prRef.number}`}`);
 			return { ok: true, value: "ok" };
@@ -98,6 +107,10 @@ describe("seat tool dispatch", () => {
 		expect(
 			(await dispatchSeatTool("tally_record_evidence", { results: [1], shows: "s", quotes: ["q"], command: "c" }, "review", handlers)).ok,
 		).toBe(false);
+		expect((await dispatchSeatTool("tally_open_pr", { title: "t", body: "b" }, "review", handlers)).ok).toBe(false);
+		expect((await dispatchSeatTool("tally_open_pr", { title: "t", body: "b" }, "ci_fix", handlers)).ok).toBe(false);
+		expect((await dispatchSeatTool("tally_open_pr", { title: "t", body: "b" }, "acceptance", handlers)).ok).toBe(false);
+		expect((await dispatchSeatTool("tally_file_issue", { title: "t", body: "b" }, "review", handlers)).ok).toBe(false);
 	});
 
 	test("arguments are parsed before any handler runs", async () => {
@@ -107,9 +120,21 @@ describe("seat tool dispatch", () => {
 		expect(
 			(await dispatchSeatTool("tally_record_evidence", { results: [1], shows: "s", quotes: [], command: "c" }, "acceptance", handlers)).ok,
 		).toBe(false);
+		expect((await dispatchSeatTool("tally_open_pr", { title: "", body: "b" }, "deliver", handlers)).ok).toBe(false);
+		expect((await dispatchSeatTool("tally_file_issue", { title: "t", body: "b", repo: "invalid" }, "ci_fix", handlers)).ok).toBe(false);
+		await dispatchSeatTool("tally_open_pr", { title: "PR title", body: "Closes acme/app#7" }, "deliver", handlers);
+		await dispatchSeatTool("tally_file_issue", { title: "Fix CI", body: "body" }, "ci_fix", handlers);
+		await dispatchSeatTool("tally_file_issue", { title: "Fix App", body: "body", repo: "acme/lib" }, "acceptance", handlers);
 		await dispatchSeatTool("tally_submit", { summary: "x", pr: "acme/app#12" }, "deliver", handlers);
 		await dispatchSeatTool("tally_verdict", { result: "FAIL@Gate3", body: "x" }, "review", handlers);
-		expect(calls).toEqual(["submit app#12", "verdict fail"]);
+		expect(calls).toEqual(["openPr PR title", "fileIssue default Fix CI", "fileIssue acme/lib Fix App", "submit app#12", "verdict fail"]);
+	});
+
+	test("isGitHubRateLimitError identifies primary, secondary, and HTTP 429 rate-limit failures", () => {
+		expect(isGitHubRateLimitError(new Error("GraphQL: API rate limit exceeded for user"))).toBe(true);
+		expect(isGitHubRateLimitError(new Error("gh api failed: HTTP 429 Too Many Requests"))).toBe(true);
+		expect(isGitHubRateLimitError(new Error("You have exceeded a secondary rate limit"))).toBe(true);
+		expect(isGitHubRateLimitError(new Error("gh: HTTP 502 Bad Gateway"))).toBe(false);
 	});
 });
 

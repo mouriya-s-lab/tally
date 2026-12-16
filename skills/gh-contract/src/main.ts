@@ -16,7 +16,8 @@ import { type CommandStatus, formatErrorText, type JsonEnvelope, splitJsonFlag, 
 import { prPatchIds } from "./patch.ts";
 import { checkIdentity } from "./pr.ts";
 import { EnvError, UsageError } from "./proc.ts";
-import { parseRefArg, refKey } from "./ref.ts";
+import { createManagedIssue } from "./contract/probe.ts";
+import { parseRefArg, parseRepo, refKey } from "./ref.ts";
 import { ROLES, type Role, SCENES, type Scene, SHAPES, type Shape } from "./model.ts";
 import { commitCommand, createCommand, publishCommand, sessionFromEnv } from "./scene.ts";
 import { renderTemplate, type TemplateSpec } from "./template.ts";
@@ -32,6 +33,8 @@ const HELP = `ghc — GitHub issue/PR 内容契约
   ghc scene publish <name> [--json]           发布到公开 Silo bucket，输出要写进 issue 头部的 现场包/Session 行
   ghc template --scene <场景> | --role <角色> --scene <场景> | --shape <树形> | --no-code [--child] | --integration | --pr
                                               输出 issue 空模板，或普通 PR 正文模板（--pr，无证据要求）
+  ghc issue create --repo <owner/repo> --title <t> --body-file <f> [--parent <owner/repo#N>] [--json]
+                                              校验草稿并通过 ghc 创建带 ghc 标签的 issue（指定 --parent 时同时挂载为 sub-issue）
   ghc lint <ref> [--tree] [--json]            检查 issue / PR / 整棵 issue 树
   ghc lint --file <草稿.md> [--child] [--repo owner/repo] [--json]
                                               发布前离线检查一份 issue 草稿（--child：树内 child）
@@ -165,6 +168,10 @@ issue 的 --checkout 是现场包对比用的已有检出（可多个）；PR �
   ghc template --no-code [--child] [--json]
   ghc template --integration [--json]
   ghc template --pr [--json]`,
+  issue: `用法：
+  ghc issue create --repo <owner/repo> --title <标题> --body-file <文件|-> [--parent <owner/repo#N>] [--json]`,
+  "issue create": `用法：ghc issue create --repo <owner/repo> --title <标题> --body-file <文件|-> [--parent <owner/repo#N>] [--json]
+先离线运行 ghc lint 校验正文，通过后在目标仓库确保 ghc 标签、创建 issue，并在指定 --parent 时通过 addSubIssue 挂载为子 issue。`,
   lint: `用法：
   ghc lint <ref> [--tree] [--json]
   ghc lint --file <草稿.md> [--child] [--repo owner/repo] [--json]
@@ -222,7 +229,7 @@ function helpTextFor(argv: readonly string[]): string | null {
     return SUBCOMMAND_HELP[second] ?? HELP;
   }
   const hasHelpFlag = head.some((a) => a === "--help" || a === "-h");
-  const isGroupHelp = (first === "ev" || first === "gate" || first === "scene") && second === "help";
+  const isGroupHelp = (first === "ev" || first === "gate" || first === "scene" || first === "issue") && second === "help";
   if (!hasHelpFlag && !isGroupHelp) return null;
   const words = head.filter((a) => a !== "--help" && a !== "-h" && a !== "help" && !a.startsWith("-"));
   const pair = words.length >= 2 ? `${words[0]} ${words[1]}` : null;
@@ -235,7 +242,7 @@ function commandName(argv: readonly string[]): string {
   if (helpTextFor(argv) !== null) return "help";
   const [cmd, sub] = argv;
   if (cmd === undefined || cmd === "help" || cmd === "--help" || cmd === "-h") return "help";
-  if (cmd === "ev" || cmd === "gate" || cmd === "scene") return sub === undefined ? cmd : `${cmd} ${sub}`;
+  if (cmd === "ev" || cmd === "gate" || cmd === "scene" || cmd === "issue") return sub === undefined ? cmd : `${cmd} ${sub}`;
   return cmd;
 }
 
@@ -597,6 +604,52 @@ async function main(argv: readonly string[], json: boolean): Promise<number> {
       }
       process.stdout.write(`当前 patch ${patch}（base ${pr.baseRefName}，HEAD ${pr.headRefOid.slice(0, 7)}）\n`);
       for (const s of nextSteps) process.stdout.write(`下一步：${s}\n`);
+      return 0;
+    }
+    case "issue": {
+      if (sub !== "create") {
+        throw new UsageError(sub === undefined ? "issue 需要子命令：create" : `未知子命令 issue ${sub}；运行 ghc help issue 查看用法`);
+      }
+      const f = parseFlags(rest, ["--repo", "--title", "--body-file", "--parent"], []);
+      ensureMaxPositional(f, 0, "issue create");
+      const rawRepo = one(f, "--repo");
+      if (rawRepo === null) throw new UsageError("issue create 缺少 --repo <owner/repo>");
+      const repo = parseRepo(rawRepo);
+      if (repo === null) throw new UsageError(`--repo ${rawRepo}：格式应为 owner/repo`);
+      const title = one(f, "--title");
+      if (title === null || title.trim() === "") throw new UsageError("issue create 缺少 --title");
+      const bodyFile = one(f, "--body-file");
+      if (bodyFile === null || bodyFile.trim() === "") throw new UsageError("issue create 缺少 --body-file");
+      const body = bodyFile === "-" ? await new Response(Bun.stdin.stream()).text() : await Bun.file(bodyFile).text();
+      const rawParent = one(f, "--parent");
+      const parent = rawParent === null ? null : parseRefArg(rawParent, "--parent");
+      const created = await createManagedIssue({ repo, title, body, parent });
+      const key = refKey(created.issue.ref);
+      const summary =
+        parent === null
+          ? `已创建 ${key}（--label ghc）：${created.issue.url}`
+          : `已创建 ${key}（--label ghc）并挂载到 ${refKey(parent)}：${created.issue.url}`;
+      if (json) {
+        writeJson({
+          ok: true,
+          command: "issue create",
+          status: "pass",
+          target: { kind: "issue", ref: key },
+          summary,
+          reasons: [],
+          warnings: [],
+          nextSteps: [],
+          data: {
+            ref: key,
+            number: created.issue.ref.number,
+            nodeId: created.issue.nodeId,
+            url: created.issue.url,
+            parent: parent === null ? null : refKey(parent),
+          },
+        });
+        return 0;
+      }
+      process.stdout.write(`${summary}\n`);
       return 0;
     }
     case "merge-ready": {

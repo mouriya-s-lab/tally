@@ -16,8 +16,11 @@ import {
   classifyChecks,
   classifyItem,
   classifyReview,
+  createChildIssue,
+  createTickCache,
   type ItemDeps,
   loadTallyGraph,
+  openDeliveryPr,
   openHeldTransitPrs,
   prMergeQueueState,
   releaseTransitTransaction,
@@ -1401,5 +1404,214 @@ describe("assessTransit judges a transit from its items to the landing", () => {
       treePrs: [{ repo, pr: appPr }],
       repos: [repo],
     });
+  });
+
+  test("createChildIssue rejects invalid draft offline without calling GitHub, then creates and attaches valid child", async () => {
+    let ghCalled = false;
+    await expect(
+      createChildIssue(
+        { parent: ref, repo, title: "Bad child", body: "not a valid ghc child" },
+        {
+          getIssue: async () => {
+            ghCalled = true;
+            throw new Error("should not fetch");
+          },
+          ensureLabel: async () => {
+            ghCalled = true;
+          },
+          createIssue: async () => {
+            ghCalled = true;
+            throw new Error("should not create");
+          },
+          attachSubIssue: async () => {
+            ghCalled = true;
+          },
+        },
+      ),
+    ).rejects.toThrow("child issue 契约检查失败");
+    expect(ghCalled).toBe(false);
+
+    const calls: string[] = [];
+    const validBody = issueText(true);
+    const created = await createChildIssue(
+      { parent: ref, repo, title: "Fix lint failure", body: validBody },
+      {
+        getIssue: async (r) => {
+          calls.push(`getIssue:${refKey(r)}`);
+          return issueData(r.number, { nodeId: "I_PARENT_7" });
+        },
+        ensureLabel: async (_r, label) => {
+          calls.push(`ensureLabel:${label}`);
+        },
+        createIssue: async (_r, title, _body, labels) => {
+          calls.push(`createIssue:${title}:${labels.join(",")}`);
+          return { ref: { repo, number: 91 }, nodeId: "I_CHILD_91", url: "https://github.com/acme/app/issues/91" };
+        },
+        attachSubIssue: async (parentId, childId) => {
+          calls.push(`attachSubIssue:${parentId}->${childId}`);
+        },
+      },
+    );
+    expect(calls).toEqual([
+      "getIssue:acme/app#7",
+      "ensureLabel:ghc",
+      "createIssue:Fix lint failure:ghc",
+      "attachSubIssue:I_PARENT_7->I_CHILD_91",
+    ]);
+    expect(created.issue.ref).toEqual({ repo, number: 91 });
+    expect(created.issue.parent).toEqual(ref);
+    expect(created.issue.labels).toEqual([GHC_LABEL]);
+    expect(created.node.key).toBe("acme/app#91");
+    expect(created.node.parent).toEqual(ref);
+    expect(created.node.targetBase).toBe(TRANSIT);
+    expect(created.node.body).toBe(validBody);
+  });
+
+  test("openDeliveryPr validates Closes and body sections before calling GitHub, then creates or updates PR with ghc label", async () => {
+    let ghCalled = false;
+    await expect(
+      openDeliveryPr(
+        {
+          issue: ref,
+          repo,
+          head: "tally/acme-app-7",
+          base: TRANSIT,
+          title: "Bad PR",
+          body: "## 摘要\n\nmissing closes and impl",
+          issueBody: issueText(false),
+          issueParent: null,
+        },
+        {
+          getIssue: async () => {
+            ghCalled = true;
+            throw new Error("should not fetch");
+          },
+          ensureLabel: async () => {
+            ghCalled = true;
+          },
+          createOrUpdatePr: async () => {
+            ghCalled = true;
+            throw new Error("should not create");
+          },
+        },
+      ),
+    ).rejects.toThrow("交付 PR 正文契约检查失败");
+    expect(ghCalled).toBe(false);
+
+    const calls: string[] = [];
+    const opened = await openDeliveryPr(
+      {
+        issue: ref,
+        repo,
+        head: "tally/acme-app-7",
+        base: TRANSIT,
+        title: "Deliver #7",
+        body: "Closes acme/app#7\n\n## 摘要\n\nFix behavior\n\n## 实现说明\n\nUpdated handler",
+        existingPr: { repo, number: 12 },
+        issueBody: issueText(false),
+        issueParent: null,
+      },
+      {
+        getIssue: async () => {
+          throw new Error("should not fetch when issueBody provided");
+        },
+        ensureLabel: async (_r, label) => {
+          calls.push(`ensureLabel:${label}`);
+        },
+        createOrUpdatePr: async (args) => {
+          calls.push(`createOrUpdate:${args.head}->${args.base}:${args.labels.join(",")}:${args.existingPr?.number ?? "new"}`);
+          return { ref: { repo, number: 12 }, url: "https://github.com/acme/app/pull/12" };
+        },
+      },
+    );
+    expect(calls).toEqual(["ensureLabel:ghc", `createOrUpdate:tally/acme-app-7->${TRANSIT}:ghc:12`]);
+    expect(opened).toEqual({ ref: { repo, number: 12 }, url: "https://github.com/acme/app/pull/12" });
+  });
+
+  test("TickCache shares issue and mergedPrs reads across loadTallyGraph, assessItem, and assessTransit", async () => {
+    const sub2 = issueData(2, { parent: ref, body: issueText(true) });
+    const sub3 = issueData(3, { parent: ref, body: issueText(true) });
+    const rootIssue = issueData(7, {
+      body: NO_CODE,
+      subIssues: [
+        { ref: sub2.ref, state: "OPEN", title: sub2.title },
+        { ref: sub3.ref, state: "OPEN", title: sub3.title },
+      ],
+    });
+    const byNum = new Map<number, IssueData>([
+      [7, rootIssue],
+      [2, sub2],
+      [3, sub3],
+    ]);
+    const issueGets: number[] = [];
+    let mergedListCalls = 0;
+    const mergedInto = async (): Promise<MergedPr[]> => {
+      mergedListCalls += 1;
+      return [
+        { ref: { repo, number: 20 }, body: "Closes acme/app#2", headRefOid: H1, mergeCommit: "m".repeat(40), mergedAt: "2026-12-01T00:00:00Z" },
+        { ref: { repo, number: 21 }, body: "Closes acme/app#3", headRefOid: H2, mergeCommit: "n".repeat(40), mergedAt: "2026-12-01T00:01:00Z" },
+        { ref: { repo, number: 22 }, body: "Closes acme/app#7", headRefOid: H1, mergeCommit: "o".repeat(40), mergedAt: "2026-12-01T00:02:00Z" },
+      ];
+    };
+    const getIssueMock = async (r: Ref): Promise<IssueData> => {
+      issueGets.push(r.number);
+      const found = byNum.get(r.number);
+      if (found === undefined) throw new Error(`missing ${r.number}`);
+      return found;
+    };
+    const cache = createTickCache();
+    const g = await loadTallyGraph(ref, { getIssue: getIssueMock }, cache);
+    const itemDeps: ItemDeps = {
+      getIssue: getIssueMock,
+      getPr: async () => {
+        throw new Error("unused");
+      },
+      findOpenPr: async () => null,
+      transitMerge: (issue, mCache) => transitMerge(issue, mCache, mergedInto),
+      patchIds: async () => ({ patchId: P1, patchIdU0: U1 }),
+    };
+    for (const n of g.nodes) {
+      const assessed = await assessItem(n, null, itemDeps, cache);
+      expect(assessed.kind).toBe("merged_to_transit");
+    }
+    const transit = await assessTransit(
+      g,
+      {
+        getIssue: getIssueMock,
+        getPr: async () => ({
+          ref: appPr,
+          title: "Tree acme/app#7",
+          state: "OPEN",
+          isDraft: false,
+          body: "Tree acme/app#7\n\n## 摘要\nx\n\n## 关闭\n\nCloses acme/app#7\nCloses acme/app#2\nCloses acme/app#3\n",
+          url: "https://github.com/acme/app/pull/30",
+          headRefOid: H1,
+          headRefName: TRANSIT,
+          headRepo: repo,
+          baseRefName: "main",
+          baseRefOid: "b".repeat(40),
+          mergeable: "MERGEABLE",
+          defaultBranch: "main",
+          checks: [{ name: "test", state: "success" }],
+          closingIssues: [ref, sub2.ref, sub3.ref],
+          files: ["a.ts"],
+          commits: [H1],
+          comments: [],
+          labels: [GHC_LABEL],
+        }),
+        prsFrom: async (_r, _h, state) => (state === "open" ? [appPr] : []),
+        branchHead: async () => H1,
+        branchPatchIds: async () => ({ patchId: P1, patchIdU0: U1 }),
+        transitMerge: (issue, mCache) => transitMerge(issue, mCache, mergedInto),
+        integrationMerges: async () => ({ problems: [] }),
+        runCheck: async () => {
+          throw new Error("unused");
+        },
+      },
+      cache,
+    );
+    expect(transit.kind).toBe("ready_to_land");
+    expect(issueGets).toEqual([7, 2, 3]);
+    expect(mergedListCalls).toBe(1);
   });
 });

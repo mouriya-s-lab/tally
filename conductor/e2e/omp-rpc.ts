@@ -39,6 +39,8 @@ const submitted: string[] = [];
 const refuse = async (): Promise<{ readonly ok: false; readonly error: string }> => ({ ok: false, error: "not part of this e2e" });
 const handlers: SeatToolHandlers = {
 	seat: async () => ({ ok: true, value: JSON.stringify({ role: "deliver", targetKey: "e2e#1" }) }),
+	openPr: refuse,
+	fileIssue: refuse,
 	submit: async (input) => {
 		submitted.push(input.summary);
 		return { ok: true, value: JSON.stringify({ ok: true, accepted: "submit" }) };

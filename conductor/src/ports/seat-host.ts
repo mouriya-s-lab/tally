@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { access } from "node:fs/promises";
 import { basename, join } from "node:path";
 import type { RuntimeRegistry } from "@botiverse/oar";
-import { repoKey } from "../../../skills/gh-contract/src/contract/index.ts";
+import { type Repo, repoKey } from "../../../skills/gh-contract/src/contract/index.ts";
 import { DEFAULT_RECOVERY, planRecovery, type RecoveryPolicy, type SeatFailure, ZERO_COUNTS } from "../domain/recovery.ts";
 import type { ActiveSeat, HarnessSpec, Millis, Result, SeatRole } from "../domain/types.ts";
 import { type ConductorMcpServer, startConductorMcpServer } from "./mcp-server.ts";
@@ -27,6 +27,12 @@ export type SeatLaunchRequest = {
 	readonly brief: (worktree: string, companions: Readonly<Record<string, string>>) => string;
 	readonly priorSessionId?: string | null;
 	readonly seatContext: () => Promise<string>;
+	readonly onOpenPr?: (input: { readonly title: string; readonly body: string }) => Promise<Result<string, string>>;
+	readonly onFileIssue?: (input: {
+		readonly repo: Repo | null;
+		readonly title: string;
+		readonly body: string;
+	}) => Promise<Result<string, string>>;
 	readonly onVerdict: (input: {
 		readonly verdict: Extract<SeatHandoff, { readonly kind: "verdict" }>["verdict"];
 		readonly body: string;
@@ -327,6 +333,14 @@ export function createSeatHost(options: SeatHostOptions): SeatHost {
 				async seat() {
 					return { ok: true, value: await req.seatContext() };
 				},
+				openPr: (input) =>
+					req.onOpenPr !== undefined
+						? req.onOpenPr(input)
+						: Promise.resolve({ ok: false, error: "tally_open_pr is not available for this seat" }),
+				fileIssue: (input) =>
+					req.onFileIssue !== undefined
+						? req.onFileIssue(input)
+						: Promise.resolve({ ok: false, error: "tally_file_issue is not available for this seat" }),
 				async submit(input) {
 					if (handoff !== null) return { ok: false, error: "Seat has already handed off" };
 					handoff = { kind: "submit", prRef: input.prRef, summary: input.summary };

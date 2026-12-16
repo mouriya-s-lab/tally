@@ -213,8 +213,17 @@ export type EffectResult =
 			readonly targetKey: string;
 			readonly seatId: string;
 			readonly mark: string;
+			readonly role?: SeatRole;
 			readonly result: SeatResult;
 	  }
 	| { readonly kind: "launch_failed"; readonly targetKey: string; readonly mark: string; readonly error: string }
-	| { readonly kind: "action_finished"; readonly targetKey: string; readonly mark: string; readonly note: string | null }
+	| {
+			readonly kind: "action_finished";
+			readonly targetKey: string;
+			readonly mark: string;
+			readonly note: string | null;
+			readonly action?: Exclude<ConductorEffect["kind"], "launch_seat">;
+			readonly landed?: { readonly mergeCommit: string; readonly prNumber: number };
+			readonly landTransitMerged?: boolean;
+	  }
 	| { readonly kind: "action_blocked"; readonly targetKey: string; readonly reason: string };

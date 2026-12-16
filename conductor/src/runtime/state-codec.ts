@@ -119,6 +119,7 @@ function transitStage(v: unknown, path: string): TransitStage {
 		"waiting_items",
 		"opening_transit_prs",
 		"beginning_queue_transaction",
+		"releasing_queue_transaction",
 		"waiting_ci",
 		"fixing_ci",
 		"replaying_evidence",
@@ -137,6 +138,8 @@ function transitStage(v: unknown, path: string): TransitStage {
 			return { kind, missingRepos: list(r.missingRepos, `${path}.missingRepos`, repo) };
 		case "beginning_queue_transaction":
 			return { kind, prs: list(r.prs, `${path}.prs`, ref) };
+		case "releasing_queue_transaction":
+			return { kind, prs: list(r.prs, `${path}.prs`, ref), reason: str(r.reason, `${path}.reason`) };
 		case "waiting_ci":
 			return { kind, reasons: strings(r.reasons, `${path}.reasons`) };
 		case "fixing_ci":

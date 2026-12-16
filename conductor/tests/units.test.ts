@@ -205,6 +205,7 @@ describe("state.json codec", () => {
 			{ kind: "waiting_items", unmerged: [c2.key] },
 			{ kind: "opening_transit_prs", missingRepos: [repo] },
 			{ kind: "beginning_queue_transaction", prs: [{ repo, number: 30 }] },
+			{ kind: "releasing_queue_transaction", prs: [{ repo, number: 30 }], reason: "conflict" },
 			{ kind: "waiting_ci", reasons: ["acme/app#30 test：pending"] },
 			{ kind: "fixing_ci", head: `acme/app@${"b".repeat(40)}`, failedChecks: ["test", "lint"], prs: ["acme/app#30"], cycle: 2 },
 			{ kind: "replaying_evidence", target: "acme/app#30", runnableCount: 2 },

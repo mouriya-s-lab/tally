@@ -141,6 +141,7 @@ export function contract(over: Partial<TallyContractPort>): TallyContractPort {
 		landTree: unexpected("landTree"),
 		openTreePrs: unexpected("openTreePrs"),
 		beginTransitTransaction: unexpected("beginTransitTransaction"),
+		releaseTransitTransaction: unexpected("releaseTransitTransaction"),
 		recordRunEvidence: unexpected("recordRunEvidence"),
 		recordAttachEvidence: unexpected("recordAttachEvidence"),
 		...over,

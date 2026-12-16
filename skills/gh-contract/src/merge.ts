@@ -13,6 +13,7 @@ import {
   type IssueData,
   type MergeQueueMode,
   type MergedPr,
+  prBehindBy,
   type PrData,
   prsFrom,
   repoDefaultBranch,
@@ -183,6 +184,7 @@ export type TreeDeps = {
   readonly integrationMerges: (body: Extract<IssueBody, { kind: "integration" }>) => Promise<{ readonly problems: readonly Diagnostic[] }>;
   readonly runCheck: (t: Target) => Promise<{ readonly check: CheckResult; readonly problems: readonly Diagnostic[] }>;
   readonly queueMode?: (repo: Repo, pr: PrData) => Promise<MergeQueueMode>;
+  readonly prBehindBy?: (ref: Ref, base: string, head: string) => Promise<number | null>;
 };
 
 export const TREE_DEPS: TreeDeps = {
@@ -195,6 +197,7 @@ export const TREE_DEPS: TreeDeps = {
   integrationMerges: (body) => integrationMerges(body),
   runCheck: (t) => runCheck(t),
   queueMode: repoMergeQueueMode,
+  prBehindBy,
 };
 
 type StandardBody = Extract<IssueBody, { kind: "standard" }>;

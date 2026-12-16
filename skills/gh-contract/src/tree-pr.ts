@@ -9,11 +9,9 @@ import {
   getPr,
   hasGhcLabel,
   type IssueData,
-  MERGE_QUEUE_LABELS,
   type MergedPr,
   type PrData,
   repoDefaultBranch,
-  repoHasLabelMergeQueue,
 } from "./github.ts";
 import { codeRepo, parseIssue } from "./issue.ts";
 import { EnvError, runOk } from "./proc.ts";
@@ -184,7 +182,6 @@ const LIVE_OPEN_TREE_PR: OpenTreePrDeps = {
   ensureLabel,
   addLabel,
   addLabels,
-  repoHasLabelMergeQueue,
 };
 
 export async function openTreePrs(
@@ -198,7 +195,12 @@ export async function openTreePrs(
   const cache = new Map<string, MergedPr[]>();
   const opened: OpenedTreePr[] = [];
   const managed = hasGhcLabel(root.labels);
-  for (const repo of repos) {
+  const sortedRepos = [...repos].sort((a, b) => {
+    const ka = repoKey(a).toLowerCase();
+    const kb = repoKey(b).toLowerCase();
+    return ka < kb ? -1 : ka > kb ? 1 : 0;
+  });
+  for (const repo of sortedRepos) {
     const body = renderTreePrBody(root, await treePrLines(root, repo, subs, (sub) => deps.transitMerge(sub, cache)));
     const base = await deps.repoDefaultBranch(repo);
     const out = await deps.createPr({
@@ -214,20 +216,7 @@ export async function openTreePrs(
     const pr: Ref = { repo, number };
     if (managed) {
       await deps.ensureLabel(repo, GHC_LABEL);
-      const hasLabelQueue = deps.repoHasLabelMergeQueue !== undefined ? await deps.repoHasLabelMergeQueue(repo) : false;
-      if (hasLabelQueue) {
-        await deps.ensureLabel(
-          repo,
-          MERGE_QUEUE_LABELS.preparing,
-          "fbca04",
-          "Transaction open: holding merge queue slot during CI fix and acceptance",
-        );
-        const labels = [GHC_LABEL, MERGE_QUEUE_LABELS.preparing, MERGE_QUEUE_LABELS.ready];
-        if (deps.addLabels !== undefined) await deps.addLabels(pr, labels);
-        else {
-          for (const label of labels) await deps.addLabel(pr, label);
-        }
-      } else if (deps.addLabels !== undefined) {
+      if (deps.addLabels !== undefined) {
         await deps.addLabels(pr, [GHC_LABEL]);
       } else {
         await deps.addLabel(pr, GHC_LABEL);

@@ -511,9 +511,11 @@ describe("assessTransit judges a transit from its items to the landing", () => {
     readonly merged?: readonly number[];
     readonly pr?: Partial<PrData> | null;
     readonly libPr?: Partial<PrData>;
+    readonly mergedRepos?: readonly Repo[];
     readonly check?: CheckResult;
     readonly tipPatch?: PatchIds;
     readonly queueMode?: (repo: Repo, pr: PrData) => Promise<MergeQueueMode>;
+    readonly prBehindBy?: (ref: Ref, base: string, head: string) => Promise<number | null>;
   };
 
   const setup = (s: Scenario) => {
@@ -536,8 +538,11 @@ describe("assessTransit judges a transit from its items to the landing", () => {
         if (found === undefined) throw new Error(`no PR fixture for ${refKey(r)}`);
         return found;
       },
-      prsFrom: async (r, _head, state) => (state === "open" ? prs.filter((p) => sameRepo(p.ref.repo, r)).map((p) => p.ref) : []),
-      branchHead: async () => TIP,
+      prsFrom: async (r, _head, state) => {
+        if (state === "open") return prs.filter((p) => sameRepo(p.ref.repo, r)).map((p) => p.ref);
+        return s.mergedRepos?.some((mr) => sameRepo(mr, r)) ? [{ repo: r, number: 199 }] : [];
+      },
+      branchHead: async (r) => (s.mergedRepos?.some((mr) => sameRepo(mr, r)) ? null : TIP),
       branchPatchIds: async () => {
         if (s.tipPatch === undefined) throw new Error("a pack taken on the transit tip is never compared by patch");
         return s.tipPatch;
@@ -553,6 +558,7 @@ describe("assessTransit judges a transit from its items to the landing", () => {
         return { check: s.check, problems: [] };
       },
       ...(s.queueMode !== undefined ? { queueMode: s.queueMode } : {}),
+      ...(s.prBehindBy !== undefined ? { prBehindBy: s.prBehindBy } : {}),
     };
     const graph: TallyGraph = {
       root: root.ref,
@@ -616,7 +622,13 @@ describe("assessTransit judges a transit from its items to the landing", () => {
         ],
       },
     });
-    expect(res).toEqual({ kind: "ci_failed", head: `acme/app@${H1}`, failedChecks: ["check"], prs: [appPr] });
+    expect(res).toEqual({
+      kind: "ci_failed",
+      head: `acme/app@${H1}`,
+      failedChecks: ["check"],
+      prs: [appPr],
+      openPrHeads: `acme/app@${H1}`,
+    });
     expect(judged).toEqual([]);
   });
 
@@ -687,7 +699,7 @@ describe("assessTransit judges a transit from its items to the landing", () => {
   test("a standard root is ready once its results are proven: by the test check alone, or by a pack covering the current patch", async () => {
     const outcome = outcomeOf(STANDARD);
     const proofs = proofsFor(outcome);
-    const ready = { kind: "ready_to_land", treePrs: [{ repo, pr: appPr }], repos: [repo] } as const;
+    const ready = { kind: "ready_to_land", treePrs: [{ repo, pr: appPr }], repos: [repo], openPrHeads: `acme/app@${H1}` } as const;
 
     const byTest = await assess({ root: issueData(7, { body: STANDARD }), merged: [7], check: checkOf(outcome, proofs.byTest), pr: GREEN });
     expect(byTest.res).toEqual(ready);
@@ -704,7 +716,7 @@ describe("assessTransit judges a transit from its items to the landing", () => {
 
   test("a no-code root is ready as soon as CI is green and never has evidence judged", async () => {
     const { res, judged } = await assess({ root: issueData(7, { body: NO_CODE }), merged: [7], pr: GREEN });
-    expect(res).toEqual({ kind: "ready_to_land", treePrs: [{ repo, pr: appPr }], repos: [repo] });
+    expect(res).toEqual({ kind: "ready_to_land", treePrs: [{ repo, pr: appPr }], repos: [repo], openPrHeads: `acme/app@${H1}` });
     expect(judged).toEqual([]);
   });
 
@@ -760,7 +772,12 @@ describe("assessTransit judges a transit from its items to the landing", () => {
       merged: [8],
       pr: GREEN,
     });
-    expect(published.res).toEqual({ kind: "ready_to_land", treePrs: [{ repo, pr: appPr }], repos: [repo] });
+    expect(published.res).toEqual({
+      kind: "ready_to_land",
+      treePrs: [{ repo, pr: appPr }],
+      repos: [repo],
+      openPrHeads: `acme/app@${H1}`,
+    });
     expect(published.judged).toEqual([]);
   });
 
@@ -806,7 +823,12 @@ describe("assessTransit judges a transit from its items to the landing", () => {
       tipPatch: { patchId: P1, patchIdU0: U1 },
       pr: GREEN,
     });
-    expect(res).toEqual({ kind: "ready_to_land", treePrs: [{ repo, pr: appPr }], repos: [repo] });
+    expect(res).toEqual({
+      kind: "ready_to_land",
+      treePrs: [{ repo, pr: appPr }],
+      repos: [repo],
+      openPrHeads: `acme/app@${H1}`,
+    });
     expect(judged).toEqual([]);
   });
 
@@ -853,6 +875,7 @@ describe("assessTransit judges a transit from its items to the landing", () => {
     expect(native.res).toEqual({
       kind: "waiting_merge_queue",
       prs: [{ pr: appPr, mode: "native", state: "QUEUED" }],
+      openPrHeads: `acme/app@${H1}`,
     });
     expect(native.judged).toEqual([]);
 
@@ -867,6 +890,7 @@ describe("assessTransit judges a transit from its items to the landing", () => {
     expect(labelReady.res).toEqual({
       kind: "waiting_merge_queue",
       prs: [{ pr: appPr, mode: "label", state: "ready" }],
+      openPrHeads: `acme/app@${H1}`,
     });
     expect(labelReady.judged).toEqual([]);
 
@@ -881,41 +905,45 @@ describe("assessTransit judges a transit from its items to the landing", () => {
     expect(labelProcessing.res).toEqual({
       kind: "waiting_merge_queue",
       prs: [{ pr: appPr, mode: "label", state: "processing" }],
+      openPrHeads: `acme/app@${H1}`,
     });
     expect(labelProcessing.judged).toEqual([]);
   });
 
-  test("an evicted transit PR routes conflicts to needs_conflict_resolution, failing CI to ci_failed, non-recoverable eviction to blocked, and never to ready_to_land", async () => {
-    const evictedCiFail = await assess({
+  test("an evicted transit PR hits the top-priority unrecoverable fuse or re-acquires the lock on recoverable eviction", async () => {
+    const labelQueue = async () => "label" as const;
+
+    const evictedUnknownReason = await assess({
       root: issueData(7, { body: NO_CODE }),
       merged: [7],
+      queueMode: labelQueue,
       pr: {
         labels: [MERGE_QUEUE_LABELS.actionRequired],
         checks: [{ name: "test", state: "failure" }],
         comments: [comment(1, "CI failed after queue rebase")],
       },
     });
-    expect(evictedCiFail.res).toEqual({
-      kind: "ci_failed",
-      head: `acme/app@${H1}`,
-      failedChecks: ["test"],
-      prs: [appPr],
-    });
+    expect(evictedUnknownReason.res.kind).toBe("blocked");
+    if (evictedUnknownReason.res.kind === "blocked") {
+      expect(evictedUnknownReason.res.problems[0]?.message).toContain("CI failed after queue rebase");
+    }
 
-    const evictedConflict = await assess({
+    const evictedConflictLabel = await assess({
       root: issueData(7, { body: NO_CODE }),
       merged: [7],
+      queueMode: labelQueue,
       pr: {
         labels: [MERGE_QUEUE_LABELS.actionRequired],
         mergeable: "CONFLICTING",
         ...GREEN,
-        comments: [comment(2, "Conflict with main")],
+        comments: [comment(2, `<!-- merge-queue:evicted head=${H1} reason=conflict -->\nConflict with main`)],
       },
     });
-    expect(evictedConflict.res.kind).toBe("needs_conflict_resolution");
-    if (evictedConflict.res.kind === "needs_conflict_resolution") {
-      expect(evictedConflict.res.conflicts[0]?.detail).toContain("Conflict with main");
-    }
+    expect(evictedConflictLabel.res).toEqual({
+      kind: "needs_queue_begin",
+      prs: [appPr],
+      openPrHeads: `acme/app@${H1}`,
+    });
 
     const evictedGreen = await assess({
       root: issueData(7, { body: NO_CODE }),
@@ -1019,13 +1047,14 @@ describe("assessTransit judges a transit from its items to the landing", () => {
       kind: "ready_to_land",
       treePrs: [{ repo, pr: appPr }],
       repos: [repo],
+      openPrHeads: `acme/app@${H2}`,
     });
   });
 
   test("recoverable label-queue evictions re-enter via needs_queue_begin up to the per-HEAD limit, while non-recoverable or repeated evictions block", async () => {
     const labelQueue = async () => "label" as const;
 
-    for (const reason of ["stale-transaction", "checks_failed", "patch_changed", "checks_cancelled"] as const) {
+    for (const reason of ["conflict", "stale-transaction", "checks_failed", "patch_changed", "checks_cancelled"] as const) {
       const recovered = await assess({
         root: issueData(7, { body: NO_CODE }),
         merged: [7],
@@ -1037,7 +1066,7 @@ describe("assessTransit judges a transit from its items to the landing", () => {
           comments: [comment(1, `<!-- merge-queue:evicted head=${H1} reason=${reason} -->\nevicted: ${reason}`)],
         },
       });
-      expect(recovered.res).toEqual({ kind: "needs_queue_begin", prs: [appPr] });
+      expect(recovered.res).toEqual({ kind: "needs_queue_begin", prs: [appPr], openPrHeads: `acme/app@${H1}` });
     }
 
     const repeated = await assess({
@@ -1095,7 +1124,7 @@ describe("assessTransit judges a transit from its items to the landing", () => {
         labels: [GHC_LABEL, MERGE_QUEUE_LABELS.preparing, MERGE_QUEUE_LABELS.processing],
         mergeable: "MERGEABLE",
       }),
-    ).toEqual({ kind: "transaction_active", mode: "label", conflict: null });
+    ).toEqual({ kind: "transaction_active", mode: "label", conflict: null, rebasing: false, unsettledCache: false });
 
     expect(
       prMergeQueueState({
@@ -1107,33 +1136,81 @@ describe("assessTransit judges a transit from its items to the landing", () => {
       kind: "transaction_active",
       mode: "label",
       conflict: "acme/app#12 在 merge queue 事务中与目标分支存在合并冲突",
-    });
-
-    const conflictMarkerH1 = `<!-- merge-queue:conflict head=${H1} -->\nAuto-rebase conflict on src/a.ts`;
-    expect(
-      prMergeQueueState({
-        ...dummyPr([comment(1, conflictMarkerH1)]),
-        headRefOid: H1,
-        labels: [GHC_LABEL, MERGE_QUEUE_LABELS.preparing, MERGE_QUEUE_LABELS.processing],
-        mergeable: "MERGEABLE",
-      }),
-    ).toEqual({
-      kind: "transaction_active",
-      mode: "label",
-      conflict: "Auto-rebase conflict on src/a.ts",
+      rebasing: false,
+      unsettledCache: false,
     });
 
     expect(
-      prMergeQueueState({
-        ...dummyPr([comment(1, conflictMarkerH1)]),
-        headRefOid: H2,
-        labels: [GHC_LABEL, MERGE_QUEUE_LABELS.preparing, MERGE_QUEUE_LABELS.processing],
-        mergeable: "MERGEABLE",
-      }),
+      prMergeQueueState(
+        {
+          ...dummyPr([]),
+          labels: [GHC_LABEL, MERGE_QUEUE_LABELS.preparing, MERGE_QUEUE_LABELS.processing],
+          mergeable: "CONFLICTING",
+          mergeStateStatus: "DIRTY",
+        },
+        0,
+      ),
     ).toEqual({
       kind: "transaction_active",
       mode: "label",
       conflict: null,
+      rebasing: false,
+      unsettledCache: true,
+    });
+
+    expect(
+      prMergeQueueState(
+        {
+          ...dummyPr([]),
+          labels: [GHC_LABEL, MERGE_QUEUE_LABELS.preparing, MERGE_QUEUE_LABELS.processing],
+          mergeable: "MERGEABLE",
+          mergeStateStatus: "BEHIND",
+        },
+        2,
+      ),
+    ).toEqual({
+      kind: "transaction_active",
+      mode: "label",
+      conflict: null,
+      rebasing: true,
+      unsettledCache: false,
+    });
+
+    const conflictMarkerH1 = `<!-- merge-queue:conflict head=${H1} -->\nAuto-rebase conflict on src/a.ts`;
+    expect(
+      prMergeQueueState(
+        {
+          ...dummyPr([comment(1, conflictMarkerH1)]),
+          headRefOid: H1,
+          labels: [GHC_LABEL, MERGE_QUEUE_LABELS.preparing, MERGE_QUEUE_LABELS.processing],
+          mergeable: "MERGEABLE",
+        },
+        1,
+      ),
+    ).toEqual({
+      kind: "transaction_active",
+      mode: "label",
+      conflict: "Auto-rebase conflict on src/a.ts",
+      rebasing: false,
+      unsettledCache: false,
+    });
+
+    expect(
+      prMergeQueueState(
+        {
+          ...dummyPr([comment(1, conflictMarkerH1)]),
+          headRefOid: H2,
+          labels: [GHC_LABEL, MERGE_QUEUE_LABELS.preparing, MERGE_QUEUE_LABELS.processing],
+          mergeable: "MERGEABLE",
+        },
+        0,
+      ),
+    ).toEqual({
+      kind: "transaction_active",
+      mode: "label",
+      conflict: null,
+      rebasing: false,
+      unsettledCache: false,
     });
 
     expect(
@@ -1147,10 +1224,12 @@ describe("assessTransit judges a transit from its items to the landing", () => {
       kind: "transaction_active",
       mode: "label",
       conflict: null,
+      rebasing: false,
+      unsettledCache: false,
     });
   });
 
-  test("assessTransit handles transactional label queue: queued_for_turn waits, idle triggers needs_queue_begin, active conflict blocks, and clean active runs CI/evidence/ready_to_land", async () => {
+  test("assessTransit handles transactional label queue: queued_for_turn waits, idle triggers needs_queue_begin, active conflict fixes inside lock, and clean active runs CI/evidence/ready_to_land", async () => {
     const labelQueue = async () => "label" as const;
 
     const queued = await assess({
@@ -1165,6 +1244,7 @@ describe("assessTransit judges a transit from its items to the landing", () => {
     expect(queued.res).toEqual({
       kind: "waiting_merge_queue",
       prs: [{ pr: appPr, mode: "label", state: "queued_for_turn" }],
+      openPrHeads: `acme/app@${H1}`,
     });
     expect(queued.judged).toEqual([]);
 
@@ -1177,6 +1257,7 @@ describe("assessTransit judges a transit from its items to the landing", () => {
     expect(idleNeedsBegin.res).toEqual({
       kind: "needs_queue_begin",
       prs: [appPr],
+      openPrHeads: `acme/app@${H1}`,
     });
 
     const directIdleReady = await assess({
@@ -1189,12 +1270,14 @@ describe("assessTransit judges a transit from its items to the landing", () => {
       kind: "ready_to_land",
       treePrs: [{ repo, pr: appPr }],
       repos: [repo],
+      openPrHeads: `acme/app@${H1}`,
     });
 
     const activeConflict = await assess({
       root: issueData(7, { body: STANDARD }),
       merged: [7],
       queueMode: labelQueue,
+      prBehindBy: async () => 1,
       pr: {
         labels: [GHC_LABEL, MERGE_QUEUE_LABELS.preparing, MERGE_QUEUE_LABELS.processing],
         mergeable: "CONFLICTING",
@@ -1205,7 +1288,7 @@ describe("assessTransit judges a transit from its items to the landing", () => {
     expect(activeConflict.res.kind).toBe("needs_conflict_resolution");
     if (activeConflict.res.kind === "needs_conflict_resolution") {
       expect(activeConflict.res.conflicts[0]?.detail).toContain("Conflict in src/app.ts");
-      expect(activeConflict.res.releaseQueuePrs).toEqual([appPr]);
+      expect("releaseQueuePrs" in activeConflict.res).toBe(false);
     }
     expect(activeConflict.judged).toEqual([]);
 
@@ -1213,6 +1296,7 @@ describe("assessTransit judges a transit from its items to the landing", () => {
       root: issueData(7, { body: STANDARD }),
       merged: [7],
       queueMode: labelQueue,
+      prBehindBy: async () => 0,
       pr: {
         labels: [GHC_LABEL, MERGE_QUEUE_LABELS.preparing, MERGE_QUEUE_LABELS.processing],
         checks: [{ name: "test", state: "failure" }],
@@ -1223,6 +1307,7 @@ describe("assessTransit judges a transit from its items to the landing", () => {
       head: `acme/app@${H1}`,
       failedChecks: ["test"],
       prs: [appPr],
+      openPrHeads: `acme/app@${H1}`,
     });
 
     const outcome = outcomeOf(STANDARD);
@@ -1230,6 +1315,7 @@ describe("assessTransit judges a transit from its items to the landing", () => {
       root: issueData(7, { body: STANDARD }),
       merged: [7],
       queueMode: labelQueue,
+      prBehindBy: async () => 0,
       check: checkOf(outcome, proofsFor(outcome).missing, { complete: false, reasons: ["no record"], nextActions: ["ghc ev run"] }),
       pr: {
         labels: [GHC_LABEL, MERGE_QUEUE_LABELS.preparing, MERGE_QUEUE_LABELS.processing],
@@ -1242,6 +1328,7 @@ describe("assessTransit judges a transit from its items to the landing", () => {
       root: issueData(7, { body: NO_CODE }),
       merged: [7],
       queueMode: labelQueue,
+      prBehindBy: async () => 0,
       pr: {
         labels: [GHC_LABEL, MERGE_QUEUE_LABELS.preparing, MERGE_QUEUE_LABELS.processing],
         ...GREEN,
@@ -1251,6 +1338,7 @@ describe("assessTransit judges a transit from its items to the landing", () => {
       kind: "ready_to_land",
       treePrs: [{ repo, pr: appPr }],
       repos: [repo],
+      openPrHeads: `acme/app@${H1}`,
     });
   });
 
@@ -1292,64 +1380,157 @@ describe("assessTransit judges a transit from its items to the landing", () => {
     ]);
   });
 
-  test("assessTransit prioritizes active and CONFLICTING PR conflicts over waiting_merge_queue and reports held queue PRs for lock release", async () => {
+  test("assessTransit enforces strict Ordered 2PL, lock-held conflict fix, behind/settling waits, dynamic rank-inversion release, and commit-phase completion", async () => {
     const labelQueue = async () => "label" as const;
     const libPr: Ref = { repo: libRepo, number: 91 };
     const lib: IssueData = { ...issueData(22, { body: issueText(true, "acme/lib"), parent: ref }), ref: { repo: libRepo, number: 22 } };
+    const behindCalls: string[] = [];
+    const trackBehind =
+      (byRepo: Readonly<Record<string, number>>) =>
+      async (r: Ref): Promise<number> => {
+        behindCalls.push(refKey(r));
+        return byRepo[refKey(r)] ?? 0;
+      };
 
-    const multiActiveAndQueued = await assess({
+    const bothIdle = await assess({
       root: issueData(7, { body: NO_CODE }),
       subs: [lib],
       merged: [7, 22],
       queueMode: labelQueue,
-      pr: {
-        labels: [GHC_LABEL, MERGE_QUEUE_LABELS.preparing, MERGE_QUEUE_LABELS.ready, MERGE_QUEUE_LABELS.processing],
-        mergeable: "CONFLICTING",
-        comments: [comment(1, `<!-- merge-queue:conflict head=${H1} -->\n6 files conflict on main`)],
-      },
-      libPr: {
-        labels: [GHC_LABEL, MERGE_QUEUE_LABELS.preparing, MERGE_QUEUE_LABELS.ready],
-        mergeable: "CONFLICTING",
-      },
+      prBehindBy: trackBehind({}),
+      pr: { labels: [GHC_LABEL], mergeable: "CONFLICTING" },
+      libPr: { labels: [GHC_LABEL], mergeable: "CONFLICTING" },
     });
-    expect(multiActiveAndQueued.res.kind).toBe("needs_conflict_resolution");
-    if (multiActiveAndQueued.res.kind === "needs_conflict_resolution") {
-      expect(multiActiveAndQueued.res.conflicts.map((c) => refKey(c.pr))).toContain("acme/app#90");
-      expect(multiActiveAndQueued.res.conflicts.map((c) => refKey(c.pr))).toContain("acme/lib#91");
-      expect(multiActiveAndQueued.res.conflicts.some((c) => c.detail.includes("6 files conflict on main"))).toBe(true);
-      expect(multiActiveAndQueued.res.releaseQueuePrs).toEqual([libPr, appPr]);
-    }
+    expect(bothIdle.res).toEqual({
+      kind: "needs_queue_begin",
+      prs: [appPr],
+      openPrHeads: `acme/app@${H1},acme/lib@${HL}`,
+    });
+    expect(behindCalls).toEqual([]);
 
-    const activeConflictWithCleanQueued = await assess({
+    const appQueuedLibIdle = await assess({
       root: issueData(7, { body: NO_CODE }),
       subs: [lib],
       merged: [7, 22],
       queueMode: labelQueue,
+      prBehindBy: trackBehind({}),
+      pr: { labels: [GHC_LABEL, MERGE_QUEUE_LABELS.preparing, MERGE_QUEUE_LABELS.ready], mergeable: "CONFLICTING" },
+      libPr: { labels: [GHC_LABEL], ...GREEN },
+    });
+    expect(appQueuedLibIdle.res).toEqual({
+      kind: "waiting_merge_queue",
+      prs: [{ pr: appPr, mode: "label", state: "queued_for_turn" }],
+      openPrHeads: `acme/app@${H1},acme/lib@${HL}`,
+    });
+    expect(behindCalls).toEqual([]);
+
+    const appBehindRebasing = await assess({
+      root: issueData(7, { body: NO_CODE }),
+      subs: [lib],
+      merged: [7, 22],
+      queueMode: labelQueue,
+      prBehindBy: trackBehind({ "acme/app#90": 2 }),
+      pr: {
+        labels: [GHC_LABEL, MERGE_QUEUE_LABELS.preparing, MERGE_QUEUE_LABELS.processing],
+        mergeable: "MERGEABLE",
+        mergeStateStatus: "BEHIND",
+      },
+      libPr: { labels: [GHC_LABEL], ...GREEN },
+    });
+    expect(appBehindRebasing.res).toEqual({
+      kind: "waiting_merge_queue",
+      prs: [{ pr: appPr, mode: "label", state: "rebasing" }],
+      openPrHeads: `acme/app@${H1},acme/lib@${HL}`,
+    });
+    expect(behindCalls).toEqual(["acme/app#90"]);
+
+    const appStaleDirty = await assess({
+      root: issueData(7, { body: NO_CODE }),
+      subs: [lib],
+      merged: [7, 22],
+      queueMode: labelQueue,
+      prBehindBy: trackBehind({ "acme/app#90": 0 }),
+      pr: {
+        labels: [GHC_LABEL, MERGE_QUEUE_LABELS.preparing, MERGE_QUEUE_LABELS.processing],
+        mergeable: "CONFLICTING",
+        mergeStateStatus: "DIRTY",
+      },
+      libPr: { labels: [GHC_LABEL], ...GREEN },
+    });
+    expect(appStaleDirty.res).toEqual({
+      kind: "waiting_merge_queue",
+      prs: [{ pr: appPr, mode: "label", state: "settling" }],
+      openPrHeads: `acme/app@${H1},acme/lib@${HL}`,
+    });
+
+    const appActiveConflict = await assess({
+      root: issueData(7, { body: NO_CODE }),
+      subs: [lib],
+      merged: [7, 22],
+      queueMode: labelQueue,
+      prBehindBy: trackBehind({ "acme/app#90": 1 }),
       pr: {
         labels: [GHC_LABEL, MERGE_QUEUE_LABELS.preparing, MERGE_QUEUE_LABELS.processing],
         mergeable: "MERGEABLE",
         comments: [comment(1, `<!-- merge-queue:conflict head=${H1} -->\nConflict in src/index.ts`)],
       },
-      libPr: {
-        labels: [GHC_LABEL, MERGE_QUEUE_LABELS.preparing, MERGE_QUEUE_LABELS.ready],
-        mergeable: "MERGEABLE",
-      },
+      libPr: { labels: [GHC_LABEL], ...GREEN },
     });
-    expect(activeConflictWithCleanQueued.res.kind).toBe("needs_conflict_resolution");
-    if (activeConflictWithCleanQueued.res.kind === "needs_conflict_resolution") {
-      expect(activeConflictWithCleanQueued.res.conflicts[0]?.detail).toContain("Conflict in src/index.ts");
-      expect(activeConflictWithCleanQueued.res.releaseQueuePrs).toEqual([libPr, appPr]);
+    expect(appActiveConflict.res.kind).toBe("needs_conflict_resolution");
+    if (appActiveConflict.res.kind === "needs_conflict_resolution") {
+      expect(appActiveConflict.res.conflicts).toHaveLength(1);
+      expect(refKey(appActiveConflict.res.conflicts[0]!.pr)).toBe("acme/app#90");
+      expect(appActiveConflict.res.conflicts[0]?.detail).toContain("Conflict in src/index.ts");
     }
 
-    const queuedConflictingWithHealthyLocked = await assess({
+    const rankInversion = await assess({
       root: issueData(7, { body: NO_CODE }),
       subs: [lib],
       merged: [7, 22],
       queueMode: labelQueue,
+      prBehindBy: trackBehind({ "acme/lib#91": 0 }),
+      pr: { labels: [GHC_LABEL], ...GREEN },
+      libPr: {
+        labels: [GHC_LABEL, MERGE_QUEUE_LABELS.preparing, MERGE_QUEUE_LABELS.processing],
+        mergeable: "MERGEABLE",
+        ...GREEN,
+      },
+    });
+    expect(rankInversion.res.kind).toBe("needs_queue_release");
+    if (rankInversion.res.kind === "needs_queue_release") {
+      expect(rankInversion.res.prs).toEqual([libPr]);
+    }
+
+    const appAlignedLibBegin = await assess({
+      root: issueData(7, { body: NO_CODE }),
+      subs: [lib],
+      merged: [7, 22],
+      queueMode: labelQueue,
+      prBehindBy: trackBehind({ "acme/app#90": 0 }),
       pr: {
-        labels: [GHC_LABEL, MERGE_QUEUE_LABELS.preparing, MERGE_QUEUE_LABELS.ready],
-        mergeable: "CONFLICTING",
-        comments: [comment(2, `<!-- merge-queue:conflict head=${H1} -->\nConflict in app.ts`)],
+        labels: [GHC_LABEL, MERGE_QUEUE_LABELS.preparing, MERGE_QUEUE_LABELS.processing],
+        mergeable: "MERGEABLE",
+        mergeStateStatus: "CLEAN",
+        ...GREEN,
+      },
+      libPr: { labels: [GHC_LABEL], ...GREEN },
+    });
+    expect(appAlignedLibBegin.res).toEqual({
+      kind: "needs_queue_begin",
+      prs: [libPr],
+      openPrHeads: `acme/app@${H1},acme/lib@${HL}`,
+    });
+
+    const commitPhaseRemainingPrep = await assess({
+      root: issueData(7, { body: NO_CODE }),
+      subs: [lib],
+      merged: [7, 22],
+      queueMode: labelQueue,
+      prBehindBy: trackBehind({ "acme/lib#91": 0 }),
+      pr: {
+        labels: [GHC_LABEL, MERGE_QUEUE_LABELS.processing],
+        mergeable: "MERGEABLE",
+        ...GREEN,
       },
       libPr: {
         labels: [GHC_LABEL, MERGE_QUEUE_LABELS.preparing, MERGE_QUEUE_LABELS.processing],
@@ -1357,39 +1538,44 @@ describe("assessTransit judges a transit from its items to the landing", () => {
         ...GREEN,
       },
     });
-    expect(queuedConflictingWithHealthyLocked.res.kind).toBe("needs_conflict_resolution");
-    if (queuedConflictingWithHealthyLocked.res.kind === "needs_conflict_resolution") {
-      expect(refKey(queuedConflictingWithHealthyLocked.res.conflicts[0]!.pr)).toBe("acme/app#90");
-      expect(queuedConflictingWithHealthyLocked.res.conflicts[0]?.detail).toContain("Conflict in app.ts");
-      expect(queuedConflictingWithHealthyLocked.res.releaseQueuePrs).toEqual([libPr, appPr]);
-    }
+    expect(commitPhaseRemainingPrep.res.kind).toBe("ready_to_land");
 
-    const inQueueConflicting = await assess({
+    const commitPhaseHighHeldWait = await assess({
       root: issueData(7, { body: NO_CODE }),
-      merged: [7],
-      pr: {
-        labels: [GHC_LABEL, MERGE_QUEUE_LABELS.ready],
-        mergeable: "CONFLICTING",
-      },
-    });
-    expect(inQueueConflicting.res.kind).toBe("needs_conflict_resolution");
-    if (inQueueConflicting.res.kind === "needs_conflict_resolution") {
-      expect(inQueueConflicting.res.releaseQueuePrs).toEqual([appPr]);
-    }
-
-    const idleConflictingLabelRepo = await assess({
-      root: issueData(7, { body: NO_CODE }),
-      merged: [7],
+      subs: [lib],
+      merged: [7, 22],
       queueMode: labelQueue,
       pr: {
-        labels: [GHC_LABEL],
-        mergeable: "CONFLICTING",
+        labels: [GHC_LABEL, MERGE_QUEUE_LABELS.actionRequired],
+        comments: [comment(2, `<!-- merge-queue:evicted head=${H1} reason=conflict -->\nevicted`)],
+      },
+      libPr: {
+        labels: [GHC_LABEL, MERGE_QUEUE_LABELS.processing],
+        ...GREEN,
       },
     });
-    expect(idleConflictingLabelRepo.res.kind).toBe("needs_conflict_resolution");
-    if (idleConflictingLabelRepo.res.kind === "needs_conflict_resolution") {
-      expect(idleConflictingLabelRepo.res.releaseQueuePrs).toBeUndefined();
-    }
+    expect(commitPhaseHighHeldWait.res).toEqual({
+      kind: "waiting_merge_queue",
+      prs: [{ pr: libPr, mode: "label", state: "processing" }],
+      openPrHeads: `acme/app@${H1},acme/lib@${HL}`,
+    });
+
+    const commitPhaseAfterHighMerged = await assess({
+      root: issueData(7, { body: NO_CODE }),
+      subs: [lib],
+      merged: [7, 22],
+      mergedRepos: [libRepo],
+      queueMode: labelQueue,
+      pr: {
+        labels: [GHC_LABEL, MERGE_QUEUE_LABELS.actionRequired],
+        comments: [comment(2, `<!-- merge-queue:evicted head=${H1} reason=conflict -->\nevicted`)],
+      },
+    });
+    expect(commitPhaseAfterHighMerged.res).toEqual({
+      kind: "needs_queue_begin",
+      prs: [appPr],
+      openPrHeads: `acme/app@${H1}`,
+    });
   });
 
   test("releaseTransitTransaction removes ready, processing, and preparing labels in safe order for each PR", async () => {
@@ -1415,8 +1601,9 @@ describe("assessTransit judges a transit from its items to the landing", () => {
     ]);
   });
 
-  test("openHeldTransitPrs returns only open transit PRs holding merge-queue lock labels across graph repos", async () => {
-    const libPrHeld: Ref = { repo: libRepo, number: 91 };
+  test("openHeldTransitPrs returns only open transit PRs carrying uncommitted preparing label across graph repos", async () => {
+    const libPrCommitted: Ref = { repo: libRepo, number: 91 };
+    const libPrQueuedPrep: Ref = { repo: libRepo, number: 95 };
     const appPrIdle: Ref = { repo, number: 92 };
     const appPrMerged: Ref = { repo, number: 93 };
     const appPrActionOnly: Ref = { repo, number: 94 };
@@ -1435,16 +1622,17 @@ describe("assessTransit judges a transit from its items to the landing", () => {
     const snapshots = new Map<string, { state: "OPEN" | "CLOSED" | "MERGED"; labels: readonly string[] }>([
       [refKey(appPr), { state: "OPEN", labels: [GHC_LABEL, MERGE_QUEUE_LABELS.preparing, MERGE_QUEUE_LABELS.processing] }],
       [refKey(appPrIdle), { state: "OPEN", labels: [GHC_LABEL] }],
-      [refKey(appPrMerged), { state: "MERGED", labels: [GHC_LABEL, MERGE_QUEUE_LABELS.processing] }],
+      [refKey(appPrMerged), { state: "MERGED", labels: [GHC_LABEL, MERGE_QUEUE_LABELS.preparing, MERGE_QUEUE_LABELS.processing] }],
       [refKey(appPrActionOnly), { state: "OPEN", labels: [GHC_LABEL, MERGE_QUEUE_LABELS.actionRequired] }],
-      [refKey(libPrHeld), { state: "OPEN", labels: [GHC_LABEL, MERGE_QUEUE_LABELS.ready] }],
+      [refKey(libPrCommitted), { state: "OPEN", labels: [GHC_LABEL, MERGE_QUEUE_LABELS.processing] }],
+      [refKey(libPrQueuedPrep), { state: "OPEN", labels: [GHC_LABEL, MERGE_QUEUE_LABELS.preparing, MERGE_QUEUE_LABELS.ready] }],
     ]);
     const queriedStates: string[] = [];
     const held = await openHeldTransitPrs(g, {
       prsFrom: async (r, head, state) => {
         expect(head).toBe(TRANSIT);
         queriedStates.push(state);
-        return sameRepo(r, repo) ? [appPr, appPrIdle, appPrMerged, appPrActionOnly, appPr] : [libPrHeld];
+        return sameRepo(r, repo) ? [appPr, appPrIdle, appPrMerged, appPrActionOnly, appPr] : [libPrCommitted, libPrQueuedPrep];
       },
       prQueueSnapshot: async (prRef) => {
         const snap = snapshots.get(refKey(prRef));
@@ -1461,7 +1649,7 @@ describe("assessTransit judges a transit from its items to the landing", () => {
       },
     });
     expect(queriedStates).toEqual(["open", "open"]);
-    expect(held).toEqual([appPr, libPrHeld]);
+    expect(held).toEqual([appPr, libPrQueuedPrep]);
   });
 
   test("assessTransit returns needs_transit_pr_sync when an open transit PR is missing a newly attached sub-issue Closes line", async () => {
@@ -1480,6 +1668,7 @@ describe("assessTransit judges a transit from its items to the landing", () => {
     expect(missing.res).toEqual({
       kind: "needs_transit_pr_sync",
       prs: [{ pr: appPr, missing: [sub21.ref] }],
+      openPrHeads: `acme/app@${H1}`,
     });
     expect(missing.judged).toEqual([]);
 
@@ -1498,6 +1687,7 @@ describe("assessTransit judges a transit from its items to the landing", () => {
       kind: "ready_to_land",
       treePrs: [{ repo, pr: appPr }],
       repos: [repo],
+      openPrHeads: `acme/app@${H1}`,
     });
   });
 

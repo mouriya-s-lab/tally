@@ -9,8 +9,10 @@ import {
   getPr,
   hasGhcLabel,
   type IssueData,
+  KEEPALIVE_MARKER,
   MERGE_QUEUE_LABELS,
   type MergeQueueMode,
+  postQueueKeepalive,
   type PrChecks,
   type PrData,
   prChecks,
@@ -251,6 +253,7 @@ export type LandDeps = {
   readonly removeLabel?: (ref: Ref, label: string) => Promise<void>;
   readonly prQueueSnapshot?: (ref: Ref) => Promise<PrQueueSnapshot>;
   readonly prMergeable?: (ref: Ref) => Promise<PrData["mergeable"]>;
+  readonly postQueueKeepalive?: (ref: Ref) => Promise<void>;
 };
 
 const LAND_DEPS: LandDeps = {
@@ -275,6 +278,7 @@ const LAND_DEPS: LandDeps = {
   removeLabel,
   prQueueSnapshot,
   prMergeable,
+  postQueueKeepalive,
 };
 
 export async function waitMergeable(
@@ -672,6 +676,24 @@ async function verifyDirectTransitPr(
   return d;
 }
 
+const LEASE_RENEW_THRESHOLD_MS = 4500 * 1000;
+
+function latestQueueActivityMs(pr: PrData): number | null {
+  let latest: number | null = null;
+  if (pr.headCommittedAt !== undefined) {
+    const parsed = Date.parse(pr.headCommittedAt);
+    if (Number.isFinite(parsed)) latest = parsed;
+  }
+  for (const c of pr.comments) {
+    if (!c.body.includes(KEEPALIVE_MARKER)) continue;
+    const parsed = Date.parse(c.createdAt);
+    if (Number.isFinite(parsed) && (latest === null || parsed > latest)) {
+      latest = parsed;
+    }
+  }
+  return latest;
+}
+
 export async function landTreeDetailed(root: Ref, o: TreeLandOptions, deps: LandDeps = LAND_DEPS, tree: TreeDeps = TREE_DEPS): Promise<TreeLandOutcome> {
   const rootIssue = await tree.getIssue(root);
   if (!hasGhcLabel(rootIssue.labels)) {
@@ -735,7 +757,7 @@ export async function landTreeDetailed(root: Ref, o: TreeLandOptions, deps: Land
   if (ordered.length === 0) {
     deps.log("tree-prs\t所有 repo 的中转 PR 已合并，跳过合并阶段，直接等待中转根与全部 sub-issue CLOSED\n");
   }
-  const landedPrs: Ref[] = [];
+  const prepared: { readonly step: (typeof ordered)[number]; readonly pr: PrData; readonly mode: MergeQueueMode }[] = [];
   for (const step of ordered) {
     const pr = await tree.getPr(step.pr);
     if (pr.state !== "OPEN") {
@@ -749,69 +771,91 @@ export async function landTreeDetailed(root: Ref, o: TreeLandOptions, deps: Land
       return { kind: "pr_blocked", pr: step.pr, outcome: { kind: "merge_refused", detail } };
     }
     const mode: MergeQueueMode = deps.queueMode ? await deps.queueMode(step.repo, pr) : "direct";
-    switch (mode) {
-      case "native": {
-        if (!pr.isInMergeQueue) {
-          const enqueue = deps.enqueueNative ?? enqueueNativeMergeQueue;
-          const res = await enqueue(pr.nodeId ?? "", pr.headRefOid);
-          if (!res.ok) {
-            deps.log(`merge-queue\t${refKey(step.pr)} 入队失败：${res.output}\n`);
-            return { kind: "pr_blocked", pr: step.pr, outcome: { kind: "merge_refused", detail: res.output } };
-          }
-          deps.log(`merge-queue\t${refKey(step.pr)} 已加入原生 merge queue（${res.output}）\n`);
-        } else {
-          deps.log(`merge-queue\t${refKey(step.pr)} 已在原生 merge queue 中（${pr.mergeQueueEntryState ?? "QUEUED"}）\n`);
-        }
-        if (o.enqueueOnly) {
-          return { kind: "queued", queuedPrs: [{ pr: step.pr, mode: "native" }], landedPrs };
-        }
-        const waited = await pollMergeQueue(step.pr, "native", o, deps);
-        if (waited.kind === "blocked") return { kind: "pr_blocked", pr: step.pr, outcome: waited.outcome };
-        landedPrs.push(step.pr);
-        break;
+    prepared.push({ step, pr, mode });
+  }
+  const directSteps = prepared.filter((p) => p.mode === "direct");
+  const nativeSteps = prepared.filter((p) => p.mode === "native");
+  const labelSteps = prepared.filter((p) => p.mode === "label");
+  const landedPrs: Ref[] = [];
+  for (const { step, pr } of directSteps) {
+    const outcome = await landPipelineDetailed(
+      {
+        ref: step.pr,
+        pr,
+        base: pr.defaultBranch,
+        headRef: pr.headRefName,
+        checkout: null,
+        pollSeconds: o.pollSeconds,
+        timeoutSeconds: o.timeoutSeconds,
+        checks: "await",
+        verify: (_head, settled) => verifyDirectTransitPr(step.pr, status.root, settled, tree),
+        readback: async () => ({ ok: true, detail: "MERGED" }),
+      },
+      deps,
+    );
+    if (outcome.kind !== "merged") return { kind: "pr_blocked", pr: step.pr, outcome };
+    landedPrs.push(step.pr);
+  }
+  const nowMs = deps.now();
+  for (const { step, pr } of labelSteps) {
+    const labels = pr.labels ?? [];
+    if (!labels.includes(MERGE_QUEUE_LABELS.preparing) || !labels.includes(MERGE_QUEUE_LABELS.processing)) continue;
+    const latestActivityMs = latestQueueActivityMs(pr);
+    if (latestActivityMs !== null && nowMs - latestActivityMs >= LEASE_RENEW_THRESHOLD_MS) {
+      await (deps.postQueueKeepalive ?? postQueueKeepalive)(step.pr);
+      deps.log(`merge-queue\t${refKey(step.pr)} 事务租约临近过期，已发送 keepalive 续期\n`);
+    }
+  }
+  const queuedPrs: { readonly pr: Ref; readonly mode: "native" | "label" }[] = [];
+  for (const { step, pr } of nativeSteps) {
+    if (!pr.isInMergeQueue) {
+      const enqueue = deps.enqueueNative ?? enqueueNativeMergeQueue;
+      const res = await enqueue(pr.nodeId ?? "", pr.headRefOid);
+      if (!res.ok) {
+        deps.log(`merge-queue\t${refKey(step.pr)} 入队失败：${res.output}\n`);
+        return { kind: "pr_blocked", pr: step.pr, outcome: { kind: "merge_refused", detail: res.output } };
       }
-      case "label": {
-        const labels = pr.labels ?? [];
-        if (labels.includes(MERGE_QUEUE_LABELS.actionRequired)) {
-          await (deps.removeLabel ?? removeLabel)(step.pr, MERGE_QUEUE_LABELS.actionRequired);
-        }
-        if (labels.includes(MERGE_QUEUE_LABELS.preparing)) {
-          if (!labels.includes(MERGE_QUEUE_LABELS.ready) && !labels.includes(MERGE_QUEUE_LABELS.processing)) {
-            await (deps.addLabel ?? addLabel)(step.pr, MERGE_QUEUE_LABELS.ready);
-          }
-          await (deps.removeLabel ?? removeLabel)(step.pr, MERGE_QUEUE_LABELS.preparing);
-          deps.log(`merge-queue\t${refKey(step.pr)} 已提交事务（移除 ${MERGE_QUEUE_LABELS.preparing}），交由标签 merge queue 落盘\n`);
-        } else if (!labels.includes(MERGE_QUEUE_LABELS.ready) && !labels.includes(MERGE_QUEUE_LABELS.processing)) {
-          await (deps.addLabel ?? addLabel)(step.pr, MERGE_QUEUE_LABELS.ready);
-          deps.log(`merge-queue\t${refKey(step.pr)} 已打标 ${MERGE_QUEUE_LABELS.ready} 进入标签 merge queue\n`);
-        } else {
-          deps.log(`merge-queue\t${refKey(step.pr)} 已在标签 merge queue 提交中\n`);
-        }
-        if (o.enqueueOnly) {
-          return { kind: "queued", queuedPrs: [{ pr: step.pr, mode: "label" }], landedPrs };
-        }
-        const waited = await pollMergeQueue(step.pr, "label", o, deps);
-        if (waited.kind === "blocked") return { kind: "pr_blocked", pr: step.pr, outcome: waited.outcome };
-        landedPrs.push(step.pr);
-        break;
+      deps.log(`merge-queue\t${refKey(step.pr)} 已加入原生 merge queue（${res.output}）\n`);
+    } else {
+      deps.log(`merge-queue\t${refKey(step.pr)} 已在原生 merge queue 中（${pr.mergeQueueEntryState ?? "QUEUED"}）\n`);
+    }
+    if (o.enqueueOnly) {
+      queuedPrs.push({ pr: step.pr, mode: "native" });
+      continue;
+    }
+    const waited = await pollMergeQueue(step.pr, "native", o, deps);
+    if (waited.kind === "blocked") return { kind: "pr_blocked", pr: step.pr, outcome: waited.outcome };
+    landedPrs.push(step.pr);
+  }
+  for (const { step, pr } of labelSteps) {
+    const labels = pr.labels ?? [];
+    if (labels.includes(MERGE_QUEUE_LABELS.actionRequired)) {
+      await (deps.removeLabel ?? removeLabel)(step.pr, MERGE_QUEUE_LABELS.actionRequired);
+    }
+    if (labels.includes(MERGE_QUEUE_LABELS.preparing)) {
+      if (!labels.includes(MERGE_QUEUE_LABELS.ready) && !labels.includes(MERGE_QUEUE_LABELS.processing)) {
+        await (deps.addLabel ?? addLabel)(step.pr, MERGE_QUEUE_LABELS.ready);
       }
-      case "direct": {
-        const outcome = await landPipelineDetailed({
-          ref: step.pr,
-          pr,
-          base: pr.defaultBranch,
-          headRef: pr.headRefName,
-          checkout: null,
-          pollSeconds: o.pollSeconds,
-          timeoutSeconds: o.timeoutSeconds,
-          checks: "await",
-          verify: (_head, settled) => verifyDirectTransitPr(step.pr, status.root, settled, tree),
-          readback: async () => ({ ok: true, detail: "MERGED" }),
-        }, deps);
-        if (outcome.kind !== "merged") return { kind: "pr_blocked", pr: step.pr, outcome };
-        landedPrs.push(step.pr);
-        break;
-      }
+      await (deps.removeLabel ?? removeLabel)(step.pr, MERGE_QUEUE_LABELS.preparing);
+      deps.log(`merge-queue\t${refKey(step.pr)} 已提交事务（移除 ${MERGE_QUEUE_LABELS.preparing}），交由标签 merge queue 落盘\n`);
+    } else if (!labels.includes(MERGE_QUEUE_LABELS.ready) && !labels.includes(MERGE_QUEUE_LABELS.processing)) {
+      await (deps.addLabel ?? addLabel)(step.pr, MERGE_QUEUE_LABELS.ready);
+      deps.log(`merge-queue\t${refKey(step.pr)} 已打标 ${MERGE_QUEUE_LABELS.ready} 进入标签 merge queue\n`);
+    } else {
+      deps.log(`merge-queue\t${refKey(step.pr)} 已在标签 merge queue 提交中\n`);
+    }
+    if (o.enqueueOnly) {
+      queuedPrs.push({ pr: step.pr, mode: "label" });
+    }
+  }
+  if (o.enqueueOnly && queuedPrs.length > 0) {
+    return { kind: "queued", queuedPrs, landedPrs };
+  }
+  if (!o.enqueueOnly) {
+    for (const { step } of labelSteps) {
+      const waited = await pollMergeQueue(step.pr, "label", o, deps);
+      if (waited.kind === "blocked") return { kind: "pr_blocked", pr: step.pr, outcome: waited.outcome };
+      landedPrs.push(step.pr);
     }
   }
   const issues = [status.root.ref, ...status.root.subIssues.map((s) => s.ref)];

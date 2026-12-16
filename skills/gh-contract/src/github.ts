@@ -59,6 +59,8 @@ export const MERGE_QUEUE_LABELS = {
   actionRequired: "merge-queue: action-required",
 } as const;
 
+export const KEEPALIVE_MARKER = "<!-- merge-queue:keepalive -->";
+
 export type MergeQueueMode = "native" | "label" | "direct";
 
 export type PrQueueSnapshot = {
@@ -86,6 +88,8 @@ export type PrData = {
   readonly baseRefName: string;
   readonly baseRefOid: string;
   readonly mergeable: "MERGEABLE" | "CONFLICTING" | "UNKNOWN";
+  readonly mergeStateStatus?: string;
+  readonly headCommittedAt?: string;
   readonly defaultBranch: string;
   readonly checks: readonly Check[];
   readonly closingIssues: readonly Ref[];
@@ -182,16 +186,22 @@ export function parseRollupChecks(nodes: readonly unknown[]): readonly Check[] {
   return [...latest.values()].map((e) => e.check);
 }
 
-function rollupOf(core: Obj): { readonly head: string | null; readonly treeOid: string | null; readonly checks: readonly Check[] } {
+function rollupOf(core: Obj): {
+  readonly head: string | null;
+  readonly committedDate: string | null;
+  readonly treeOid: string | null;
+  readonly checks: readonly Check[];
+} {
   const last = arr(field(obj(field(core, "commits"), "commits"), "nodes"), "commits").at(-1);
-  if (last === undefined) return { head: null, treeOid: null, checks: [] };
+  if (last === undefined) return { head: null, committedDate: null, treeOid: null, checks: [] };
   const commit = obj(field(obj(last, "c"), "commit"), "commit");
   const head = strOrNull(field(commit, "oid"), "commit.oid");
+  const committedDate = strOrNull(field(commit, "committedDate"), "commit.committedDate");
   const tree = objOrNull(field(commit, "tree"), "commit.tree");
   const treeOid = tree === null ? null : strOrNull(field(tree, "oid"), "commit.tree.oid");
   const rollup = objOrNull(field(commit, "statusCheckRollup"), "rollup");
   const nodes = rollup === null ? [] : arr(field(obj(field(rollup, "contexts"), "contexts"), "nodes"), "contexts");
-  return { head, treeOid, checks: parseRollupChecks(nodes) };
+  return { head, committedDate, treeOid, checks: parseRollupChecks(nodes) };
 }
 
 const PAGE = "pageInfo { hasNextPage endCursor }";
@@ -335,12 +345,12 @@ export async function getPr(
   const core = node(
     await gql(
       `query($o:String!,$n:String!,$num:Int!){repository(owner:$o,name:$n){pullRequest(number:$num){
-        id title state isDraft body url headRefOid headRefName baseRefName baseRefOid mergeable
+        id title state isDraft body url headRefOid headRefName baseRefName baseRefOid mergeable mergeStateStatus
         isMergeQueueEnabled isInMergeQueue mergeQueueEntry { state } autoMergeRequest { mergeMethod }
         labels(first:100){ nodes { name } }
         headRepository { name owner { login } }
         repository { defaultBranchRef { name } }
-        commits(last:1){ nodes { commit { oid tree { oid } statusCheckRollup { contexts(last:100){ nodes { __typename
+        commits(last:1){ nodes { commit { oid committedDate tree { oid } statusCheckRollup { contexts(last:100){ nodes { __typename
           ... on CheckRun { databaseId name status conclusion startedAt completedAt checkSuite { workflowRun { workflow { name } } } }
           ... on StatusContext { context state createdAt } } } } } } }
         closingIssuesReferences(first:100){ ${PAGE} nodes { number repository { name owner { login } } } }
@@ -389,6 +399,7 @@ export async function getPr(
   if (state !== "OPEN" && state !== "CLOSED" && state !== "MERGED") throw new EnvError(`unexpected PR state ${state}`);
   const mergeable = str(field(core, "mergeable"), "mergeable");
   if (mergeable !== "MERGEABLE" && mergeable !== "CONFLICTING" && mergeable !== "UNKNOWN") throw new EnvError(`unexpected mergeable ${mergeable}`);
+  const mergeStateStatus = strOrNull(field(core, "mergeStateStatus"), "mergeStateStatus");
   const headRepo = objOrNull(field(core, "headRepository"), "headRepository");
   const rollup = rollupOf(core);
   const checks = rollup.checks;
@@ -418,6 +429,8 @@ export async function getPr(
     baseRefName: str(field(core, "baseRefName"), "baseRefName"),
     baseRefOid: str(field(core, "baseRefOid"), "baseRefOid"),
     mergeable,
+    ...(mergeStateStatus !== null ? { mergeStateStatus } : {}),
+    ...(rollup.committedDate !== null ? { headCommittedAt: rollup.committedDate } : {}),
     defaultBranch: defaultRef === null ? "" : str(field(defaultRef, "name"), "defaultBranchRef.name"),
     checks,
     closingIssues: closing.map((c) => refOf(obj(c, "closing"), "closing")),
@@ -770,6 +783,27 @@ export async function prMergeableRest(
   if (raw === false) return "CONFLICTING";
   if (raw === null || raw === undefined) return "UNKNOWN";
   throw new EnvError(`pull.mergeable: unexpected value ${String(raw)}`);
+}
+
+export async function prBehindBy(
+  ref: Ref,
+  base: string,
+  head: string,
+  deps?: { readonly ghJson?: typeof ghJson },
+): Promise<number | null> {
+  const fetchJson = deps?.ghJson ?? ghJson;
+  const data = obj(
+    await fetchJson(["api", `/repos/${repoKey(ref.repo)}/compare/${encodeURIComponent(base)}...${encodeURIComponent(head)}`]),
+    "compare",
+  );
+  return numOrNull(field(data, "behind_by"), "compare.behind_by");
+}
+
+export async function postQueueKeepalive(
+  ref: Ref,
+  deps?: { readonly postComment?: (ref: Ref, body: string) => Promise<string> },
+): Promise<void> {
+  await (deps?.postComment ?? postComment)(ref, KEEPALIVE_MARKER);
 }
 
 export async function createManagedIssueOnGitHub(

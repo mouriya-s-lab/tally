@@ -253,6 +253,14 @@ export async function objectKind(ref: Ref): Promise<"Issue" | "PullRequest"> {
 
 const COMMENT_FIELDS = "nodes { databaseId author { login } body createdAt url }";
 
+export async function issueState(ref: Ref): Promise<"OPEN" | "CLOSED"> {
+  const data = await graphql(
+    `query($o:String!,$n:String!,$num:Int!){repository(owner:$o,name:$n){issue(number:$num){state}}}`,
+    { o: ref.repo.owner, n: ref.repo.name, num: ref.number },
+  );
+  return state2(field(node(data, "issue"), "state"), "issue.state");
+}
+
 export async function getIssue(ref: Ref): Promise<IssueData> {
   const v = { o: ref.repo.owner, n: ref.repo.name, num: ref.number };
   const core = node(

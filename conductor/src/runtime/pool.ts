@@ -1,7 +1,7 @@
 import { type FSWatcher, watch } from "node:fs";
 import { mkdir, open, readFile, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { getIssue, parseRef, parseRepo, type Ref, refKey, repoKey } from "../../../skills/gh-contract/src/contract/index.ts";
+import { issueState, parseRef, parseRepo, type Ref, refKey, repoKey } from "../../../skills/gh-contract/src/contract/index.ts";
 import { mergeAgendaLaunch } from "../domain/issue-meta.ts";
 import {
 	type AgendaLaunch,
@@ -397,8 +397,7 @@ function poolLaunchToCliArgs(launch: AgendaLaunch): readonly string[] {
 }
 
 export async function isGitHubIssueClosed(ref: Ref): Promise<boolean> {
-	const issue = await getIssue(ref);
-	return issue.state === "CLOSED";
+	return (await issueState(ref)) === "CLOSED";
 }
 
 function normalizeAfter(rootKey: string, after: readonly string[]): Result<readonly string[], string> {
@@ -625,6 +624,41 @@ export async function reconcilePool(options: PoolReconcileOptions): Promise<Resu
 	const isIssueClosed = options.isIssueClosed ?? isGitHubIssueClosed;
 	const checkClosedRoots = options.checkClosedRoots ?? true;
 
+	const prefetchedClosed = new Map<string, boolean | null>();
+	const snap = await loadPoolState(options.dataDir, now).catch(() => null);
+	if (snap?.ok && snap.value.entries.length > 0) {
+		const summariesSnap = await listAgendas(options.dataDir).catch(() => []);
+		const aliveSnap = new Set(summariesSnap.filter((s) => s.daemonAlive).map((s) => s.agendaId));
+		const hasFreeSlot = aliveSnap.size < snap.value.maxParallel;
+		const refsToCheck = new Map<string, Ref>();
+		for (const entry of snap.value.entries) {
+			const ref = parseRef(entry.rootKey);
+			if (ref === null) continue;
+			const agendaId = agendaIdForRef(ref);
+			const alive = aliveSnap.has(agendaId);
+			if (!alive && (checkClosedRoots || (entry.status === "queued" && hasFreeSlot))) {
+				refsToCheck.set(entry.rootKey, ref);
+			}
+			if (!alive && entry.status === "queued" && hasFreeSlot) {
+				for (const depKey of entry.after) {
+					const depRef = parseRef(depKey);
+					if (depRef !== null) refsToCheck.set(depKey, depRef);
+				}
+			}
+		}
+		if (refsToCheck.size > 0) {
+			await Promise.all(
+				[...refsToCheck.entries()].map(async ([key, ref]) => {
+					try {
+						prefetchedClosed.set(key, await isIssueClosed(ref));
+					} catch {
+						prefetchedClosed.set(key, null);
+					}
+				}),
+			);
+		}
+	}
+
 	return withPoolLock(options.dataDir, async () => {
 		const loaded = await loadPoolState(options.dataDir, now);
 		if (!loaded.ok) return loaded;
@@ -658,7 +692,7 @@ export async function reconcilePool(options: PoolReconcileOptions): Promise<Resu
 			}
 		}
 
-		const closedCache = new Map<string, boolean | null>();
+		const closedCache = new Map<string, boolean | null>(prefetchedClosed);
 		const checkClosed = async (ref: Ref): Promise<boolean | null> => {
 			const key = refKey(ref);
 			if (closedCache.has(key)) return closedCache.get(key) ?? null;
@@ -1049,6 +1083,20 @@ export function startPoolScheduler(options: PoolSchedulerOptions): PoolScheduler
 	const rootClosedCheckIntervalMs = options.rootClosedCheckIntervalMs ?? 30_000;
 	const now = options.now ?? Date.now;
 	const log = options.log ?? (() => {});
+	const issueClosedCache = new Map<string, { readonly closed: boolean; readonly at: Millis }>();
+	const makeIssueClosedChecker = (bypassCache: boolean): ((ref: Ref) => Promise<boolean>) =>
+		options.isIssueClosed ??
+		(async (ref: Ref): Promise<boolean> => {
+			const key = refKey(ref);
+			const cached = issueClosedCache.get(key);
+			const current = now();
+			if (!bypassCache && cached !== undefined && (cached.closed || current - cached.at < rootClosedCheckIntervalMs)) {
+				return cached.closed;
+			}
+			const closed = await isGitHubIssueClosed(ref);
+			issueClosedCache.set(key, { closed, at: now() });
+			return closed;
+		});
 
 	let closed = false;
 	let inFlight: Promise<PoolReconcileResult | null> | null = null;
@@ -1092,7 +1140,7 @@ export function startPoolScheduler(options: PoolSchedulerOptions): PoolScheduler
 			dataDir: options.dataDir,
 			configPath: options.configPath,
 			now,
-			isIssueClosed: options.isIssueClosed,
+			isIssueClosed: makeIssueClosedChecker(forceRootClosedCheck),
 			spawn: options.spawn,
 			pause: options.pause,
 			checkClosedRoots,

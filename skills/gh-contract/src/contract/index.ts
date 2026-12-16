@@ -10,6 +10,7 @@ export {
   getIssue,
   getPr,
   hasGhcLabel,
+  issueState,
   MERGE_QUEUE_LABELS,
   type MergeQueueMode,
   postComment,

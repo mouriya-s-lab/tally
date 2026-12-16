@@ -104,7 +104,7 @@ export type TransitAssessment =
   | { readonly kind: "evidence_replayable"; readonly target: Ref; readonly runnableCount: number; readonly manualCount: number; readonly check: CheckResult }
   | { readonly kind: "needs_evidence"; readonly target: Ref; readonly reasons: readonly string[]; readonly nextActions: readonly string[]; readonly check: CheckResult }
   | { readonly kind: "needs_evidence_publish"; readonly target: Ref; readonly reason: string }
-  | { readonly kind: "blocked"; readonly problems: readonly Diagnostic[] }
+  | { readonly kind: "blocked"; readonly problems: readonly Diagnostic[]; readonly releaseQueuePrs?: readonly Ref[] }
   | { readonly kind: "ready_to_land"; readonly treePrs: readonly { readonly repo: Repo; readonly pr: Ref }[]; readonly repos: readonly Repo[] };
 
 export type PublishEvidenceResult =

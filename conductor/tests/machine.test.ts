@@ -425,6 +425,49 @@ describe("transit closure", () => {
 		}
 		expect(stuck.transit.stage.kind).toBe("blocked");
 	});
+
+	test("blocked with releaseQueuePrs plans release_queue_transaction before awaiting_human and bounds retries on failure", () => {
+		const policy = { ...DEFAULT_POLICY, maxRunsWithoutProgress: 2 };
+		const libPr = { repo: { owner: "acme", name: "lib" }, number: 31 };
+		const blockedWithLocks: TransitAssessment = {
+			kind: "blocked",
+			problems: [{ severity: "error", where: "acme/app#30", message: "mergeable = CONFLICTING" }],
+			releaseQueuePrs: [ref(30), libPr],
+		};
+		let state = step(settleItems(initAgenda("t", tree, 0)), blockedWithLocks, 1, policy);
+		expect(state.transit.stage).toEqual({
+			kind: "releasing_queue_transaction",
+			prs: [ref(30), libPr],
+			reason: "acme/app#30: mergeable = CONFLICTING",
+		});
+		const [effect] = planEffects(state, tree, policy, none);
+		expect(effect).toEqual({
+			kind: "release_queue_transaction",
+			targetKey: treeKey,
+			prs: [ref(30), libPr],
+			mark: stageMark(state.transit.stage, null),
+		});
+		expect(deriveAgendaStatus(state, tree, policy, none)).toBe("running");
+
+		state = applyResult(state, { kind: "action_finished", targetKey: treeKey, mark: effect!.mark, note: null }, 2);
+		state = step(
+			state,
+			{ kind: "blocked", problems: [{ severity: "error", where: "acme/app#30", message: "mergeable = CONFLICTING" }] },
+			3,
+			policy,
+		);
+		expect(state.transit.stage).toEqual({ kind: "awaiting_human", reason: "acme/app#30: mergeable = CONFLICTING" });
+		expect(planEffects(state, tree, policy, none)).toEqual([]);
+		expect(deriveAgendaStatus(state, tree, policy, none)).toBe("blocked");
+
+		let stuck = step(settleItems(initAgenda("t", tree, 0)), blockedWithLocks, 10, policy);
+		for (let i = 0; i < 2; i += 1) {
+			const [e] = planEffects(stuck, tree, policy, none);
+			stuck = applyResult(stuck, { kind: "action_finished", targetKey: treeKey, mark: e!.mark, note: "api error" }, 11 + i);
+			stuck = step(stuck, blockedWithLocks, 12 + i, policy);
+		}
+		expect(stuck.transit.stage.kind).toBe("blocked");
+	});
 });
 
 describe("transit CI repair", () => {

@@ -50,6 +50,7 @@ export type TransitStage =
 	| { readonly kind: "waiting_items"; readonly unmerged: readonly string[] }
 	| { readonly kind: "opening_transit_prs"; readonly missingRepos: readonly Repo[] }
 	| { readonly kind: "beginning_queue_transaction"; readonly prs: readonly Ref[] }
+	| { readonly kind: "releasing_queue_transaction"; readonly prs: readonly Ref[]; readonly reason: string }
 	| { readonly kind: "waiting_ci"; readonly reasons: readonly string[] }
 	| {
 			readonly kind: "fixing_ci";
@@ -180,6 +181,12 @@ export type ConductorEffect =
 	  }
 	| {
 			readonly kind: "begin_queue_transaction";
+			readonly targetKey: string;
+			readonly prs: readonly Ref[];
+			readonly mark: string;
+	  }
+	| {
+			readonly kind: "release_queue_transaction";
 			readonly targetKey: string;
 			readonly prs: readonly Ref[];
 			readonly mark: string;

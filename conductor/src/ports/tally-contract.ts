@@ -19,6 +19,7 @@ import {
 	type ReplayOptions,
 	type ReplayReport,
 	type Repo,
+	releaseTransitTransaction,
 	replayTargetEvidence,
 	type TallyGraph,
 	type TallyNodeSpec,
@@ -45,6 +46,7 @@ export type TallyContractPort = {
 	): Promise<TreeLandOutcome>;
 	openTreePrs(rootRef: Ref, repos: readonly Repo[]): Promise<readonly OpenedTreePr[]>;
 	beginTransitTransaction(prs: readonly Ref[]): Promise<void>;
+	releaseTransitTransaction(prs: readonly Ref[]): Promise<void>;
 	recordRunEvidence: typeof evRun;
 	recordAttachEvidence: typeof evAttach;
 };
@@ -61,6 +63,7 @@ export function createLiveTallyContractPort(): TallyContractPort {
 		landTree: landIssueTree,
 		openTreePrs: openMissingTreePrs,
 		beginTransitTransaction,
+		releaseTransitTransaction,
 		recordRunEvidence: evRun,
 		recordAttachEvidence: evAttach,
 	};

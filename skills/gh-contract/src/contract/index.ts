@@ -14,6 +14,7 @@ export {
   type MergeQueueMode,
   postComment,
   type PrQueueSnapshot,
+  removeLabel,
   repoDefaultBranch,
   repoHasLabelMergeQueue,
   repoMergeQueueMode,
@@ -38,6 +39,7 @@ export {
   postReviewVerdict,
   prMergeQueueState,
   publishTargetEvidence,
+  releaseTransitTransaction,
   replayTargetEvidence,
 } from "./probe.ts";
 export type {

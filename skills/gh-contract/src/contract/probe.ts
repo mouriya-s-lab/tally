@@ -17,6 +17,7 @@ import {
   type MergedPr,
   type PrData,
   postComment,
+  removeLabel,
 } from "../github.ts";
 import { codeRepo, type IssueBody, isRootText, outcomesDigest, parseIssue, parseRoot } from "../issue.ts";
 import { type LandOutcome, landPrDetailed, type TreeLandOutcome, landTreeDetailed } from "../land.ts";
@@ -445,13 +446,30 @@ function latestMarkerHead(comments: readonly Comment[], marker: RegExp): string 
   return null;
 }
 
-function latestCommentExcerpt(comments: readonly Comment[]): string {
-  const last = comments.at(-1);
-  if (last === undefined) return "";
-  const stripped = last.body.replace(/<!--[\s\S]*?-->/g, "").replace(/\s+/g, " ").trim();
-  const text = stripped === "" ? last.body.replace(/\s+/g, " ").trim() : stripped;
+function commentExcerpt(comment: Comment): string {
+  const stripped = comment.body.replace(/<!--[\s\S]*?-->/g, "").replace(/\s+/g, " ").trim();
+  const text = stripped === "" ? comment.body.replace(/\s+/g, " ").trim() : stripped;
   if (text === "") return "";
   return text.length > 200 ? `${text.slice(0, 200)}...` : text;
+}
+
+function latestCommentExcerpt(comments: readonly Comment[]): string {
+  const last = comments.at(-1);
+  return last === undefined ? "" : commentExcerpt(last);
+}
+
+function conflictCommentExcerpt(pr: PrData): string | null {
+  const currentHead = pr.headRefOid.toLowerCase();
+  for (let i = pr.comments.length - 1; i >= 0; i -= 1) {
+    const c = pr.comments[i]!;
+    const match = CONFLICT_MARKER.exec(c.body);
+    if (match?.[1] !== undefined) {
+      if (match[1].toLowerCase() !== currentHead) return null;
+      const excerpt = commentExcerpt(c);
+      return excerpt === "" ? null : excerpt;
+    }
+  }
+  return null;
 }
 
 export function prMergeQueueState(pr: PrData): PrMergeQueueState {
@@ -536,6 +554,38 @@ export async function assessTransit(graph: TallyGraph, deps: TreeDeps = TREE_DEP
 
   const openPrs = await Promise.all(status.treePrs.map((t) => d.getPr(t.pr)));
   const mqStates = openPrs.map((pr) => ({ pr, mq: prMergeQueueState(pr) }));
+
+  const conflicts = mqStates.flatMap((x) => {
+    if (x.mq.kind === "transaction_active" && x.mq.conflict !== null) {
+      return [err(refKey(x.pr.ref), `merge queue 事务持有中存在合并冲突，需在中转分支解决冲突：${x.mq.conflict}`)];
+    }
+    if (x.mq.kind === "evicted" && x.pr.mergeable === "CONFLICTING") {
+      return [err(refKey(x.pr.ref), `merge queue 移出且存在合并冲突：${x.mq.detail}`)];
+    }
+    if (x.pr.mergeable === "CONFLICTING") {
+      const excerpt = conflictCommentExcerpt(x.pr);
+      const detail =
+        excerpt === null
+          ? "mergeable = CONFLICTING（存在合并冲突，需在中转分支解决冲突）"
+          : `mergeable = CONFLICTING（存在合并冲突，需在中转分支解决冲突）：${excerpt}`;
+      return [err(refKey(x.pr.ref), detail)];
+    }
+    return [];
+  });
+  if (conflicts.length > 0) {
+    const releaseQueuePrs = openPrs
+      .filter((pr) => {
+        const labels = pr.labels ?? [];
+        return QUEUE_LOCK_LABELS.some((l) => labels.includes(l));
+      })
+      .map((pr) => pr.ref);
+    return {
+      kind: "blocked",
+      problems: conflicts,
+      ...(releaseQueuePrs.length > 0 ? { releaseQueuePrs } : {}),
+    };
+  }
+
   const waitingQueue = mqStates.flatMap((x) => {
     if (x.mq.kind === "in_queue") return [{ pr: x.pr.ref, mode: x.mq.mode, state: x.mq.state }];
     if (x.mq.kind === "queued_for_turn") return [{ pr: x.pr.ref, mode: x.mq.mode, state: "queued_for_turn" }];
@@ -550,18 +600,6 @@ export async function assessTransit(graph: TallyGraph, deps: TreeDeps = TREE_DEP
       if ((await d.queueMode(x.pr.ref.repo, x.pr)) === "label") needsBegin.push(x.pr.ref);
     }
     if (needsBegin.length > 0) return { kind: "needs_queue_begin", prs: needsBegin };
-  }
-
-  const activeConflicts = mqStates.flatMap((x) =>
-    x.mq.kind === "transaction_active" && x.mq.conflict !== null ? [{ pr: x.pr, conflict: x.mq.conflict }] : [],
-  );
-  if (activeConflicts.length > 0) {
-    return {
-      kind: "blocked",
-      problems: activeConflicts.map((x) =>
-        err(refKey(x.pr.ref), `merge queue 事务持有中存在合并冲突，需在中转分支解决冲突：${x.conflict}`),
-      ),
-    };
   }
 
   const checked = openPrs.map((pr) => ({ pr, ...classifyChecks(pr.checks) }));
@@ -579,13 +617,6 @@ export async function assessTransit(graph: TallyGraph, deps: TreeDeps = TREE_DEP
   }
 
   const evicted = mqStates.flatMap((x) => (x.mq.kind === "evicted" ? [{ pr: x.pr, detail: x.mq.detail }] : []));
-  const evictedConflicting = evicted.filter((x) => x.pr.mergeable === "CONFLICTING");
-  if (evictedConflicting.length > 0) {
-    return {
-      kind: "blocked",
-      problems: evictedConflicting.map((x) => err(refKey(x.pr.ref), `merge queue 移出且存在合并冲突：${x.detail}`)),
-    };
-  }
 
   const pending = checked.flatMap((c) => c.pendingChecks.map((name) => `${refKey(c.pr.ref)} ${name}：pending`));
   if (pending.length > 0) return { kind: "waiting_ci", reasons: pending };
@@ -634,6 +665,29 @@ export async function beginTransitTransaction(
       ensured.add(key);
     }
     await deps.addLabels(pr, [MERGE_QUEUE_LABELS.preparing, MERGE_QUEUE_LABELS.ready]);
+  }
+}
+
+export type ReleaseTransactionDeps = {
+  readonly removeLabel: (ref: Ref, label: string) => Promise<void>;
+};
+
+const RELEASE_TRANSACTION_DEPS: ReleaseTransactionDeps = { removeLabel };
+
+const QUEUE_LOCK_LABELS = [
+  MERGE_QUEUE_LABELS.ready,
+  MERGE_QUEUE_LABELS.processing,
+  MERGE_QUEUE_LABELS.preparing,
+] as const;
+
+export async function releaseTransitTransaction(
+  prs: readonly Ref[],
+  deps: ReleaseTransactionDeps = RELEASE_TRANSACTION_DEPS,
+): Promise<void> {
+  for (const pr of prs) {
+    for (const label of QUEUE_LOCK_LABELS) {
+      await deps.removeLabel(pr, label);
+    }
   }
 }
 

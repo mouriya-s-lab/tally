@@ -432,6 +432,39 @@ describe("agenda daemon with real git, store, seat host and an omp rpc peer", ()
 		expect(begunEvent?.detail).toBe("acme/app#30");
 	}, 60_000);
 
+	test("conflicting multi-repo transit releases held queue locks, emits transit_locks_released, and exits blocked", async () => {
+		const r = rig("transit-release-locks", "submit");
+		const libRepo = { owner: "acme", name: "lib" };
+		const libPr = { repo: libRepo, number: 31 };
+		const tree = { ...treeGraph([child(2)], null), repos: [repo, libRepo] };
+		const released: string[] = [];
+		let locksHeld = true;
+		const port = contract({
+			loadGraph: async () => tree,
+			assessItem: async () => merged(r),
+			assessTransit: async (): Promise<TransitAssessment> => ({
+				kind: "blocked",
+				problems: [{ severity: "error", where: "acme/app#30", message: "mergeable = CONFLICTING" }],
+				...(locksHeld ? { releaseQueuePrs: [ref(30), libPr] } : {}),
+			}),
+			releaseTransitTransaction: async (prs) => {
+				released.push(...prs.map(refKey));
+				locksHeld = false;
+			},
+		});
+		const result = await run(r, tree.root, port);
+		expect(result.exitCode).toBe(1);
+		expect(result.state.status).toBe("blocked");
+		expect(result.state.transit.stage).toEqual({
+			kind: "awaiting_human",
+			reason: "acme/app#30: mergeable = CONFLICTING",
+		});
+		expect(released).toEqual(["acme/app#30", "acme/lib#31"]);
+		const releasedEvent = result.events.find((e) => e.kind === "transit_locks_released");
+		expect(releasedEvent?.target).toBe("transit:acme/app#1");
+		expect(releasedEvent?.detail).toBe("acme/app#30, acme/lib#31");
+	}, 60_000);
+
 	test("acceptance evidence for a tree is recorded on the acceptance issue inside a read-only checkout of the transit branch", async () => {
 		const r = rig("acceptance-tree", "acceptance_evidence");
 		const transitSha = r.pushBranch("tree/acme-app-1", "transit.txt");
@@ -824,6 +857,7 @@ const res = await runAgendaDaemon({
 		landTree: async () => { throw new Error("unused"); },
 		openTreePrs: async () => { throw new Error("unused"); },
 		beginTransitTransaction: async () => { throw new Error("unused"); },
+		releaseTransitTransaction: async () => { throw new Error("unused"); },
 		recordRunEvidence: async () => 0,
 		recordAttachEvidence: async () => 0,
 	},

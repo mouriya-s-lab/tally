@@ -160,6 +160,7 @@ function isTransitAction(stage: TransitStage): boolean {
 	switch (stage.kind) {
 		case "opening_transit_prs":
 		case "beginning_queue_transaction":
+		case "releasing_queue_transaction":
 		case "fixing_ci":
 		case "collecting_evidence":
 		case "publishing_evidence":
@@ -334,9 +335,14 @@ export function reconcileTransit(rec: TransitRecord, assessment: TransitAssessme
 					};
 			break;
 		}
-		case "blocked":
-			next = { kind: "awaiting_human", reason: assessment.problems.map((p) => `${p.where}: ${p.message}`).join("；") };
+		case "blocked": {
+			const reason = assessment.problems.map((p) => `${p.where}: ${p.message}`).join("；");
+			next =
+				assessment.releaseQueuePrs !== undefined && assessment.releaseQueuePrs.length > 0
+					? { kind: "releasing_queue_transaction", prs: assessment.releaseQueuePrs, reason }
+					: { kind: "awaiting_human", reason };
 			break;
+		}
 		case "ready_to_land":
 			next = policy.autoLand
 				? { kind: "landing", treePrs: assessment.treePrs.map((t) => refKey(t.pr)) }
@@ -508,6 +514,14 @@ export function planEffects(
 					mark,
 				});
 				break;
+			case "releasing_queue_transaction":
+				effects.push({
+					kind: "release_queue_transaction",
+					targetKey: transit.key,
+					prs: transit.stage.prs,
+					mark,
+				});
+				break;
 			case "replaying_evidence": {
 				const ref = parseRef(transit.stage.target);
 				if (ref !== null) effects.push({ kind: "replay_evidence", targetKey: transit.key, ref, mark });
@@ -611,6 +625,7 @@ export function planEffects(
 			case "waiting_items":
 			case "opening_transit_prs":
 			case "beginning_queue_transaction":
+			case "releasing_queue_transaction":
 			case "waiting_ci":
 			case "waiting_merge_queue":
 			case "replaying_evidence":

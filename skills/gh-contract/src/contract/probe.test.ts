@@ -19,6 +19,7 @@ import {
   type ItemDeps,
   loadTallyGraph,
   prMergeQueueState,
+  releaseTransitTransaction,
 } from "./probe.ts";
 import type { PrSnapshot, TallyGraph, TallyNodeSpec } from "./protocol.ts";
 
@@ -1189,6 +1190,129 @@ describe("assessTransit judges a transit from its items to the landing", () => {
       { ref: { repo, number: 90 }, labels: [MERGE_QUEUE_LABELS.preparing, MERGE_QUEUE_LABELS.ready] },
       { ref: { repo, number: 91 }, labels: [MERGE_QUEUE_LABELS.preparing, MERGE_QUEUE_LABELS.ready] },
       { ref: { repo: libRepo, number: 12 }, labels: [MERGE_QUEUE_LABELS.preparing, MERGE_QUEUE_LABELS.ready] },
+    ]);
+  });
+
+  test("assessTransit prioritizes active and CONFLICTING PR conflicts over waiting_merge_queue and reports held queue PRs for lock release", async () => {
+    const labelQueue = async () => "label" as const;
+    const libPr: Ref = { repo: libRepo, number: 91 };
+    const lib: IssueData = { ...issueData(22, { body: issueText(true, "acme/lib"), parent: ref }), ref: { repo: libRepo, number: 22 } };
+
+    const multiActiveAndQueued = await assess({
+      root: issueData(7, { body: NO_CODE }),
+      subs: [lib],
+      merged: [7, 22],
+      queueMode: labelQueue,
+      pr: {
+        labels: [GHC_LABEL, MERGE_QUEUE_LABELS.preparing, MERGE_QUEUE_LABELS.ready, MERGE_QUEUE_LABELS.processing],
+        mergeable: "CONFLICTING",
+        comments: [comment(1, `<!-- merge-queue:conflict head=${H1} -->\n6 files conflict on main`)],
+      },
+      libPr: {
+        labels: [GHC_LABEL, MERGE_QUEUE_LABELS.preparing, MERGE_QUEUE_LABELS.ready],
+        mergeable: "CONFLICTING",
+      },
+    });
+    expect(multiActiveAndQueued.res.kind).toBe("blocked");
+    if (multiActiveAndQueued.res.kind === "blocked") {
+      expect(multiActiveAndQueued.res.problems.map((p) => p.where)).toContain("acme/app#90");
+      expect(multiActiveAndQueued.res.problems.map((p) => p.where)).toContain("acme/lib#91");
+      expect(multiActiveAndQueued.res.problems.some((p) => p.message.includes("6 files conflict on main"))).toBe(true);
+      expect(multiActiveAndQueued.res.releaseQueuePrs).toEqual([libPr, appPr]);
+    }
+
+    const activeConflictWithCleanQueued = await assess({
+      root: issueData(7, { body: NO_CODE }),
+      subs: [lib],
+      merged: [7, 22],
+      queueMode: labelQueue,
+      pr: {
+        labels: [GHC_LABEL, MERGE_QUEUE_LABELS.preparing, MERGE_QUEUE_LABELS.processing],
+        mergeable: "MERGEABLE",
+        comments: [comment(1, `<!-- merge-queue:conflict head=${H1} -->\nConflict in src/index.ts`)],
+      },
+      libPr: {
+        labels: [GHC_LABEL, MERGE_QUEUE_LABELS.preparing, MERGE_QUEUE_LABELS.ready],
+        mergeable: "MERGEABLE",
+      },
+    });
+    expect(activeConflictWithCleanQueued.res.kind).toBe("blocked");
+    if (activeConflictWithCleanQueued.res.kind === "blocked") {
+      expect(activeConflictWithCleanQueued.res.problems[0]?.message).toContain("Conflict in src/index.ts");
+      expect(activeConflictWithCleanQueued.res.releaseQueuePrs).toEqual([libPr, appPr]);
+    }
+
+    const queuedConflictingWithHealthyLocked = await assess({
+      root: issueData(7, { body: NO_CODE }),
+      subs: [lib],
+      merged: [7, 22],
+      queueMode: labelQueue,
+      pr: {
+        labels: [GHC_LABEL, MERGE_QUEUE_LABELS.preparing, MERGE_QUEUE_LABELS.ready],
+        mergeable: "CONFLICTING",
+        comments: [comment(2, `<!-- merge-queue:conflict head=${H1} -->\nConflict in app.ts`)],
+      },
+      libPr: {
+        labels: [GHC_LABEL, MERGE_QUEUE_LABELS.preparing, MERGE_QUEUE_LABELS.processing],
+        mergeable: "MERGEABLE",
+        ...GREEN,
+      },
+    });
+    expect(queuedConflictingWithHealthyLocked.res.kind).toBe("blocked");
+    if (queuedConflictingWithHealthyLocked.res.kind === "blocked") {
+      expect(queuedConflictingWithHealthyLocked.res.problems[0]?.where).toBe("acme/app#90");
+      expect(queuedConflictingWithHealthyLocked.res.problems[0]?.message).toContain("Conflict in app.ts");
+      expect(queuedConflictingWithHealthyLocked.res.releaseQueuePrs).toEqual([libPr, appPr]);
+    }
+
+    const inQueueConflicting = await assess({
+      root: issueData(7, { body: NO_CODE }),
+      merged: [7],
+      pr: {
+        labels: [GHC_LABEL, MERGE_QUEUE_LABELS.ready],
+        mergeable: "CONFLICTING",
+      },
+    });
+    expect(inQueueConflicting.res.kind).toBe("blocked");
+    if (inQueueConflicting.res.kind === "blocked") {
+      expect(inQueueConflicting.res.releaseQueuePrs).toEqual([appPr]);
+    }
+
+    const idleConflictingLabelRepo = await assess({
+      root: issueData(7, { body: NO_CODE }),
+      merged: [7],
+      queueMode: labelQueue,
+      pr: {
+        labels: [GHC_LABEL],
+        mergeable: "CONFLICTING",
+      },
+    });
+    expect(idleConflictingLabelRepo.res.kind).toBe("blocked");
+    if (idleConflictingLabelRepo.res.kind === "blocked") {
+      expect(idleConflictingLabelRepo.res.releaseQueuePrs).toBeUndefined();
+    }
+  });
+
+  test("releaseTransitTransaction removes ready, processing, and preparing labels in safe order for each PR", async () => {
+    const removed: { ref: Ref; label: string }[] = [];
+    await releaseTransitTransaction(
+      [
+        { repo, number: 90 },
+        { repo: libRepo, number: 91 },
+      ],
+      {
+        removeLabel: async (r, label) => {
+          removed.push({ ref: r, label });
+        },
+      },
+    );
+    expect(removed).toEqual([
+      { ref: { repo, number: 90 }, label: MERGE_QUEUE_LABELS.ready },
+      { ref: { repo, number: 90 }, label: MERGE_QUEUE_LABELS.processing },
+      { ref: { repo, number: 90 }, label: MERGE_QUEUE_LABELS.preparing },
+      { ref: { repo: libRepo, number: 91 }, label: MERGE_QUEUE_LABELS.ready },
+      { ref: { repo: libRepo, number: 91 }, label: MERGE_QUEUE_LABELS.processing },
+      { ref: { repo: libRepo, number: 91 }, label: MERGE_QUEUE_LABELS.preparing },
     ]);
   });
 });

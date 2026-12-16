@@ -2,18 +2,13 @@ import { type FSWatcher, watch } from "node:fs";
 import { mkdir, open, readFile, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { issueState, parseRef, parseRepo, type Ref, refKey, repoKey } from "../../../skills/gh-contract/src/contract/index.ts";
+import { parseResourceSpec, type ResourceSpec, TRANSIT_STAGE_KINDS } from "../domain/dsl.ts";
 import { mergeAgendaLaunch } from "../domain/issue-meta.ts";
-import {
-	type AgendaLaunch,
-	type AgendaState,
-	EMPTY_LAUNCH,
-	type HarnessSpec,
-	type Millis,
-	type Result,
-	type TransitStage,
-} from "../domain/types.ts";
+import { type AgendaLaunch, type AgendaState, EMPTY_LAUNCH, type HarnessSpec, type Millis, type Result } from "../domain/types.ts";
 import { isProcessAlive, lockExclusive } from "../ports/flock.ts";
 import { agendaIdForRef, agendaLockHolder, listAgendas, loadAgendaState } from "./store.ts";
+
+export { parseResourceSpec, type ResourceSpec, TRANSIT_STAGE_KINDS };
 
 export const POOL_STATE_VERSION = 1 as const;
 export const DEFAULT_MAX_PARALLEL = 2;
@@ -40,12 +35,6 @@ export type PoolState = {
 	readonly entries: readonly PoolEntry[];
 	readonly updatedAt: Millis;
 };
-
-export type ResourceSpec =
-	| { readonly raw: string; readonly name: string; readonly mode: "whole" }
-	| { readonly raw: string; readonly name: string; readonly mode: "acceptance" }
-	| { readonly raw: string; readonly name: string; readonly mode: "transit" }
-	| { readonly raw: string; readonly name: string; readonly mode: "stage"; readonly stage: TransitStage["kind"] };
 
 export type PoolAction =
 	| { readonly kind: "started"; readonly rootKey: string; readonly pid: number; readonly logPath: string }
@@ -113,27 +102,8 @@ export type PoolScheduler = {
 	close(): Promise<void>;
 };
 
-const RESOURCE_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const ENV_KEY = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const POOL_STATUSES: readonly PoolEntryStatus[] = ["queued", "running", "paused_for_resource", "paused", "blocked", "stopped"];
-const TRANSIT_STAGE_KINDS: readonly TransitStage["kind"][] = [
-	"waiting_items",
-	"opening_transit_prs",
-	"syncing_transit_prs",
-	"beginning_queue_transaction",
-	"releasing_queue_transaction",
-	"resolving_conflicts",
-	"waiting_ci",
-	"fixing_ci",
-	"replaying_evidence",
-	"collecting_evidence",
-	"publishing_evidence",
-	"landing",
-	"waiting_merge_queue",
-	"done",
-	"awaiting_human",
-	"blocked",
-];
 
 class PoolCodecError extends Error {}
 
@@ -218,37 +188,6 @@ function parseLaunch(v: unknown, path: string): AgendaLaunch {
 		workspace: strOrNull(r.workspace, `${path}.workspace`),
 		repos,
 		env: envRaw,
-	};
-}
-
-export function parseResourceSpec(raw: string): Result<ResourceSpec, string> {
-	const trimmed = raw.trim();
-	if (trimmed === "") return { ok: false, error: "resource tag must be non-empty" };
-	const colon = trimmed.indexOf(":");
-	if (colon < 0) {
-		if (!RESOURCE_NAME.test(trimmed)) {
-			return { ok: false, error: `invalid resource tag "${raw}": expected <name> or <name>:<stage>` };
-		}
-		return { ok: true, value: { raw: trimmed, name: trimmed, mode: "whole" } };
-	}
-	const name = trimmed.slice(0, colon);
-	const scope = trimmed.slice(colon + 1);
-	if (!RESOURCE_NAME.test(name) || scope === "" || scope.includes(":")) {
-		return { ok: false, error: `invalid resource tag "${raw}": expected <name> or <name>:<stage>` };
-	}
-	if (scope === "acceptance") {
-		return { ok: true, value: { raw: `${name}:acceptance`, name, mode: "acceptance" } };
-	}
-	if (scope === "transit") {
-		return { ok: true, value: { raw: `${name}:transit`, name, mode: "transit" } };
-	}
-	const stage = TRANSIT_STAGE_KINDS.find((k) => k === scope);
-	if (stage !== undefined) {
-		return { ok: true, value: { raw: `${name}:${stage}`, name, mode: "stage", stage } };
-	}
-	return {
-		ok: false,
-		error: `invalid resource stage "${scope}" in "${raw}": expected acceptance, transit, or a valid transit stage`,
 	};
 }
 

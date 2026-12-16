@@ -80,6 +80,7 @@ function itemStage(v: unknown, path: string): ItemStage {
 		"publishing",
 		"reviewing",
 		"waiting_mergeable",
+		"waiting_external_deps",
 		"landing",
 		"merged_to_transit",
 		"done",
@@ -103,6 +104,8 @@ function itemStage(v: unknown, path: string): ItemStage {
 		case "waiting_mergeable":
 		case "landing":
 			return { kind, prKey: str(r.prKey, `${path}.prKey`) };
+		case "waiting_external_deps":
+			return { kind, waitingOn: strings(r.waitingOn, `${path}.waitingOn`), reason: str(r.reason, `${path}.reason`) };
 		case "merged_to_transit":
 			return { kind, mergeCommit: str(r.mergeCommit, `${path}.mergeCommit`), prNumber: int(r.prNumber, `${path}.prNumber`) };
 		case "done":
@@ -129,6 +132,7 @@ function transitStage(v: unknown, path: string): TransitStage {
 		"publishing_evidence",
 		"landing",
 		"waiting_merge_queue",
+		"waiting_external_deps",
 		"done",
 		"awaiting_human",
 		"blocked",
@@ -181,6 +185,8 @@ function transitStage(v: unknown, path: string): TransitStage {
 			return { kind, treePrs: strings(r.treePrs, `${path}.treePrs`) };
 		case "waiting_merge_queue":
 			return { kind, prs: strings(r.prs, `${path}.prs`) };
+		case "waiting_external_deps":
+			return { kind, waitingOn: strings(r.waitingOn, `${path}.waitingOn`), reason: str(r.reason, `${path}.reason`) };
 		case "done":
 			return { kind };
 		case "awaiting_human":
@@ -283,10 +289,18 @@ export function parseAgendaState(raw: unknown): Result<AgendaState, string> {
 				version: AGENDA_STATE_VERSION,
 				agendaId: str(r.agendaId, "state.agendaId"),
 				rootKey: str(r.rootKey, "state.rootKey"),
-				status: oneOf<AgendaStatus>(r.status, "state.status", ["running", "paused", "completed", "blocked", "stopped"]),
+				status: oneOf<AgendaStatus>(r.status, "state.status", [
+					"running",
+					"paused",
+					"completed",
+					"blocked",
+					"stopped",
+					"waiting_external_deps",
+				]),
 				launch: launch(r.launch, "state.launch"),
 				pausedAt: intOrNull(r.pausedAt, "state.pausedAt"),
 				graphErrors: strings(r.graphErrors, "state.graphErrors"),
+				waitingOn: r.waitingOn === undefined ? [] : strings(r.waitingOn, "state.waitingOn"),
 				items: keyed(r.items, "state.items", item),
 				transit: transit(r.transit, "state.transit"),
 				activeSeats: keyed(r.activeSeats, "state.activeSeats", seat),

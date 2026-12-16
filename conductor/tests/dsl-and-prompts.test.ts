@@ -1,7 +1,16 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { DEFAULT_OMP_PROFILE, DEFAULT_POLICY, harnessForRole, parseHarnessSpec, parsePolicyYaml } from "../src/domain/dsl.ts";
+import {
+	DEFAULT_OMP_PROFILE,
+	DEFAULT_POLICY,
+	harnessForRole,
+	parseHarnessSpec,
+	parsePolicyYaml,
+	parseResourceSpec,
+	TRANSIT_STAGE_KINDS,
+} from "../src/domain/dsl.ts";
+import { parseIssueConductorMeta } from "../src/domain/issue-meta.ts";
 import { loadPromptTemplate, renderTemplate } from "../src/domain/prompts.ts";
 import { loadConductorConfig } from "../src/runtime/config.ts";
 
@@ -21,8 +30,12 @@ describe("semantic DSL, config, and prompt templates", () => {
 	test("parses concise YAML policy and resolves role overrides", () => {
 		expect(DEFAULT_POLICY.waitStallTimeoutSeconds).toBe(1200);
 		expect(DEFAULT_POLICY.queueWaitStallTimeoutSeconds).toBe(7200);
+		expect(DEFAULT_POLICY.seatToolTimeoutSeconds).toBe(1800);
+		expect(DEFAULT_POLICY.seatMaxRuntimeSeconds).toBe(7200);
 		const yaml = `
 maxConcurrentSeats: 4
+seatToolTimeoutSeconds: 2400
+seatMaxRuntimeSeconds: 5400
 waitStallTimeoutSeconds: 900
 queueWaitStallTimeoutSeconds: 3600
 maxReviewCycles: 2
@@ -43,6 +56,8 @@ routing:
 		expect(parsed.ok).toBe(true);
 		if (!parsed.ok) return;
 		expect(parsed.value.maxConcurrentSeats).toBe(4);
+		expect(parsed.value.seatToolTimeoutSeconds).toBe(2400);
+		expect(parsed.value.seatMaxRuntimeSeconds).toBe(5400);
 		expect(parsed.value.waitStallTimeoutSeconds).toBe(900);
 		expect(parsed.value.queueWaitStallTimeoutSeconds).toBe(3600);
 		expect(parsed.value.maxConflictFixCycles).toBe(4);
@@ -53,6 +68,73 @@ routing:
 		expect(harnessForRole(parsed.value, "acceptance")).toEqual({ kind: "omp", profile: "tally" });
 		expect(parsePolicyYaml("waitStallTimeoutSeconds: 0").ok).toBe(false);
 		expect(parsePolicyYaml("queueWaitStallTimeoutSeconds: 0").ok).toBe(false);
+		expect(parsePolicyYaml("seatToolTimeoutSeconds: 0").ok).toBe(false);
+		expect(parsePolicyYaml("seatToolTimeoutSeconds: -5").ok).toBe(false);
+		expect(parsePolicyYaml("seatToolTimeoutSeconds: 1.5").ok).toBe(false);
+		expect(parsePolicyYaml("seatMaxRuntimeSeconds: 0").ok).toBe(false);
+		expect(parsePolicyYaml("seatMaxRuntimeSeconds: -1").ok).toBe(false);
+		expect(parsePolicyYaml("seatMaxRuntimeSeconds: 3.14").ok).toBe(false);
+	});
+
+	test("parses resource specs from domain dsl including waiting_external_deps stage", () => {
+		expect(TRANSIT_STAGE_KINDS).toContain("waiting_external_deps");
+		expect(parseResourceSpec(" soroic ")).toEqual({ ok: true, value: { raw: "soroic", name: "soroic", mode: "whole" } });
+		expect(parseResourceSpec("soroic:acceptance")).toEqual({
+			ok: true,
+			value: { raw: "soroic:acceptance", name: "soroic", mode: "acceptance" },
+		});
+		expect(parseResourceSpec("soroic:transit")).toEqual({
+			ok: true,
+			value: { raw: "soroic:transit", name: "soroic", mode: "transit" },
+		});
+		expect(parseResourceSpec("soroic:waiting_external_deps")).toEqual({
+			ok: true,
+			value: { raw: "soroic:waiting_external_deps", name: "soroic", mode: "stage", stage: "waiting_external_deps" },
+		});
+		expect(parseResourceSpec("").ok).toBe(false);
+		expect(parseResourceSpec("soroic:bogus").ok).toBe(false);
+		expect(parseResourceSpec("bad tag").ok).toBe(false);
+	});
+
+	test("issue conductor meta accepts normalized resources and explicitly rejects after", () => {
+		const body = [
+			"<!-- tally-conductor",
+			"workspace: /Users/dev/pepgent",
+			"resources:",
+			"  - ' soroic:acceptance '",
+			"  - gpu-node",
+			"  - soroic:acceptance",
+			"-->",
+			'<!-- tally-conductor {"resources": ["gpu-node", "ci:transit"]} -->',
+		].join("\n");
+		const parsed = parseIssueConductorMeta(body);
+		expect(parsed).toEqual({
+			ok: true,
+			value: {
+				workspace: "/Users/dev/pepgent",
+				repos: {},
+				env: {},
+				harness: null,
+				promptsDir: null,
+				resources: ["soroic:acceptance", "gpu-node", "ci:transit"],
+			},
+		});
+
+		const omitted = parseIssueConductorMeta("<!-- tally-conductor\nworkspace: /tmp/ws\n-->");
+		expect(omitted.ok).toBe(true);
+		if (omitted.ok) expect(omitted.value?.resources).toEqual([]);
+
+		expect(parseIssueConductorMeta("<!-- tally-conductor\nresources: soroic:acceptance\n-->").ok).toBe(false);
+		expect(parseIssueConductorMeta("<!-- tally-conductor\nresources:\n  - 123\n-->").ok).toBe(false);
+		expect(parseIssueConductorMeta("<!-- tally-conductor\nresources:\n  - soroic:unknown\n-->").ok).toBe(false);
+
+		const rejectedAfter = parseIssueConductorMeta("<!-- tally-conductor\nafter:\n  - Pepgent/Pepgent#459\n-->");
+		expect(rejectedAfter.ok).toBe(false);
+		if (!rejectedAfter.ok) {
+			expect(rejectedAfter.error).toContain("after");
+			expect(rejectedAfter.error).toContain("依赖关系");
+			expect(rejectedAfter.error).toContain("Depends on:");
+		}
 	});
 
 	test("rejects the retired integration role and unknown roles in routing", () => {

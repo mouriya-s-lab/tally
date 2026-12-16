@@ -5,7 +5,7 @@ description: 中转分支收口路由：中转根（单个 issue 或 Issue 树�
 
 # landing-transit：中转分支收口
 
-接 `../delivering-issues/SKILL.md`：中转根的交付 PR 已全部经 diff 审查合入中转分支 `tree/<owner>-<repo>-<编号>`；中转根是单个 issue 自身或树根。本阶段把标签驱动合并队列（`mouriya-devops/merge-queue`）当作默认分支的串行事务锁，从收口起步即入队，按固定顺序推进，前一步没完成不做下一步（由 `conductor/` 驱动时，`ci_fix` 席位做 CI 修复、`acceptance` 席位做采证，开中转 PR、开启队列事务、回放与发布证据包、`ghc land --tree` 提交事务/落盘及 `waiting_merge_queue` 被动等待由 daemon 执行）：
+接 `../delivering-issues/SKILL.md`：中转根的交付 PR 已全部经 diff 审查合入中转分支 `tree/<owner>-<repo>-<编号>`；中转根是单个 issue 自身或树根。本阶段把标签驱动合并队列（`mouriya-devops/merge-queue`）当作默认分支的串行事务锁，从收口起步即入队，按固定顺序推进，前一步没完成不做下一步（由 `conductor/` 驱动时，`conflict_fix` 席位做中转分支冲突解决、`ci_fix` 席位做 CI 修复、`acceptance` 席位做采证，开中转 PR、开启/释放队列事务、回放与发布证据包、`ghc land --tree` 提交事务/落盘及 `waiting_merge_queue` 被动等待由 daemon 执行）：
 
 | 步骤 | 完成判据 | 细则 |
 |---|---|---|
@@ -41,7 +41,7 @@ Closes <owner>/<repo>#<中转根>
 
 1. **排队等待（串行化）**：同一时间仅一个中转 PR 持有 `merge-queue: processing` 事务锁；后续中转 PR 带 `merge-queue: preparing` + `merge-queue: ready` 在队列中被动等待，不在过期默认分支上浪费 CI 修复与采证。
 2. **出队自动 rebase（`ACTIVE`）**：前序 PR 落盘默认分支后，队列全自动出队下一个中转 PR、挂上 `merge-queue: processing` 事务锁并自动 `rebase` 到最新默认分支，触发新 HEAD 上的 CI 检查，开启步骤 2 与步骤 3。
-3. **锁内保护**：持有 `merge-queue: processing` + `merge-queue: preparing` 期间——自动 rebase 冲突时保留事务锁并评论冲突文件（在原中转分支解冲突推送后继续）；CI 红灯或经修复 sub-issue / 交付 PR 推进中转分支（`synchronize`）均**不释放事务锁、不退队**；队列不会在提交前提前合并。
+3. **锁内保护与冲突让锁**：持有 `merge-queue: processing` + `merge-queue: preparing` 期间——CI 红灯或经修复 sub-issue / 交付 PR 推进中转分支（`synchronize`）均**不释放事务锁、不退队**，队列也不会在提交前提前合并；若自动 rebase 与默认分支冲突，队列释放 `processing` 与 `ready`、标记 `merge-queue: action-required` 并评论冲突文件（让其他排队 PR 继续），由 `conflict_fix` 席位（或中转负责人）在原中转分支 rebase 解冲突并 `git push --force-with-lease` 后清除 `action-required` 重新入队取锁继续。
 4. **中止与超时回收**：需主动放弃本轮事务时，移除 `merge-queue: ready`（或关闭 PR）即回滚释放锁并自动推进队列；超时无活动由 watchdog 回收并标记 `merge-queue: action-required`。
 
 ## 共用底线
@@ -60,7 +60,7 @@ Closes <owner>/<repo>#<中转根>
    - **直接落盘回退**：仓库未配置合并队列时，`ghc land` 直接执行最终步 rebase 到最新默认分支、等待新 HEAD 检查并 squash 合并。
    - 持有锁期间默认分支未变动，或最终步 rebase 保持零上下文补丁 `u0` 不变且检查全绿时，直接落盘默认分支，**不重新采证**。
 3. 遇到冲突、退队或 `ghc land` 退出 1 时按原因分流：
-   - **锁内自动 rebase 冲突（仍持有 `merge-queue: processing` + `merge-queue: preparing`）**：队列保留事务锁并评论冲突文件；在原中转分支 rebase 到最新默认分支解冲突并 `git push --force-with-lease` 后回步骤 2，CI 绿后按 `ghc ev check` 补采/回放过期证据并重发，再进入步骤 4。
+   - **队列自动 rebase 冲突（标记 `merge-queue: action-required` 并评论冲突文件）**：由 `conflict_fix` 席位（或中转负责人）释放同树其余中转 PR 持有的队列锁后，在原中转分支 rebase 到最新默认分支解冲突、本地验证并通过 `git push --force-with-lease` 推送，随后清除 `action-required` 重新开启事务入队回步骤 2，CI 绿后按 `ghc ev check` 补采/回放过期证据并重发，再进入步骤 4。
    - **提交后检查失败或超时退队（带 `merge-queue: action-required`）**：标签队列仓库先按步骤 1 重新开启事务入队并拿到 `merge-queue: processing` 事务锁；中转分支 `tree/*` 已在最新默认分支之上时直接按步骤 2（[ci.md](references/ci.md)）修绿，仅当修复改变了补丁 `u0` 时才回步骤 3 补采/回放过期证据并重发，再重跑 `ghc land`。
    - **提交后冲突退队或直接 rebase 冲突**：在中转分支上 rebase 到最新默认分支解决冲突并 `git push --force-with-lease`，标签队列仓库重新入队取锁后回步骤 2；CI 绿后按 `ghc ev check` 补采/回放过期证据并重发，再重跑 `ghc land`。
    - **提交后干净 rebase 但 `u0` 发生变化**：队列或 `ghc land` 拒绝落盘；同步最新中转分支并重新持有事务锁后回步骤 2/3，待 CI 绿且过期证据补采重发后再重跑 `ghc land`。

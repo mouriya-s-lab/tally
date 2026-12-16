@@ -70,6 +70,8 @@ export function newTransit(rootKey: string, now: Millis): TransitRecord {
 		revision: 1,
 		ciFixCycles: 0,
 		lastFailedHead: null,
+		conflictFixCycles: 0,
+		lastConflictHead: null,
 		runs: null,
 		lastError: null,
 		lastSessionId: null,
@@ -162,6 +164,7 @@ function isTransitAction(stage: TransitStage): boolean {
 		case "syncing_transit_prs":
 		case "beginning_queue_transaction":
 		case "releasing_queue_transaction":
+		case "resolving_conflicts":
 		case "fixing_ci":
 		case "collecting_evidence":
 		case "publishing_evidence":
@@ -264,6 +267,30 @@ export function reconcileItem(item: ItemRecord, input: ItemInput, policy: Conduc
 	};
 }
 
+export function markItemConflict(item: ItemRecord, conflictFiles: readonly string[], policy: ConductorPolicy, now: Millis): ItemRecord {
+	if (item.stage.kind === "blocked" || item.stage.kind === "done" || item.stage.kind === "merged_to_transit") {
+		return item;
+	}
+	const prKey = item.prRef !== null ? refKey(item.prRef) : null;
+	const detail = conflictFiles.length > 0 ? conflictFiles.join(", ") : "未列出冲突文件";
+	let next: ItemStage = {
+		kind: "implementing",
+		prKey,
+		reason: `PR ${prKey ?? item.key} rebase 冲突（${detail}），需 rebase 到目标分支解决冲突`,
+	};
+	const runs = runsAt(item.runs, stageMark(next, item.prHead));
+	if (runs >= policy.maxRunsWithoutProgress) {
+		next = { kind: "blocked", reason: noProgressReason(next.kind, runs, item.prHead, item.lastError) };
+	}
+	const changed = !sameJson(item.stage, next);
+	return {
+		...item,
+		stage: next,
+		revision: changed ? item.revision + 1 : item.revision,
+		updatedAt: changed ? now : item.updatedAt,
+	};
+}
+
 function withTransitStage(rec: TransitRecord, stage: TransitStage, now: Millis): TransitRecord {
 	return sameJson(rec.stage, stage) ? rec : { ...rec, stage, revision: rec.revision + 1, updatedAt: now };
 }
@@ -273,6 +300,8 @@ export function reconcileTransit(rec: TransitRecord, assessment: TransitAssessme
 	if (rec.stage.kind === "blocked") return rec;
 
 	let { ciFixCycles, lastFailedHead } = rec;
+	let conflictFixCycles = rec.conflictFixCycles ?? 0;
+	let lastConflictHead = rec.lastConflictHead ?? null;
 	let next: TransitStage;
 	switch (assessment.kind) {
 		case "waiting_items":
@@ -288,6 +317,39 @@ export function reconcileTransit(rec: TransitRecord, assessment: TransitAssessme
 				missing: assessment.prs.flatMap((p) => p.missing.map(refKey)),
 			};
 			break;
+		case "needs_conflict_resolution": {
+			if (assessment.releaseQueuePrs !== undefined && assessment.releaseQueuePrs.length > 0) {
+				const reason = assessment.conflicts.map((c) => `${refKey(c.pr)}: ${c.detail}`).join("；");
+				next = { kind: "releasing_queue_transaction", prs: assessment.releaseQueuePrs, reason };
+				break;
+			}
+			const target = assessment.conflicts[0]!;
+			const targetPrKey = refKey(target.pr);
+			const targetKey = `${targetPrKey}@${target.headRefOid}`;
+			if (targetKey !== lastConflictHead) {
+				const prevPrKey = lastConflictHead === null ? null : lastConflictHead.slice(0, lastConflictHead.lastIndexOf("@"));
+				conflictFixCycles = prevPrKey === targetPrKey ? conflictFixCycles + 1 : 1;
+				lastConflictHead = targetKey;
+			}
+			next =
+				conflictFixCycles > policy.maxConflictFixCycles
+					? {
+							kind: "awaiting_human",
+							reason: `中转 PR ${targetPrKey} 在 ${conflictFixCycles} 个不同 HEAD 上仍存在合并冲突，超过上限 ${policy.maxConflictFixCycles}：${target.detail}`,
+						}
+					: {
+							kind: "resolving_conflicts",
+							pr: target.pr,
+							repo: target.repo,
+							baseBranch: target.baseBranch,
+							headRefName: target.headRefName,
+							head: target.headRefOid,
+							detail: target.detail,
+							remainingCount: assessment.conflicts.length,
+							cycle: conflictFixCycles,
+						};
+			break;
+		}
 		case "needs_queue_begin":
 			next = { kind: "beginning_queue_transaction", prs: assessment.prs };
 			break;
@@ -372,6 +434,8 @@ export function reconcileTransit(rec: TransitRecord, assessment: TransitAssessme
 		stage: next,
 		ciFixCycles,
 		lastFailedHead,
+		conflictFixCycles,
+		lastConflictHead,
 		runs: queued ? null : rec.runs,
 		lastError: queued ? null : rec.lastError,
 		revision: changed ? rec.revision + 1 : rec.revision,
@@ -465,6 +529,8 @@ export function retryAgenda(state: AgendaState, now: Millis): AgendaState {
 		stage: transitStuck ? { kind: "waiting_items", unmerged: [] } : state.transit.stage,
 		ciFixCycles: 0,
 		lastFailedHead: null,
+		conflictFixCycles: 0,
+		lastConflictHead: null,
 		runs: null,
 		lastError: null,
 		updatedAt: now,
@@ -558,6 +624,7 @@ export function planEffects(
 			case "waiting_items":
 			case "waiting_ci":
 			case "waiting_merge_queue":
+			case "resolving_conflicts":
 			case "fixing_ci":
 			case "collecting_evidence":
 			case "done":
@@ -619,6 +686,16 @@ export function planEffects(
 	if (seatSlots > 0 && transitIdle) {
 		const mark = stageMark(transit.stage, null);
 		switch (transit.stage.kind) {
+			case "resolving_conflicts":
+				effects.push({
+					kind: "launch_seat",
+					targetKey: transit.key,
+					role: "conflict_fix",
+					revision: transit.revision,
+					reason: `中转 PR ${refKey(transit.stage.pr)} 与 ${transit.stage.baseBranch} 存在合并冲突（剩余 ${transit.stage.remainingCount} 个冲突 PR）：${transit.stage.detail}`,
+					mark,
+				});
+				break;
 			case "fixing_ci":
 				effects.push({
 					kind: "launch_seat",

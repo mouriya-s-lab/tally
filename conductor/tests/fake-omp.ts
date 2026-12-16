@@ -2,7 +2,7 @@
 import { appendFileSync, mkdirSync, readdirSync, realpathSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
-export type FakeRole = "deliver" | "review" | "ci_fix" | "acceptance";
+export type FakeRole = "deliver" | "review" | "ci_fix" | "conflict_fix" | "acceptance";
 export type FakeLogEntry = {
 	readonly pid: number;
 	readonly role: FakeRole;
@@ -25,6 +25,7 @@ export type FakeScenario =
 	| "stall_once"
 	| "stall_forever"
 	| "acceptance_evidence"
+	| "resolve_conflict"
 	| "escalate";
 
 type FakeCall = { readonly tool: string; readonly args: Readonly<Record<string, unknown>> };
@@ -152,6 +153,28 @@ function plan(scenario: FakeScenario, role: FakeRole, cwd: string, argv: readonl
 					{ tool: "tally_submit", args: { summary: "accepted" } },
 				],
 			};
+		case "resolve_conflict": {
+			const branch = git(cwd, "symbolic-ref", "--short", "HEAD");
+			const rebase = Bun.spawnSync(["git", "-C", cwd, "rebase", "origin/main"]);
+			if (rebase.exitCode !== 0) {
+				const unmerged = git(cwd, "diff", "--name-only", "--diff-filter=U")
+					.split("\n")
+					.map((s) => s.trim())
+					.filter(Boolean);
+				for (const f of unmerged) {
+					writeFileSync(join(cwd, f), "resolved-both-sides\n");
+					git(cwd, "add", f);
+				}
+				const cont = Bun.spawnSync(["git", "-C", cwd, "-c", "commit.gpgsign=false", "rebase", "--continue"], {
+					env: { ...process.env, GIT_EDITOR: "true" },
+				});
+				if (cont.exitCode !== 0) {
+					throw new Error(`git rebase --continue: ${cont.stderr.toString()}`);
+				}
+			}
+			git(cwd, "push", "--quiet", "--force-with-lease", "origin", `HEAD:refs/heads/${branch}`);
+			return { kind: "calls", calls: [{ tool: "tally_submit", args: { summary: "rebased and resolved conflict" } }] };
+		}
 		case "escalate":
 			return {
 				kind: "calls",
@@ -186,9 +209,11 @@ if (import.meta.main) {
 			? "review"
 			: text.includes("CI Fix Seat")
 				? "ci_fix"
-				: text.includes("Acceptance Seat")
-					? "acceptance"
-					: "deliver";
+				: text.includes("Conflict Resolution Seat")
+					? "conflict_fix"
+					: text.includes("Acceptance Seat")
+						? "acceptance"
+						: "deliver";
 
 	const handleBuiltinWt = (id: string, branch: string): void => {
 		const wtBase = process.env.OMP_WORKTREE_DIR;

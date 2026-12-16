@@ -45,11 +45,13 @@ import type {
   PrMergeQueueState,
   PrSnapshot,
   PublishEvidenceResult,
+  QueueEvictReason,
   ReviewAssessment,
   TallyGraph,
   TallyNodeKind,
   TallyNodeSpec,
   TransitAssessment,
+  TransitConflict,
 } from "./protocol.ts";
 
 export function classifyChecks(checks: readonly Check[]): {
@@ -480,8 +482,72 @@ async function treeEvidence(issue: IssueData, body: IntegrationBody, status: Tre
   };
 }
 
-const EVICTED_MARKER = /<!--\s*merge-queue:evicted\s+head=([0-9a-f]{40})\b/i;
+const EVICTED_MARKER = /<!--\s*merge-queue:evicted\s+head=([0-9a-f]{40})(?:\s+reason=([a-z0-9_-]+))?\b/i;
 const CONFLICT_MARKER = /<!--\s*merge-queue:conflict\s+head=([0-9a-f]{40})\b/i;
+
+const KNOWN_EVICT_REASONS: ReadonlySet<QueueEvictReason> = new Set([
+  "conflict",
+  "patch_changed",
+  "checks_failed",
+  "checks_cancelled",
+  "stale",
+  "stale-transaction",
+  "fork_pr",
+  "review_blocked",
+  "update_failed",
+]);
+
+const RECOVERABLE_EVICT_REASONS: ReadonlySet<QueueEvictReason> = new Set([
+  "stale-transaction",
+  "stale",
+  "checks_failed",
+  "checks_cancelled",
+  "patch_changed",
+  "update_failed",
+]);
+
+const MAX_RECOVERABLE_EVICTIONS_PER_HEAD = 3;
+
+function parseEvictReason(raw: string | undefined): QueueEvictReason | null {
+  if (raw === undefined) return null;
+  const lower = raw.toLowerCase();
+  return KNOWN_EVICT_REASONS.has(lower as QueueEvictReason) ? (lower as QueueEvictReason) : null;
+}
+
+type QueueMarkerMatch =
+  | { readonly kind: "evicted"; readonly head: string; readonly reason: QueueEvictReason | null; readonly comment: Comment }
+  | { readonly kind: "conflict"; readonly head: string; readonly comment: Comment };
+
+function latestQueueMarker(comments: readonly Comment[]): QueueMarkerMatch | null {
+  for (let i = comments.length - 1; i >= 0; i -= 1) {
+    const c = comments[i]!;
+    const evMatch = EVICTED_MARKER.exec(c.body);
+    if (evMatch?.[1] !== undefined) {
+      return { kind: "evicted", head: evMatch[1].toLowerCase(), reason: parseEvictReason(evMatch[2]), comment: c };
+    }
+    const cfMatch = CONFLICT_MARKER.exec(c.body);
+    if (cfMatch?.[1] !== undefined) {
+      return { kind: "conflict", head: cfMatch[1].toLowerCase(), comment: c };
+    }
+  }
+  return null;
+}
+
+function queueMarkerCountAtHead(comments: readonly Comment[], head: string): number {
+  let count = 0;
+  for (const c of comments) {
+    const evMatch = EVICTED_MARKER.exec(c.body);
+    if (evMatch?.[1]?.toLowerCase() === head) {
+      count += 1;
+      continue;
+    }
+    const cfMatch = CONFLICT_MARKER.exec(c.body);
+    if (cfMatch?.[1]?.toLowerCase() === head) {
+      count += 1;
+    }
+  }
+  return count;
+}
 
 function latestMarkerHead(comments: readonly Comment[], marker: RegExp): string | null {
   for (let i = comments.length - 1; i >= 0; i -= 1) {
@@ -524,11 +590,31 @@ export function prMergeQueueState(pr: PrData): PrMergeQueueState {
   const labels = pr.labels ?? [];
   const currentHead = pr.headRefOid.toLowerCase();
   if (labels.includes(MERGE_QUEUE_LABELS.actionRequired)) {
-    const evictedHead = latestMarkerHead(pr.comments, EVICTED_MARKER);
-    if (evictedHead === null || evictedHead === currentHead) {
+    const marker = latestQueueMarker(pr.comments);
+    if (marker === null) {
       const excerpt = latestCommentExcerpt(pr.comments);
       const detail = excerpt === "" ? `${refKey(pr.ref)} 带有 ${MERGE_QUEUE_LABELS.actionRequired} 标签` : excerpt;
-      return { kind: "evicted", detail };
+      return {
+        kind: "evicted",
+        detail,
+        reason: pr.mergeable === "CONFLICTING" ? "conflict" : null,
+        attemptsAtHead: 1,
+      };
+    }
+    if (marker.head === currentHead) {
+      const excerpt = commentExcerpt(marker.comment);
+      const attemptsAtHead = Math.max(1, queueMarkerCountAtHead(pr.comments, currentHead));
+      if (marker.kind === "conflict") {
+        const detail = excerpt === "" ? `${refKey(pr.ref)} 在 merge queue 事务中与目标分支存在合并冲突` : excerpt;
+        return { kind: "evicted", detail, reason: "conflict", attemptsAtHead };
+      }
+      const detail = excerpt === "" ? `${refKey(pr.ref)} 带有 ${MERGE_QUEUE_LABELS.actionRequired} 标签` : excerpt;
+      return {
+        kind: "evicted",
+        detail,
+        reason: marker.reason ?? (pr.mergeable === "CONFLICTING" ? "conflict" : null),
+        attemptsAtHead,
+      };
     }
   }
   const hasProcessing = labels.includes(MERGE_QUEUE_LABELS.processing);
@@ -604,12 +690,39 @@ export async function assessTransit(
   const openPrs = await Promise.all(status.treePrs.map((t) => d.getPr(t.pr)));
   const mqStates = openPrs.map((pr) => ({ pr, mq: prMergeQueueState(pr) }));
 
-  const conflicts = mqStates.flatMap((x) => {
+  const heldLockPrs = (): readonly Ref[] =>
+    openPrs
+      .filter((pr) => {
+        const labels = pr.labels ?? [];
+        return QUEUE_LOCK_LABELS.some((l) => labels.includes(l));
+      })
+      .map((pr) => pr.ref);
+
+  const conflicts: TransitConflict[] = mqStates.flatMap((x) => {
+    const baseBranch = x.pr.baseRefName || x.pr.defaultBranch || "main";
     if (x.mq.kind === "transaction_active" && x.mq.conflict !== null) {
-      return [err(refKey(x.pr.ref), `merge queue 事务持有中存在合并冲突，需在中转分支解决冲突：${x.mq.conflict}`)];
+      return [
+        {
+          pr: x.pr.ref,
+          repo: x.pr.ref.repo,
+          baseBranch,
+          headRefName: x.pr.headRefName,
+          headRefOid: x.pr.headRefOid,
+          detail: `merge queue 事务持有中存在合并冲突，需在中转分支解决冲突：${x.mq.conflict}`,
+        },
+      ];
     }
-    if (x.mq.kind === "evicted" && x.pr.mergeable === "CONFLICTING") {
-      return [err(refKey(x.pr.ref), `merge queue 移出且存在合并冲突：${x.mq.detail}`)];
+    if (x.mq.kind === "evicted" && (x.mq.reason === "conflict" || x.pr.mergeable === "CONFLICTING")) {
+      return [
+        {
+          pr: x.pr.ref,
+          repo: x.pr.ref.repo,
+          baseBranch,
+          headRefName: x.pr.headRefName,
+          headRefOid: x.pr.headRefOid,
+          detail: `merge queue 移出且存在合并冲突：${x.mq.detail}`,
+        },
+      ];
     }
     if (x.pr.mergeable === "CONFLICTING") {
       const excerpt = conflictCommentExcerpt(x.pr);
@@ -617,20 +730,28 @@ export async function assessTransit(
         excerpt === null
           ? "mergeable = CONFLICTING（存在合并冲突，需在中转分支解决冲突）"
           : `mergeable = CONFLICTING（存在合并冲突，需在中转分支解决冲突）：${excerpt}`;
-      return [err(refKey(x.pr.ref), detail)];
+      return [
+        {
+          pr: x.pr.ref,
+          repo: x.pr.ref.repo,
+          baseBranch,
+          headRefName: x.pr.headRefName,
+          headRefOid: x.pr.headRefOid,
+          detail,
+        },
+      ];
     }
     return [];
   });
   if (conflicts.length > 0) {
-    const releaseQueuePrs = openPrs
-      .filter((pr) => {
-        const labels = pr.labels ?? [];
-        return QUEUE_LOCK_LABELS.some((l) => labels.includes(l));
-      })
-      .map((pr) => pr.ref);
+    const releaseQueuePrs = heldLockPrs();
     return {
-      kind: "blocked",
-      problems: conflicts,
+      kind: "needs_conflict_resolution",
+      head: conflicts
+        .map((c) => `${repoKey(c.repo)}@${c.headRefOid}`)
+        .sort()
+        .join(","),
+      conflicts,
       ...(releaseQueuePrs.length > 0 ? { releaseQueuePrs } : {}),
     };
   }
@@ -650,14 +771,40 @@ export async function assessTransit(
   });
   if (waitingQueue.length > 0) return { kind: "waiting_merge_queue", prs: waitingQueue };
 
-  if (d.queueMode !== undefined) {
-    const needsBegin: Ref[] = [];
-    for (const x of mqStates) {
-      if (x.mq.kind !== "idle") continue;
-      if ((await d.queueMode(x.pr.ref.repo, x.pr)) === "label") needsBegin.push(x.pr.ref);
-    }
-    if (needsBegin.length > 0) return { kind: "needs_queue_begin", prs: needsBegin };
+  const unknownMergeable = openPrs.filter((pr) => pr.mergeable === "UNKNOWN");
+  if (unknownMergeable.length > 0) {
+    return {
+      kind: "waiting_ci",
+      reasons: unknownMergeable.map((pr) => `${refKey(pr.ref)}: mergeable = UNKNOWN（GitHub 正在计算可合并性，稍后重试）`),
+    };
   }
+
+  const needsBegin: Ref[] = [];
+  const unrecoveredEvicted: { readonly pr: PrData; readonly detail: string }[] = [];
+  for (const x of mqStates) {
+    if (x.mq.kind === "idle") {
+      if (d.queueMode !== undefined && (await d.queueMode(x.pr.ref.repo, x.pr)) === "label") {
+        needsBegin.push(x.pr.ref);
+      }
+      continue;
+    }
+    if (x.mq.kind === "evicted") {
+      const recoverable =
+        x.mq.reason !== null &&
+        RECOVERABLE_EVICT_REASONS.has(x.mq.reason) &&
+        x.mq.attemptsAtHead < MAX_RECOVERABLE_EVICTIONS_PER_HEAD;
+      if (recoverable && d.queueMode !== undefined && (await d.queueMode(x.pr.ref.repo, x.pr)) === "label") {
+        needsBegin.push(x.pr.ref);
+      } else {
+        const extra =
+          x.mq.attemptsAtHead >= MAX_RECOVERABLE_EVICTIONS_PER_HEAD
+            ? `（同 HEAD 已连续移出 ${x.mq.attemptsAtHead} 次）`
+            : "";
+        unrecoveredEvicted.push({ pr: x.pr, detail: `${x.mq.detail}${extra}` });
+      }
+    }
+  }
+  if (needsBegin.length > 0 && unrecoveredEvicted.length === 0) return { kind: "needs_queue_begin", prs: needsBegin };
 
   const checked = openPrs.map((pr) => ({ pr, ...classifyChecks(pr.checks) }));
   const failing = checked.filter((c) => c.failedChecks.length > 0);
@@ -673,15 +820,15 @@ export async function assessTransit(
     };
   }
 
-  const evicted = mqStates.flatMap((x) => (x.mq.kind === "evicted" ? [{ pr: x.pr, detail: x.mq.detail }] : []));
-
   const pending = checked.flatMap((c) => c.pendingChecks.map((name) => `${refKey(c.pr.ref)} ${name}：pending`));
   if (pending.length > 0) return { kind: "waiting_ci", reasons: pending };
 
-  if (evicted.length > 0) {
+  if (unrecoveredEvicted.length > 0) {
+    const releaseQueuePrs = heldLockPrs();
     return {
       kind: "blocked",
-      problems: evicted.map((x) => err(refKey(x.pr.ref), `merge queue 已移出：${x.detail}`)),
+      problems: unrecoveredEvicted.map((x) => err(refKey(x.pr.ref), `merge queue 已移出：${x.detail}`)),
+      ...(releaseQueuePrs.length > 0 ? { releaseQueuePrs } : {}),
     };
   }
 
@@ -701,9 +848,10 @@ export async function assessTransit(
 export type BeginTransactionDeps = {
   readonly ensureLabel: (repo: Repo, name: string, color?: string, description?: string) => Promise<void>;
   readonly addLabels: (ref: Ref, labels: readonly string[]) => Promise<void>;
+  readonly removeLabel?: (ref: Ref, label: string) => Promise<void>;
 };
 
-const BEGIN_TRANSACTION_DEPS: BeginTransactionDeps = { ensureLabel, addLabels };
+const BEGIN_TRANSACTION_DEPS: BeginTransactionDeps = { ensureLabel, addLabels, removeLabel };
 
 export async function beginTransitTransaction(
   prs: readonly Ref[],
@@ -720,6 +868,9 @@ export async function beginTransitTransaction(
         "Transaction open: holding merge queue slot during CI fix and acceptance",
       );
       ensured.add(key);
+    }
+    if (deps.removeLabel !== undefined) {
+      await deps.removeLabel(pr, MERGE_QUEUE_LABELS.actionRequired);
     }
     await deps.addLabels(pr, [MERGE_QUEUE_LABELS.preparing, MERGE_QUEUE_LABELS.ready]);
   }

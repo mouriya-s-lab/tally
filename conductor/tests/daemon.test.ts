@@ -1019,12 +1019,31 @@ describe("agenda daemon with real git, store, seat host and an omp rpc peer", ()
 			assessItem: async () => ({ kind: "ready_to_land", pr: prSnap(12) }),
 			landPr: async () => {
 				lands += 1;
-				return { kind: "conflict", files: ["src/app.ts"] };
+				return { kind: "merge_refused", detail: "protected branch refused merge" };
 			},
 		});
 		const result = await run(r, spec.ref, port);
 		expect(result.exitCode).toBe(1);
 		expect(lands).toBe(policy.maxRunsWithoutProgress);
+		expect(result.state.items[spec.key]?.stage.kind).toBe("blocked");
+	}, 60_000);
+
+	test("a delivery PR land conflict immediately routes to deliver seat once per HEAD without oscillating", async () => {
+		const r = rig("land-conflict-deliver", "submit");
+		let lands = 0;
+		const port = contract({
+			loadGraph: async () => graph,
+			assessItem: async () => ({ kind: "ready_to_land", pr: prSnap(12) }),
+			landPr: async () => {
+				lands += 1;
+				return { kind: "conflict", files: ["src/app.ts"] };
+			},
+		});
+		const result = await run(r, spec.ref, port);
+		expect(result.exitCode).toBe(1);
+		expect(r.entries().filter((e) => e.role === "deliver")).toHaveLength(1);
+		expect(r.entries()[0]?.brief).toContain("src/app.ts");
+		expect(lands).toBe(policy.maxRunsWithoutProgress + 1);
 		expect(result.state.items[spec.key]?.stage.kind).toBe("blocked");
 	}, 60_000);
 
@@ -2204,6 +2223,79 @@ describe("seat supervision", () => {
 		expect(deliver?.brief).toContain(rawBody);
 		expect(deliver?.brief).toContain("WARN issue materialization failed (silo unreachable); injected raw issue body");
 		expect(result.events.some((ev) => ev.kind === "materialize_error" && ev.detail.includes("silo unreachable"))).toBe(true);
+	}, 60_000);
+
+	test("transit conflict releases held queue locks, launches conflict_fix seat to rebase and force-push, then re-enters queue and completes", async () => {
+		const r = rig("transit-conflict-resolve", "resolve_conflict");
+		const transit = "tree/acme-app-1";
+		const tree = treeGraph([child(2)], null);
+
+		git(r.seed, "checkout", "-B", transit, "main");
+		writeFileSync(join(r.seed, "README.md"), "tree change\n");
+		git(r.seed, "add", "README.md");
+		git(r.seed, "-c", "commit.gpgsign=false", "commit", "--quiet", "-m", "tree change");
+		git(r.seed, "push", "--quiet", "origin", transit);
+		const oldTransitHead = git(r.remote, "rev-parse", transit);
+
+		git(r.seed, "checkout", "main");
+		writeFileSync(join(r.seed, "README.md"), "main change\n");
+		git(r.seed, "add", "README.md");
+		git(r.seed, "-c", "commit.gpgsign=false", "commit", "--quiet", "-m", "main change");
+		git(r.seed, "push", "--quiet", "origin", "main");
+		const newMainHead = git(r.remote, "rev-parse", "main");
+
+		let locksHeld = true;
+		let begun = false;
+		const released: string[] = [];
+		const port = contract({
+			loadGraph: async () => tree,
+			assessItem: async () => merged(r),
+			releaseTransitTransaction: async (prs) => {
+				released.push(...prs.map(refKey));
+				locksHeld = false;
+			},
+			beginTransitTransaction: async () => {
+				begun = true;
+			},
+			assessTransit: async (): Promise<TransitAssessment> => {
+				const currentHead = git(r.remote, "rev-parse", transit);
+				if (currentHead === oldTransitHead) {
+					return {
+						kind: "needs_conflict_resolution",
+						head: `acme/app@${oldTransitHead}`,
+						conflicts: [
+							{
+								pr: ref(30),
+								repo,
+								baseBranch: "main",
+								headRefName: transit,
+								headRefOid: oldTransitHead,
+								detail: "Conflicting files: README.md",
+							},
+						],
+						...(locksHeld ? { releaseQueuePrs: [ref(30)] } : {}),
+					};
+				}
+				if (!begun) return { kind: "needs_queue_begin", prs: [ref(30)] };
+				return { kind: "closed" };
+			},
+		});
+
+		const result = await run(r, tree.root, port);
+		expect(result.exitCode).toBe(0);
+		expect(result.state.status).toBe("completed");
+		expect(released).toEqual(["acme/app#30"]);
+		expect(begun).toBe(true);
+		const entries = r.entries();
+		expect(entries).toHaveLength(1);
+		expect(entries[0]?.role).toBe("conflict_fix");
+		expect(entries[0]?.brief).toContain("acme/app#30");
+		expect(entries[0]?.brief).toContain("README.md");
+		const finalHead = git(r.remote, "rev-parse", transit);
+		expect(finalHead).not.toBe(oldTransitHead);
+		const ancestorCheck = Bun.spawnSync(["git", "-C", r.remote, "merge-base", "--is-ancestor", newMainHead, finalHead]);
+		expect(ancestorCheck.exitCode).toBe(0);
+		expect(git(r.remote, "show", `${finalHead}:README.md`)).toBe("resolved-both-sides");
 	}, 60_000);
 });
 

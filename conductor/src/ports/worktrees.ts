@@ -200,6 +200,9 @@ async function ensureTargetBase(repoRoot: string, spec: WorktreeSpec): Promise<s
 	let hasTargetBase = await gitOk(["-C", repoRoot, "rev-parse", "--verify", "--quiet", baseRemoteRef]);
 	if (!hasTargetBase && spec.targetBase.startsWith("tree/")) {
 		const defaultRef = await resolveDefaultRemoteRef(repoRoot);
+		if (spec.kind === "base_readonly") {
+			return defaultRef;
+		}
 		const defaultSha = await git(["-C", repoRoot, "rev-parse", defaultRef]);
 		await git(["-C", repoRoot, "push", "origin", `${defaultSha}:refs/heads/${spec.targetBase}`]);
 		await git(["-C", repoRoot, "fetch", "--quiet", "origin", `+refs/heads/${spec.targetBase}:${baseRemoteRef}`]);

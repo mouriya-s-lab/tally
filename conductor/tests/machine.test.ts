@@ -9,6 +9,7 @@ import {
 	initAgenda,
 	initPendingAgenda,
 	lastProgressAt,
+	markItemConflict,
 	pauseAgenda,
 	planEffects,
 	reconcileItem,
@@ -810,5 +811,109 @@ describe("wait-state stall detection and lastProgressAt", () => {
 		const blockedWm = escalateWaitStall(wm, wmStall!, 70_000);
 		expect(blockedWm.status).toBe("blocked");
 		expect(blockedWm.items[spec.key]!.stage.kind).toBe("blocked");
+	});
+});
+
+describe("autonomous transit conflict resolution and delivery land conflicts", () => {
+	const c2 = child(2);
+	const tree = treeGraph([c2], null);
+	const treeKey = "transit:acme/app#1";
+	const libRepo = { owner: "acme", name: "lib" };
+	const webRepo = { owner: "acme", name: "web" };
+	const cliRepo = { owner: "acme", name: "cli" };
+	const H3 = "c".repeat(40);
+	const H4 = "d".repeat(40);
+
+	const conflictFor = (r: { owner: string; name: string }, num: number, head: string, detail = "conflict in a.ts") => ({
+		pr: { repo: r, number: num },
+		repo: r,
+		baseBranch: "main",
+		headRefName: "tree/acme-app-1",
+		headRefOid: head,
+		detail,
+	});
+
+	test("needs_conflict_resolution releases held locks first, launches conflict_fix seats across 4 distinct PRs without tripping per-PR budget, and stops a single PR after maxConflictFixCycles", () => {
+		const c1 = conflictFor(repo, 30, H1, "src/app.ts");
+		const c2Pr = conflictFor(libRepo, 31, H1, "src/lib.ts");
+		const c3Pr = conflictFor(webRepo, 32, H1, "src/web.ts");
+		const c4Pr = conflictFor(cliRepo, 33, H1, "src/cli.ts");
+
+		let state = settleItems(initAgenda("t", tree, 0));
+		state = step(
+			state,
+			{
+				kind: "needs_conflict_resolution",
+				head: `acme/app@${H1}`,
+				conflicts: [c1, c2Pr, c3Pr, c4Pr],
+				releaseQueuePrs: [c1.pr, c2Pr.pr],
+			},
+			1,
+		);
+		expect(state.transit.stage.kind).toBe("releasing_queue_transaction");
+		const [relEffect] = planEffects(state, tree, DEFAULT_POLICY, none);
+		expect(relEffect?.kind).toBe("release_queue_transaction");
+
+		state = applyResult(state, { kind: "action_finished", targetKey: treeKey, mark: relEffect!.mark, note: null }, 2);
+		for (const [idx, remaining] of [[c1, c2Pr, c3Pr, c4Pr], [c2Pr, c3Pr, c4Pr], [c3Pr, c4Pr], [c4Pr]].entries()) {
+			state = step(
+				state,
+				{
+					kind: "needs_conflict_resolution",
+					head: `${remaining[0]!.repo.owner}/${remaining[0]!.repo.name}@${remaining[0]!.headRefOid}`,
+					conflicts: remaining,
+				},
+				10 + idx,
+			);
+			expect(state.transit.stage).toEqual({
+				kind: "resolving_conflicts",
+				pr: remaining[0]!.pr,
+				repo: remaining[0]!.repo,
+				baseBranch: "main",
+				headRefName: "tree/acme-app-1",
+				head: remaining[0]!.headRefOid,
+				detail: remaining[0]!.detail,
+				remainingCount: remaining.length,
+				cycle: 1,
+			});
+			expect(state.transit.conflictFixCycles).toBe(1);
+			const effects = planEffects(state, tree, DEFAULT_POLICY, none);
+			expect(effects).toHaveLength(1);
+			expect(effects[0]?.kind).toBe("launch_seat");
+			if (effects[0]?.kind === "launch_seat") {
+				expect(effects[0].role).toBe("conflict_fix");
+				expect(effects[0].targetKey).toBe(treeKey);
+			}
+		}
+
+		let stuck = settleItems(initAgenda("t", tree, 0));
+		for (const [i, head] of [H1, H2, H3].entries()) {
+			stuck = step(
+				stuck,
+				{ kind: "needs_conflict_resolution", head: `acme/app@${head}`, conflicts: [conflictFor(repo, 30, head)] },
+				20 + i,
+			);
+			expect(stuck.transit.stage.kind).toBe("resolving_conflicts");
+			expect(stuck.transit.conflictFixCycles).toBe(i + 1);
+		}
+		stuck = step(stuck, { kind: "needs_conflict_resolution", head: `acme/app@${H4}`, conflicts: [conflictFor(repo, 30, H4)] }, 25);
+		expect(stuck.transit.stage.kind).toBe("awaiting_human");
+		expect(deriveAgendaStatus(stuck, tree, DEFAULT_POLICY, none)).toBe("blocked");
+	});
+
+	test("markItemConflict transitions a conflicting delivery item directly to implementing while keeping prRef/prHead/prBranch and bounding retries", () => {
+		const policy = { ...DEFAULT_POLICY, maxRunsWithoutProgress: 2 };
+		let state = initAgenda("acme__app__7", graph, 0);
+		state = withItem(state, reconcileItem(state.items[spec.key]!, assessed({ kind: "ready_to_land", pr: prSnap(12) }), policy, 1));
+		const item = state.items[spec.key]!;
+		const conflicted = markItemConflict(item, ["src/a.ts", "src/b.ts"], policy, 2);
+		expect(conflicted.stage).toEqual({
+			kind: "implementing",
+			prKey: "acme/app#12",
+			reason: "PR acme/app#12 rebase 冲突（src/a.ts, src/b.ts），需 rebase 到目标分支解决冲突",
+		});
+		expect(conflicted.prRef).toEqual(item.prRef);
+		expect(conflicted.prHead).toBe(item.prHead);
+		expect(conflicted.prBranch).toBe(item.prBranch);
 	});
 });

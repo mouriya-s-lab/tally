@@ -12,6 +12,7 @@ export const DEFAULT_POLICY: ConductorPolicy = {
 	maxReviewCycles: 3,
 	maxReplayAttempts: 2,
 	maxCiFixCycles: 3,
+	maxConflictFixCycles: 3,
 	maxRunsWithoutProgress: 3,
 	autoReplayEvidence: true,
 	autoPublishEvidence: true,
@@ -112,7 +113,7 @@ export function parseHarnessSpec(value: unknown, path: string): Result<HarnessSp
 	return { ok: false, error: `${path}.kind must be "omp" or "oar"` };
 }
 
-const SEAT_ROLES: readonly SeatRole[] = ["deliver", "review", "ci_fix", "acceptance"];
+const SEAT_ROLES: readonly SeatRole[] = ["deliver", "review", "ci_fix", "conflict_fix", "acceptance"];
 
 function parseRouting(value: unknown, base: RoutingConfig): Result<RoutingConfig, string> {
 	if (value === undefined) return { ok: true, value: base };
@@ -176,6 +177,8 @@ export function parsePolicyObject(raw: unknown, base: ConductorPolicy = DEFAULT_
 	if (!maxReplayAttempts.ok) return maxReplayAttempts;
 	const maxCiFixCycles = positiveInt(rec.value.maxCiFixCycles, "maxCiFixCycles", base.maxCiFixCycles);
 	if (!maxCiFixCycles.ok) return maxCiFixCycles;
+	const maxConflictFixCycles = positiveInt(rec.value.maxConflictFixCycles, "maxConflictFixCycles", base.maxConflictFixCycles);
+	if (!maxConflictFixCycles.ok) return maxConflictFixCycles;
 	const maxRunsWithoutProgress = positiveInt(rec.value.maxRunsWithoutProgress, "maxRunsWithoutProgress", base.maxRunsWithoutProgress);
 	if (!maxRunsWithoutProgress.ok) return maxRunsWithoutProgress;
 	const autoReplayEvidence = boolField(rec.value.autoReplayEvidence, "autoReplayEvidence", base.autoReplayEvidence);
@@ -199,6 +202,7 @@ export function parsePolicyObject(raw: unknown, base: ConductorPolicy = DEFAULT_
 			maxReviewCycles: maxReviewCycles.value,
 			maxReplayAttempts: maxReplayAttempts.value,
 			maxCiFixCycles: maxCiFixCycles.value,
+			maxConflictFixCycles: maxConflictFixCycles.value,
 			maxRunsWithoutProgress: maxRunsWithoutProgress.value,
 			autoReplayEvidence: autoReplayEvidence.value,
 			autoPublishEvidence: autoPublishEvidence.value,

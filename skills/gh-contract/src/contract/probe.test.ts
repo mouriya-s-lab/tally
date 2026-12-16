@@ -708,13 +708,18 @@ describe("assessTransit judges a transit from its items to the landing", () => {
     expect(judged).toEqual([]);
   });
 
-  test("a transit PR GitHub is still computing waits, and one with a merge conflict is blocked", async () => {
+  test("a transit PR GitHub is still computing waits, and one with a merge conflict returns needs_conflict_resolution", async () => {
     const computing = await assess({ root: issueData(7, { body: NO_CODE }), merged: [7], pr: { ...GREEN, mergeable: "UNKNOWN" } });
     expect(computing.res.kind).toBe("waiting_ci");
 
     const conflicting = await assess({ root: issueData(7, { body: NO_CODE }), merged: [7], pr: { ...GREEN, mergeable: "CONFLICTING" } });
-    expect(conflicting.res.kind).toBe("blocked");
-    if (conflicting.res.kind === "blocked") expect(conflicting.res.problems.length).toBeGreaterThan(0);
+    expect(conflicting.res.kind).toBe("needs_conflict_resolution");
+    if (conflicting.res.kind === "needs_conflict_resolution") {
+      expect(conflicting.res.conflicts).toHaveLength(1);
+      expect(conflicting.res.conflicts[0]?.pr).toEqual(appPr);
+      expect(conflicting.res.conflicts[0]?.baseBranch).toBe("main");
+      expect(conflicting.res.conflicts[0]?.headRefName).toBe(TRANSIT);
+    }
   });
 
   test("a root and all its sub-issues closed is closed without reading any PR", async () => {
@@ -830,6 +835,8 @@ describe("assessTransit judges a transit from its items to the landing", () => {
     ).toEqual({
       kind: "evicted",
       detail: "Rebase conflict on main",
+      reason: null,
+      attemptsAtHead: 1,
     });
   });
 
@@ -878,7 +885,7 @@ describe("assessTransit judges a transit from its items to the landing", () => {
     expect(labelProcessing.judged).toEqual([]);
   });
 
-  test("an evicted transit PR routes failing CI to ci_failed, conflicts or green eviction to blocked, and never to ready_to_land", async () => {
+  test("an evicted transit PR routes conflicts to needs_conflict_resolution, failing CI to ci_failed, non-recoverable eviction to blocked, and never to ready_to_land", async () => {
     const evictedCiFail = await assess({
       root: issueData(7, { body: NO_CODE }),
       merged: [7],
@@ -905,9 +912,9 @@ describe("assessTransit judges a transit from its items to the landing", () => {
         comments: [comment(2, "Conflict with main")],
       },
     });
-    expect(evictedConflict.res.kind).toBe("blocked");
-    if (evictedConflict.res.kind === "blocked") {
-      expect(evictedConflict.res.problems[0]?.message).toContain("Conflict with main");
+    expect(evictedConflict.res.kind).toBe("needs_conflict_resolution");
+    if (evictedConflict.res.kind === "needs_conflict_resolution") {
+      expect(evictedConflict.res.conflicts[0]?.detail).toContain("Conflict with main");
     }
 
     const evictedGreen = await assess({
@@ -925,7 +932,7 @@ describe("assessTransit judges a transit from its items to the landing", () => {
     }
   });
 
-  test("eviction marker matching current HEAD stays evicted, while a new HEAD supersedes stale action-required into ready_to_land", async () => {
+  test("eviction and conflict markers match current HEAD, while a new HEAD supersedes stale action-required into idle", async () => {
     const markerForH1 = `<!-- merge-queue:evicted head=${H1} reason=checks_failed -->\nCI failed after rebase`;
     expect(
       prMergeQueueState({
@@ -936,6 +943,8 @@ describe("assessTransit judges a transit from its items to the landing", () => {
     ).toEqual({
       kind: "evicted",
       detail: "CI failed after rebase",
+      reason: "checks_failed",
+      attemptsAtHead: 1,
     });
 
     expect(
@@ -943,6 +952,28 @@ describe("assessTransit judges a transit from its items to the landing", () => {
         ...dummyPr([comment(1, markerForH1)]),
         headRefOid: H2,
         labels: [MERGE_QUEUE_LABELS.actionRequired],
+      }),
+    ).toEqual({ kind: "idle" });
+
+    const conflictMarkerH1 = `<!-- merge-queue:conflict head=${H1} -->\nRebase onto main conflicted`;
+    expect(
+      prMergeQueueState({
+        ...dummyPr([comment(1, conflictMarkerH1)]),
+        headRefOid: H1,
+        labels: [GHC_LABEL, MERGE_QUEUE_LABELS.preparing, MERGE_QUEUE_LABELS.actionRequired],
+      }),
+    ).toEqual({
+      kind: "evicted",
+      detail: "Rebase onto main conflicted",
+      reason: "conflict",
+      attemptsAtHead: 1,
+    });
+
+    expect(
+      prMergeQueueState({
+        ...dummyPr([comment(1, conflictMarkerH1)]),
+        headRefOid: H2,
+        labels: [GHC_LABEL, MERGE_QUEUE_LABELS.preparing, MERGE_QUEUE_LABELS.actionRequired],
       }),
     ).toEqual({ kind: "idle" });
 
@@ -958,6 +989,8 @@ describe("assessTransit judges a transit from its items to the landing", () => {
     ).toEqual({
       kind: "evicted",
       detail: "new conflict",
+      reason: "conflict",
+      attemptsAtHead: 1,
     });
 
     const sameHeadBlocked = await assess({
@@ -987,6 +1020,58 @@ describe("assessTransit judges a transit from its items to the landing", () => {
       treePrs: [{ repo, pr: appPr }],
       repos: [repo],
     });
+  });
+
+  test("recoverable label-queue evictions re-enter via needs_queue_begin up to the per-HEAD limit, while non-recoverable or repeated evictions block", async () => {
+    const labelQueue = async () => "label" as const;
+
+    for (const reason of ["stale-transaction", "checks_failed", "patch_changed", "checks_cancelled"] as const) {
+      const recovered = await assess({
+        root: issueData(7, { body: NO_CODE }),
+        merged: [7],
+        queueMode: labelQueue,
+        pr: {
+          headRefOid: H1,
+          labels: [GHC_LABEL, MERGE_QUEUE_LABELS.actionRequired],
+          ...GREEN,
+          comments: [comment(1, `<!-- merge-queue:evicted head=${H1} reason=${reason} -->\nevicted: ${reason}`)],
+        },
+      });
+      expect(recovered.res).toEqual({ kind: "needs_queue_begin", prs: [appPr] });
+    }
+
+    const repeated = await assess({
+      root: issueData(7, { body: NO_CODE }),
+      merged: [7],
+      queueMode: labelQueue,
+      pr: {
+        headRefOid: H1,
+        labels: [GHC_LABEL, MERGE_QUEUE_LABELS.actionRequired],
+        ...GREEN,
+        comments: [
+          comment(1, `<!-- merge-queue:evicted head=${H1} reason=stale-transaction -->\nfirst`),
+          comment(2, `<!-- merge-queue:evicted head=${H1} reason=stale-transaction -->\nsecond`),
+          comment(3, `<!-- merge-queue:evicted head=${H1} reason=stale-transaction -->\nthird`),
+        ],
+      },
+    });
+    expect(repeated.res.kind).toBe("blocked");
+    if (repeated.res.kind === "blocked") {
+      expect(repeated.res.problems[0]?.message).toContain("同 HEAD 已连续移出 3 次");
+    }
+
+    const forkEvicted = await assess({
+      root: issueData(7, { body: NO_CODE }),
+      merged: [7],
+      queueMode: labelQueue,
+      pr: {
+        headRefOid: H1,
+        labels: [GHC_LABEL, MERGE_QUEUE_LABELS.actionRequired],
+        ...GREEN,
+        comments: [comment(1, `<!-- merge-queue:evicted head=${H1} reason=fork_pr -->\nfork PR`)],
+      },
+    });
+    expect(forkEvicted.res.kind).toBe("blocked");
   });
 
   test("prMergeQueueState classifies preparing transaction states: queued_for_turn, transaction_active clean and conflicting, and conflict marker head superseding", () => {
@@ -1117,9 +1202,10 @@ describe("assessTransit judges a transit from its items to the landing", () => {
         comments: [comment(1, `<!-- merge-queue:conflict head=${H1} -->\nConflict in src/app.ts`)],
       },
     });
-    expect(activeConflict.res.kind).toBe("blocked");
-    if (activeConflict.res.kind === "blocked") {
-      expect(activeConflict.res.problems[0]?.message).toContain("Conflict in src/app.ts");
+    expect(activeConflict.res.kind).toBe("needs_conflict_resolution");
+    if (activeConflict.res.kind === "needs_conflict_resolution") {
+      expect(activeConflict.res.conflicts[0]?.detail).toContain("Conflict in src/app.ts");
+      expect(activeConflict.res.releaseQueuePrs).toEqual([appPr]);
     }
     expect(activeConflict.judged).toEqual([]);
 
@@ -1168,8 +1254,9 @@ describe("assessTransit judges a transit from its items to the landing", () => {
     });
   });
 
-  test("beginTransitTransaction ensures preparing once per repo and atomically applies preparing and ready", async () => {
+  test("beginTransitTransaction ensures preparing once per repo, clears action-required, and atomically applies preparing and ready", async () => {
     const ensured: { repo: Repo; name: string }[] = [];
+    const removed: { ref: Ref; label: string }[] = [];
     const added: { ref: Ref; labels: readonly string[] }[] = [];
     await beginTransitTransaction(
       [
@@ -1181,6 +1268,9 @@ describe("assessTransit judges a transit from its items to the landing", () => {
         ensureLabel: async (r, name) => {
           ensured.push({ repo: r, name });
         },
+        removeLabel: async (r, label) => {
+          removed.push({ ref: r, label });
+        },
         addLabels: async (r, labels) => {
           added.push({ ref: r, labels });
         },
@@ -1189,6 +1279,11 @@ describe("assessTransit judges a transit from its items to the landing", () => {
     expect(ensured).toEqual([
       { repo, name: MERGE_QUEUE_LABELS.preparing },
       { repo: libRepo, name: MERGE_QUEUE_LABELS.preparing },
+    ]);
+    expect(removed).toEqual([
+      { ref: { repo, number: 90 }, label: MERGE_QUEUE_LABELS.actionRequired },
+      { ref: { repo, number: 91 }, label: MERGE_QUEUE_LABELS.actionRequired },
+      { ref: { repo: libRepo, number: 12 }, label: MERGE_QUEUE_LABELS.actionRequired },
     ]);
     expect(added).toEqual([
       { ref: { repo, number: 90 }, labels: [MERGE_QUEUE_LABELS.preparing, MERGE_QUEUE_LABELS.ready] },
@@ -1217,11 +1312,11 @@ describe("assessTransit judges a transit from its items to the landing", () => {
         mergeable: "CONFLICTING",
       },
     });
-    expect(multiActiveAndQueued.res.kind).toBe("blocked");
-    if (multiActiveAndQueued.res.kind === "blocked") {
-      expect(multiActiveAndQueued.res.problems.map((p) => p.where)).toContain("acme/app#90");
-      expect(multiActiveAndQueued.res.problems.map((p) => p.where)).toContain("acme/lib#91");
-      expect(multiActiveAndQueued.res.problems.some((p) => p.message.includes("6 files conflict on main"))).toBe(true);
+    expect(multiActiveAndQueued.res.kind).toBe("needs_conflict_resolution");
+    if (multiActiveAndQueued.res.kind === "needs_conflict_resolution") {
+      expect(multiActiveAndQueued.res.conflicts.map((c) => refKey(c.pr))).toContain("acme/app#90");
+      expect(multiActiveAndQueued.res.conflicts.map((c) => refKey(c.pr))).toContain("acme/lib#91");
+      expect(multiActiveAndQueued.res.conflicts.some((c) => c.detail.includes("6 files conflict on main"))).toBe(true);
       expect(multiActiveAndQueued.res.releaseQueuePrs).toEqual([libPr, appPr]);
     }
 
@@ -1240,9 +1335,9 @@ describe("assessTransit judges a transit from its items to the landing", () => {
         mergeable: "MERGEABLE",
       },
     });
-    expect(activeConflictWithCleanQueued.res.kind).toBe("blocked");
-    if (activeConflictWithCleanQueued.res.kind === "blocked") {
-      expect(activeConflictWithCleanQueued.res.problems[0]?.message).toContain("Conflict in src/index.ts");
+    expect(activeConflictWithCleanQueued.res.kind).toBe("needs_conflict_resolution");
+    if (activeConflictWithCleanQueued.res.kind === "needs_conflict_resolution") {
+      expect(activeConflictWithCleanQueued.res.conflicts[0]?.detail).toContain("Conflict in src/index.ts");
       expect(activeConflictWithCleanQueued.res.releaseQueuePrs).toEqual([libPr, appPr]);
     }
 
@@ -1262,10 +1357,10 @@ describe("assessTransit judges a transit from its items to the landing", () => {
         ...GREEN,
       },
     });
-    expect(queuedConflictingWithHealthyLocked.res.kind).toBe("blocked");
-    if (queuedConflictingWithHealthyLocked.res.kind === "blocked") {
-      expect(queuedConflictingWithHealthyLocked.res.problems[0]?.where).toBe("acme/app#90");
-      expect(queuedConflictingWithHealthyLocked.res.problems[0]?.message).toContain("Conflict in app.ts");
+    expect(queuedConflictingWithHealthyLocked.res.kind).toBe("needs_conflict_resolution");
+    if (queuedConflictingWithHealthyLocked.res.kind === "needs_conflict_resolution") {
+      expect(refKey(queuedConflictingWithHealthyLocked.res.conflicts[0]!.pr)).toBe("acme/app#90");
+      expect(queuedConflictingWithHealthyLocked.res.conflicts[0]?.detail).toContain("Conflict in app.ts");
       expect(queuedConflictingWithHealthyLocked.res.releaseQueuePrs).toEqual([libPr, appPr]);
     }
 
@@ -1277,8 +1372,8 @@ describe("assessTransit judges a transit from its items to the landing", () => {
         mergeable: "CONFLICTING",
       },
     });
-    expect(inQueueConflicting.res.kind).toBe("blocked");
-    if (inQueueConflicting.res.kind === "blocked") {
+    expect(inQueueConflicting.res.kind).toBe("needs_conflict_resolution");
+    if (inQueueConflicting.res.kind === "needs_conflict_resolution") {
       expect(inQueueConflicting.res.releaseQueuePrs).toEqual([appPr]);
     }
 
@@ -1291,8 +1386,8 @@ describe("assessTransit judges a transit from its items to the landing", () => {
         mergeable: "CONFLICTING",
       },
     });
-    expect(idleConflictingLabelRepo.res.kind).toBe("blocked");
-    if (idleConflictingLabelRepo.res.kind === "blocked") {
+    expect(idleConflictingLabelRepo.res.kind).toBe("needs_conflict_resolution");
+    if (idleConflictingLabelRepo.res.kind === "needs_conflict_resolution") {
       expect(idleConflictingLabelRepo.res.releaseQueuePrs).toBeUndefined();
     }
   });

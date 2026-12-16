@@ -57,6 +57,7 @@ export type SeatHostOptions = {
 	readonly dataDir: string;
 	readonly worktrees: WorktreeManager;
 	readonly idleTimeoutMs: number;
+	readonly toolTimeoutMs?: number;
 	readonly oarRegistry?: RuntimeRegistry;
 	readonly ompBin?: string;
 	readonly recovery?: RecoveryPolicy;
@@ -68,6 +69,7 @@ type UnifiedSession = {
 	pid(): number | null;
 	sessionId(): string | null;
 	lastEventAt(): Millis;
+	hasActiveTool(): boolean;
 	prompt(text: string): Promise<SeatFailure | null>;
 	abort(): Promise<void>;
 	reopen(): Promise<Result<null, string>>;
@@ -111,6 +113,7 @@ export function createSeatHost(options: SeatHostOptions): SeatHost {
 	const now = options.now ?? Date.now;
 	const recovery = options.recovery ?? DEFAULT_RECOVERY;
 	const abortGraceMs = options.abortGraceMs ?? 10_000;
+	const toolTimeoutMs = Math.max(options.idleTimeoutMs, options.toolTimeoutMs ?? options.idleTimeoutMs * 3);
 	const watchMs = Math.max(20, Math.min(10_000, Math.floor(options.idleTimeoutMs / 4)));
 	const live = new Map<string, { readonly abort: AbortController; done: Promise<void> }>();
 	let mcpPromise: Promise<ConductorMcpServer> | null = null;
@@ -208,6 +211,7 @@ export function createSeatHost(options: SeatHostOptions): SeatHost {
 				pid: () => current?.pid() ?? null,
 				sessionId: () => current?.sessionId() ?? null,
 				lastEventAt: () => current?.telemetry().lastEventAt ?? now(),
+				hasActiveTool: () => (current?.telemetry().activeTools ?? 0) > 0,
 				async prompt(text) {
 					if (current === null) return { kind: "process_exited", code: null, signal: null };
 					const res = await current.prompt(text);
@@ -279,6 +283,7 @@ export function createSeatHost(options: SeatHostOptions): SeatHost {
 			pid: () => null,
 			sessionId: () => oar.sessionId(),
 			lastEventAt: () => oar.lastEventAt(),
+			hasActiveTool: () => false,
 			async prompt(text) {
 				const res = await oar.prompt(text);
 				return res.kind === "failed" ? res.failure : null;
@@ -301,11 +306,24 @@ export function createSeatHost(options: SeatHostOptions): SeatHost {
 		};
 	};
 
-	const watchedPrompt = async (session: UnifiedSession, text: string, signal: AbortSignal): Promise<SeatFailure | null> => {
-		const turn = session.prompt(text).then((failure) => ({ failure }));
+	const watchedPrompt = async (
+		session: UnifiedSession,
+		text: string,
+		signal: AbortSignal,
+		handoffRecorded: Promise<void>,
+	): Promise<SeatFailure | null> => {
+		const turn = session.prompt(text).then((failure) => ({ kind: "done" as const, failure }));
+		const handedOff = handoffRecorded.then(() => ({ kind: "handoff" as const }));
 		for (;;) {
-			const tick = await Promise.race([turn, sleepAbortable(watchMs, signal).then(() => null)]);
-			if (tick !== null) return tick.failure;
+			const tick = await Promise.race([turn, handedOff, sleepAbortable(watchMs, signal).then(() => ({ kind: "tick" as const }))]);
+			if (tick.kind === "done") return tick.failure;
+			if (tick.kind === "handoff") {
+				const grace = Bun.sleep(abortGraceMs).then(() => null);
+				await Promise.race([session.abort().catch(() => {}), turn, grace]);
+				const graceful = await Promise.race([turn, grace]);
+				if (graceful === null) await session.dispose();
+				return null;
+			}
 			if (signal.aborted) {
 				const graceful = await Promise.race([turn, Bun.sleep(abortGraceMs).then(() => null)]);
 				if (graceful !== null) return graceful.failure;
@@ -313,7 +331,8 @@ export function createSeatHost(options: SeatHostOptions): SeatHost {
 				return (await turn).failure;
 			}
 			const idleMs = now() - session.lastEventAt();
-			if (idleMs >= options.idleTimeoutMs) {
+			const limitMs = session.hasActiveTool() ? toolTimeoutMs : options.idleTimeoutMs;
+			if (idleMs >= limitMs) {
 				await session.abort();
 				return { kind: "stalled", idleSeconds: Math.round(idleMs / 1000) };
 			}
@@ -328,6 +347,11 @@ export function createSeatHost(options: SeatHostOptions): SeatHost {
 			const sessionDir = join(options.dataDir, "sessions", req.agendaId);
 
 			let handoff: SeatHandoff | null = null;
+			const handoffRecorded = Promise.withResolvers<void>();
+			const markHandoff = (next: SeatHandoff): void => {
+				handoff = next;
+				queueMicrotask(() => handoffRecorded.resolve());
+			};
 			let resolvedCheckouts: readonly string[] | null = null;
 			const handlers: SeatToolHandlers = {
 				async seat() {
@@ -343,29 +367,23 @@ export function createSeatHost(options: SeatHostOptions): SeatHost {
 						: Promise.resolve({ ok: false, error: "tally_file_issue is not available for this seat" }),
 				async submit(input) {
 					if (handoff !== null) return { ok: false, error: "Seat has already handed off" };
-					handoff = { kind: "submit", prRef: input.prRef, summary: input.summary };
+					markHandoff({ kind: "submit", prRef: input.prRef, summary: input.summary });
 					return { ok: true, value: JSON.stringify({ ok: true, accepted: "submit" }) };
 				},
 				async verdict(input) {
 					if (handoff !== null) return { ok: false, error: "Seat has already handed off" };
 					const posted = await req.onVerdict(input);
 					if (!posted.ok) return posted;
-					handoff = { kind: "verdict", verdict: input.verdict, body: input.body, design: input.design };
+					markHandoff({ kind: "verdict", verdict: input.verdict, body: input.body, design: input.design });
 					return { ok: true, value: posted.value };
 				},
 				recordEvidence: (input) =>
 					resolvedCheckouts === null
 						? Promise.resolve({ ok: false, error: "Worktree has not been initialized" })
 						: req.onRecordEvidence(input, resolvedCheckouts),
-				async ask(input) {
-					return {
-						ok: true,
-						value: `Running in unattended daemon mode. Resolve "${input.question}" from repository facts and issue contract; if genuinely ambiguous or blocked, call tally_escalate.`,
-					};
-				},
 				async escalate(input) {
 					if (handoff !== null) return { ok: false, error: "Seat has already handed off" };
-					handoff = { kind: "escalate", reason: input.reason };
+					markHandoff({ kind: "escalate", reason: input.reason });
 					return { ok: true, value: JSON.stringify({ ok: true, accepted: "escalate" }) };
 				},
 			};
@@ -404,7 +422,7 @@ export function createSeatHost(options: SeatHostOptions): SeatHost {
 							outcome = { kind: "aborted", reason: String(abort.signal.reason ?? "cancelled"), sessionId: session.sessionId() };
 							break;
 						}
-						const failure = await watchedPrompt(session, nextPrompt, abort.signal);
+						const failure = await watchedPrompt(session, nextPrompt, abort.signal, handoffRecorded.promise);
 						if (handoff !== null) {
 							outcome =
 								handoff.kind === "escalate"

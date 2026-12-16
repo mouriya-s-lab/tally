@@ -355,6 +355,7 @@ describe("hidden issue conductor metadata", () => {
 					PEPGENT_DESIGN_DIR: "/Users/dev/pepgent/pepgent-design",
 					PEPGENT_LAB_DIR: "/Users/dev/pepgent/pepgent",
 				},
+				resources: [],
 			},
 		});
 		if (!parsed.ok) return;

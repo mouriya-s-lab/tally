@@ -1,5 +1,5 @@
 import { parseRepo, repoKey } from "../../../skills/gh-contract/src/contract/index.ts";
-import { parseHarnessSpec } from "./dsl.ts";
+import { parseHarnessSpec, parseResourceSpec } from "./dsl.ts";
 import type { AgendaLaunch, HarnessSpec, Result } from "./types.ts";
 
 export type IssueConductorMeta = {
@@ -8,10 +8,11 @@ export type IssueConductorMeta = {
 	readonly env: Readonly<Record<string, string>>;
 	readonly harness: HarnessSpec | null;
 	readonly promptsDir: string | null;
+	readonly resources: readonly string[];
 };
 
 const ENV_KEY = /^[A-Za-z_][A-Za-z0-9_]*$/;
-const ALLOWED_KEYS = new Set(["workspace", "repos", "env", "harness", "promptsDir"]);
+const ALLOWED_KEYS = new Set(["workspace", "repos", "env", "harness", "promptsDir", "resources"]);
 const FENCE = /^\s*(```|~~~)/;
 
 function extractMetaBlocks(body: string): readonly string[] {
@@ -71,6 +72,27 @@ function parseEnvMap(raw: unknown, path: string): Result<Readonly<Record<string,
 	return { ok: true, value: out };
 }
 
+function parseResourcesList(raw: unknown, path: string): Result<readonly string[], string> {
+	if (!Array.isArray(raw)) {
+		return { ok: false, error: `${path} must be an array of resource tags` };
+	}
+	const out: string[] = [];
+	const seen = new Set<string>();
+	for (let i = 0; i < raw.length; i += 1) {
+		const entry = raw[i];
+		if (typeof entry !== "string") {
+			return { ok: false, error: `${path}[${i}] must be a string` };
+		}
+		const parsed = parseResourceSpec(entry);
+		if (!parsed.ok) return { ok: false, error: `${path}[${i}]: ${parsed.error}` };
+		if (!seen.has(parsed.value.raw)) {
+			seen.add(parsed.value.raw);
+			out.push(parsed.value.raw);
+		}
+	}
+	return { ok: true, value: out };
+}
+
 export function parseIssueConductorMeta(body: string): Result<IssueConductorMeta | null, string> {
 	const blocks = extractMetaBlocks(body);
 	if (blocks.length === 0) return { ok: true, value: null };
@@ -79,6 +101,7 @@ export function parseIssueConductorMeta(body: string): Result<IssueConductorMeta
 	let promptsDir: string | null = null;
 	let repos: Record<string, string> = {};
 	let env: Record<string, string> = {};
+	const resources: string[] = [];
 
 	for (const [idx, block] of blocks.entries()) {
 		const prefix = `tally-conductor[${idx}]`;
@@ -92,6 +115,12 @@ export function parseIssueConductorMeta(body: string): Result<IssueConductorMeta
 			return { ok: false, error: `${prefix} must be a mapping` };
 		}
 		const rec = parsed as Record<string, unknown>;
+		if (rec.after !== undefined) {
+			return {
+				ok: false,
+				error: `${prefix}.after: behavioral prerequisites belong in "## 依赖关系" ("- Depends on: ..."), not in <!-- tally-conductor -->`,
+			};
+		}
 		for (const key of Object.keys(rec)) {
 			if (!ALLOWED_KEYS.has(key)) {
 				return { ok: false, error: `${prefix}.${key}: unknown key (allowed: ${[...ALLOWED_KEYS].join(", ")})` };
@@ -122,9 +151,16 @@ export function parseIssueConductorMeta(body: string): Result<IssueConductorMeta
 			if (!em.ok) return em;
 			env = { ...env, ...em.value };
 		}
+		if (rec.resources !== undefined && rec.resources !== null) {
+			const res = parseResourcesList(rec.resources, `${prefix}.resources`);
+			if (!res.ok) return res;
+			for (const tag of res.value) {
+				if (!resources.includes(tag)) resources.push(tag);
+			}
+		}
 	}
 
-	return { ok: true, value: { workspace, repos, env, harness, promptsDir } };
+	return { ok: true, value: { workspace, repos, env, harness, promptsDir, resources } };
 }
 
 export function mergeAgendaLaunch(base: AgendaLaunch, override: Partial<AgendaLaunch>): AgendaLaunch {

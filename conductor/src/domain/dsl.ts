@@ -1,6 +1,65 @@
-import type { ConductorPolicy, HarnessSpec, Result, RoutingConfig, SeatRole } from "./types.ts";
+import type { ConductorPolicy, HarnessSpec, Result, RoutingConfig, SeatRole, TransitStage } from "./types.ts";
 
 export const DEFAULT_OMP_PROFILE = "tally";
+
+export type ResourceSpec =
+	| { readonly raw: string; readonly name: string; readonly mode: "whole" }
+	| { readonly raw: string; readonly name: string; readonly mode: "acceptance" }
+	| { readonly raw: string; readonly name: string; readonly mode: "transit" }
+	| { readonly raw: string; readonly name: string; readonly mode: "stage"; readonly stage: TransitStage["kind"] };
+
+const RESOURCE_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+
+export const TRANSIT_STAGE_KINDS: readonly TransitStage["kind"][] = [
+	"waiting_items",
+	"opening_transit_prs",
+	"syncing_transit_prs",
+	"beginning_queue_transaction",
+	"releasing_queue_transaction",
+	"resolving_conflicts",
+	"waiting_ci",
+	"fixing_ci",
+	"replaying_evidence",
+	"collecting_evidence",
+	"publishing_evidence",
+	"landing",
+	"waiting_merge_queue",
+	"waiting_external_deps",
+	"done",
+	"awaiting_human",
+	"blocked",
+];
+
+export function parseResourceSpec(raw: string): Result<ResourceSpec, string> {
+	const trimmed = raw.trim();
+	if (trimmed === "") return { ok: false, error: "resource tag must be non-empty" };
+	const colon = trimmed.indexOf(":");
+	if (colon < 0) {
+		if (!RESOURCE_NAME.test(trimmed)) {
+			return { ok: false, error: `invalid resource tag "${raw}": expected <name> or <name>:<stage>` };
+		}
+		return { ok: true, value: { raw: trimmed, name: trimmed, mode: "whole" } };
+	}
+	const name = trimmed.slice(0, colon);
+	const scope = trimmed.slice(colon + 1);
+	if (!RESOURCE_NAME.test(name) || scope === "" || scope.includes(":")) {
+		return { ok: false, error: `invalid resource tag "${raw}": expected <name> or <name>:<stage>` };
+	}
+	if (scope === "acceptance") {
+		return { ok: true, value: { raw: `${name}:acceptance`, name, mode: "acceptance" } };
+	}
+	if (scope === "transit") {
+		return { ok: true, value: { raw: `${name}:transit`, name, mode: "transit" } };
+	}
+	const stage = TRANSIT_STAGE_KINDS.find((k) => k === scope);
+	if (stage !== undefined) {
+		return { ok: true, value: { raw: `${name}:${stage}`, name, mode: "stage", stage } };
+	}
+	return {
+		ok: false,
+		error: `invalid resource stage "${scope}" in "${raw}": expected acceptance, transit, or a valid transit stage`,
+	};
+}
 
 export const DEFAULT_POLICY: ConductorPolicy = {
 	maxConcurrentSeats: 3,
@@ -8,6 +67,8 @@ export const DEFAULT_POLICY: ConductorPolicy = {
 	ciPollSeconds: 20,
 	landTimeoutSeconds: 1800,
 	seatIdleTimeoutSeconds: 600,
+	seatToolTimeoutSeconds: 1800,
+	seatMaxRuntimeSeconds: 7200,
 	waitStallTimeoutSeconds: 1200,
 	queueWaitStallTimeoutSeconds: 7200,
 	maxReviewCycles: 3,
@@ -170,6 +231,14 @@ export function parsePolicyObject(raw: unknown, base: ConductorPolicy = DEFAULT_
 	if (!landTimeoutSeconds.ok) return landTimeoutSeconds;
 	const seatIdleTimeoutSeconds = positiveInt(rec.value.seatIdleTimeoutSeconds, "seatIdleTimeoutSeconds", base.seatIdleTimeoutSeconds);
 	if (!seatIdleTimeoutSeconds.ok) return seatIdleTimeoutSeconds;
+	const seatToolTimeoutSeconds = positiveInt(
+		rec.value.seatToolTimeoutSeconds,
+		"seatToolTimeoutSeconds",
+		base.seatToolTimeoutSeconds ?? 1800,
+	);
+	if (!seatToolTimeoutSeconds.ok) return seatToolTimeoutSeconds;
+	const seatMaxRuntimeSeconds = positiveInt(rec.value.seatMaxRuntimeSeconds, "seatMaxRuntimeSeconds", base.seatMaxRuntimeSeconds ?? 7200);
+	if (!seatMaxRuntimeSeconds.ok) return seatMaxRuntimeSeconds;
 	const waitStallTimeoutSeconds = positiveInt(rec.value.waitStallTimeoutSeconds, "waitStallTimeoutSeconds", base.waitStallTimeoutSeconds);
 	if (!waitStallTimeoutSeconds.ok) return waitStallTimeoutSeconds;
 	const queueWaitStallTimeoutSeconds = positiveInt(
@@ -205,6 +274,8 @@ export function parsePolicyObject(raw: unknown, base: ConductorPolicy = DEFAULT_
 			ciPollSeconds: ciPollSeconds.value,
 			landTimeoutSeconds: landTimeoutSeconds.value,
 			seatIdleTimeoutSeconds: seatIdleTimeoutSeconds.value,
+			seatToolTimeoutSeconds: seatToolTimeoutSeconds.value,
+			seatMaxRuntimeSeconds: seatMaxRuntimeSeconds.value,
 			waitStallTimeoutSeconds: waitStallTimeoutSeconds.value,
 			queueWaitStallTimeoutSeconds: queueWaitStallTimeoutSeconds.value,
 			maxReviewCycles: maxReviewCycles.value,

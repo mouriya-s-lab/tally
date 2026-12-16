@@ -47,4 +47,11 @@ Delivered items on transit: {{items}}
    (if the remote moved concurrently, re-fetch and verify before pushing).
 9. Do NOT modify merge-queue labels or run `ghc land`; conductor keeps the transaction lock held, waits for GitHub mergeability and CI on the new HEAD, runs acceptance verification, and commits the transaction.
 10. Once pushed and locally verified, call `tally_submit` with `pr: "{{prKey}}"` and a concise summary of the conflicts resolved and checks passed.
-11. Call `tally_escalate` only if there is an irreconcilable semantic/product contradiction between `origin/{{baseBranch}}` and this tree that requires a human decision.
+11. If blocked on an already-open external prerequisite, call `tally_wait_upstream`; if an in-scope defect needs a separate fix child under `{{rootKey}}`, call `tally_file_issue` and then `tally_submit`. Call `tally_escalate` only per the rules below (for example an irreconcilable product/contract contradiction between `origin/{{baseBranch}}` and this tree).
+
+## Blocker & Escalation Rules
+
+- **Hard prohibitions**: NEVER propose scope cuts, splitting/removing/deferring any `结果 N`, weakening or skipping assertions/oracles, widening timeouts or lowering concurrency to mask latency or regressions, or landing partial results around unmerged prerequisites — neither in code nor as `tally_escalate` options.
+- **Already-open external prerequisite** (issue outside the current tree still `OPEN` on GitHub): verify it is `OPEN` via `gh` (for example `gh issue view` / `gh issue list -R <owner/repo> --state open`) and call `tally_wait_upstream` with `{ issues: ["owner/repo#N", ...], reason }`. NEVER call `tally_escalate` for open external issues and NEVER frame an unmerged prerequisite as a human decision.
+- **In-scope / tree-allowed defect**: file a `角色：发现` child issue under the root via `tally_file_issue`, then call `tally_submit`.
+- **`tally_escalate` (strictly limited)**: ONLY for (a) a genuine product/contract contradiction in the issue spec, (b) an external infra, runner, or permission outage, or (c) a newly discovered bug in an external repo excluded by `## 范围边界` (`不在范围`) verified to have **no open upstream issue** via `gh issue list -R <owner/repo> --state open` — report verbatim repro and external `owner/repo` `file:line` only; NEVER run raw `gh issue create`, and NEVER propose scope cuts.

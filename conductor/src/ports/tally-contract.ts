@@ -10,6 +10,7 @@ import {
 	landItemPr,
 	loadTallyGraph,
 	type OpenedTreePr,
+	openHeldTransitPrs,
 	openMissingTreePrs,
 	type PostedVerdict,
 	type PublishEvidenceResult,
@@ -50,6 +51,7 @@ export type TallyContractPort = {
 	syncTreePrCloses(rootRef: Ref, prs: readonly Ref[]): Promise<readonly SyncedTreePrCloses[]>;
 	beginTransitTransaction(prs: readonly Ref[]): Promise<void>;
 	releaseTransitTransaction(prs: readonly Ref[]): Promise<void>;
+	openHeldTransitPrs(graph: TallyGraph): Promise<readonly Ref[]>;
 	recordRunEvidence: typeof evRun;
 	recordAttachEvidence: typeof evAttach;
 };
@@ -68,6 +70,7 @@ export function createLiveTallyContractPort(): TallyContractPort {
 		syncTreePrCloses: syncOpenTreePrCloses,
 		beginTransitTransaction,
 		releaseTransitTransaction,
+		openHeldTransitPrs,
 		recordRunEvidence: evRun,
 		recordAttachEvidence: evAttach,
 	};

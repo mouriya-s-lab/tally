@@ -734,6 +734,18 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 			});
 		};
 
+		const releaseHeldTransitLocks = async (s: AgendaState, g: TallyGraph): Promise<void> => {
+			if (s.transit.stage.kind === "waiting_items" || s.transit.stage.kind === "done") return;
+			try {
+				const heldPrs = await contract.openHeldTransitPrs(g);
+				if (heldPrs.length === 0) return;
+				await contract.releaseTransitTransaction(heldPrs);
+				await emit("transit_locks_released", heldPrs.map(refKey).join(", "), s.transit.key);
+			} catch (error) {
+				await emit("transit_locks_release_failed", message(error), s.transit.key);
+			}
+		};
+
 		const handleStopOrPause = async (): Promise<Result<DaemonResult, string>> => {
 			const isPause = stopMode === "pause";
 			await options.seatHost.cancelAll(isPause ? "" : "daemon received stop signal");
@@ -783,7 +795,6 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 					if (stall !== null) {
 						s = escalateWaitStall(s, stall, now());
 						state = s;
-						await persist(s);
 						await emit("wait_stalled", stall.reason, stall.targetKey, {
 							stage: stall.stage,
 							prs: stall.prs,
@@ -792,6 +803,8 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 							thresholdSeconds: stall.thresholdSeconds,
 							lastProgressAt: stall.lastProgressAt,
 						});
+						await releaseHeldTransitLocks(s, graph);
+						await persist(s);
 						await emit("daemon_blocked", `agenda ${rootKey} blocked after wait stall (${stall.stage})`);
 						return { ok: true, value: { state: s, exitCode: 1 } };
 					}
@@ -803,12 +816,14 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 					await emit("daemon_completed", `agenda ${rootKey} completed`);
 					return { ok: true, value: { state: s, exitCode: 0 } };
 				}
-				await persist(s);
 				if (s.graphErrors.length > 0) await emit("graph_invalid", s.graphErrors.join("；"));
 				if (s.status === "blocked") {
+					if (!options.once) await releaseHeldTransitLocks(s, graph);
+					await persist(s);
 					await emit("daemon_blocked", `agenda ${rootKey} blocked with no runnable work`);
 					return { ok: true, value: { state: s, exitCode: 1 } };
 				}
+				await persist(s);
 				if (options.once) return { ok: true, value: { state: s, exitCode: 0 } };
 				const stale = new Set(results.map((r) => r.targetKey));
 				for (const effect of planEffects(s, graph, activePolicy, inflight)) {

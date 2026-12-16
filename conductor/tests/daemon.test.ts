@@ -10,14 +10,16 @@ import {
 	type SessionOptions,
 } from "@botiverse/oar";
 import {
+	GHC_LABEL,
 	type ItemAssessment,
+	MERGE_QUEUE_LABELS,
 	refKey,
 	type TallyGraph,
 	type TallyNodeSpec,
 	type TransitAssessment,
 } from "../../skills/gh-contract/src/contract/index.ts";
 import { DEFAULT_POLICY } from "../src/domain/dsl.ts";
-import { initPendingAgenda, pauseAgenda } from "../src/domain/machine.ts";
+import { initPendingAgenda, pauseAgenda, retryAgenda } from "../src/domain/machine.ts";
 import type { ActiveSeat, ConductorPolicy } from "../src/domain/types.ts";
 import { isProcessAlive } from "../src/ports/flock.ts";
 import { createSeatHost, type SeatHost, type SeatOutcome } from "../src/ports/seat-host.ts";
@@ -451,6 +453,7 @@ describe("agenda daemon with real git, store, seat host and an omp rpc peer", ()
 				released.push(...prs.map(refKey));
 				locksHeld = false;
 			},
+			openHeldTransitPrs: async () => (locksHeld ? [ref(30), libPr] : []),
 		});
 		const result = await run(r, tree.root, port);
 		expect(result.exitCode).toBe(1);
@@ -463,6 +466,279 @@ describe("agenda daemon with real git, store, seat host and an omp rpc peer", ()
 		const releasedEvent = result.events.find((e) => e.kind === "transit_locks_released");
 		expect(releasedEvent?.target).toBe("transit:acme/app#1");
 		expect(releasedEvent?.detail).toBe("acme/app#30, acme/lib#31");
+	}, 60_000);
+
+	test("seat_escalated during transit releases held merge-queue locks, preserves ghc, and emits transit_locks_released before daemon_blocked", async () => {
+		const r = rig("transit-seat-escalated-locks", "escalate");
+		r.pushBranch("tree/acme-app-1", "transit.txt");
+		const libRepo = { owner: "acme", name: "lib" };
+		const libRemote = join(r.dir, "lib-origin.git");
+		const libSeed = join(r.dir, "lib-seed");
+		const libPrimary = join(r.dir, "repos", "acme__lib");
+		mkdirSync(libRemote, { recursive: true });
+		mkdirSync(libSeed, { recursive: true });
+		git(libRemote, "init", "--quiet", "--bare", "-b", "main");
+		git(libSeed, "init", "--quiet", "-b", "main");
+		writeFileSync(join(libSeed, "lib.txt"), "v1\n");
+		git(libSeed, "add", "-A");
+		git(libSeed, "-c", "commit.gpgsign=false", "commit", "--quiet", "-m", "lib init");
+		git(libSeed, "remote", "add", "origin", libRemote);
+		git(libSeed, "push", "--quiet", "origin", "main");
+		git(libSeed, "checkout", "--quiet", "-b", "tree/acme-app-1");
+		writeFileSync(join(libSeed, "lib-transit.txt"), "transit\n");
+		git(libSeed, "add", "-A");
+		git(libSeed, "-c", "commit.gpgsign=false", "commit", "--quiet", "-m", "lib transit");
+		git(libSeed, "push", "--quiet", "origin", "tree/acme-app-1");
+		git(r.dir, "clone", "--quiet", libRemote, libPrimary);
+		const libPr = { repo: libRepo, number: 31 };
+		const acceptance = child(4, { kind: "integration", composed: [ref(2)] });
+		const tree: TallyGraph = { ...treeGraph([child(2)], acceptance), repos: [repo, libRepo] };
+		const labels = new Map<string, Set<string>>([
+			["acme/app#30", new Set([GHC_LABEL, MERGE_QUEUE_LABELS.preparing, MERGE_QUEUE_LABELS.processing])],
+			["acme/lib#31", new Set([GHC_LABEL, MERGE_QUEUE_LABELS.preparing, MERGE_QUEUE_LABELS.ready])],
+		]);
+		const lockLabels = [MERGE_QUEUE_LABELS.ready, MERGE_QUEUE_LABELS.processing, MERGE_QUEUE_LABELS.preparing];
+		const released: string[] = [];
+		const port = contract({
+			loadGraph: async () => tree,
+			assessItem: async () => merged(r),
+			assessTransit: async (): Promise<TransitAssessment> => ({
+				kind: "needs_evidence",
+				target: acceptance.ref,
+				reasons: ["结果 1 缺少证据"],
+				nextActions: [],
+				check: check(false),
+			}),
+			openHeldTransitPrs: async () =>
+				[ref(30), libPr].filter((pr) => {
+					const set = labels.get(refKey(pr));
+					return set !== undefined && lockLabels.some((l) => set.has(l));
+				}),
+			releaseTransitTransaction: async (prs) => {
+				for (const pr of prs) {
+					released.push(refKey(pr));
+					const set = labels.get(refKey(pr));
+					if (set !== undefined) {
+						for (const l of lockLabels) set.delete(l);
+					}
+				}
+			},
+		});
+		const result = await run(r, tree.root, port);
+		expect(result.exitCode).toBe(1);
+		expect(result.state.version).toBe(3);
+		expect(result.state.status).toBe("blocked");
+		expect(result.state.transit.stage.kind).toBe("blocked");
+		expect(released).toEqual(["acme/app#30", "acme/lib#31"]);
+		expect([...(labels.get("acme/app#30") ?? [])]).toEqual([GHC_LABEL]);
+		expect([...(labels.get("acme/lib#31") ?? [])]).toEqual([GHC_LABEL]);
+		const kinds = result.events.map((e) => e.kind);
+		const escalatedIdx = kinds.indexOf("seat_escalated");
+		const releasedIdx = kinds.indexOf("transit_locks_released");
+		const blockedIdx = kinds.indexOf("daemon_blocked");
+		expect(escalatedIdx).toBeGreaterThanOrEqual(0);
+		expect(releasedIdx).toBeGreaterThan(escalatedIdx);
+		expect(blockedIdx).toBeGreaterThan(releasedIdx);
+		const releasedEvent = result.events[releasedIdx];
+		expect(releasedEvent?.target).toBe("transit:acme/app#1");
+		expect(releasedEvent?.detail).toBe("acme/app#30, acme/lib#31");
+		const persisted = await loadAgendaState(r.dataDir, agendaIdForRef(tree.root));
+		expect(persisted.ok && persisted.value?.status).toBe("blocked");
+		expect(persisted.ok && persisted.value?.version).toBe(3);
+	}, 60_000);
+
+	test("wait_stalled during waiting_merge_queue releases held merge-queue locks and emits transit_locks_released before daemon_blocked", async () => {
+		const r = rig("wait-stall-mq-release-locks", "submit");
+		const tree = treeGraph([child(2)], null);
+		const stallPolicy: ConductorPolicy = { ...policy, waitStallTimeoutSeconds: 60 };
+		let clock = 1_000_000;
+		let polls = 0;
+		const prLabels = new Set<string>([GHC_LABEL, MERGE_QUEUE_LABELS.preparing, MERGE_QUEUE_LABELS.ready]);
+		const lockLabels = [MERGE_QUEUE_LABELS.ready, MERGE_QUEUE_LABELS.processing, MERGE_QUEUE_LABELS.preparing];
+		const released: string[] = [];
+		const events: AgendaEvent[] = [];
+		const port = contract({
+			loadGraph: async () => tree,
+			assessItem: async () => merged(r),
+			assessTransit: async (): Promise<TransitAssessment> => {
+				polls += 1;
+				if (polls >= 2) clock += 70_000;
+				return { kind: "waiting_merge_queue", prs: [{ pr: ref(30), mode: "label", state: "queued_for_turn" }] };
+			},
+			openHeldTransitPrs: async () => (lockLabels.some((l) => prLabels.has(l)) ? [ref(30)] : []),
+			releaseTransitTransaction: async (prs) => {
+				for (const pr of prs) {
+					released.push(refKey(pr));
+					for (const l of lockLabels) prLabels.delete(l);
+				}
+			},
+		});
+		const res = await runAgendaDaemon({
+			rootRef: tree.root,
+			dataDir: r.dataDir,
+			policy: stallPolicy,
+			contract: port,
+			seatHost: r.seatHost(),
+			now: () => clock,
+			log: () => {},
+			onEvent: (ev) => events.push(ev),
+		});
+		expect(res.ok).toBe(true);
+		if (!res.ok) return;
+		expect(res.value.exitCode).toBe(1);
+		expect(res.value.state.status).toBe("blocked");
+		expect(res.value.state.transit.stage.kind).toBe("blocked");
+		expect(released).toEqual(["acme/app#30"]);
+		expect([...prLabels]).toEqual([GHC_LABEL]);
+		const kinds = events.map((e) => e.kind);
+		const stalledIdx = kinds.indexOf("wait_stalled");
+		const releasedIdx = kinds.indexOf("transit_locks_released");
+		const blockedIdx = kinds.indexOf("daemon_blocked");
+		expect(stalledIdx).toBeGreaterThanOrEqual(0);
+		expect(releasedIdx).toBeGreaterThan(stalledIdx);
+		expect(blockedIdx).toBeGreaterThan(releasedIdx);
+		expect(events[releasedIdx]?.target).toBe("transit:acme/app#1");
+		expect(events[releasedIdx]?.detail).toBe("acme/app#30");
+	}, 60_000);
+
+	test("waiting_items blocked does not invoke releaseTransitTransaction or openHeldTransitPrs", async () => {
+		const r = rig("waiting-items-no-release", "escalate");
+		const tree = treeGraph([child(2)], null);
+		let probeCalls = 0;
+		let releaseCalls = 0;
+		const port = contract({
+			loadGraph: async () => tree,
+			assessItem: async () => ({ kind: "needs_implementation", pr: null, reason: "还没有 PR" }),
+			openHeldTransitPrs: async () => {
+				probeCalls += 1;
+				return [ref(30)];
+			},
+			releaseTransitTransaction: async () => {
+				releaseCalls += 1;
+			},
+		});
+		const result = await run(r, tree.root, port);
+		expect(result.exitCode).toBe(1);
+		expect(result.state.status).toBe("blocked");
+		expect(result.state.transit.stage.kind).toBe("waiting_items");
+		expect(probeCalls).toBe(0);
+		expect(releaseCalls).toBe(0);
+		expect(result.events.some((e) => e.kind === "transit_locks_released")).toBe(false);
+	}, 60_000);
+
+	test("retry after blocked lock release cleanly re-enters beginning_queue_transaction and completes", async () => {
+		const r = rig("retry-after-lock-release", "escalate");
+		r.pushBranch("tree/acme-app-1", "transit.txt");
+		const acceptance = child(4, { kind: "integration", composed: [ref(2)] });
+		const tree = treeGraph([child(2)], acceptance);
+		const prLabels = new Set<string>([GHC_LABEL, MERGE_QUEUE_LABELS.preparing, MERGE_QUEUE_LABELS.processing]);
+		const lockLabels = [MERGE_QUEUE_LABELS.ready, MERGE_QUEUE_LABELS.processing, MERGE_QUEUE_LABELS.preparing];
+		const released: string[] = [];
+		const begun: string[] = [];
+		let phase: "collecting" | "queued" | "ready" | "closed" = "collecting";
+
+		const firstPort = contract({
+			loadGraph: async () => tree,
+			assessItem: async () => merged(r),
+			assessTransit: async (): Promise<TransitAssessment> => ({
+				kind: "needs_evidence",
+				target: acceptance.ref,
+				reasons: ["结果 1 缺少证据"],
+				nextActions: [],
+				check: check(false),
+			}),
+			openHeldTransitPrs: async () => (lockLabels.some((l) => prLabels.has(l)) ? [ref(30)] : []),
+			releaseTransitTransaction: async (prs) => {
+				for (const pr of prs) {
+					released.push(refKey(pr));
+					for (const l of lockLabels) prLabels.delete(l);
+				}
+			},
+		});
+		const first = await run(r, tree.root, firstPort);
+		expect(first.exitCode).toBe(1);
+		expect(first.state.status).toBe("blocked");
+		expect(released).toEqual(["acme/app#30"]);
+		expect([...prLabels]).toEqual([GHC_LABEL]);
+
+		const agendaId = agendaIdForRef(tree.root);
+		const loaded = await loadAgendaState(r.dataDir, agendaId);
+		expect(loaded.ok && loaded.value !== null).toBe(true);
+		if (!loaded.ok || loaded.value === null) return;
+		await saveAgendaState(r.dataDir, retryAgenda(loaded.value, Date.now()));
+
+		const retryPort = contract({
+			loadGraph: async () => tree,
+			assessItem: async () => merged(r),
+			assessTransit: async (): Promise<TransitAssessment> => {
+				if (!lockLabels.some((l) => prLabels.has(l)) && phase !== "closed") {
+					return { kind: "needs_queue_begin", prs: [ref(30)] };
+				}
+				if (phase === "queued") {
+					phase = "ready";
+					return { kind: "waiting_merge_queue", prs: [{ pr: ref(30), mode: "label", state: "queued_for_turn" }] };
+				}
+				if (phase === "ready") {
+					return { kind: "ready_to_land", treePrs: [{ repo, pr: ref(30) }], repos: [repo] };
+				}
+				return { kind: "closed" };
+			},
+			beginTransitTransaction: async (prs) => {
+				for (const pr of prs) {
+					begun.push(refKey(pr));
+					prLabels.add(MERGE_QUEUE_LABELS.preparing);
+					prLabels.add(MERGE_QUEUE_LABELS.ready);
+				}
+				phase = "queued";
+			},
+			landTree: async () => {
+				phase = "closed";
+				return { kind: "queued", queuedPrs: [{ pr: ref(30), mode: "label" }], landedPrs: [] };
+			},
+			openHeldTransitPrs: async () => (lockLabels.some((l) => prLabels.has(l)) ? [ref(30)] : []),
+		});
+		const retried = await run(r, tree.root, retryPort);
+		expect(retried.exitCode).toBe(0);
+		expect(retried.state.status).toBe("completed");
+		expect(begun).toEqual(["acme/app#30"]);
+		const begunEvent = retried.events.find((e) => e.kind === "transit_transaction_begun");
+		expect(begunEvent?.target).toBe("transit:acme/app#1");
+		expect(begunEvent?.detail).toBe("acme/app#30");
+	}, 60_000);
+
+	test("lock release failure on blocked exit emits transit_locks_release_failed without losing persisted blocked state", async () => {
+		const r = rig("transit-lock-release-error", "escalate");
+		r.pushBranch("tree/acme-app-1", "transit.txt");
+		const acceptance = child(4, { kind: "integration", composed: [ref(2)] });
+		const tree = treeGraph([child(2)], acceptance);
+		const port = contract({
+			loadGraph: async () => tree,
+			assessItem: async () => merged(r),
+			assessTransit: async (): Promise<TransitAssessment> => ({
+				kind: "needs_evidence",
+				target: acceptance.ref,
+				reasons: ["结果 1 缺少证据"],
+				nextActions: [],
+				check: check(false),
+			}),
+			openHeldTransitPrs: async () => [ref(30)],
+			releaseTransitTransaction: async () => {
+				throw new Error("gh: HTTP 502 Bad Gateway");
+			},
+		});
+		const result = await run(r, tree.root, port);
+		expect(result.exitCode).toBe(1);
+		expect(result.state.status).toBe("blocked");
+		expect(result.state.transit.stage.kind).toBe("blocked");
+		expect(result.events.some((e) => e.kind === "transit_locks_released")).toBe(false);
+		const failedIdx = result.events.findIndex((e) => e.kind === "transit_locks_release_failed");
+		const blockedIdx = result.events.findIndex((e) => e.kind === "daemon_blocked");
+		expect(failedIdx).toBeGreaterThanOrEqual(0);
+		expect(blockedIdx).toBeGreaterThan(failedIdx);
+		expect(result.events[failedIdx]?.detail).toContain("HTTP 502 Bad Gateway");
+		const persisted = await loadAgendaState(r.dataDir, agendaIdForRef(tree.root));
+		expect(persisted.ok && persisted.value?.status).toBe("blocked");
+		expect(persisted.ok && persisted.value?.version).toBe(3);
 	}, 60_000);
 
 	test("adding a fix sub-issue after opening a transit PR automatically syncs missing Closes lines before landing", async () => {
@@ -1006,6 +1282,7 @@ const res = await runAgendaDaemon({
 		syncTreePrCloses: async () => [],
 		beginTransitTransaction: async () => { throw new Error("unused"); },
 		releaseTransitTransaction: async () => { throw new Error("unused"); },
+		openHeldTransitPrs: async () => [],
 		recordRunEvidence: async () => 0,
 		recordAttachEvidence: async () => 0,
 	},

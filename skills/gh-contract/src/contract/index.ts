@@ -43,6 +43,7 @@ export {
   landIssueTree,
   landItemPr,
   loadTallyGraph,
+  openHeldTransitPrs,
   openMissingTreePrs,
   outcomeCountSummary,
   postReviewVerdict,

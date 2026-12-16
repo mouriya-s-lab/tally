@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { utcInstantFromDate } from "@botiverse/oar";
+import { refKey } from "../../skills/gh-contract/src/contract/index.ts";
 import { DEFAULT_POLICY } from "../src/domain/dsl.ts";
 import { applyMetaToLaunch, mergeAgendaLaunch, parseIssueConductorMeta } from "../src/domain/issue-meta.ts";
 import { applyResult, initAgenda, lastProgressAt, reconcileItem } from "../src/domain/machine.ts";
@@ -8,7 +9,7 @@ import { type AgendaState, EMPTY_LAUNCH, type TransitStage } from "../src/domain
 import { decideIssuesEvent } from "../src/launcher/trigger.ts";
 import { mapOarFailure } from "../src/ports/oar-host.ts";
 import { classifyRpcError } from "../src/ports/omp-rpc-host.ts";
-import { dispatchSeatTool, type SeatToolHandlers } from "../src/ports/seat-tools.ts";
+import { dispatchSeatTool, type SeatToolHandlers, seatToolDefinitions } from "../src/ports/seat-tools.ts";
 import { isGitHubRateLimitError } from "../src/runtime/daemon.ts";
 import { parseAgendaState } from "../src/runtime/state-codec.ts";
 import { child, node, prSnap, repo, treeGraph } from "./fixtures.ts";
@@ -19,6 +20,12 @@ describe("seat recovery plan", () => {
 		const second = planRecovery({ kind: "no_handoff" }, first.counts, 0);
 		const third = planRecovery({ kind: "no_handoff" }, second.counts, 0);
 		expect([first.kind, second.kind, third.kind]).toEqual(["remind", "remind", "escalate"]);
+		if (first.kind === "remind") {
+			expect(first.message).toContain("tally_submit");
+			expect(first.message).toContain("tally_verdict");
+			expect(first.message).toContain("tally_wait_upstream");
+			expect(first.message).toContain("tally_escalate");
+		}
 	});
 
 	test("waits until a known rate-limit reset, capped by maxBackoffSeconds", () => {
@@ -95,6 +102,10 @@ describe("seat tool dispatch", () => {
 		},
 		recordEvidence: async () => ({ ok: true, value: "ok" }),
 		ask: async () => ({ ok: true, value: "ok" }),
+		waitUpstream: async (input) => {
+			calls.push(`waitUpstream ${input.issues.map(refKey).join(",")} ${input.reason}`);
+			return { ok: true, value: "ok" };
+		},
 		escalate: async () => ({ ok: true, value: "ok" }),
 	};
 
@@ -111,6 +122,14 @@ describe("seat tool dispatch", () => {
 		expect((await dispatchSeatTool("tally_open_pr", { title: "t", body: "b" }, "ci_fix", handlers)).ok).toBe(false);
 		expect((await dispatchSeatTool("tally_open_pr", { title: "t", body: "b" }, "acceptance", handlers)).ok).toBe(false);
 		expect((await dispatchSeatTool("tally_file_issue", { title: "t", body: "b" }, "review", handlers)).ok).toBe(false);
+		expect(await dispatchSeatTool("tally_wait_upstream", { issues: ["acme/lib#4"], reason: "blocked" }, "review", handlers)).toEqual({
+			ok: false,
+			error: "Tool tally_wait_upstream is not available for review seat",
+		});
+		expect(seatToolDefinitions("review").map((t) => t.name)).not.toContain("tally_wait_upstream");
+		for (const role of ["deliver", "ci_fix", "conflict_fix", "acceptance"] as const) {
+			expect(seatToolDefinitions(role).map((t) => t.name)).toContain("tally_wait_upstream");
+		}
 	});
 
 	test("arguments are parsed before any handler runs", async () => {
@@ -122,12 +141,38 @@ describe("seat tool dispatch", () => {
 		).toBe(false);
 		expect((await dispatchSeatTool("tally_open_pr", { title: "", body: "b" }, "deliver", handlers)).ok).toBe(false);
 		expect((await dispatchSeatTool("tally_file_issue", { title: "t", body: "b", repo: "invalid" }, "ci_fix", handlers)).ok).toBe(false);
+		expect((await dispatchSeatTool("tally_wait_upstream", { issues: [], reason: "blocked" }, "deliver", handlers)).ok).toBe(false);
+		expect((await dispatchSeatTool("tally_wait_upstream", { issues: "acme/lib#4", reason: "blocked" }, "deliver", handlers)).ok).toBe(
+			false,
+		);
+		expect((await dispatchSeatTool("tally_wait_upstream", { issues: [""], reason: "blocked" }, "deliver", handlers)).ok).toBe(false);
+		expect((await dispatchSeatTool("tally_wait_upstream", { issues: ["not-a-ref"], reason: "blocked" }, "deliver", handlers)).ok).toBe(
+			false,
+		);
+		expect((await dispatchSeatTool("tally_wait_upstream", { issues: ["acme/lib#4"], reason: "  " }, "deliver", handlers)).ok).toBe(false);
 		await dispatchSeatTool("tally_open_pr", { title: "PR title", body: "Closes acme/app#7" }, "deliver", handlers);
 		await dispatchSeatTool("tally_file_issue", { title: "Fix CI", body: "body" }, "ci_fix", handlers);
 		await dispatchSeatTool("tally_file_issue", { title: "Fix App", body: "body", repo: "acme/lib" }, "acceptance", handlers);
 		await dispatchSeatTool("tally_submit", { summary: "x", pr: "acme/app#12" }, "deliver", handlers);
 		await dispatchSeatTool("tally_verdict", { result: "FAIL@Gate3", body: "x" }, "review", handlers);
-		expect(calls).toEqual(["openPr PR title", "fileIssue default Fix CI", "fileIssue acme/lib Fix App", "submit app#12", "verdict fail"]);
+		const waited = await dispatchSeatTool(
+			"tally_wait_upstream",
+			{
+				issues: ["acme/lib#4", "https://github.com/acme/lib/issues/4", "acme/lib#4", "other/repo#9"],
+				reason: " waiting on upstream fix ",
+			},
+			"acceptance",
+			handlers,
+		);
+		expect(waited).toEqual({ ok: true, value: "ok" });
+		expect(calls).toEqual([
+			"openPr PR title",
+			"fileIssue default Fix CI",
+			"fileIssue acme/lib Fix App",
+			"submit app#12",
+			"verdict fail",
+			"waitUpstream acme/lib#4,other/repo#9 waiting on upstream fix",
+		]);
 	});
 
 	test("isGitHubRateLimitError identifies primary, secondary, and HTTP 429 rate-limit failures", () => {

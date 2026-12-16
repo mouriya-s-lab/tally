@@ -23,6 +23,7 @@ export type OmpRpcTelemetry = {
 	readonly sessionFile: string | null;
 	readonly lastEventAt: Millis;
 	readonly exitedCode: number | null;
+	readonly activeTools: number;
 };
 
 export type OmpRpcSession = {
@@ -121,6 +122,18 @@ export function classifyRpcError(error: Readonly<Record<string, unknown>>): Seat
 	return { kind: "transient_error", message };
 }
 
+async function raceTimeout(promise: Promise<unknown>, ms: number): Promise<void> {
+	let timer: ReturnType<typeof setTimeout> | null = null;
+	const timeout = new Promise<void>((resolve) => {
+		timer = setTimeout(resolve, ms);
+	});
+	try {
+		await Promise.race([promise, timeout]);
+	} finally {
+		if (timer !== null) clearTimeout(timer);
+	}
+}
+
 export async function openOmpRpcSession(options: OmpRpcOpenOptions): Promise<Result<OmpRpcSession, string>> {
 	await mkdir(options.sessionDir, { recursive: true, mode: 0o700 });
 	await mkdir(options.worktree.worktreeDir, { recursive: true, mode: 0o700 });
@@ -155,6 +168,8 @@ export async function openOmpRpcSession(options: OmpRpcOpenOptions): Promise<Res
 	let exitedCode: number | null = null;
 	let stderrTail = "";
 	let disposed = false;
+	const activeToolCalls = new Set<string>();
+	let activeHostTools = 0;
 
 	type Deferred<T> = ReturnType<typeof Promise.withResolvers<T>>;
 	const pendingResponses = new Map<string, Deferred<Record<string, unknown>>>();
@@ -188,19 +203,41 @@ export async function openOmpRpcSession(options: OmpRpcOpenOptions): Promise<Res
 			typeof frame.arguments === "object" && frame.arguments !== null && !Array.isArray(frame.arguments)
 				? (frame.arguments as Record<string, unknown>)
 				: {};
-		const result = await dispatchSeatTool(toolName, rawArgs, options.role, options.handlers);
-		send({
-			type: "host_tool_result",
-			id,
-			result: { content: [{ type: "text", text: result.ok ? result.value : result.error }], details: result },
-			isError: !result.ok,
-		});
+		activeHostTools += 1;
+		try {
+			const result = await dispatchSeatTool(toolName, rawArgs, options.role, options.handlers);
+			send({
+				type: "host_tool_result",
+				id,
+				result: { content: [{ type: "text", text: result.ok ? result.value : result.error }], details: result },
+				isError: !result.ok,
+			});
+		} finally {
+			activeHostTools = Math.max(0, activeHostTools - 1);
+			lastEventAt = now();
+		}
 	};
 
 	const handleFrame = (frame: Record<string, unknown>): void => {
 		lastEventAt = now();
 		options.onEvent?.(frame);
 		const type = typeof frame.type === "string" ? frame.type : "";
+		if (type === "tool_execution_start") {
+			const callId =
+				typeof frame.toolCallId === "string" && frame.toolCallId !== "" ? frame.toolCallId : `anon-${activeToolCalls.size + 1}`;
+			activeToolCalls.add(callId);
+			return;
+		}
+		if (type === "tool_execution_end") {
+			const callId = typeof frame.toolCallId === "string" ? frame.toolCallId : "";
+			if (callId !== "") activeToolCalls.delete(callId);
+			else activeToolCalls.clear();
+			return;
+		}
+		if (type === "agent_end") {
+			activeToolCalls.clear();
+			return;
+		}
 		if (type === "command_output" && wtOutputs !== null && typeof frame.text === "string") {
 			wtOutputs.push(frame.text);
 			return;
@@ -242,6 +279,7 @@ export async function openOmpRpcSession(options: OmpRpcOpenOptions): Promise<Res
 			return;
 		}
 		if (type === "prompt_result") {
+			activeToolCalls.clear();
 			const id = typeof frame.id === "string" ? frame.id : "";
 			const waiter = pendingPrompts.get(id);
 			if (waiter === undefined) return;
@@ -271,25 +309,25 @@ export async function openOmpRpcSession(options: OmpRpcOpenOptions): Promise<Res
 		}
 	};
 
+	const stderrReader = proc.stderr.getReader();
 	const readStderr = (async () => {
-		const reader = proc.stderr.getReader();
 		const dec = new TextDecoder();
 		try {
 			for (;;) {
-				const { value, done } = await reader.read();
+				const { value, done } = await stderrReader.read();
 				if (done) break;
 				stderrTail = (stderrTail + dec.decode(value, { stream: true })).slice(-4000);
 			}
 		} catch {}
 	})();
 
+	const stdoutReader = proc.stdout.getReader();
 	const readStdout = (async () => {
-		const reader = proc.stdout.getReader();
 		const dec = new TextDecoder();
 		let buf = "";
 		try {
 			for (;;) {
-				const { value, done } = await reader.read();
+				const { value, done } = await stdoutReader.read();
 				if (done) break;
 				buf += dec.decode(value, { stream: true });
 				for (;;) {
@@ -309,8 +347,27 @@ export async function openOmpRpcSession(options: OmpRpcOpenOptions): Promise<Res
 		} catch {}
 	})();
 
+	const shutdownProc = async (): Promise<void> => {
+		if (disposed) return;
+		disposed = true;
+		try {
+			proc.stdin.end();
+		} catch {}
+		proc.kill("SIGTERM");
+		await raceTimeout(proc.exited, 3_000);
+		if (exitedCode === null) {
+			proc.kill("SIGKILL");
+			await raceTimeout(proc.exited, 1_000);
+		}
+		void stdoutReader.cancel().catch(() => {});
+		void stderrReader.cancel().catch(() => {});
+		await raceTimeout(Promise.allSettled([readStdout, readStderr]), 500);
+	};
+
 	void proc.exited.then((code) => {
 		exitedCode = code;
+		activeToolCalls.clear();
+		activeHostTools = 0;
 		for (const waiter of pendingResponses.values()) {
 			waiter.reject(new Error(`omp rpc exited with code ${code}: ${stderrTail.trim()}`));
 		}
@@ -370,8 +427,7 @@ export async function openOmpRpcSession(options: OmpRpcOpenOptions): Promise<Res
 			sessionFile = typeof data.sessionFile === "string" ? data.sessionFile : null;
 		}
 	} catch (error) {
-		proc.kill();
-		await Promise.allSettled([proc.exited, readStdout, readStderr]);
+		await shutdownProc();
 		return { ok: false, error: error instanceof Error ? error.message : String(error) };
 	}
 
@@ -380,7 +436,7 @@ export async function openOmpRpcSession(options: OmpRpcOpenOptions): Promise<Res
 		sessionId: () => sessionId,
 		sessionFile: () => sessionFile,
 		worktree: () => relocatedWorktree,
-		telemetry: () => ({ sessionId, sessionFile, lastEventAt, exitedCode }),
+		telemetry: () => ({ sessionId, sessionFile, lastEventAt, exitedCode, activeTools: activeToolCalls.size + activeHostTools }),
 		async prompt(text) {
 			if (disposed || exitedCode !== null) {
 				const signal = proc.signalCode === null ? null : String(proc.signalCode);
@@ -418,15 +474,7 @@ export async function openOmpRpcSession(options: OmpRpcOpenOptions): Promise<Res
 			await request({ type: "abort" }, 10_000).catch(() => {});
 		},
 		async dispose() {
-			if (disposed) return;
-			disposed = true;
-			try {
-				proc.stdin.end();
-			} catch {}
-			proc.kill("SIGTERM");
-			await Promise.race([proc.exited, Bun.sleep(3_000)]);
-			if (exitedCode === null) proc.kill("SIGKILL");
-			await Promise.allSettled([proc.exited, readStdout, readStderr]);
+			await shutdownProc();
 		},
 	};
 	return { ok: true, value: session };

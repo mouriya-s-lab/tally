@@ -13,6 +13,7 @@ import { createLiveTallyContractPort } from "../ports/tally-contract.ts";
 import { createWorktreeManager } from "../ports/worktrees.ts";
 import { expandPath, loadConductorConfig } from "./config.ts";
 import { runAgendaDaemon } from "./daemon.ts";
+import { enqueuePoolEntry, loadPoolState, type PoolReconcileResult, reconcilePool, removePoolEntry, setPoolMaxParallel } from "./pool.ts";
 import {
 	acquireAgendaLock,
 	agendaIdForRef,
@@ -39,25 +40,33 @@ Usage:
   tally-conductor stop [<owner/repo#N>] [--all] [--force] [--grace-ms N] [--config PATH] [--json]
   tally-conductor logs <owner/repo#N> [--tail N] [--config PATH]
   tally-conductor config [--config PATH] [--json]
+  tally-conductor queue add <owner/repo#N> [--after <owner/repo#M>]... [--resource <tag>]... [--harness ...] [--prompts-dir DIR] [--workspace DIR] [--env K=V]... [--config PATH] [--json]
+  tally-conductor queue ls [--config PATH] [--json]
+  tally-conductor queue rm <owner/repo#N> [--config PATH] [--json]
+  tally-conductor queue parallel <N> [--config PATH] [--json]
+  tally-conductor queue tick [--config PATH] [--json]
 
   pause          gracefully pause running agenda(s) and force-kill all processes after grace timeout (or immediately with --force)
   resume         restart paused or interrupted agenda(s) from persisted per-tree state and launch config
   run --once     reconcile against GitHub once and save state (--json prints it); no seats or actions
-  retry          clear blocked stages and retry budgets of a stopped/paused agenda, then start its daemon`;
+  retry          clear blocked stages and retry budgets of a stopped/paused agenda, then start its daemon
+  queue          manage the persistent multi-tree scheduling pool (add, ls, rm, parallel, tick)`;
 
 const ENV_KEY = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
 type ParsedArgs = {
 	readonly positional: string[];
 	readonly values: Map<string, string>;
+	readonly multi: Map<string, string[]>;
 	readonly env: Record<string, string>;
 	readonly bools: Set<string>;
 };
 
 function parseArgs(argv: readonly string[]): ParsedArgs {
 	const valued = new Set(["--config", "--harness", "--prompts-dir", "--workspace", "--tail", "--grace-ms", "--max-parallel"]);
+	const repeatable = new Set(["--after", "--resource"]);
 	const bools = new Set(["--once", "--json", "--all", "--force", "--help", "-h"]);
-	const out: ParsedArgs = { positional: [], values: new Map(), env: {}, bools: new Set() };
+	const out: ParsedArgs = { positional: [], values: new Map(), multi: new Map(), env: {}, bools: new Set() };
 	for (let i = 0; i < argv.length; i += 1) {
 		const arg = argv[i]!;
 		if (arg === "--env") {
@@ -68,6 +77,13 @@ function parseArgs(argv: readonly string[]): ParsedArgs {
 			const key = pair.slice(0, eq);
 			if (!ENV_KEY.test(key)) throw new Error(`Invalid environment variable name: ${key}`);
 			out.env[key] = pair.slice(eq + 1);
+			i += 1;
+		} else if (repeatable.has(arg)) {
+			const val = argv[i + 1];
+			if (val === undefined) throw new Error(`${arg} requires a value`);
+			const prev = out.multi.get(arg) ?? [];
+			prev.push(val);
+			out.multi.set(arg, prev);
 			i += 1;
 		} else if (valued.has(arg)) {
 			const val = argv[i + 1];
@@ -363,6 +379,26 @@ export async function resumeAgendas(options: {
 	return out;
 }
 
+async function notifyLauncherPoolTick(
+	port: number,
+	dataDir: string,
+): Promise<{ readonly ok: true; readonly result: PoolReconcileResult } | { readonly ok: false }> {
+	try {
+		const res = await fetch(`http://127.0.0.1:${port}/pool/tick`, {
+			method: "POST",
+			headers: { "content-type": "application/json", "x-tally-cli": "1" },
+			body: JSON.stringify({ dataDir }),
+			signal: AbortSignal.timeout(1_500),
+		});
+		if (!res.ok) return { ok: false };
+		const body = (await res.json()) as { readonly ok?: boolean; readonly result?: PoolReconcileResult };
+		if (body.ok !== true || body.result === undefined) return { ok: false };
+		return { ok: true, result: body.result };
+	} catch {
+		return { ok: false };
+	}
+}
+
 async function main(): Promise<number> {
 	const raw = process.argv.slice(2);
 	const args = parseArgs(raw);
@@ -635,6 +671,165 @@ async function main(): Promise<number> {
 			}
 			if (json) process.stdout.write(`${JSON.stringify(result.value.state, null, 2)}\n`);
 			return result.value.exitCode;
+		}
+		case "queue": {
+			const sub = args.positional[1];
+			switch (sub) {
+				case "add": {
+					const refArg = args.positional[2];
+					if (refArg === undefined) {
+						process.stderr.write("tally-conductor queue add requires <owner/repo#N>\n");
+						return 2;
+					}
+					const cliLaunch = extractCliLaunch(args);
+					const added = await enqueuePoolEntry({
+						dataDir: config.dataDir,
+						reference: refArg,
+						...(args.multi.has("--after") ? { after: args.multi.get("--after")! } : {}),
+						...(args.multi.has("--resource") ? { resources: args.multi.get("--resource")! } : {}),
+						launch: cliLaunch,
+					});
+					if (!added.ok) {
+						process.stderr.write(`tally-conductor queue add: ${added.error}\n`);
+						return 2;
+					}
+					const tick = await notifyLauncherPoolTick(config.launcher.linkPort, config.dataDir);
+					const finalState = tick.ok ? tick.result.state : added.value.state;
+					const finalEntry = finalState.entries.find((e) => e.rootKey === added.value.entry.rootKey) ?? added.value.entry;
+					if (json) {
+						process.stdout.write(
+							`${JSON.stringify({ entry: finalEntry, state: finalState, created: added.value.created, launcherNotified: tick.ok }, null, 2)}\n`,
+						);
+						return 0;
+					}
+					const extra = [
+						finalEntry.after.length > 0 ? `after=${finalEntry.after.join(",")}` : "",
+						finalEntry.resources.length > 0 ? `resources=${finalEntry.resources.join(",")}` : "",
+					]
+						.filter((x) => x !== "")
+						.join(" ");
+					process.stdout.write(
+						`${added.value.created ? "Queued" : "Updated"} ${finalEntry.rootKey} (status=${finalEntry.status}, max-parallel=${finalState.maxParallel}${extra ? `, ${extra}` : ""})\n`,
+					);
+					return 0;
+				}
+				case "ls": {
+					const poolLoaded = await loadPoolState(config.dataDir);
+					if (!poolLoaded.ok) {
+						process.stderr.write(`tally-conductor queue ls: ${poolLoaded.error}\n`);
+						return 1;
+					}
+					const state = poolLoaded.value;
+					if (json) {
+						process.stdout.write(`${JSON.stringify(state, null, 2)}\n`);
+						return 0;
+					}
+					if (state.entries.length === 0) {
+						process.stdout.write(`Queue is empty (max-parallel=${state.maxParallel}).\n`);
+						return 0;
+					}
+					process.stdout.write(`max-parallel=${state.maxParallel}\tentries=${state.entries.length}\n`);
+					for (const e of state.entries) {
+						const parts = [
+							e.rootKey,
+							`status=${e.status}`,
+							...(e.after.length > 0 ? [`after=${e.after.join(",")}`] : []),
+							...(e.resources.length > 0 ? [`resources=${e.resources.join(",")}`] : []),
+							...(e.pausedForResource !== null ? [`pausedFor=${e.pausedForResource}`] : []),
+							...(e.lastReason !== null ? [`reason=${e.lastReason}`] : []),
+						];
+						process.stdout.write(`${parts.join("\t")}\n`);
+					}
+					return 0;
+				}
+				case "rm": {
+					const refArg = args.positional[2];
+					if (refArg === undefined) {
+						process.stderr.write("tally-conductor queue rm requires <owner/repo#N>\n");
+						return 2;
+					}
+					const removed = await removePoolEntry({ dataDir: config.dataDir, reference: refArg });
+					if (!removed.ok) {
+						process.stderr.write(`tally-conductor queue rm: ${removed.error}\n`);
+						return 2;
+					}
+					const tick = removed.value.removed
+						? await notifyLauncherPoolTick(config.launcher.linkPort, config.dataDir)
+						: { ok: false as const };
+					const finalState = tick.ok ? tick.result.state : removed.value.state;
+					if (json) {
+						process.stdout.write(
+							`${JSON.stringify({ removed: removed.value.removed, rootKey: removed.value.rootKey, state: finalState, launcherNotified: tick.ok }, null, 2)}\n`,
+						);
+						return removed.value.removed ? 0 : 1;
+					}
+					if (!removed.value.removed) {
+						process.stderr.write(`${removed.value.rootKey} is not in the queue.\n`);
+						return 1;
+					}
+					process.stdout.write(`Removed ${removed.value.rootKey} from queue.\n`);
+					return 0;
+				}
+				case "parallel": {
+					const rawN = args.positional[2];
+					if (rawN === undefined) {
+						process.stderr.write("tally-conductor queue parallel requires <N>\n");
+						return 2;
+					}
+					const maxParallel = parsePositiveInt(rawN, "max-parallel", -1);
+					const updated = await setPoolMaxParallel({ dataDir: config.dataDir, maxParallel });
+					if (!updated.ok) {
+						process.stderr.write(`tally-conductor queue parallel: ${updated.error}\n`);
+						return 2;
+					}
+					const tick = await notifyLauncherPoolTick(config.launcher.linkPort, config.dataDir);
+					const finalState = tick.ok ? tick.result.state : updated.value;
+					if (json) {
+						process.stdout.write(
+							`${JSON.stringify({ maxParallel: finalState.maxParallel, state: finalState, launcherNotified: tick.ok }, null, 2)}\n`,
+						);
+						return 0;
+					}
+					process.stdout.write(`Set queue max-parallel=${finalState.maxParallel}.\n`);
+					return 0;
+				}
+				case "tick": {
+					const viaLauncher = await notifyLauncherPoolTick(config.launcher.linkPort, config.dataDir);
+					let result: PoolReconcileResult;
+					let via: "launcher" | "local";
+					if (viaLauncher.ok) {
+						result = viaLauncher.result;
+						via = "launcher";
+					} else {
+						const local = await reconcilePool({
+							dataDir: config.dataDir,
+							configPath: args.values.get("--config"),
+							spawn: spawnDetachedConductor,
+							pause: (ref) => haltAgenda({ dataDir: config.dataDir, ref, mode: "pause", force: false, graceMs: 5_000 }),
+						});
+						if (!local.ok) {
+							process.stderr.write(`tally-conductor queue tick: ${local.error}\n`);
+							return 1;
+						}
+						result = local.value;
+						via = "local";
+					}
+					if (json) {
+						process.stdout.write(`${JSON.stringify({ ...result, via }, null, 2)}\n`);
+						return 0;
+					}
+					process.stdout.write(
+						`Pool tick (${via}): active=${result.activeCount}/${result.state.maxParallel} queued=${result.state.entries.length} actions=${result.actions.length}\n`,
+					);
+					for (const a of result.actions) {
+						process.stdout.write(`  ${a.kind}: ${a.rootKey}\n`);
+					}
+					return 0;
+				}
+				default:
+					process.stderr.write(`Unknown queue subcommand "${sub ?? ""}". Expected: add, ls, rm, parallel, tick.\n`);
+					return 2;
+			}
 		}
 		default:
 			process.stderr.write(`Unknown subcommand "${cmd}". Run tally-conductor --help.\n`);

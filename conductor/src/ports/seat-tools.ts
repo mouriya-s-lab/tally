@@ -1,4 +1,12 @@
-import { parseRef, parseRepo, parseVerdict, type Ref, type Repo, type Verdict } from "../../../skills/gh-contract/src/contract/index.ts";
+import {
+	parseRef,
+	parseRepo,
+	parseVerdict,
+	type Ref,
+	type Repo,
+	refKey,
+	type Verdict,
+} from "../../../skills/gh-contract/src/contract/index.ts";
 import type { Result, SeatRole } from "../domain/types.ts";
 
 export type SeatToolName =
@@ -9,6 +17,7 @@ export type SeatToolName =
 	| "tally_verdict"
 	| "tally_record_evidence"
 	| "tally_ask"
+	| "tally_wait_upstream"
 	| "tally_escalate";
 
 export type SeatToolDefinition = {
@@ -20,6 +29,7 @@ export type SeatToolDefinition = {
 export type SeatHandoff =
 	| { readonly kind: "submit"; readonly prRef: Ref | null; readonly summary: string }
 	| { readonly kind: "verdict"; readonly verdict: Verdict; readonly body: string; readonly design: string | null }
+	| { readonly kind: "wait_upstream"; readonly issues: readonly Ref[]; readonly reason: string }
 	| { readonly kind: "escalate"; readonly reason: string };
 
 export type SeatToolHandlers = {
@@ -39,6 +49,7 @@ export type SeatToolHandlers = {
 		readonly timeoutSeconds: number | null;
 	}): Promise<Result<string, string>>;
 	ask(input: { readonly question: string }): Promise<Result<string, string>>;
+	waitUpstream(input: { readonly issues: readonly Ref[]; readonly reason: string }): Promise<Result<string, string>>;
 	escalate(input: { readonly reason: string }): Promise<Result<string, string>>;
 };
 
@@ -135,6 +146,23 @@ const ALL_DEFINITIONS: Readonly<Record<SeatToolName, SeatToolDefinition>> = {
 			additionalProperties: false,
 		},
 	},
+	tally_wait_upstream: {
+		name: "tally_wait_upstream",
+		description: "Park this seat cleanly when blocked on one or more already-open external GitHub issues outside the current issue tree.",
+		parameters: {
+			type: "object",
+			properties: {
+				issues: {
+					type: "array",
+					items: { type: "string" },
+					description: "Nonempty list of open external GitHub issue references in owner/repo#N format.",
+				},
+				reason: { type: "string", description: "Concise explanation of why this seat must wait on those upstream issues." },
+			},
+			required: ["issues", "reason"],
+			additionalProperties: false,
+		},
+	},
 	tally_escalate: {
 		name: "tally_escalate",
 		description: "Escalate an unresolvable blocker or ambiguity to stop automated retries and surface it cleanly.",
@@ -150,11 +178,19 @@ const ALL_DEFINITIONS: Readonly<Record<SeatToolName, SeatToolDefinition>> = {
 };
 
 const ROLE_TOOLS: Readonly<Record<SeatRole, readonly SeatToolName[]>> = {
-	deliver: ["tally_seat", "tally_open_pr", "tally_file_issue", "tally_submit", "tally_ask", "tally_escalate"],
+	deliver: ["tally_seat", "tally_open_pr", "tally_file_issue", "tally_submit", "tally_wait_upstream", "tally_ask", "tally_escalate"],
 	review: ["tally_seat", "tally_verdict", "tally_ask", "tally_escalate"],
-	ci_fix: ["tally_seat", "tally_file_issue", "tally_submit", "tally_ask", "tally_escalate"],
-	conflict_fix: ["tally_seat", "tally_file_issue", "tally_submit", "tally_ask", "tally_escalate"],
-	acceptance: ["tally_seat", "tally_file_issue", "tally_submit", "tally_record_evidence", "tally_ask", "tally_escalate"],
+	ci_fix: ["tally_seat", "tally_file_issue", "tally_submit", "tally_wait_upstream", "tally_ask", "tally_escalate"],
+	conflict_fix: ["tally_seat", "tally_file_issue", "tally_submit", "tally_wait_upstream", "tally_ask", "tally_escalate"],
+	acceptance: [
+		"tally_seat",
+		"tally_file_issue",
+		"tally_submit",
+		"tally_record_evidence",
+		"tally_wait_upstream",
+		"tally_ask",
+		"tally_escalate",
+	],
 };
 
 export function seatToolDefinitions(role: SeatRole): readonly SeatToolDefinition[] {
@@ -270,6 +306,29 @@ export async function dispatchSeatTool(
 			const question = asString(args.question, "question");
 			if (!question.ok) return question;
 			return handlers.ask({ question: question.value });
+		}
+		case "tally_wait_upstream": {
+			if (!Array.isArray(args.issues) || args.issues.length === 0) {
+				return { ok: false, error: "issues must be a nonempty array of owner/repo#N references" };
+			}
+			const seen = new Set<string>();
+			const issues: Ref[] = [];
+			for (const raw of args.issues) {
+				if (typeof raw !== "string" || raw.trim() === "") {
+					return { ok: false, error: "issues must contain only nonempty owner/repo#N references" };
+				}
+				const parsed = parseRef(raw.trim());
+				if (parsed === null) {
+					return { ok: false, error: `issue "${raw.trim()}" is not a valid owner/repo#N reference` };
+				}
+				const key = refKey(parsed);
+				if (seen.has(key)) continue;
+				seen.add(key);
+				issues.push(parsed);
+			}
+			const reason = asString(args.reason, "reason");
+			if (!reason.ok) return reason;
+			return handlers.waitUpstream({ issues, reason: reason.value });
 		}
 		case "tally_escalate": {
 			const reason = asString(args.reason, "reason");

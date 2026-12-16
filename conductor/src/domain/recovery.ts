@@ -55,7 +55,7 @@ export function planRecovery(
 			return {
 				kind: "remind",
 				message:
-					"Your turn ended without calling a tally handoff tool. Call `tally_submit`, `tally_verdict`, or `tally_escalate` once your work is complete.",
+					"Your turn ended without calling a tally handoff tool. Call `tally_submit`, `tally_verdict`, `tally_wait_upstream`, or `tally_escalate` once your work is complete.",
 				counts: { ...counts, reminders: next },
 			};
 		}

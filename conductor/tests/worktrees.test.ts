@@ -253,6 +253,7 @@ if (args[0] === "new") {
 				verdict: refuse,
 				recordEvidence: refuse,
 				ask: refuse,
+				waitUpstream: refuse,
 				escalate: refuse,
 			};
 			const seatDir = join(wtDir, "seat-live-siblings");

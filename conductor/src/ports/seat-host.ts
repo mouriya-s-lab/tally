@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { access } from "node:fs/promises";
 import { basename, join } from "node:path";
 import type { RuntimeRegistry } from "@botiverse/oar";
-import { type Repo, repoKey } from "../../../skills/gh-contract/src/contract/index.ts";
+import { type Ref, type Repo, refKey, repoKey } from "../../../skills/gh-contract/src/contract/index.ts";
 import { DEFAULT_RECOVERY, planRecovery, type RecoveryPolicy, type SeatFailure, ZERO_COUNTS } from "../domain/recovery.ts";
 import type { ActiveSeat, HarnessSpec, Millis, Result, SeatRole } from "../domain/types.ts";
 import { type ConductorMcpServer, startConductorMcpServer } from "./mcp-server.ts";
@@ -39,6 +39,7 @@ export type SeatLaunchRequest = {
 		readonly design: string | null;
 	}) => Promise<Result<string, string>>;
 	readonly onRecordEvidence: (input: EvidenceInput, checkouts: readonly string[]) => Promise<Result<string, string>>;
+	readonly onWaitUpstream?: (input: { readonly issues: readonly Ref[]; readonly reason: string }) => Promise<Result<void, string>>;
 };
 
 export type SeatOutcome =
@@ -57,6 +58,8 @@ export type SeatHostOptions = {
 	readonly dataDir: string;
 	readonly worktrees: WorktreeManager;
 	readonly idleTimeoutMs: number;
+	readonly toolTimeoutMs?: number;
+	readonly maxRuntimeMs?: number;
 	readonly oarRegistry?: RuntimeRegistry;
 	readonly ompBin?: string;
 	readonly recovery?: RecoveryPolicy;
@@ -68,6 +71,7 @@ type UnifiedSession = {
 	pid(): number | null;
 	sessionId(): string | null;
 	lastEventAt(): Millis;
+	activeTools(): number;
 	prompt(text: string): Promise<SeatFailure | null>;
 	abort(): Promise<void>;
 	reopen(): Promise<Result<null, string>>;
@@ -107,10 +111,36 @@ async function fileExists(path: string | null): Promise<boolean> {
 	);
 }
 
+async function raceWithTimeout<T>(promise: Promise<T>, ms: number): Promise<T | null> {
+	let timer: ReturnType<typeof setTimeout> | null = null;
+	const timeout = new Promise<null>((resolve) => {
+		timer = setTimeout(() => resolve(null), ms);
+	});
+	try {
+		return await Promise.race([promise, timeout]);
+	} finally {
+		if (timer !== null) clearTimeout(timer);
+	}
+}
+
+function formatMaxRuntimeReason(elapsedMs: number, limitMs: number): string {
+	if (limitMs < 1_000) {
+		return `Seat exceeded maximum wall-clock runtime (${Math.max(1, Math.round(elapsedMs))}ms >= ${Math.round(limitMs)}ms)`;
+	}
+	const elapsedSec = Math.max(1, Math.round(elapsedMs / 1000));
+	const limitSec = Math.max(1, Math.round(limitMs / 1000));
+	return `Seat exceeded maximum wall-clock runtime (${elapsedSec}s >= ${limitSec}s)`;
+}
+
+type WatchedPromptOutcome =
+	{ readonly kind: "done"; readonly failure: SeatFailure | null } | { readonly kind: "max_runtime_exceeded"; readonly reason: string };
+
 export function createSeatHost(options: SeatHostOptions): SeatHost {
 	const now = options.now ?? Date.now;
 	const recovery = options.recovery ?? DEFAULT_RECOVERY;
 	const abortGraceMs = options.abortGraceMs ?? 10_000;
+	const toolTimeoutMs = Math.max(options.idleTimeoutMs, options.toolTimeoutMs ?? options.idleTimeoutMs);
+	const maxRuntimeMs = options.maxRuntimeMs;
 	const watchMs = Math.max(20, Math.min(10_000, Math.floor(options.idleTimeoutMs / 4)));
 	const live = new Map<string, { readonly abort: AbortController; done: Promise<void> }>();
 	let mcpPromise: Promise<ConductorMcpServer> | null = null;
@@ -208,6 +238,7 @@ export function createSeatHost(options: SeatHostOptions): SeatHost {
 				pid: () => current?.pid() ?? null,
 				sessionId: () => current?.sessionId() ?? null,
 				lastEventAt: () => current?.telemetry().lastEventAt ?? now(),
+				activeTools: () => current?.telemetry().activeTools ?? 0,
 				async prompt(text) {
 					if (current === null) return { kind: "process_exited", code: null, signal: null };
 					const res = await current.prompt(text);
@@ -259,6 +290,7 @@ export function createSeatHost(options: SeatHostOptions): SeatHost {
 		mcpPromise ??= startConductorMcpServer();
 		const mcp = await mcpPromise;
 		const reg = mcp.register(req.role, handlers);
+		const activeToolIds = new Set<string>();
 		const opened = await openOarSeatSession({
 			harness: req.harness,
 			cwd: worktree.path,
@@ -266,6 +298,11 @@ export function createSeatHost(options: SeatHostOptions): SeatHost {
 			resume: req.priorSessionId ?? null,
 			...(options.oarRegistry !== undefined ? { registry: options.oarRegistry } : {}),
 			now,
+			onEvent: (event) => {
+				if (event.kind === "tool_call_started") activeToolIds.add(event.callId);
+				else if (event.kind === "tool_call_ended") activeToolIds.delete(event.callId);
+				else if (event.kind === "turn_ended" || event.kind === "exited") activeToolIds.clear();
+			},
 		});
 		if (!opened.ok) {
 			mcp.unregister(reg.id);
@@ -279,12 +316,16 @@ export function createSeatHost(options: SeatHostOptions): SeatHost {
 			pid: () => null,
 			sessionId: () => oar.sessionId(),
 			lastEventAt: () => oar.lastEventAt(),
+			activeTools: () => activeToolIds.size,
 			async prompt(text) {
 				const res = await oar.prompt(text);
 				return res.kind === "failed" ? res.failure : null;
 			},
 			abort: () => oar.abort(),
-			reopen: () => oar.reopen(),
+			async reopen() {
+				activeToolIds.clear();
+				return oar.reopen();
+			},
 			dispose: () => oar.dispose(),
 		};
 		return {
@@ -301,21 +342,68 @@ export function createSeatHost(options: SeatHostOptions): SeatHost {
 		};
 	};
 
-	const watchedPrompt = async (session: UnifiedSession, text: string, signal: AbortSignal): Promise<SeatFailure | null> => {
-		const turn = session.prompt(text).then((failure) => ({ failure }));
+	const watchedPrompt = async (
+		session: UnifiedSession,
+		text: string,
+		signal: AbortSignal,
+		handoffReady: Promise<void>,
+		hasHandoff: () => boolean,
+		seatStartedAt: Millis,
+	): Promise<WatchedPromptOutcome> => {
+		const turn = session.prompt(text).then((failure) => ({ kind: "turn" as const, failure }));
+		const handoffWatch = handoffReady.then(() => ({ kind: "handoff" as const }));
+		let handoffAbortSent = false;
 		for (;;) {
-			const tick = await Promise.race([turn, sleepAbortable(watchMs, signal).then(() => null)]);
-			if (tick !== null) return tick.failure;
-			if (signal.aborted) {
-				const graceful = await Promise.race([turn, Bun.sleep(abortGraceMs).then(() => null)]);
-				if (graceful !== null) return graceful.failure;
-				await session.dispose();
-				return (await turn).failure;
+			if (maxRuntimeMs !== undefined) {
+				const elapsedMs = now() - seatStartedAt;
+				if (elapsedMs >= maxRuntimeMs) {
+					void session.abort().catch(() => {});
+					const graceful = await raceWithTimeout(turn, abortGraceMs);
+					if (graceful === null) await session.dispose().catch(() => {});
+					return { kind: "max_runtime_exceeded", reason: formatMaxRuntimeReason(elapsedMs, maxRuntimeMs) };
+				}
 			}
+			const remainingRuntimeMs = maxRuntimeMs === undefined ? null : Math.max(1, seatStartedAt + maxRuntimeMs - now());
+			const stepMs = remainingRuntimeMs === null ? watchMs : Math.min(watchMs, remainingRuntimeMs);
+			const racers: Promise<
+				{ readonly kind: "turn"; readonly failure: SeatFailure | null } | { readonly kind: "handoff" } | { readonly kind: "tick" }
+			>[] = [turn, sleepAbortable(stepMs, signal).then(() => ({ kind: "tick" as const }))];
+			if (!handoffAbortSent) racers.push(handoffWatch);
+			const event = await Promise.race(racers);
+			if (event.kind === "turn") return { kind: "done", failure: event.failure };
+			if (event.kind === "handoff" || (hasHandoff() && !handoffAbortSent)) {
+				handoffAbortSent = true;
+				void session.abort().catch(() => {});
+				const graceful = await raceWithTimeout(turn, abortGraceMs);
+				if (graceful !== null) return { kind: "done", failure: graceful.failure };
+				await session.dispose().catch(() => {});
+				const settled = await raceWithTimeout(turn, 500);
+				return { kind: "done", failure: settled?.failure ?? null };
+			}
+			if (signal.aborted) {
+				const graceful = await raceWithTimeout(turn, abortGraceMs);
+				if (graceful !== null) return { kind: "done", failure: graceful.failure };
+				await session.dispose().catch(() => {});
+				const settled = await raceWithTimeout(turn, 500);
+				return { kind: "done", failure: settled?.failure ?? null };
+			}
+			if (maxRuntimeMs !== undefined) {
+				const elapsedMs = now() - seatStartedAt;
+				if (elapsedMs >= maxRuntimeMs) {
+					void session.abort().catch(() => {});
+					const graceful = await raceWithTimeout(turn, abortGraceMs);
+					if (graceful === null) await session.dispose().catch(() => {});
+					return { kind: "max_runtime_exceeded", reason: formatMaxRuntimeReason(elapsedMs, maxRuntimeMs) };
+				}
+			}
+			const effectiveIdleLimitMs = session.activeTools() > 0 ? toolTimeoutMs : options.idleTimeoutMs;
 			const idleMs = now() - session.lastEventAt();
-			if (idleMs >= options.idleTimeoutMs) {
-				await session.abort();
-				return { kind: "stalled", idleSeconds: Math.round(idleMs / 1000) };
+			if (idleMs >= effectiveIdleLimitMs) {
+				await raceWithTimeout(
+					session.abort().catch(() => {}),
+					abortGraceMs,
+				);
+				return { kind: "done", failure: { kind: "stalled", idleSeconds: Math.round(idleMs / 1000) } };
 			}
 		}
 	};
@@ -329,6 +417,17 @@ export function createSeatHost(options: SeatHostOptions): SeatHost {
 
 			let handoff: SeatHandoff | null = null;
 			let resolvedCheckouts: readonly string[] | null = null;
+			let handoffTimer: ReturnType<typeof setTimeout> | null = null;
+			const handoffReady = Promise.withResolvers<void>();
+			const markHandoff = (next: SeatHandoff): void => {
+				handoff = next;
+				if (handoffTimer === null) {
+					handoffTimer = setTimeout(() => {
+						handoffTimer = null;
+						handoffReady.resolve();
+					}, 20);
+				}
+			};
 			const handlers: SeatToolHandlers = {
 				async seat() {
 					return { ok: true, value: await req.seatContext() };
@@ -343,14 +442,14 @@ export function createSeatHost(options: SeatHostOptions): SeatHost {
 						: Promise.resolve({ ok: false, error: "tally_file_issue is not available for this seat" }),
 				async submit(input) {
 					if (handoff !== null) return { ok: false, error: "Seat has already handed off" };
-					handoff = { kind: "submit", prRef: input.prRef, summary: input.summary };
+					markHandoff({ kind: "submit", prRef: input.prRef, summary: input.summary });
 					return { ok: true, value: JSON.stringify({ ok: true, accepted: "submit" }) };
 				},
 				async verdict(input) {
 					if (handoff !== null) return { ok: false, error: "Seat has already handed off" };
 					const posted = await req.onVerdict(input);
 					if (!posted.ok) return posted;
-					handoff = { kind: "verdict", verdict: input.verdict, body: input.body, design: input.design };
+					markHandoff({ kind: "verdict", verdict: input.verdict, body: input.body, design: input.design });
 					return { ok: true, value: posted.value };
 				},
 				recordEvidence: (input) =>
@@ -363,9 +462,19 @@ export function createSeatHost(options: SeatHostOptions): SeatHost {
 						value: `Running in unattended daemon mode. Resolve "${input.question}" from repository facts and issue contract; if genuinely ambiguous or blocked, call tally_escalate.`,
 					};
 				},
+				async waitUpstream(input) {
+					if (handoff !== null) return { ok: false, error: "Seat has already handed off" };
+					if (req.onWaitUpstream === undefined) {
+						return { ok: false, error: "tally_wait_upstream is not available for this seat" };
+					}
+					const verified = await req.onWaitUpstream(input);
+					if (!verified.ok) return verified;
+					markHandoff({ kind: "wait_upstream", issues: input.issues, reason: input.reason });
+					return { ok: true, value: JSON.stringify({ ok: true, accepted: "wait_upstream", issues: input.issues.map(refKey) }) };
+				},
 				async escalate(input) {
 					if (handoff !== null) return { ok: false, error: "Seat has already handed off" };
-					handoff = { kind: "escalate", reason: input.reason };
+					markHandoff({ kind: "escalate", reason: input.reason });
 					return { ok: true, value: JSON.stringify({ ok: true, accepted: "escalate" }) };
 				},
 			};
@@ -375,6 +484,7 @@ export function createSeatHost(options: SeatHostOptions): SeatHost {
 			const { worktree, companions, companionPaths, seatWorktreeBase, companionBase, session, cleanupMcp } = opened.value;
 			resolvedCheckouts = [worktree.path, ...companions.map((c) => c.path)];
 
+			const seatStartedAt = now();
 			const seat: ActiveSeat = {
 				seatId,
 				targetKey: req.targetKey,
@@ -384,7 +494,7 @@ export function createSeatHost(options: SeatHostOptions): SeatHost {
 				sessionId: session.sessionId(),
 				pid: session.pid(),
 				revision: req.revision,
-				startedAt: now(),
+				startedAt: seatStartedAt,
 			};
 			const abort = new AbortController();
 			const entry = { abort, done: Promise.resolve() };
@@ -404,7 +514,21 @@ export function createSeatHost(options: SeatHostOptions): SeatHost {
 							outcome = { kind: "aborted", reason: String(abort.signal.reason ?? "cancelled"), sessionId: session.sessionId() };
 							break;
 						}
-						const failure = await watchedPrompt(session, nextPrompt, abort.signal);
+						if (maxRuntimeMs !== undefined) {
+							const elapsedMs = now() - seatStartedAt;
+							if (elapsedMs >= maxRuntimeMs) {
+								outcome = { kind: "escalated", reason: formatMaxRuntimeReason(elapsedMs, maxRuntimeMs), sessionId: session.sessionId() };
+								break;
+							}
+						}
+						const watched = await watchedPrompt(
+							session,
+							nextPrompt,
+							abort.signal,
+							handoffReady.promise,
+							() => handoff !== null,
+							seatStartedAt,
+						);
 						if (handoff !== null) {
 							outcome =
 								handoff.kind === "escalate"
@@ -416,13 +540,28 @@ export function createSeatHost(options: SeatHostOptions): SeatHost {
 							outcome = { kind: "aborted", reason: String(abort.signal.reason ?? "cancelled"), sessionId: session.sessionId() };
 							break;
 						}
-						const action = planRecovery(failure ?? { kind: "no_handoff" }, counts, now(), recovery);
+						if (watched.kind === "max_runtime_exceeded") {
+							outcome = { kind: "escalated", reason: watched.reason, sessionId: session.sessionId() };
+							break;
+						}
+						const action = planRecovery(watched.failure ?? { kind: "no_handoff" }, counts, now(), recovery);
 						counts = action.counts;
 						if (action.kind === "escalate") {
 							outcome = { kind: "escalated", reason: action.reason, sessionId: session.sessionId() };
 							break;
 						}
-						if (action.kind === "backoff_retry") await sleepAbortable(action.delayMs, abort.signal);
+						if (action.kind === "backoff_retry") {
+							const sleepMs =
+								maxRuntimeMs === undefined ? action.delayMs : Math.min(action.delayMs, Math.max(0, seatStartedAt + maxRuntimeMs - now()));
+							await sleepAbortable(sleepMs, abort.signal);
+						}
+						if (maxRuntimeMs !== undefined) {
+							const elapsedMs = now() - seatStartedAt;
+							if (elapsedMs >= maxRuntimeMs) {
+								outcome = { kind: "escalated", reason: formatMaxRuntimeReason(elapsedMs, maxRuntimeMs), sessionId: session.sessionId() };
+								break;
+							}
+						}
 						if (action.kind === "reopen") {
 							const reopened = await session.reopen();
 							if (!reopened.ok) {
@@ -439,6 +578,10 @@ export function createSeatHost(options: SeatHostOptions): SeatHost {
 						sessionId: session.sessionId(),
 					};
 				} finally {
+					if (handoffTimer !== null) {
+						clearTimeout(handoffTimer);
+						handoffTimer = null;
+					}
 					abort.signal.removeEventListener("abort", onAbort);
 					await session.dispose().catch(() => {});
 					await cleanupMcp().catch(() => {});

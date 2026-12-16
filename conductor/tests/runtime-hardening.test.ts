@@ -1867,7 +1867,6 @@ for await (const chunk of Bun.stdin.stream()) {
 					submit: async () => ({ ok: false, error: "unused" }),
 					verdict: async () => ({ ok: false, error: "unused" }),
 					recordEvidence: async () => ({ ok: false, error: "unused" }),
-					ask: async () => ({ ok: false, error: "unused" }),
 					waitUpstream: async () => ({ ok: false, error: "unused" }),
 					acquireResource: async () => ({ ok: false, error: "unused" }),
 					escalate: async () => ({ ok: false, error: "unused" }),

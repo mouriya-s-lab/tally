@@ -2,12 +2,14 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { refKey } from "../../skills/gh-contract/src/contract/index.ts";
+import type { SeatRole } from "../src/domain/types.ts";
 import { startConductorMcpServer } from "../src/ports/mcp-server.ts";
 import { buildOarSessionOptions } from "../src/ports/oar-host.ts";
 import { buildOmpRpcArgv, openOmpRpcSession } from "../src/ports/omp-rpc-host.ts";
 import { createSeatHost, type SeatOutcome } from "../src/ports/seat-host.ts";
 import type { SeatToolHandlers } from "../src/ports/seat-tools.ts";
 import type { WorktreeManager } from "../src/ports/worktrees.ts";
+import { type LlmStep, type LlmTurn, startMockLlm } from "./mock-llm.ts";
 
 const tempRoot = mkdtempSync("/tmp/tally-conductor-harness-");
 afterAll(() => rmSync(tempRoot, { recursive: true, force: true }));
@@ -47,10 +49,6 @@ function makeHandlers(calls: string[]): SeatToolHandlers {
 		async recordEvidence() {
 			calls.push("recordEvidence");
 			return { ok: true, value: "ok" };
-		},
-		async ask(input) {
-			calls.push(`ask:${input.question}`);
-			return { ok: true, value: "resolve from repo" };
 		},
 		async waitUpstream(input) {
 			const resPart = input.resources !== undefined ? `:[${input.resources.join(",")}]` : "";
@@ -260,6 +258,41 @@ process.exit(2);
 		expect(readFileSync(join(sessionsDir, "seat-crash9.stderr.log"), "utf8")).toContain("fatal-rpc-boot-boom");
 	});
 
+	test("loopback MCP hides tally_ask from every role and refuses calls to it", async () => {
+		const server = await startConductorMcpServer();
+		try {
+			for (const role of ["deliver", "review", "ci_fix", "conflict_fix", "acceptance"] as const) {
+				const calls: string[] = [];
+				const reg = server.register(role, makeHandlers(calls));
+				const listRes = await fetch(reg.url, {
+					method: "POST",
+					headers: { "content-type": "application/json" },
+					body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+				});
+				const listJson = (await listRes.json()) as { result: { tools: Array<{ name: string }> } };
+				const names = listJson.result.tools.map((t) => t.name);
+				expect(names).not.toContain("tally_ask");
+				expect(names).toContain("tally_escalate");
+				const askRes = await fetch(reg.url, {
+					method: "POST",
+					headers: { "content-type": "application/json" },
+					body: JSON.stringify({
+						jsonrpc: "2.0",
+						id: 2,
+						method: "tools/call",
+						params: { name: "tally_ask", arguments: { question: "which branch?" } },
+					}),
+				});
+				const askJson = (await askRes.json()) as { result: { isError: boolean; content: Array<{ text: string }> } };
+				expect(askJson.result.isError).toBe(true);
+				expect(askJson.result.content[0]?.text).toBe(`Tool tally_ask is not available for ${role} seat`);
+				expect(calls).toEqual([]);
+			}
+		} finally {
+			await server.close();
+		}
+	});
+
 	test("loopback MCP server serves tools/list and executes tally_verdict for review seat", async () => {
 		const server = await startConductorMcpServer();
 		try {
@@ -271,7 +304,7 @@ process.exit(2);
 				body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
 			});
 			const listJson = (await listRes.json()) as { result: { tools: Array<{ name: string }> } };
-			expect(listJson.result.tools.map((t) => t.name)).toEqual(["tally_seat", "tally_verdict", "tally_ask", "tally_escalate"]);
+			expect(listJson.result.tools.map((t) => t.name)).toEqual(["tally_seat", "tally_verdict", "tally_escalate"]);
 
 			const callRes = await fetch(reg.url, {
 				method: "POST",
@@ -1261,4 +1294,156 @@ for await (const chunk of Bun.stdin.stream()) {
 			await host.dispose();
 		}
 	});
+});
+
+type RealSeatRun = { readonly outcome: SeatOutcome; readonly turns: readonly LlmTurn[] };
+
+async function runRealSeat(input: {
+	readonly name: string;
+	readonly role: SeatRole;
+	readonly idleTimeoutMs: number;
+	readonly steps: readonly LlmStep[];
+	readonly rejectedVerdicts?: number;
+}): Promise<RealSeatRun> {
+	const dir = join(tempRoot, `real-${input.name}`);
+	const llm = startMockLlm(dir, input.steps);
+	const host = createSeatHost({
+		dataDir: join(dir, "data"),
+		worktrees: makeStubWorktrees(join(dir, "repo")),
+		idleTimeoutMs: input.idleTimeoutMs,
+	});
+	const finished = Promise.withResolvers<SeatOutcome>();
+	let rejectionsLeft = input.rejectedVerdicts ?? 0;
+	try {
+		const launched = await host.launch(
+			{
+				agendaId: `agenda-${input.name}`,
+				targetKey: "acme/app#11",
+				role: input.role,
+				revision: 1,
+				harness: { kind: "omp", profile: "tally", model: llm.model },
+				worktreeSpec: { kind: "base_readonly", repo: { owner: "acme", name: "app" }, targetBase: "main" },
+				env: llm.env,
+				brief: () => "Finish the seat task",
+				seatContext: async () => "{}",
+				onVerdict: async () => {
+					if (rejectionsLeft > 0) {
+						rejectionsLeft -= 1;
+						return { ok: false, error: "gate check rejected" };
+					}
+					return { ok: true, value: JSON.stringify({ ok: true, posted: true }) };
+				},
+				onRecordEvidence: async () => ({ ok: false, error: "unused" }),
+			},
+			(_seat, outcome) => finished.resolve(outcome),
+		);
+		if (!launched.ok) throw new Error(launched.error);
+		return { outcome: await finished.promise, turns: [...llm.turns] };
+	} finally {
+		await host.dispose();
+		await llm.stop();
+	}
+}
+
+describe.skipIf(Bun.which("omp") === null)("real omp seat lifecycle against a mock LLM", () => {
+	const recovered = "Session recovered after interruption";
+
+	test("a tool running past idleTimeoutMs but inside the default tool limit is not interrupted", async () => {
+		const { outcome, turns } = await runRealSeat({
+			name: "long-tool",
+			role: "acceptance",
+			idleTimeoutMs: 2_000,
+			steps: [
+				{ kind: "tool", name: "bash", args: { command: "sleep 3.5 && echo long-tool-finished" } },
+				{ kind: "tool", name: "tally_submit", args: { summary: "after long tool" } },
+			],
+		});
+		expect(outcome).toMatchObject({ kind: "handed_off", handoff: { kind: "submit", summary: "after long tool" } });
+		expect(turns[1]?.messages).toContain("long-tool-finished");
+		expect(turns[1]?.messages).not.toContain(recovered);
+	}, 60_000);
+
+	test("a tool still running at three times idleTimeoutMs is aborted as stalled and the seat recovers", async () => {
+		const { outcome, turns } = await runRealSeat({
+			name: "hung-tool",
+			role: "deliver",
+			idleTimeoutMs: 2_000,
+			steps: [
+				{ kind: "tool", name: "bash", args: { command: "sleep 50" } },
+				{ kind: "tool", name: "tally_submit", args: { summary: "recovered from hung tool" } },
+			],
+		});
+		expect(outcome).toMatchObject({ kind: "handed_off", handoff: { kind: "submit", summary: "recovered from hung tool" } });
+		expect(turns[1]?.messages).toContain(recovered);
+		expect((turns[1]?.at ?? 0) - (turns[0]?.at ?? 0)).toBeGreaterThanOrEqual(6_000);
+	}, 60_000);
+
+	test("a silent model with no running tool is aborted at idleTimeoutMs and the seat recovers", async () => {
+		const { outcome, turns } = await runRealSeat({
+			name: "silent-model",
+			role: "deliver",
+			idleTimeoutMs: 2_000,
+			steps: [{ kind: "silent" }, { kind: "tool", name: "tally_submit", args: { summary: "recovered from silence" } }],
+		});
+		expect(outcome).toMatchObject({ kind: "handed_off", handoff: { kind: "submit", summary: "recovered from silence" } });
+		expect(turns[1]?.messages).toContain(recovered);
+	}, 60_000);
+
+	const handoffs: ReadonlyArray<{ readonly role: SeatRole; readonly step: LlmStep; readonly expected: Readonly<Record<string, unknown>> }> =
+		[
+			{
+				role: "deliver",
+				step: { kind: "tool", name: "tally_submit", args: { summary: "done" } },
+				expected: { kind: "handed_off", handoff: { kind: "submit", summary: "done" } },
+			},
+			{
+				role: "review",
+				step: { kind: "tool", name: "tally_verdict", args: { result: "PASS", body: "clean" } },
+				expected: { kind: "handed_off", handoff: { kind: "verdict", body: "clean" } },
+			},
+			{
+				role: "ci_fix",
+				step: { kind: "tool", name: "tally_escalate", args: { reason: "contract conflict" } },
+				expected: { kind: "escalated", reason: "contract conflict" },
+			},
+			{
+				role: "conflict_fix",
+				step: { kind: "tool", name: "tally_submit", args: { summary: "resolved" } },
+				expected: { kind: "handed_off", handoff: { kind: "submit", summary: "resolved" } },
+			},
+			{
+				role: "acceptance",
+				step: { kind: "tool", name: "tally_submit", args: { summary: "accepted" } },
+				expected: { kind: "handed_off", handoff: { kind: "submit", summary: "accepted" } },
+			},
+		];
+	for (const { role, step, expected } of handoffs) {
+		test(`${role} seat ends on its handoff without waiting for an endless trailing generation and never offers tally_ask`, async () => {
+			const { outcome, turns } = await runRealSeat({
+				name: `handoff-${role}`,
+				role,
+				idleTimeoutMs: 120_000,
+				steps: [step, { kind: "silent" }],
+			});
+			expect(outcome).toMatchObject(expected);
+			expect(turns[0]?.tools).toContain("tally_escalate");
+			expect(turns[0]?.tools).not.toContain("tally_ask");
+		}, 60_000);
+	}
+
+	test("a rejected verdict keeps the turn running until a later verdict is posted", async () => {
+		const { outcome, turns } = await runRealSeat({
+			name: "verdict-retry",
+			role: "review",
+			idleTimeoutMs: 120_000,
+			rejectedVerdicts: 1,
+			steps: [
+				{ kind: "tool", name: "tally_verdict", args: { result: "PASS", body: "first" } },
+				{ kind: "tool", name: "tally_verdict", args: { result: "PASS", body: "second" } },
+				{ kind: "silent" },
+			],
+		});
+		expect(turns[1]?.messages).toContain("gate check rejected");
+		expect(outcome).toMatchObject({ kind: "handed_off", handoff: { kind: "verdict", body: "second" } });
+	}, 60_000);
 });

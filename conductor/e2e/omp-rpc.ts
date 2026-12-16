@@ -47,7 +47,6 @@ const handlers: SeatToolHandlers = {
 	},
 	verdict: refuse,
 	recordEvidence: refuse,
-	ask: refuse,
 	waitUpstream: refuse,
 	escalate: refuse,
 };

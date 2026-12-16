@@ -1,9 +1,46 @@
 #!/usr/bin/env bun
 import { loadConductorConfig } from "../runtime/config.ts";
+import { currentConductorCodeRev } from "../runtime/store.ts";
 import { readAppCredentials } from "./github-app.ts";
-import { installLauncher, launcherStatus, uninstallLauncher } from "./launch-agent.ts";
+import { installLauncher, type LauncherStatus, launcherStatus, uninstallLauncher } from "./launch-agent.ts";
 import { createDaemonLauncher, serveLauncher } from "./server.ts";
 import { serveWebhook } from "./webhook.ts";
+
+export type LauncherStatusReport = LauncherStatus & {
+	readonly daemonCodeRev: string | null;
+	readonly currentCodeRev: string | null;
+	readonly codeDrift: boolean;
+	readonly advice?: string;
+};
+
+export async function fetchLauncherCodeRev(port: number): Promise<string | null> {
+	try {
+		const res = await fetch(`http://127.0.0.1:${port}/pool/status`, {
+			headers: { "x-tally-cli": "1" },
+			signal: AbortSignal.timeout(1_500),
+		});
+		if (!res.ok) return null;
+		const body = (await res.json()) as { readonly ok?: boolean; readonly codeRev?: unknown };
+		return body.ok === true && typeof body.codeRev === "string" && body.codeRev.trim() !== "" ? body.codeRev : null;
+	} catch {
+		return null;
+	}
+}
+
+export function buildLauncherStatusReport(
+	base: LauncherStatus,
+	daemonCodeRev: string | null,
+	currentCodeRev: string | null,
+): LauncherStatusReport {
+	const codeDrift = base.responding && currentCodeRev !== null && daemonCodeRev !== currentCodeRev;
+	return {
+		...base,
+		daemonCodeRev,
+		currentCodeRev,
+		codeDrift,
+		...(codeDrift ? { advice: "code drift detected; run `bun src/launcher/cli.ts install` to restart tally-launcher" } : {}),
+	};
+}
 
 const HELP = `tally-launcher — local link & GitHub App webhook daemon launcher for tally-conductor
 
@@ -50,7 +87,15 @@ async function main(): Promise<number> {
 		}
 		case "status": {
 			const st = await launcherStatus(config.launcher.linkPort);
-			process.stdout.write(`${JSON.stringify(st, null, 2)}\n`);
+			const daemonCodeRev = st.responding ? await fetchLauncherCodeRev(config.launcher.linkPort) : null;
+			const currentCodeRev = currentConductorCodeRev();
+			const report = buildLauncherStatusReport(st, daemonCodeRev, currentCodeRev);
+			process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+			if (report.codeDrift) {
+				process.stderr.write(
+					`tally-launcher: code drift detected (${(daemonCodeRev ?? "unknown").slice(0, 7)}->${(currentCodeRev ?? "unknown").slice(0, 7)}); run \`bun src/launcher/cli.ts install\`\n`,
+				);
+			}
 			return st.responding ? 0 : 1;
 		}
 		case "serve": {
@@ -70,6 +115,7 @@ async function main(): Promise<number> {
 				host: config.launcher.webhookHost,
 				port: config.launcher.webhookPort,
 				launch: webhookLaunch,
+				onIssueClosed: (issue) => linkServer.notifyIssueClosed(issue),
 				registration: () => readAppCredentials(),
 				settings: async () => {
 					const fresh = await loadConductorConfig(configOverride);

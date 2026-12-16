@@ -8,7 +8,9 @@ export type TriggerSettings = {
 };
 
 export type TriggerDecision =
-	{ readonly kind: "launch"; readonly target: LaunchTarget } | { readonly kind: "ignored"; readonly reason: string };
+	| { readonly kind: "launch"; readonly target: LaunchTarget }
+	| { readonly kind: "issue_closed"; readonly issue: Ref }
+	| { readonly kind: "ignored"; readonly reason: string };
 
 type Snapshot = { readonly body: string; readonly labels: readonly string[] };
 type Holds = { readonly kind: "holds"; readonly target: LaunchTarget } | { readonly kind: "missing"; readonly reason: string };
@@ -59,14 +61,18 @@ export function decideIssuesEvent(payload: unknown, settings: TriggerSettings): 
 		rawRepo === null ||
 		rawOwner === null ||
 		typeof rawIssue.number !== "number" ||
-		typeof rawIssue.state !== "string" ||
-		typeof rawIssue.author_association !== "string" ||
 		typeof rawRepo.name !== "string" ||
 		typeof rawOwner.login !== "string"
 	) {
 		return ignored("malformed GitHub issues payload");
 	}
 	const issue: Ref = { repo: { owner: rawOwner.login, name: rawRepo.name }, number: rawIssue.number };
+	if (action === "closed") {
+		return { kind: "issue_closed", issue };
+	}
+	if (typeof rawIssue.state !== "string" || typeof rawIssue.author_association !== "string") {
+		return ignored("malformed GitHub issues payload");
+	}
 	const labels = Array.isArray(rawIssue.labels)
 		? rawIssue.labels
 				.map((l) =>

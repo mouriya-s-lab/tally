@@ -4,16 +4,17 @@ import { join } from "node:path";
 import { issueState, parseRef, parseRepo, type Ref, refKey, repoKey } from "../../../skills/gh-contract/src/contract/index.ts";
 import { parseResourceSpec, type ResourceSpec, TRANSIT_STAGE_KINDS } from "../domain/dsl.ts";
 import { mergeAgendaLaunch } from "../domain/issue-meta.ts";
+import { clearAgendaExternalWait, parkAgendaForExternalDeps } from "../domain/machine.ts";
 import { type AgendaLaunch, type AgendaState, EMPTY_LAUNCH, type HarnessSpec, type Millis, type Result } from "../domain/types.ts";
 import { isProcessAlive, lockExclusive } from "../ports/flock.ts";
-import { agendaIdForRef, agendaLockHolder, listAgendas, loadAgendaState } from "./store.ts";
+import { acquireAgendaLock, agendaIdForRef, agendaLockHolder, listAgendas, loadAgendaState, saveAgendaState } from "./store.ts";
 
 export { parseResourceSpec, type ResourceSpec, TRANSIT_STAGE_KINDS };
 
 export const POOL_STATE_VERSION = 1 as const;
 export const DEFAULT_MAX_PARALLEL = 2;
 
-export type PoolEntryStatus = "queued" | "running" | "paused_for_resource" | "paused" | "blocked" | "stopped";
+export type PoolEntryStatus = "queued" | "running" | "paused_for_resource" | "paused" | "blocked" | "stopped" | "waiting_external_deps";
 
 export type PoolEntry = {
 	readonly rootKey: string;
@@ -72,6 +73,7 @@ export type PoolReconcileOptions = {
 	readonly spawn: PoolSpawner;
 	readonly pause: PoolPauser;
 	readonly checkClosedRoots?: boolean;
+	readonly knownClosedKeys?: ReadonlySet<string>;
 	readonly onAction?: (action: PoolAction) => void;
 };
 
@@ -99,11 +101,20 @@ export type PoolSchedulerOptions = {
 export type PoolScheduler = {
 	trigger(opts?: { readonly forceRootClosedCheck?: boolean }): Promise<PoolReconcileResult | null>;
 	notifyChange(): void;
+	notifyIssueClosed(issue: Ref): void;
 	close(): Promise<void>;
 };
 
 const ENV_KEY = /^[A-Za-z_][A-Za-z0-9_]*$/;
-const POOL_STATUSES: readonly PoolEntryStatus[] = ["queued", "running", "paused_for_resource", "paused", "blocked", "stopped"];
+const POOL_STATUSES: readonly PoolEntryStatus[] = [
+	"queued",
+	"running",
+	"paused_for_resource",
+	"paused",
+	"blocked",
+	"stopped",
+	"waiting_external_deps",
+];
 
 class PoolCodecError extends Error {}
 
@@ -373,6 +384,40 @@ function normalizeResources(resources: readonly string[]): Result<readonly strin
 	return { ok: true, value: out };
 }
 
+function mergeAfterKeys(rootKey: string, existing: readonly string[], extra: readonly string[]): readonly string[] {
+	const out: string[] = [];
+	const seen = new Set<string>();
+	for (const raw of [...existing, ...extra]) {
+		const ref = parseRef(raw);
+		if (ref === null) continue;
+		const key = refKey(ref);
+		if (key === rootKey || seen.has(key)) continue;
+		seen.add(key);
+		out.push(key);
+	}
+	return out;
+}
+
+async function mutateStoppedAgendaState(
+	dataDir: string,
+	ref: Ref,
+	transform: (state: AgendaState) => AgendaState | null,
+): Promise<AgendaState | null> {
+	const agendaId = agendaIdForRef(ref);
+	const lock = await acquireAgendaLock(dataDir, agendaId, refKey(ref));
+	if (!lock.ok) return null;
+	try {
+		const loaded = await loadAgendaState(dataDir, agendaId);
+		if (!loaded.ok || loaded.value === null) return null;
+		const next = transform(loaded.value);
+		if (next === null) return loaded.value;
+		await saveAgendaState(dataDir, next);
+		return next;
+	} finally {
+		await lock.value.release();
+	}
+}
+
 export async function enqueuePoolEntry(options: {
 	readonly dataDir: string;
 	readonly reference: string;
@@ -394,15 +439,42 @@ export async function enqueuePoolEntry(options: {
 		const loaded = await loadPoolState(options.dataDir, now);
 		if (!loaded.ok) return loaded;
 		const ts = now();
-		const holder = await agendaLockHolder(options.dataDir, agendaIdForRef(ref));
+		const agendaId = agendaIdForRef(ref);
+		const holder = await agendaLockHolder(options.dataDir, agendaId);
 		const alive = holder !== null;
 		const existingIdx = loaded.value.entries.findIndex((e) => e.rootKey === rootKey);
 		const launch = options.launch ?? EMPTY_LAUNCH;
+		let parkedExternalWait = false;
+		if (!alive && options.after !== undefined && after.value.length > 0) {
+			const persisted = await loadAgendaState(options.dataDir, agendaId);
+			if (
+				persisted.ok &&
+				persisted.value !== null &&
+				(persisted.value.status === "blocked" || persisted.value.status === "stopped" || persisted.value.status === "waiting_external_deps")
+			) {
+				const parked = await mutateStoppedAgendaState(options.dataDir, ref, (latest) =>
+					latest.status === "blocked" || latest.status === "stopped" || latest.status === "waiting_external_deps"
+						? parkAgendaForExternalDeps(latest, after.value, "queued via --after", ts)
+						: null,
+				);
+				if (parked !== null && parked.status === "waiting_external_deps") {
+					parkedExternalWait = true;
+				}
+			}
+		}
 
 		if (existingIdx >= 0) {
 			const prev = loaded.value.entries[existingIdx]!;
 			const mergedLaunch = mergeAgendaLaunch(prev.launch, launch);
-			const nextStatus: PoolEntryStatus = alive ? "running" : prev.status === "paused_for_resource" ? "paused_for_resource" : "queued";
+			const nextStatus: PoolEntryStatus = alive
+				? "running"
+				: parkedExternalWait
+					? "waiting_external_deps"
+					: prev.status === "paused_for_resource"
+						? "paused_for_resource"
+						: prev.status === "waiting_external_deps" && options.after === undefined
+							? "waiting_external_deps"
+							: "queued";
 			const updated: PoolEntry = {
 				...prev,
 				after: options.after !== undefined ? after.value : prev.after,
@@ -412,7 +484,7 @@ export async function enqueuePoolEntry(options: {
 				startedAt: alive ? (prev.startedAt ?? ts) : prev.startedAt,
 				pausedForResource: nextStatus === "paused_for_resource" ? prev.pausedForResource : null,
 				pausedForResourceAt: nextStatus === "paused_for_resource" ? prev.pausedForResourceAt : null,
-				lastReason: alive ? null : prev.status === nextStatus ? prev.lastReason : null,
+				lastReason: alive ? null : parkedExternalWait ? "queued via --after" : prev.status === nextStatus ? prev.lastReason : null,
 				updatedAt: ts,
 			};
 			const entries = [...loaded.value.entries];
@@ -428,11 +500,11 @@ export async function enqueuePoolEntry(options: {
 			resources: resources.value,
 			launch,
 			enqueuedAt: ts,
-			status: alive ? "running" : "queued",
+			status: alive ? "running" : parkedExternalWait ? "waiting_external_deps" : "queued",
 			startedAt: alive ? ts : null,
 			pausedForResource: null,
 			pausedForResourceAt: null,
-			lastReason: null,
+			lastReason: parkedExternalWait ? "queued via --after" : null,
 			updatedAt: ts,
 		};
 		const nextState: PoolState = {
@@ -601,16 +673,22 @@ export async function reconcilePool(options: PoolReconcileOptions): Promise<Resu
 			if (ref === null) continue;
 			const agendaId = agendaIdForRef(ref);
 			const alive = aliveSnap.has(agendaId);
-			if (!alive && checkClosedRoots) {
+			const summary = summaryById.get(agendaId) ?? null;
+			if (!alive && (checkClosedRoots || options.knownClosedKeys?.has(entry.rootKey))) {
 				refsToCheck.set(entry.rootKey, ref);
 			}
-			if (!alive && entry.status === "queued" && hasFreeSlot) {
-				const hasLocalBlocker = entry.after.some((depKey) => localActiveRootKeysSnap.has(depKey));
-				if (!hasLocalBlocker) {
-					for (const depKey of entry.after) {
-						const depRef = parseRef(depKey);
-						if (depRef !== null) refsToCheck.set(depKey, depRef);
-					}
+			const hasLocalBlocker = entry.after.some((depKey) => localActiveRootKeysSnap.has(depKey));
+			const isStoppedNonWait =
+				summary !== null && (summary.status === "blocked" || summary.status === "paused" || summary.status === "stopped");
+			const isWaitCandidate =
+				!isStoppedNonWait &&
+				(entry.status === "queued" || entry.status === "waiting_external_deps" || summary?.status === "waiting_external_deps");
+			const isBlockedPromotionCandidate =
+				checkClosedRoots && (entry.status === "blocked" || summary?.status === "blocked") && entry.after.length > 0;
+			if (!alive && !hasLocalBlocker && ((isWaitCandidate && hasFreeSlot) || isBlockedPromotionCandidate)) {
+				for (const depKey of entry.after) {
+					const depRef = parseRef(depKey);
+					if (depRef !== null) refsToCheck.set(depKey, depRef);
 				}
 			}
 		}
@@ -674,7 +752,13 @@ export async function reconcilePool(options: PoolReconcileOptions): Promise<Resu
 			}
 		};
 
-		const surviving: PoolEntry[] = [];
+		const kept: {
+			readonly entry: PoolEntry;
+			readonly ref: Ref;
+			readonly agendaId: string;
+			readonly alive: boolean;
+			readonly agendaState: AgendaState | null;
+		}[] = [];
 		for (const entry of prevPool.entries) {
 			const ref = parseRef(entry.rootKey);
 			if (ref === null) continue;
@@ -690,14 +774,19 @@ export async function reconcilePool(options: PoolReconcileOptions): Promise<Resu
 				emit({ kind: "removed", rootKey: entry.rootKey, reason: "completed" });
 				continue;
 			}
-			if (!alive && checkClosedRoots) {
+			if (!alive && (checkClosedRoots || options.knownClosedKeys?.has(entry.rootKey))) {
 				const closed = await checkClosed(ref);
 				if (closed === true) {
 					emit({ kind: "removed", rootKey: entry.rootKey, reason: "issue_closed" });
 					continue;
 				}
 			}
+			kept.push({ entry, ref, agendaId, alive, agendaState });
+		}
 
+		const localSurvivingRootKeys = new Set(kept.map((item) => item.entry.rootKey));
+		const surviving: PoolEntry[] = [];
+		for (const { entry, ref, agendaId, alive, agendaState } of kept) {
 			if (alive) {
 				surviving.push(
 					updateEntry(
@@ -716,7 +805,22 @@ export async function reconcilePool(options: PoolReconcileOptions): Promise<Resu
 			}
 
 			if (entry.status === "paused_for_resource") {
-				if (agendaState !== null && (agendaState.status === "blocked" || agendaState.status === "stopped")) {
+				if (agendaState !== null && agendaState.status === "waiting_external_deps") {
+					const mergedAfter = mergeAfterKeys(entry.rootKey, entry.after, agendaState.waitingOn);
+					surviving.push(
+						updateEntry(
+							entry,
+							{
+								after: mergedAfter,
+								status: "waiting_external_deps",
+								pausedForResource: null,
+								pausedForResourceAt: null,
+								lastReason: mergedAfter.length > 0 ? `waiting on external deps: ${mergedAfter.join(", ")}` : "waiting on external deps",
+							},
+							ts,
+						),
+					);
+				} else if (agendaState !== null && (agendaState.status === "blocked" || agendaState.status === "stopped")) {
 					surviving.push(
 						updateEntry(
 							entry,
@@ -736,8 +840,60 @@ export async function reconcilePool(options: PoolReconcileOptions): Promise<Resu
 			}
 
 			if (agendaState !== null) {
-				if (agendaState.status === "blocked") {
-					surviving.push(updateEntry(entry, { status: "blocked", lastReason: "agenda blocked" }, ts));
+				if (agendaState.status === "waiting_external_deps") {
+					const mergedAfter = mergeAfterKeys(entry.rootKey, entry.after, agendaState.waitingOn);
+					surviving.push(
+						updateEntry(
+							entry,
+							{
+								after: mergedAfter,
+								status: "waiting_external_deps",
+								pausedForResource: null,
+								pausedForResourceAt: null,
+								lastReason: mergedAfter.length > 0 ? `waiting on external deps: ${mergedAfter.join(", ")}` : "waiting on external deps",
+							},
+							ts,
+						),
+					);
+				} else if (agendaState.status === "blocked") {
+					let promoted = false;
+					if (entry.after.length > 0) {
+						const openDeps: string[] = [];
+						for (const depKey of entry.after) {
+							if (localSurvivingRootKeys.has(depKey)) openDeps.push(depKey);
+						}
+						if (openDeps.length === 0 && checkClosedRoots) {
+							for (const depKey of entry.after) {
+								const depRef = parseRef(depKey);
+								if (depRef === null) continue;
+								if ((await checkClosed(depRef)) === false) openDeps.push(depKey);
+							}
+						}
+						if (openDeps.length > 0) {
+							const parked = await mutateStoppedAgendaState(options.dataDir, ref, (latest) =>
+								latest.status === "blocked" ? parkAgendaForExternalDeps(latest, openDeps, "waiting on external prerequisites", ts) : null,
+							);
+							if (parked !== null && parked.status === "waiting_external_deps") {
+								agendaStates.set(agendaId, parked);
+								promoted = true;
+								surviving.push(
+									updateEntry(
+										entry,
+										{
+											status: "waiting_external_deps",
+											pausedForResource: null,
+											pausedForResourceAt: null,
+											lastReason: `waiting on external prerequisites: ${openDeps.join(", ")}`,
+										},
+										ts,
+									),
+								);
+							}
+						}
+					}
+					if (!promoted) {
+						surviving.push(updateEntry(entry, { status: "blocked", lastReason: "agenda blocked" }, ts));
+					}
 				} else if (agendaState.status === "paused") {
 					surviving.push(updateEntry(entry, { status: "paused", lastReason: "agenda paused" }, ts));
 				} else if (agendaState.status === "stopped") {
@@ -916,14 +1072,14 @@ export async function reconcilePool(options: PoolReconcileOptions): Promise<Resu
 		const localActiveRootKeys = new Set(entries.map((e) => e.rootKey));
 		const finalEntries: PoolEntry[] = [];
 		for (const entry of entries) {
-			if (entry.status !== "queued") {
+			if (entry.status !== "queued" && entry.status !== "waiting_external_deps") {
 				finalEntries.push(entry);
 				continue;
 			}
 			const ref = parseRef(entry.rootKey);
 			if (ref === null) continue;
 			const agendaId = agendaIdForRef(ref);
-			const agendaState = agendaStates.get(agendaId) ?? null;
+			let agendaState = agendaStates.get(agendaId) ?? null;
 
 			if (liveAgendaIds.size >= prevPool.maxParallel) {
 				finalEntries.push(updateEntry(entry, { lastReason: `waiting for slot (max-parallel=${prevPool.maxParallel})` }, ts));
@@ -969,6 +1125,18 @@ export async function reconcilePool(options: PoolReconcileOptions): Promise<Resu
 					updateEntry(entry, { lastReason: `waiting on resource ${resourceBlocker.spec.raw} (held by ${resourceBlocker.holder})` }, ts),
 				);
 				continue;
+			}
+
+			if (agendaState !== null && (agendaState.status === "waiting_external_deps" || agendaState.status === "blocked")) {
+				const cleared = await mutateStoppedAgendaState(options.dataDir, ref, (latest) =>
+					latest.status === "waiting_external_deps" || latest.status === "blocked" ? clearAgendaExternalWait(latest, ts) : null,
+				);
+				if (cleared === null) {
+					finalEntries.push(updateEntry(entry, { lastReason: "failed to acquire agenda lock to clear external wait" }, ts));
+					continue;
+				}
+				agendaState = cleared;
+				agendaStates.set(agendaId, cleared);
 			}
 
 			const effectiveLaunch = agendaState !== null ? mergeAgendaLaunch(agendaState.launch, entry.launch) : entry.launch;
@@ -1047,21 +1215,27 @@ export function startPoolScheduler(options: PoolSchedulerOptions): PoolScheduler
 	const fallbackIntervalMs = options.fallbackIntervalMs ?? 30_000;
 	const pidWatchIntervalMs = options.pidWatchIntervalMs ?? 250;
 	const debounceMs = options.debounceMs ?? 50;
-	const externalAfterCheckIntervalMs = options.externalAfterCheckIntervalMs ?? 300_000;
+	const externalAfterCheckIntervalMs = options.externalAfterCheckIntervalMs;
 	const now = options.now ?? Date.now;
 	const log = options.log ?? (() => {});
 	const baseIsIssueClosed = options.isIssueClosed ?? isGitHubIssueClosed;
 	const issueClosedCache = new Map<string, { readonly closed: boolean; readonly at: Millis }>();
+	const knownClosedKeys = new Set<string>();
 	const makeIssueClosedChecker = (bypassCache: boolean): ((ref: Ref) => Promise<boolean>) => {
 		return async (ref: Ref): Promise<boolean> => {
 			const key = refKey(ref);
 			const cached = issueClosedCache.get(key);
 			const current = now();
-			if (!bypassCache && cached !== undefined && (cached.closed || current - cached.at < externalAfterCheckIntervalMs)) {
+			if (
+				!bypassCache &&
+				cached !== undefined &&
+				(cached.closed || externalAfterCheckIntervalMs === undefined || current - cached.at < externalAfterCheckIntervalMs)
+			) {
 				return cached.closed;
 			}
 			const closed = await baseIsIssueClosed(ref);
 			issueClosedCache.set(key, { closed, at: now() });
+			if (closed) knownClosedKeys.add(key);
 			return closed;
 		};
 	};
@@ -1111,13 +1285,22 @@ export function startPoolScheduler(options: PoolSchedulerOptions): PoolScheduler
 			spawn: options.spawn,
 			pause: options.pause,
 			checkClosedRoots,
+			knownClosedKeys,
 		});
 		if (!res.ok) {
 			log({ at: new Date().toISOString(), source: "pool", outcome: "error", detail: res.error });
 			return null;
 		}
 		for (const entry of res.value.state.entries) {
-			issueClosedCache.delete(entry.rootKey);
+			if (!issueClosedCache.get(entry.rootKey)?.closed) {
+				issueClosedCache.delete(entry.rootKey);
+			}
+		}
+		if (res.value.actions.some((a) => a.kind === "removed")) {
+			for (const [key, cached] of issueClosedCache) {
+				if (!cached.closed) issueClosedCache.delete(key);
+			}
+			rerunRequested = true;
 		}
 		for (const action of res.value.actions) {
 			log({ at: new Date().toISOString(), source: "pool", ...action });
@@ -1156,6 +1339,14 @@ export function startPoolScheduler(options: PoolSchedulerOptions): PoolScheduler
 			if (inFlight === run) inFlight = null;
 		});
 		return run;
+	};
+
+	const notifyIssueClosed = (issue: Ref): void => {
+		if (closed) return;
+		const key = refKey(issue);
+		issueClosedCache.set(key, { closed: true, at: now() });
+		knownClosedKeys.add(key);
+		void trigger();
 	};
 
 	const notifyChange = (): void => {
@@ -1213,6 +1404,7 @@ export function startPoolScheduler(options: PoolSchedulerOptions): PoolScheduler
 	return {
 		trigger,
 		notifyChange,
+		notifyIssueClosed,
 		close: async () => {
 			closed = true;
 			clearInterval(pidTimer);

@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { GHC_LABEL, type IssueData, MERGE_QUEUE_LABELS, type MergedPr, type PrData } from "./github.ts";
 import { checkTreePr, firstLine } from "./pr.ts";
 import { parseRef, type Ref, type Repo } from "./ref.ts";
-import { openTreePrs, renderTreePrBody, treePrLines } from "./tree-pr.ts";
+import { appendTreePrCloses, missingTreePrCloses, openTreePrs, renderTreePrBody, syncTreePrCloses, treePrLines } from "./tree-pr.ts";
 
 const repo = { owner: "acme", name: "app" };
 const lib = { owner: "acme", name: "lib" };
@@ -200,5 +200,72 @@ describe("tree PR body", () => {
     });
     expect(ensuredWithoutQueue).toEqual([GHC_LABEL]);
     expect(atomicCallsWithoutQueue).toEqual([{ ref: { repo, number: 91 }, labels: [GHC_LABEL] }]);
+  });
+
+  test("missingTreePrCloses and appendTreePrCloses preserve existing sections and idempotently append new sub-issue Closes lines", () => {
+    const sub21 = issue(21, { parent: { repo, number: 1 } });
+    const closed22 = issue(22, { state: "CLOSED", parent: { repo, number: 1 } });
+    const other23 = issue(23, { parent: { repo, number: 1 } }, lib);
+    const root = issue(1, {
+      title: "Ship search",
+      body: "## 目标\nx",
+      subIssues: [link(sub21), link(closed22), link(other23)],
+    });
+    const initialBody = `${renderTreePrBody(root, [{ issue: root.ref, note: null }])}\n## 备注\n\n保留原有说明。\n`;
+    const pr = treePr(initialBody, "tree/acme-app-1");
+
+    expect(missingTreePrCloses(pr, root)).toEqual([sub21.ref]);
+    expect(missingTreePrCloses({ ...pr, state: "MERGED" }, root)).toEqual([]);
+    expect(missingTreePrCloses({ ...pr, state: "CLOSED" }, root)).toEqual([]);
+
+    const updated = appendTreePrCloses(pr.body, [{ issue: sub21.ref, note: "acme/app#40" }]);
+    expect(updated).toContain("Tree acme/app#1");
+    expect(updated).toContain("## 摘要");
+    expect(updated).toContain("Closes acme/app#1\nCloses acme/app#21（acme/app#40）");
+    expect(updated).toContain("## 备注\n\n保留原有说明。");
+    expect(missingTreePrCloses(treePr(updated, "tree/acme-app-1"), root)).toEqual([]);
+    expect(checkTreePr(treePr(updated, "tree/acme-app-1"), root)).toEqual([]);
+
+    const withoutSection = appendTreePrCloses("Tree acme/app#1\n\n## 摘要\n\nx\n", [{ issue: sub21.ref, note: null }]);
+    expect(withoutSection).toBe("Tree acme/app#1\n\n## 摘要\n\nx\n\n## 关闭\n\nCloses acme/app#21\n");
+  });
+
+  test("syncTreePrCloses edits open PRs with missing Closes, makes zero writes when already synced, and never edits merged/closed PRs", async () => {
+    const sub5 = issue(5, { parent: { repo, number: 1 } });
+    const sub21 = issue(21, { parent: { repo, number: 1 } });
+    const root = issue(1, { title: "Ship search", body: "## 目标\nx", subIssues: [link(sub5), link(sub21)] });
+    const initialBody = renderTreePrBody(root, [
+      { issue: sub5.ref, note: "acme/app#20" },
+      { issue: root.ref, note: null },
+    ]);
+    let currentPr: PrData = treePr(initialBody, "tree/acme-app-1");
+    const mergedPr: PrData = { ...treePr(initialBody, "tree/acme-app-1"), ref: { repo, number: 99 }, state: "MERGED" };
+    const edits: { ref: Ref; body: string }[] = [];
+
+    const deps = {
+      getIssue: async (r: Ref) => {
+        if (r.number === 1) return root;
+        if (r.number === 5) return sub5;
+        if (r.number === 21) return sub21;
+        throw new Error(`unexpected issue ${r.number}`);
+      },
+      getPr: async (r: Ref) => (r.number === 99 ? mergedPr : currentPr),
+      transitMerge: async (sub: IssueData) => (sub.ref.number === 21 ? merged(40) : null),
+      editPrBody: async (r: Ref, body: string) => {
+        edits.push({ ref: r, body });
+        currentPr = treePr(body, "tree/acme-app-1");
+      },
+    };
+
+    const first = await syncTreePrCloses(root.ref, [currentPr.ref, mergedPr.ref], deps);
+    expect(first).toEqual([{ pr: currentPr.ref, added: [sub21.ref] }]);
+    expect(edits).toHaveLength(1);
+    expect(edits[0]?.ref).toEqual(currentPr.ref);
+    expect(edits[0]?.body).toContain("Closes acme/app#21（acme/app#40）");
+    expect(checkTreePr(currentPr, root)).toEqual([]);
+
+    const second = await syncTreePrCloses(root.ref, [currentPr.ref, mergedPr.ref], deps);
+    expect(second).toEqual([]);
+    expect(edits).toHaveLength(1);
   });
 });

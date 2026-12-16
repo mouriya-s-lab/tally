@@ -26,6 +26,7 @@ const ITEM_STAGES: Record<ItemStage["kind"], ItemStage> = {
 const TRANSIT_STAGES: Record<TransitStage["kind"], TransitStage> = {
 	waiting_items: { kind: "waiting_items", unmerged: ["acme/app#2", "acme/app#3"] },
 	opening_transit_prs: { kind: "opening_transit_prs", missingRepos: [repo, { owner: "acme", name: "lib" }] },
+	syncing_transit_prs: { kind: "syncing_transit_prs", prs: [{ repo, number: 30 }], missing: ["acme/app#21"] },
 	beginning_queue_transaction: { kind: "beginning_queue_transaction", prs: [{ repo, number: 30 }] },
 	releasing_queue_transaction: { kind: "releasing_queue_transaction", prs: [{ repo, number: 30 }], reason: "conflict" },
 	waiting_ci: { kind: "waiting_ci", reasons: ["acme/app#30 check：pending"] },

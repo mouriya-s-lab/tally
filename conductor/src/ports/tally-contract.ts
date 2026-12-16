@@ -21,6 +21,8 @@ import {
 	type Repo,
 	releaseTransitTransaction,
 	replayTargetEvidence,
+	type SyncedTreePrCloses,
+	syncOpenTreePrCloses,
 	type TallyGraph,
 	type TallyNodeSpec,
 	type TransitAssessment,
@@ -45,6 +47,7 @@ export type TallyContractPort = {
 		opts?: { readonly pollSeconds?: number; readonly timeoutSeconds?: number; readonly enqueueOnly?: boolean },
 	): Promise<TreeLandOutcome>;
 	openTreePrs(rootRef: Ref, repos: readonly Repo[]): Promise<readonly OpenedTreePr[]>;
+	syncTreePrCloses(rootRef: Ref, prs: readonly Ref[]): Promise<readonly SyncedTreePrCloses[]>;
 	beginTransitTransaction(prs: readonly Ref[]): Promise<void>;
 	releaseTransitTransaction(prs: readonly Ref[]): Promise<void>;
 	recordRunEvidence: typeof evRun;
@@ -62,6 +65,7 @@ export function createLiveTallyContractPort(): TallyContractPort {
 		landPr: landItemPr,
 		landTree: landIssueTree,
 		openTreePrs: openMissingTreePrs,
+		syncTreePrCloses: syncOpenTreePrCloses,
 		beginTransitTransaction,
 		releaseTransitTransaction,
 		recordRunEvidence: evRun,

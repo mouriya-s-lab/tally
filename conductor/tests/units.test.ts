@@ -204,6 +204,7 @@ describe("state.json codec", () => {
 		const stages: readonly TransitStage[] = [
 			{ kind: "waiting_items", unmerged: [c2.key] },
 			{ kind: "opening_transit_prs", missingRepos: [repo] },
+			{ kind: "syncing_transit_prs", prs: [{ repo, number: 30 }], missing: ["acme/app#21"] },
 			{ kind: "beginning_queue_transaction", prs: [{ repo, number: 30 }] },
 			{ kind: "releasing_queue_transaction", prs: [{ repo, number: 30 }], reason: "conflict" },
 			{ kind: "waiting_ci", reasons: ["acme/app#30 test：pending"] },

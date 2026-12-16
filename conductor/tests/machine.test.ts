@@ -468,6 +468,36 @@ describe("transit closure", () => {
 		}
 		expect(stuck.transit.stage.kind).toBe("blocked");
 	});
+
+	test("needs_transit_pr_sync plans sync_transit_prs and bounds retries on failure", () => {
+		const policy = { ...DEFAULT_POLICY, maxRunsWithoutProgress: 2 };
+		const syncAssessment: TransitAssessment = {
+			kind: "needs_transit_pr_sync",
+			prs: [{ pr: ref(30), missing: [ref(21)] }],
+		};
+		let state = step(settleItems(initAgenda("t", tree, 0)), syncAssessment, 1, policy);
+		expect(state.transit.stage).toEqual({
+			kind: "syncing_transit_prs",
+			prs: [ref(30)],
+			missing: ["acme/app#21"],
+		});
+		const [effect] = planEffects(state, tree, policy, none);
+		expect(effect).toEqual({
+			kind: "sync_transit_prs",
+			targetKey: treeKey,
+			rootRef: ref(1),
+			prs: [ref(30)],
+			mark: stageMark(state.transit.stage, null),
+		});
+		expect(deriveAgendaStatus(state, tree, policy, none)).toBe("running");
+
+		for (let i = 0; i < 2; i += 1) {
+			const [e] = planEffects(state, tree, policy, none);
+			state = applyResult(state, { kind: "action_finished", targetKey: treeKey, mark: e!.mark, note: "edit failed" }, 2 + i);
+			state = step(state, syncAssessment, 3 + i, policy);
+		}
+		expect(state.transit.stage.kind).toBe("blocked");
+	});
 });
 
 describe("transit CI repair", () => {

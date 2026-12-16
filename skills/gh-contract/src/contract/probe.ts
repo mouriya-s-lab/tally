@@ -12,6 +12,7 @@ import {
   ensureLabel,
   getIssue,
   getPr,
+  hasGhcLabel,
   type IssueData,
   MERGE_QUEUE_LABELS,
   type MergedPr,
@@ -23,7 +24,7 @@ import { codeRepo, type IssueBody, isRootText, outcomesDigest, parseIssue, parse
 import { type LandOutcome, landPrDetailed, type TreeLandOutcome, landTreeDetailed } from "../land.ts";
 import { checkTree } from "../lint.ts";
 import { packCoverage, packCoverageProblem, TREE_DEPS, type TreeDeps, type TreeStatus, transitPackProblems, treeStatus } from "../merge.ts";
-import { type OpenedTreePr, openTreePrs } from "../tree-pr.ts";
+import { missingTreePrCloses, type OpenedTreePr, openTreePrs, type SyncedTreePrCloses, syncTreePrCloses } from "../tree-pr.ts";
 import { type Diagnostic, err, proofOf } from "../model.ts";
 import { type PatchId, type PatchIds, prPatchIds } from "../patch.ts";
 import { checkBody, checkIdentity, checkNoCode, checkPlacement, firstLine } from "../pr.ts";
@@ -586,6 +587,14 @@ export async function assessTransit(graph: TallyGraph, deps: TreeDeps = TREE_DEP
     };
   }
 
+  if (hasGhcLabel(root.labels)) {
+    const missingCloses = openPrs.flatMap((pr) => {
+      const missing = missingTreePrCloses(pr, root);
+      return missing.length > 0 ? [{ pr: pr.ref, missing }] : [];
+    });
+    if (missingCloses.length > 0) return { kind: "needs_transit_pr_sync", prs: missingCloses };
+  }
+
   const waitingQueue = mqStates.flatMap((x) => {
     if (x.mq.kind === "in_queue") return [{ pr: x.pr.ref, mode: x.mq.mode, state: x.mq.state }];
     if (x.mq.kind === "queued_for_turn") return [{ pr: x.pr.ref, mode: x.mq.mode, state: "queued_for_turn" }];
@@ -693,6 +702,10 @@ export async function releaseTransitTransaction(
 
 export async function openMissingTreePrs(rootRef: Ref, repos: readonly Repo[]): Promise<readonly OpenedTreePr[]> {
   return openTreePrs(rootRef, repos);
+}
+
+export async function syncOpenTreePrCloses(rootRef: Ref, prs: readonly Ref[]): Promise<readonly SyncedTreePrCloses[]> {
+  return syncTreePrCloses(rootRef, prs);
 }
 
 export async function replayTargetEvidence(target: Ref, opts?: ReplayOptions): Promise<ReplayReport> {

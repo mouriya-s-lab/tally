@@ -620,6 +620,17 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 					await emit("transit_prs_opened", opened.map((o) => o.url).join(", "), effect.targetKey);
 					return done(null);
 				}
+				case "sync_transit_prs": {
+					const synced = await contract.syncTreePrCloses(effect.rootRef, effect.prs);
+					if (synced.length > 0) {
+						await emit(
+							"transit_prs_synced",
+							synced.map((s) => `${refKey(s.pr)} (+${s.added.map(refKey).join(", ")})`).join("；"),
+							effect.targetKey,
+						);
+					}
+					return done(null);
+				}
 				case "begin_queue_transaction": {
 					await contract.beginTransitTransaction(effect.prs);
 					await emit("transit_transaction_begun", effect.prs.map(refKey).join(", "), effect.targetKey);

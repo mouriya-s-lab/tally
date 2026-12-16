@@ -1,5 +1,5 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { type Ref, refKey, type TallyGraph } from "../../skills/gh-contract/src/contract/index.ts";
 import { initPendingAgenda, newItem, parkAgendaForExternalDeps, pauseAgenda } from "../src/domain/machine.ts";
@@ -26,6 +26,7 @@ import {
 import {
 	type AgendaLock,
 	acquireAgendaLock,
+	agendaDir,
 	agendaIdForRef,
 	currentConductorCodeRev,
 	loadAgendaState,
@@ -935,6 +936,11 @@ for (;;) {
 			if (!rBlocked.ok) throw new Error(rBlocked.error);
 			expect(rBlocked.value.state.entries.find((e) => e.rootKey === "acme/app#1")?.status).toBe("blocked");
 			expect(rBlocked.value.state.entries.find((e) => e.rootKey === "acme/app#2")?.lastReason).toBe("waiting on after: acme/app#1");
+			expect(checked).toEqual(["acme/app#1"]);
+
+			checked.length = 0;
+			const rBlockedSteady = await reconcilePool({ dataDir, spawn: rig.spawn, pause: rig.pause, isIssueClosed, checkClosedRoots: false });
+			expect(rBlockedSteady.ok).toBe(true);
 			expect(checked).toEqual([]);
 
 			const rBlockedWithRootCheck = await reconcilePool({
@@ -1470,6 +1476,67 @@ for (;;) {
 			expect(st2Text.stdout).toContain("waiting_external_deps [ext/repo#99]: waiting on upstream fix");
 		} finally {
 			await lock1.value.release();
+		}
+	});
+
+	test("running daemon exiting blocked after GitHub root closed is detected once on exit, purged, removed, and immediately unblocks downstream --after in the same tick", async () => {
+		const dataDir = dir("closed-root-on-exit");
+		const rig = createFakeDaemonRig(dataDir);
+		const closedIssues = new Set<string>();
+		const checked: string[] = [];
+		const isIssueClosed = async (r: Ref): Promise<boolean> => {
+			const key = refKey(r);
+			checked.push(key);
+			return closedIssues.has(key);
+		};
+
+		await setPoolMaxParallel({ dataDir, maxParallel: 2 });
+		await enqueuePoolEntry({ dataDir, reference: "acme/app#1" });
+		await enqueuePoolEntry({ dataDir, reference: "acme/app#2", after: ["acme/app#1"] });
+		await enqueuePoolEntry({ dataDir, reference: "acme/app#3" });
+
+		const scheduler = startPoolScheduler({
+			dataDir,
+			spawn: rig.spawn,
+			pause: rig.pause,
+			isIssueClosed,
+			fallbackIntervalMs: 30_000,
+			pidWatchIntervalMs: 25,
+			debounceMs: 10,
+		});
+
+		try {
+			await waitFor(() => rig.spawned.includes("acme/app#1") && rig.spawned.includes("acme/app#3"), 3_000);
+			await scheduler.trigger();
+			checked.length = 0;
+
+			const id1 = agendaIdForRef(makeRef(1));
+			expect(existsSync(agendaDir(dataDir, id1))).toBe(true);
+
+			closedIssues.add("acme/app#1");
+			await rig.markBlockedAndExit(1);
+			const res = await scheduler.trigger();
+			expect(res).not.toBeNull();
+			expect(checked).toEqual(["acme/app#1"]);
+			expect(res?.actions.some((a) => a.kind === "removed" && a.rootKey === "acme/app#1" && a.reason === "issue_closed")).toBe(true);
+			expect(res?.actions.some((a) => a.kind === "started" && a.rootKey === "acme/app#2")).toBe(true);
+			expect(existsSync(agendaDir(dataDir, id1))).toBe(false);
+			expect(rig.spawned).toEqual(["acme/app#1", "acme/app#3", "acme/app#2"]);
+			expect(res?.state.entries.map((e) => e.rootKey)).toEqual(["acme/app#2", "acme/app#3"]);
+
+			checked.length = 0;
+			await rig.markBlockedAndExit(3);
+			const openExitRes = await scheduler.trigger();
+			expect(openExitRes).not.toBeNull();
+			expect(checked).toEqual(["acme/app#3"]);
+			expect(openExitRes?.state.entries.find((e) => e.rootKey === "acme/app#3")?.status).toBe("blocked");
+
+			checked.length = 0;
+			await scheduler.trigger();
+			expect(checked).toEqual([]);
+		} finally {
+			await scheduler.close();
+			await rig.cleanup();
 		}
 	});
 });

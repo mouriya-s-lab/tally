@@ -159,7 +159,7 @@ export function checkTree(root: Node, nodes: readonly Node[], name: (r: Ref) => 
   for (const c of children) {
     const role = roleOf(c.node.text);
     if (c.body?.kind !== "standard" || role === null) continue;
-    if (!allowed.includes(role)) d.push(err(c.node.label, `树形 ${shape} 的 child 角色只能是 ${allowed.join("、")}（当前 ${role}）`));
+    if (!allowed.includes(role) && role !== "发现") d.push(err(c.node.label, `树形 ${shape} 的 child 角色只能是 ${allowed.join("、")}（当前 ${role}）`));
     if (role === "跟随" && !c.body.deps.dependsOn.some((r) => owners.some((o) => sameRef(o.node.ref, r)))) {
       d.push(err(c.node.label, "跟随的 child 要 Depends on 本树的一个 owner child"));
     }
@@ -174,24 +174,27 @@ export function checkTree(root: Node, nodes: readonly Node[], name: (r: Ref) => 
   const integ = integrations[0];
   const ib = integ?.body;
   if (integ === undefined || ib === null || ib === undefined || ib.kind !== "integration") return { checked, diagnostics: d };
+  const isDynamicFinding = (c: Child): boolean => shape !== "发现成组" && c.body?.kind === "standard" && roleOf(c.node.text) === "发现";
   const others = children.filter((c) => c !== integ);
   const il = integ.node.label;
   for (const c of others) {
+    if (isDynamicFinding(c)) continue;
     if (!ib.deps.dependsOn.some((r) => sameRef(r, c.node.ref))) d.push(err(il, `Depends on 缺少 ${name(c.node.ref)}：总体验收要排在所有 child 之后`));
   }
   const runnable = others.filter((c) => issueKindOf(parseDoc(c.node.text)).kind === "standard");
-  for (const c of runnable) {
+  const plannedRunnable = runnable.filter((c) => !isDynamicFinding(c));
+  for (const c of plannedRunnable) {
     if (!ib.composed.some((r) => sameRef(r, c.node.ref))) d.push(err(il, `组合对象缺少 ${name(c.node.ref)}`));
   }
   for (const r of ib.composed) {
     if (!runnable.some((c) => sameRef(c.node.ref, r))) d.push(err(il, `组合对象 ${name(r)} 不是本树的实现 child`));
   }
-  for (const c of runnable) {
+  for (const c of plannedRunnable) {
     if (!ib.outcomes.some((o) => o.via.some((v) => sameRef(v, c.node.ref)))) {
       d.push(err(il, `${name(c.node.ref)} 不在总体验收任何一条结果的「经由」里：每个实现 child 都要由某项功能 e2e 覆盖`));
     }
   }
-  checked.push(`总体验收 ${name(integ.node.ref)} 依赖与覆盖 (${runnable.length} 个实现 child)`);
+  checked.push(`总体验收 ${name(integ.node.ref)} 依赖与覆盖 (${plannedRunnable.length} 个实现 child)`);
   return { checked, diagnostics: d };
 }
 

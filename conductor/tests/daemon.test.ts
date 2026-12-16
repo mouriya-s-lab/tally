@@ -3185,6 +3185,67 @@ for await (const chunk of Bun.stdin.stream()) {
 			expect(existsSync(p)).toBe(false);
 		}
 	}, 60_000);
+
+	test("an already-CLOSED root with lintErrors completes cleanly on startup and post-land_transit reload without graph_invalid or daemon_blocked", async () => {
+		const rStartup = rig("closed-root-startup-lint", "submit");
+		const closedTree: TallyGraph = {
+			...treeGraph(
+				[child(2, { state: "CLOSED" }), child(5, { state: "CLOSED" })],
+				child(4, { kind: "integration", state: "CLOSED", composed: [ref(2)] }),
+			),
+			rootState: "CLOSED",
+			lintErrors: ["acme/app#4 组合对象缺少 acme/app#5"],
+		};
+		const startupPort = contract({
+			loadGraph: async () => closedTree,
+		});
+		const startupRes = await run(rStartup, closedTree.root, startupPort);
+		expect(startupRes.exitCode).toBe(0);
+		expect(startupRes.state.status).toBe("completed");
+		expect(startupRes.state.graphErrors).toEqual([]);
+		expect(startupRes.state.transit.stage).toEqual({ kind: "done" });
+		expect(startupRes.state.items["acme/app#2"]?.stage).toEqual({ kind: "done" });
+		expect(startupRes.state.items["acme/app#5"]?.stage).toEqual({ kind: "done" });
+		expect(startupRes.events.some((e) => e.kind === "graph_invalid")).toBe(false);
+		expect(startupRes.events.some((e) => e.kind === "daemon_blocked")).toBe(false);
+		expect(startupRes.events.some((e) => e.kind === "daemon_completed")).toBe(true);
+
+		const rPostLand = rig("closed-root-postland-lint", "submit");
+		const openTree = treeGraph([child(2)], child(4, { kind: "integration", composed: [ref(2)] }));
+		let landed = false;
+		const postLandPort = contract({
+			loadGraph: async () =>
+				landed
+					? {
+							...treeGraph(
+								[child(2, { state: "CLOSED" }), child(5, { state: "CLOSED" })],
+								child(4, { kind: "integration", state: "CLOSED", composed: [ref(2)] }),
+							),
+							rootState: "CLOSED",
+							lintErrors: ["acme/app#4 组合对象缺少 acme/app#5"],
+						}
+					: openTree,
+			assessItem: async () => merged(rPostLand),
+			assessTransit: async (): Promise<TransitAssessment> => {
+				if (landed) throw new Error("assessTransit should not be needed after CLOSED root reload");
+				return { kind: "ready_to_land", treePrs: [{ repo, pr: ref(30) }], repos: [repo] };
+			},
+			landTree: async () => {
+				landed = true;
+				return { kind: "merged", landedPrs: [ref(30)] };
+			},
+		});
+		const postLandRes = await run(rPostLand, openTree.root, postLandPort);
+		expect(postLandRes.exitCode).toBe(0);
+		expect(postLandRes.state.status).toBe("completed");
+		expect(postLandRes.state.graphErrors).toEqual([]);
+		expect(postLandRes.state.transit.stage).toEqual({ kind: "done" });
+		expect(postLandRes.state.items["acme/app#2"]?.stage).toEqual({ kind: "done" });
+		expect(postLandRes.state.items["acme/app#5"]?.stage).toEqual({ kind: "done" });
+		expect(postLandRes.events.some((e) => e.kind === "graph_invalid")).toBe(false);
+		expect(postLandRes.events.some((e) => e.kind === "daemon_blocked")).toBe(false);
+		expect(postLandRes.events.some((e) => e.kind === "daemon_completed")).toBe(true);
+	}, 60_000);
 });
 
 describe("agenda lock", () => {

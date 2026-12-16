@@ -1,5 +1,6 @@
 import {
 	type CheckResult,
+	type IssueData,
 	type PrSnapshot,
 	type Ref,
 	type TallyGraph,
@@ -126,12 +127,32 @@ export function check(complete: boolean, reasons: readonly string[] = complete ?
 	};
 }
 
+export function issueData(r: Ref, over: Partial<IssueData> = {}): IssueData {
+	return {
+		ref: r,
+		nodeId: `I_${r.repo.owner}_${r.repo.name}_${r.number}`,
+		title: `Issue ${r.number}`,
+		state: "OPEN",
+		stateReason: null,
+		body: "",
+		createdAt: "2026-11-01T00:00:00Z",
+		bodyRev: "2026-11-01T00:00:00Z",
+		url: `https://github.com/${r.repo.owner}/${r.repo.name}/issues/${r.number}`,
+		parent: null,
+		subIssues: [],
+		comments: [],
+		...over,
+	};
+}
+
 export function contract(over: Partial<TallyContractPort>): TallyContractPort {
 	const unexpected = (name: string) => async (): Promise<never> => {
 		throw new Error(`unexpected contract call ${name}`);
 	};
 	return {
 		loadGraph: unexpected("loadGraph"),
+		getIssue: async (r) => issueData(r),
+		issueState: async () => "OPEN",
 		assessItem: unexpected("assessItem"),
 		assessTransit: unexpected("assessTransit"),
 		createChildIssue: unexpected("createChildIssue"),

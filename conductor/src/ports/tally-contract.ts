@@ -6,8 +6,10 @@ import {
 	createChildIssue,
 	evAttach,
 	evRun,
+	getIssue,
 	type IssueData,
 	type ItemAssessment,
+	issueState,
 	type LandOutcome,
 	landIssueTree,
 	landItemPr,
@@ -45,6 +47,8 @@ import {
 
 export type TallyContractPort = {
 	loadGraph(rootRef: Ref, cache?: TickCache): Promise<TallyGraph>;
+	getIssue(ref: Ref): Promise<IssueData>;
+	issueState(ref: Ref): Promise<"OPEN" | "CLOSED">;
 	assessItem(node: TallyNodeSpec, knownPr?: Ref | null, cache?: TickCache): Promise<ItemAssessment>;
 	assessTransit(graph: TallyGraph, cache?: TickCache): Promise<TransitAssessment>;
 	createChildIssue(input: CreateChildIssueInput): Promise<{ readonly issue: IssueData; readonly node: TallyNodeSpec }>;
@@ -76,6 +80,8 @@ export type TallyContractPort = {
 export function createLiveTallyContractPort(): TallyContractPort {
 	return {
 		loadGraph: (rootRef, cache) => loadTallyGraph(rootRef, undefined, cache),
+		getIssue: (ref) => getIssue(ref),
+		issueState: (ref) => issueState(ref),
 		assessItem: (node, knownPr, cache) => assessItem(node, knownPr, undefined, cache),
 		assessTransit: (graph, cache) => assessTransit(graph, undefined, cache),
 		createChildIssue: (input) => createChildIssue(input),

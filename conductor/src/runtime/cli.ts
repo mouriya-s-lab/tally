@@ -695,6 +695,7 @@ async function main(): Promise<number> {
 				policy,
 				contract,
 				seatHost,
+				worktrees,
 				launch: cliLaunch,
 				configLaunch: config.launchDefaults,
 				once: args.bools.has("--once"),

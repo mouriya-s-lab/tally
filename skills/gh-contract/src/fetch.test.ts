@@ -2,6 +2,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
+import { materializeIssueContext, rewriteBodyLocalPaths } from "./fetch.ts";
 import { field, obj } from "./json.ts";
 import { run, runOk } from "./proc.ts";
 
@@ -337,5 +338,297 @@ describe("ghc fetch --checkout", () => {
     const managedData = obj(field(obj(JSON.parse(managedRes.stdout), "fetch --json"), "data"), "data");
     expect(field(managedData, "ghcManaged")).toBe(true);
     expect(field(managedData, "intent")).not.toBeNull();
+  });
+});
+
+describe("materializeIssueContext", () => {
+  async function createSceneTarball(name: string, checkoutDir: string): Promise<{
+    readonly tarPath: string;
+    readonly sha256: string;
+    readonly url: string;
+  }> {
+    const stage = join(root, `stage-${name}`);
+    const repoFiles = join(stage, "files", "repo", "acme", "app");
+    const extFiles = join(stage, "files", "external");
+    mkdirSync(repoFiles, { recursive: true });
+    mkdirSync(extFiles, { recursive: true });
+    const aBytes = new TextEncoder().encode("one\n");
+    const bBytes = new TextEncoder().encode("orig\n");
+    const extBytes = new TextEncoder().encode("reference note\n");
+    writeFileSync(join(repoFiles, "a.txt"), aBytes);
+    writeFileSync(join(repoFiles, "b.txt"), bBytes);
+    writeFileSync(join(extFiles, "note.txt"), extBytes);
+    const commit = await rev(checkoutDir);
+    const hash = (b: Uint8Array): string => new Bun.CryptoHasher("sha256").update(b).digest("hex");
+    const manifest = {
+      version: 1,
+      name,
+      repo: "acme/app",
+      createdAt: "2026-12-01T00:00:00Z",
+      sessions: [{ harness: "omp", id: "01a2426c-b9b9-732e-a936-0f577e60011f" }],
+      entries: [
+        {
+          kind: "repo",
+          repo: "acme/app",
+          commit,
+          relPath: "a.txt",
+          sha256: hash(aBytes),
+          bytes: aBytes.byteLength,
+          stored: "files/repo/acme/app/a.txt",
+        },
+        {
+          kind: "repo",
+          repo: "acme/app",
+          commit,
+          relPath: "b.txt",
+          sha256: hash(bBytes),
+          bytes: bBytes.byteLength,
+          stored: "files/repo/acme/app/b.txt",
+        },
+        {
+          kind: "external",
+          name: "note.txt",
+          sha256: hash(extBytes),
+          bytes: extBytes.byteLength,
+          stored: "files/external/note.txt",
+        },
+      ],
+      published: null,
+    };
+    writeFileSync(join(stage, "manifest.json"), `${JSON.stringify(manifest, null, 2)}\n`);
+    const tarPath = join(root, `${name}.tar.gz`);
+    await runOk(["tar", "-czf", tarPath, "-C", stage, "files", "manifest.json"], { env: { ...process.env, COPYFILE_DISABLE: "1" } });
+    const sha256 = hash(await Bun.file(tarPath).bytes());
+    return { tarPath, sha256, url: `https://silo.example.invalid/${sha256}.tar.gz` };
+  }
+
+  function makeFakeNetBin(name: string, tarPath: string, curlLog: string): string {
+    const bin = join(root, name);
+    mkdirSync(bin, { recursive: true });
+    const curlScript = [
+      "#!/bin/sh",
+      `echo "$@" >> "${curlLog}"`,
+      'out=""',
+      'url=""',
+      'while [ "$#" -gt 0 ]; do',
+      '  if [ "$1" = "-o" ]; then out="$2"; shift 2; continue; fi',
+      '  url="$1"; shift',
+      "done",
+      'case "$url" in',
+      `  *.tar.gz) cp "${tarPath}" "$out" ;;`,
+      '  *) printf "attachment-bytes" > "$out" ;;',
+      "esac",
+      "",
+    ].join("\n");
+    writeFileSync(join(bin, "curl"), curlScript);
+    chmodSync(join(bin, "curl"), 0o755);
+    const ghScript = [
+      "#!/bin/sh",
+      'if [ "$1" = "api" ] && [ "$2" = "graphql" ]; then echo "unexpected graphql" >&2; exit 99; fi',
+      'if [ "$1" = "api" ] && [ "$2" = "repos/acme/app/issues/comments/42" ]; then',
+      "  printf '§1 必须保留旧接口\\n§2 其余条款\\n'",
+      "  exit 0",
+      "fi",
+      'echo "unexpected gh: $*" >&2',
+      "exit 98",
+      "",
+    ].join("\n");
+    writeFileSync(join(bin, "gh"), ghScript);
+    chmodSync(join(bin, "gh"), 0o755);
+    return bin;
+  }
+
+  test("unpacks own 现场包, computes drift, downloads attachments, expands contractRefs, rewrites URLs, makes 0 GraphQL calls, and reuses cached scene.tar.gz", async () => {
+    const co = await cloneAs("mat-own-co", "https://github.com/acme/app.git");
+    await Bun.write(join(co, "b.txt"), "changed\n");
+    const bundle = await createSceneTarball("mat-own", co);
+    const curlLog = join(root, "mat-own-curl.log");
+    const bin = makeFakeNetBin("mat-own-bin", bundle.tarPath, curlLog);
+    const attUrl = "https://github.com/user-attachments/assets/screenshot-1.png";
+    const commentAttUrl = "https://github.com/user-attachments/files/99/trace.log";
+    const body = [
+      "场景：功能",
+      "Session：omp 01a2426c-b9b9-732e-a936-0f577e60011f",
+      `现场包：${bundle.url}`,
+      "",
+      "## 原始意图",
+      "把现场包本地展开并改写链接",
+      "",
+      "## 影响范围",
+      "- cli",
+      "",
+      "## 测试形态",
+      "e2e",
+      "",
+      "## 预期结果",
+      `- 结果 1 [新]：对照 ${attUrl} 并遵循 acme/app#1 决策 42 §1`,
+    ].join("\n");
+    const outDir = join(root, "mat-own-out");
+    const prevPath = process.env.PATH;
+    process.env.PATH = `${bin}:${prevPath ?? ""}`;
+    try {
+      const first = await materializeIssueContext({
+        issue: {
+          ref: { repo: { owner: "acme", name: "app" }, number: 10 },
+          body,
+          parent: null,
+          comments: [
+            {
+              id: 501,
+              author: "alice",
+              body: `补充日志：${commentAttUrl}`,
+              createdAt: "2026-12-01T00:00:00Z",
+              url: "https://github.com/acme/app/issues/10#issuecomment-501",
+            },
+          ],
+        },
+        outDir,
+        checkouts: [co],
+      });
+
+      expect(first.dir).toBe(outDir);
+      expect(first.warnings).toEqual([]);
+      expect(first.scene?.outcome.kind).toBe("extracted");
+      if (first.scene?.outcome.kind !== "extracted") return;
+      expect(first.scene.from).toBe("acme/app#10");
+      expect(first.scene.outcome.dir).toBe(join(outDir, "scene"));
+      expect(first.scene.outcome.drift).toEqual({ same: 1, changed: 1, deleted: 0, unchecked: 0, reference: 1 });
+      expect(first.scene.outcome.changed).toHaveLength(1);
+      expect(existsSync(join(outDir, "scene", "drift.json"))).toBe(true);
+      expect(existsSync(first.scene.outcome.changed[0]!.diffFile)).toBe(true);
+      expect(readFileSync(first.scene.outcome.changed[0]!.diffFile, "utf8")).toContain("-orig");
+      expect(readFileSync(first.scene.outcome.changed[0]!.diffFile, "utf8")).toContain("+changed");
+
+      expect(first.intent).toEqual({ from: "acme/app#10", file: join(outDir, "intent.md") });
+      expect(readFileSync(join(outDir, "intent.md"), "utf8")).toContain("把现场包本地展开并改写链接");
+
+      expect(first.attachments).toHaveLength(2);
+      const bodyAttFile = first.attachments.find((a) => a.url === attUrl)?.file;
+      const commentAttFile = first.attachments.find((a) => a.url === commentAttUrl)?.file;
+      expect(bodyAttFile).toBe(join(outDir, "attachments", "001-screenshot-1.png"));
+      expect(commentAttFile).toBe(join(outDir, "attachments", "002-trace.log"));
+      expect(existsSync(bodyAttFile!)).toBe(true);
+      expect(existsSync(commentAttFile!)).toBe(true);
+
+      expect(first.contractRefs).toHaveLength(1);
+      expect(first.contractRefs[0]?.file).toBe(join(outDir, "refs", "acme-app-1-42-s1.md"));
+      expect(readFileSync(first.contractRefs[0]!.file!, "utf8")).toContain("§1 必须保留旧接口");
+
+      expect(first.rewrittenBody).not.toContain(bundle.url);
+      expect(first.rewrittenBody).not.toContain(attUrl);
+      expect(first.rewrittenBody).toContain(`现场包：${join(outDir, "scene")}`);
+      expect(first.rewrittenBody).toContain(bodyAttFile!);
+      expect(readFileSync(join(outDir, "body.md"), "utf8")).toBe(`${first.rewrittenBody}\n`);
+
+      const commentPath = join(outDir, "comments", "2026-12-01T000000Z-501.md");
+      expect(existsSync(commentPath)).toBe(true);
+      const commentContent = readFileSync(commentPath, "utf8");
+      expect(commentContent).toContain(commentAttFile!);
+      expect(commentContent).not.toContain(commentAttUrl);
+
+      const summary = first.lines.join("\n");
+      expect(summary).toContain(join(outDir, "intent.md"));
+      expect(summary).toContain(join(outDir, "scene"));
+      expect(summary).toContain(first.contractRefs[0]!.file!);
+      expect(summary).toContain(bodyAttFile!);
+      expect(summary).toContain(join(outDir, "comments"));
+
+      const curlCallsAfterFirst = readFileSync(curlLog, "utf8").trim().split("\n").filter(Boolean);
+      expect(curlCallsAfterFirst).toHaveLength(3);
+
+      await Bun.write(join(co, "b.txt"), "orig\n");
+      const second = await materializeIssueContext({
+        issue: {
+          ref: { repo: { owner: "acme", name: "app" }, number: 10 },
+          body,
+          parent: null,
+          comments: [
+            {
+              id: 501,
+              author: "alice",
+              body: `补充日志：${commentAttUrl}`,
+              createdAt: "2026-12-01T00:00:00Z",
+              url: "https://github.com/acme/app/issues/10#issuecomment-501",
+            },
+          ],
+        },
+        outDir,
+        checkouts: [co],
+      });
+      const curlCallsAfterSecond = readFileSync(curlLog, "utf8").trim().split("\n").filter(Boolean);
+      expect(curlCallsAfterSecond).toHaveLength(3);
+      expect(second.scene?.outcome.kind).toBe("extracted");
+      if (second.scene?.outcome.kind === "extracted") {
+        expect(second.scene.outcome.drift).toEqual({ same: 2, changed: 0, deleted: 0, unchecked: 0, reference: 1 });
+      }
+    } finally {
+      if (prevPath === undefined) delete process.env.PATH;
+      else process.env.PATH = prevPath;
+    }
+  });
+
+  test("inherits 现场包, 原始意图, and Session from parentIssues without calling GitHub", async () => {
+    const co = await cloneAs("mat-parent-co", "https://github.com/acme/app.git");
+    await Bun.write(join(co, "b.txt"), "parent-drift\n");
+    const bundle = await createSceneTarball("mat-parent", co);
+    const outDir = join(root, "mat-parent-out");
+    mkdirSync(outDir, { recursive: true });
+    writeFileSync(join(outDir, "scene.tar.gz"), readFileSync(bundle.tarPath));
+    const childAtt = "https://github.com/user-attachments/assets/child-pic.png";
+    const downloadedAtt = join(outDir, "attachments", "001-child-pic.png");
+    const expandedRef = join(outDir, "refs", "acme-app-1-77-s2.md");
+
+    const result = await materializeIssueContext(
+      {
+        issue: {
+          ref: { repo: { owner: "acme", name: "app" }, number: 12 },
+          parent: { repo: { owner: "acme", name: "app" }, number: 11 },
+          body: `子任务见 ${childAtt}`,
+          comments: [],
+        },
+        parentIssues: [
+          {
+            ref: { repo: { owner: "acme", name: "app" }, number: 11 },
+            parent: null,
+            body: [
+              "Session：omp 01a2426c-b9b9-732e-a936-0f577e60011f",
+              `现场包：${bundle.url}`,
+              "",
+              "## 原始意图",
+              "父级意图说明",
+            ].join("\n"),
+            comments: [],
+          },
+        ],
+        outDir,
+        checkouts: [co],
+      },
+      {
+        downloadAttachments: async (texts) => {
+          expect(texts).toEqual([`子任务见 ${childAtt}`]);
+          return [{ url: childAtt, file: downloadedAtt, error: null }];
+        },
+        expandRefs: async () => [{ ref: "acme/app#1 决策 77 §2", file: expandedRef, error: null }],
+      },
+    );
+
+    expect(result.scene?.from).toBe("acme/app#11");
+    expect(result.scene?.outcome.kind).toBe("extracted");
+    if (result.scene?.outcome.kind === "extracted") {
+      expect(result.scene.outcome.drift).toEqual({ same: 1, changed: 1, deleted: 0, unchecked: 0, reference: 1 });
+    }
+    expect(result.intent).toEqual({ from: "acme/app#11", file: join(outDir, "intent.md") });
+    expect(readFileSync(join(outDir, "intent.md"), "utf8")).toContain("父级意图说明");
+    expect(result.sessions).toHaveLength(1);
+    expect(result.sessions[0]?.from).toBe("acme/app#11");
+    expect(result.rewrittenBody).toBe(`子任务见 ${downloadedAtt}`);
+    expect(result.lines.join("\n")).toContain(expandedRef);
+    expect(existsSync(join(outDir, "comments"))).toBe(false);
+    expect(
+      rewriteBodyLocalPaths(`a ${bundle.url} b ${childAtt}`, {
+        scene: result.scene,
+        attachments: result.attachments,
+      }),
+    ).toBe(`a ${join(outDir, "scene")} b ${downloadedAtt}`);
   });
 });

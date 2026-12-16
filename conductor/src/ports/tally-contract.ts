@@ -12,6 +12,9 @@ import {
 	landIssueTree,
 	landItemPr,
 	loadTallyGraph,
+	type MaterializedIssueContext,
+	type MaterializeIssueInput,
+	materializeIssueContext,
 	type OpenDeliveryPrInput,
 	type OpenedTreePr,
 	openDeliveryPr,
@@ -67,6 +70,7 @@ export type TallyContractPort = {
 	openHeldTransitPrs(graph: TallyGraph): Promise<readonly Ref[]>;
 	recordRunEvidence: typeof evRun;
 	recordAttachEvidence: typeof evAttach;
+	materializeIssue?: (input: MaterializeIssueInput) => Promise<MaterializedIssueContext>;
 };
 
 export function createLiveTallyContractPort(): TallyContractPort {
@@ -90,5 +94,6 @@ export function createLiveTallyContractPort(): TallyContractPort {
 		openHeldTransitPrs,
 		recordRunEvidence: evRun,
 		recordAttachEvidence: evAttach,
+		materializeIssue: (input) => materializeIssueContext(input),
 	};
 }

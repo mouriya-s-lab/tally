@@ -1,11 +1,25 @@
 export type { CheckResult, StaleReason, StepStatus } from "../evidence/check.ts";
 export { evAttach, evRun } from "../evidence/capture.ts";
 export type { ReplayOptions, ReplayReport } from "../evidence/replay.ts";
-export { fetchWithReport } from "../fetch.ts";
+export {
+  type AttachmentReport,
+  type ContractRefReport,
+  fetchWithReport,
+  type IntentReport,
+  type MaterializedIssueContext,
+  type MaterializeIssueDeps,
+  type MaterializeIssueInput,
+  type MaterializeIssueSlice,
+  materializeIssueContext,
+  rewriteBodyLocalPaths,
+  type SceneReport,
+  type SessionReport,
+} from "../fetch.ts";
 export { parseVerdict, type Verdict, verdictText } from "../gate.ts";
 export {
   addLabels,
   attachSubIssueOnGitHub,
+  type Comment,
   createManagedIssueOnGitHub,
   createOrUpdatePrOnGitHub,
   ensureLabel,

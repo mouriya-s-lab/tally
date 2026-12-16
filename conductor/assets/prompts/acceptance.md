@@ -18,7 +18,7 @@ Worktree (clean checkout of the transit branch HEAD): `{{worktree}}`
 ## Protocol
 
 1. Call `tally_seat` first to inspect the transit state and missing or stale evidence.
-2. The full acceptance issue text is already injected above (no need to re-fetch from GitHub unless checking external scene pack attachments via `ghc fetch {{recordIssueKey}}`). Verify its expected outcomes end to end on the current HEAD of `{{transitBranch}}` in `{{worktree}}`.
+2. The full acceptance issue body, unpacked 现场包 (already drift-checked against `{{worktree}}`), downloaded attachments, parent intent, expanded decision § clauses, and local session logs are ALREADY materialized locally above (and via `tally_seat`), with remote URLs replaced by local paths — do NOT run `ghc fetch {{recordIssueKey}}`. Verify its expected outcomes end to end on the current HEAD of `{{transitBranch}}` in `{{worktree}}`.
 3. Capture the required evidence with `ghc ev run {{recordIssueKey}} --checkout {{worktree}}` or `ghc ev attach {{recordIssueKey}} --checkout {{worktree}}`, on the clean committed checkout and without printing secrets.
 4. Confirm completeness with `ghc ev check {{targetKey}}`.
 5. Do NOT publish evidence, modify merge-queue labels, or merge anything. Conductor replays stale records, runs `ghc ev publish {{targetKey}}`, and commits the transit transaction with `ghc land {{rootKey}} --tree`.

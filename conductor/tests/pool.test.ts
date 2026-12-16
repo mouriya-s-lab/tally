@@ -833,4 +833,46 @@ for (;;) {
 			await rig.cleanup();
 		}
 	});
+
+	test("reconcilePool prefetches isIssueClosed outside pool.lock so concurrent enqueuePoolEntry never blocks", async () => {
+		const dataDir = dir("prefetch-lock-free");
+		const rig = createFakeDaemonRig(dataDir);
+		await setPoolMaxParallel({ dataDir, maxParallel: 2 });
+		await enqueuePoolEntry({ dataDir, reference: "acme/app#1", after: ["acme/app#99"], now: () => 10 });
+
+		let releaseCheck!: () => void;
+		let checkStarted!: () => void;
+		const startedPromise = new Promise<void>((resolve) => {
+			checkStarted = resolve;
+		});
+		const gate = new Promise<void>((resolve) => {
+			releaseCheck = resolve;
+		});
+
+		const reconcilePromise = reconcilePool({
+			dataDir,
+			spawn: rig.spawn,
+			pause: rig.pause,
+			isIssueClosed: async () => {
+				checkStarted();
+				await gate;
+				return false;
+			},
+		});
+
+		await startedPromise;
+		const enqueueResult = await Promise.race([
+			enqueuePoolEntry({ dataDir, reference: "acme/app#2", now: () => 20 }),
+			new Promise<"timed_out">((resolve) => setTimeout(() => resolve("timed_out"), 1_000)),
+		]);
+		expect(enqueueResult).not.toBe("timed_out");
+		if (enqueueResult !== "timed_out") {
+			expect(enqueueResult.ok).toBe(true);
+		}
+
+		releaseCheck();
+		const reconciled = await reconcilePromise;
+		expect(reconciled.ok).toBe(true);
+		await rig.cleanup();
+	});
 });

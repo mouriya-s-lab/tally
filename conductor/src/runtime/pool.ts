@@ -1194,15 +1194,20 @@ export function startPoolScheduler(options: PoolSchedulerOptions): PoolScheduler
 		}
 		const run = (async (): Promise<PoolReconcileResult | null> => {
 			let last: PoolReconcileResult | null = null;
+			const allActions: PoolAction[] = [];
 			let forceNext = force;
 			for (;;) {
 				rerunRequested = false;
 				rerunForceRootCheck = false;
-				last = await runOnce(forceNext);
+				const step = await runOnce(forceNext);
+				if (step !== null) {
+					last = step;
+					allActions.push(...step.actions);
+				}
 				if (closed || !rerunRequested) break;
 				forceNext = rerunForceRootCheck;
 			}
-			return last;
+			return last === null ? null : { state: last.state, actions: allActions, activeCount: last.activeCount };
 		})();
 		inFlight = run;
 		void run.finally(() => {

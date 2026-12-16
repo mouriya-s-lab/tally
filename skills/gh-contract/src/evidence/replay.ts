@@ -81,7 +81,9 @@ export type ReplayEntry =
 export type ReplayOptions = {
   readonly staleOnly?: boolean;
   readonly checkout?: string | null;
+  readonly checkouts?: readonly string[];
   readonly timeoutSeconds?: number | null;
+  readonly env?: Readonly<Record<string, string>>;
   readonly json?: boolean;
 };
 
@@ -94,21 +96,45 @@ export type ReplayReport = {
   readonly check: CheckResult;
 };
 
-export async function replayEvidence(ref: Ref, opts: ReplayOptions = {}): Promise<ReplayReport> {
-  const t = await resolve(ref);
-  const initial = await runCheck(t, { checkout: opts.checkout });
+export type ReplayDeps = {
+  readonly resolve: typeof resolve;
+  readonly runCheck: typeof runCheck;
+  readonly evRun: typeof evRun;
+};
+
+const LIVE_REPLAY: ReplayDeps = { resolve, runCheck, evRun };
+
+export async function replayEvidence(
+  ref: Ref,
+  opts: ReplayOptions = {},
+  deps: ReplayDeps = LIVE_REPLAY,
+): Promise<ReplayReport> {
+  const t = await deps.resolve(ref);
+  const explicitCheckouts =
+    opts.checkouts !== undefined && opts.checkouts.length > 0
+      ? opts.checkouts.map((p) => resolvePath(p))
+      : opts.checkout !== undefined && opts.checkout !== null
+        ? [resolvePath(opts.checkout)]
+        : null;
+  const checkCheckout = explicitCheckouts !== null ? explicitCheckouts[0] : opts.checkout;
+  const initial = await deps.runCheck(t, { checkout: checkCheckout });
   const selection = selectReplayCandidates(initial.check, { staleOnly: opts.staleOnly ?? true });
   const replayed: ReplayEntry[] = [];
 
   for (const record of selection.runnable) {
     if (record.capture.kind !== "run") continue;
     const checkouts =
-      opts.checkout !== undefined && opts.checkout !== null
-        ? [resolvePath(opts.checkout)]
+      explicitCheckouts !== null
+        ? explicitCheckouts
         : record.checkouts.map((c) => c.path).filter((p) => existsSync(p));
-    const cwd = existsSync(record.capture.cwd) ? record.capture.cwd : (checkouts[0] ?? process.cwd());
+    const cwd =
+      explicitCheckouts !== null
+        ? explicitCheckouts[0]!
+        : existsSync(record.capture.cwd)
+          ? record.capture.cwd
+          : (checkouts[0] ?? process.cwd());
     try {
-      const code = await evRun({
+      const code = await deps.evRun({
         issue: t.issue.ref,
         results: record.results.map((r) => r.id),
         face: record.face,
@@ -120,6 +146,7 @@ export async function replayEvidence(ref: Ref, opts: ReplayOptions = {}): Promis
         artifacts: null,
         timeoutSeconds: opts.timeoutSeconds ?? null,
         cwd,
+        ...(opts.env !== undefined ? { env: opts.env } : {}),
         argv: [record.capture.command],
         json: false,
       });
@@ -134,7 +161,7 @@ export async function replayEvidence(ref: Ref, opts: ReplayOptions = {}): Promis
     }
   }
 
-  const after = replayed.length > 0 ? await runCheck(t, { checkout: opts.checkout }) : initial;
+  const after = replayed.length > 0 ? await deps.runCheck(t, { checkout: checkCheckout }) : initial;
   const targetRef = t.kind === "pr" ? refKey(t.pr.ref) : refKey(t.issue.ref);
   return {
     targetRef,

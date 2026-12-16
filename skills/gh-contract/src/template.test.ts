@@ -29,6 +29,20 @@ describe("ghc template", () => {
     for (const spec of specs) expect({ spec, errors: layoutErrors(spec) }).toEqual({ spec, errors: [] });
   });
 
+  test("templates emit ## 依赖关系 only where it is required, keeping optional routes minimal", () => {
+    expect(renderTemplate({ kind: "child", role: "owner", scene: "工具行为" }, SESSION)).toContain("## 依赖关系");
+    expect(renderTemplate({ kind: "child", role: "跟随", scene: "工具行为" }, SESSION)).toContain("## 依赖关系");
+    expect(renderTemplate({ kind: "integration" }, SESSION)).toContain("## 依赖关系");
+    expect(renderTemplate({ kind: "standalone", scene: "工具行为" }, SESSION)).not.toContain("## 依赖关系");
+    expect(renderTemplate({ kind: "child", role: "迁移", scene: "工具行为" }, SESSION)).not.toContain("## 依赖关系");
+    expect(renderTemplate({ kind: "child", role: "发现", scene: "工具行为" }, SESSION)).not.toContain("## 依赖关系");
+    expect(renderTemplate({ kind: "no-code", child: false }, SESSION)).not.toContain("## 依赖关系");
+    expect(renderTemplate({ kind: "no-code", child: true }, SESSION)).not.toContain("## 依赖关系");
+    for (const shape of SHAPES) {
+      expect(renderTemplate({ kind: "root", shape }, SESSION)).not.toContain("## 依赖关系");
+    }
+  });
+
   test("an interface observation in the template already asks for a picture", () => {
     const text = renderTemplate({ kind: "child", role: "发现", scene: "界面" }, SESSION);
     expect(text).toContain("![<画面说明>](<截图链接>)");

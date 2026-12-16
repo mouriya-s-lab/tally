@@ -22,6 +22,8 @@ export type ConductorPolicy = {
 	readonly ciPollSeconds: number;
 	readonly landTimeoutSeconds: number;
 	readonly seatIdleTimeoutSeconds: number;
+	readonly seatToolTimeoutSeconds?: number;
+	readonly seatMaxRuntimeSeconds?: number;
 	readonly waitStallTimeoutSeconds: number;
 	readonly queueWaitStallTimeoutSeconds?: number;
 	readonly maxReviewCycles: number;
@@ -43,6 +45,7 @@ export type ItemStage =
 	| { readonly kind: "publishing"; readonly prKey: string; readonly reasons: readonly string[] }
 	| { readonly kind: "reviewing"; readonly prKey: string; readonly mode: "full" | "incremental"; readonly cycle: number }
 	| { readonly kind: "waiting_mergeable"; readonly prKey: string }
+	| { readonly kind: "waiting_external_deps"; readonly waitingOn: readonly string[]; readonly reason: string }
 	| { readonly kind: "landing"; readonly prKey: string }
 	| { readonly kind: "merged_to_transit"; readonly mergeCommit: string; readonly prNumber: number }
 	| { readonly kind: "done" }
@@ -84,6 +87,7 @@ export type TransitStage =
 	| { readonly kind: "publishing_evidence"; readonly target: string; readonly reason: string }
 	| { readonly kind: "landing"; readonly treePrs: readonly string[] }
 	| { readonly kind: "waiting_merge_queue"; readonly prs: readonly string[] }
+	| { readonly kind: "waiting_external_deps"; readonly waitingOn: readonly string[]; readonly reason: string }
 	| { readonly kind: "done" }
 	| { readonly kind: "awaiting_human"; readonly reason: string }
 	| { readonly kind: "blocked"; readonly reason: string };
@@ -151,7 +155,7 @@ export type ActiveSeat = {
 	readonly startedAt: Millis;
 };
 
-export type AgendaStatus = "running" | "paused" | "completed" | "blocked" | "stopped";
+export type AgendaStatus = "running" | "paused" | "completed" | "blocked" | "stopped" | "waiting_external_deps";
 
 export type AgendaState = {
 	readonly version: typeof AGENDA_STATE_VERSION;
@@ -161,6 +165,7 @@ export type AgendaState = {
 	readonly launch: AgendaLaunch;
 	readonly pausedAt: Millis | null;
 	readonly graphErrors: readonly string[];
+	readonly waitingOn: readonly string[];
 	readonly items: Readonly<Record<string, ItemRecord>>;
 	readonly transit: TransitRecord;
 	readonly activeSeats: Readonly<Record<string, ActiveSeat>>;
@@ -220,6 +225,12 @@ export type ConductorEffect =
 
 export type SeatResult =
 	| { readonly kind: "handed_off"; readonly submittedPr: Ref | null; readonly sessionId: string | null }
+	| {
+			readonly kind: "waiting_external_deps";
+			readonly waitingOn: readonly string[];
+			readonly reason: string;
+			readonly sessionId: string | null;
+	  }
 	| { readonly kind: "escalated"; readonly reason: string; readonly sessionId: string | null }
 	| { readonly kind: "aborted"; readonly reason: string; readonly sessionId: string | null };
 

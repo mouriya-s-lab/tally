@@ -195,6 +195,7 @@ function deliveredLabel(item: ItemRecord): string | null {
 		case "publishing":
 		case "reviewing":
 		case "waiting_mergeable":
+		case "waiting_external_deps":
 		case "landing":
 		case "awaiting_human":
 		case "blocked":

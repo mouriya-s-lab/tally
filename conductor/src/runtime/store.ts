@@ -1,10 +1,105 @@
+import { readFileSync, statSync } from "node:fs";
 import { appendFile, mkdir, open, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import type { Ref } from "../../../skills/gh-contract/src/contract/index.ts";
 import { lastProgressAt } from "../domain/machine.ts";
 import type { AgendaState, Millis, Result } from "../domain/types.ts";
 import { currentProcessGroup, tryLockExclusive } from "../ports/flock.ts";
 import { parseAgendaState } from "./state-codec.ts";
+
+const COMMIT_SHA = /^[0-9a-f]{40,64}$/i;
+
+function readTextSync(path: string): string | null {
+	try {
+		return readFileSync(path, "utf8");
+	} catch {
+		return null;
+	}
+}
+
+function findGitEntry(startDir: string): string | null {
+	let dir = resolve(startDir);
+	for (;;) {
+		const candidate = join(dir, ".git");
+		try {
+			statSync(candidate);
+			return candidate;
+		} catch {}
+		const parent = dirname(dir);
+		if (parent === dir) return null;
+		dir = parent;
+	}
+}
+
+function resolvePackedRef(packedPath: string, refName: string): string | null {
+	const raw = readTextSync(packedPath);
+	if (raw === null) return null;
+	for (const line of raw.split(/\r?\n/)) {
+		const trimmed = line.trim();
+		if (trimmed === "" || trimmed.startsWith("#") || trimmed.startsWith("^")) continue;
+		const space = trimmed.indexOf(" ");
+		if (space <= 0) continue;
+		const sha = trimmed.slice(0, space);
+		const name = trimmed.slice(space + 1).trim();
+		if (name === refName && COMMIT_SHA.test(sha)) return sha.toLowerCase();
+	}
+	return null;
+}
+
+function resolveGitRef(gitDir: string, commonDir: string, refName: string, depth: number): string | null {
+	if (depth <= 0 || refName === "") return null;
+	const looseCandidates = commonDir === gitDir ? [join(gitDir, refName)] : [join(gitDir, refName), join(commonDir, refName)];
+	for (const candidate of looseCandidates) {
+		const raw = readTextSync(candidate);
+		if (raw === null) continue;
+		const val = raw.trim();
+		if (COMMIT_SHA.test(val)) return val.toLowerCase();
+		if (val.startsWith("ref:")) {
+			return resolveGitRef(gitDir, commonDir, val.slice("ref:".length).trim(), depth - 1);
+		}
+	}
+	const packedCandidates =
+		commonDir === gitDir ? [join(gitDir, "packed-refs")] : [join(commonDir, "packed-refs"), join(gitDir, "packed-refs")];
+	for (const candidate of packedCandidates) {
+		const found = resolvePackedRef(candidate, refName);
+		if (found !== null) return found;
+	}
+	return null;
+}
+
+export function currentConductorCodeRev(startDir: string = dirname(fileURLToPath(import.meta.url))): string | null {
+	const gitEntry = findGitEntry(startDir);
+	if (gitEntry === null) return null;
+	let gitDir: string;
+	try {
+		const st = statSync(gitEntry);
+		if (st.isDirectory()) {
+			gitDir = gitEntry;
+		} else if (st.isFile()) {
+			const content = readTextSync(gitEntry);
+			if (content === null) return null;
+			const match = /^gitdir:\s*(.+)$/m.exec(content);
+			if (match === null) return null;
+			const rawDir = match[1]!.trim();
+			gitDir = isAbsolute(rawDir) ? rawDir : resolve(dirname(gitEntry), rawDir);
+		} else {
+			return null;
+		}
+	} catch {
+		return null;
+	}
+	const commonRaw = readTextSync(join(gitDir, "commondir"))?.trim() ?? "";
+	const commonDir = commonRaw === "" ? gitDir : isAbsolute(commonRaw) ? commonRaw : resolve(gitDir, commonRaw);
+	const headRaw = readTextSync(join(gitDir, "HEAD"));
+	if (headRaw === null) return null;
+	const head = headRaw.trim();
+	if (COMMIT_SHA.test(head)) return head.toLowerCase();
+	if (head.startsWith("ref:")) {
+		return resolveGitRef(gitDir, commonDir, head.slice("ref:".length).trim(), 5);
+	}
+	return null;
+}
 
 export type PidLock = {
 	readonly pid: number;
@@ -13,6 +108,7 @@ export type PidLock = {
 	readonly rootKey: string;
 	readonly startedAt: Millis;
 	readonly logPath: string;
+	readonly codeRev: string | null;
 };
 
 export type AgendaEvent = {
@@ -82,6 +178,7 @@ export async function readPidLock(dataDir: string, agendaId: string): Promise<Pi
 			rootKey: parsed.rootKey,
 			startedAt: typeof parsed.startedAt === "number" ? parsed.startedAt : 0,
 			logPath: typeof parsed.logPath === "string" ? parsed.logPath : daemonLogPath(dataDir, agendaId),
+			codeRev: typeof parsed.codeRev === "string" && parsed.codeRev.trim() !== "" ? parsed.codeRev : null,
 		};
 	} catch {
 		return null;
@@ -108,6 +205,7 @@ export async function acquireAgendaLock(dataDir: string, agendaId: string, rootK
 		rootKey,
 		startedAt: Date.now(),
 		logPath: daemonLogPath(dataDir, agendaId),
+		codeRev: currentConductorCodeRev(),
 	};
 	const tmp = `${pidFilePath(dataDir, agendaId)}.${process.pid}.tmp`;
 	await writeFile(tmp, `${JSON.stringify(info, null, 2)}\n`, { mode: 0o600 });
@@ -129,6 +227,7 @@ export async function agendaLockHolder(dataDir: string, agendaId: string): Promi
 				rootKey: "",
 				startedAt: 0,
 				logPath: daemonLogPath(dataDir, agendaId),
+				codeRev: null,
 			}
 		);
 	} finally {
@@ -187,6 +286,9 @@ export type AgendaSummary = {
 	readonly daemonAlive: boolean;
 	readonly pid: number | null;
 	readonly pgid: number | null;
+	readonly daemonCodeRev: string | null;
+	readonly currentCodeRev: string | null;
+	readonly codeDrift: boolean;
 	readonly pausedAt: Millis | null;
 	readonly workspace: string | null;
 	readonly activeSeatCount: number;
@@ -198,6 +300,7 @@ export type AgendaSummary = {
 export async function listAgendas(dataDir: string): Promise<readonly AgendaSummary[]> {
 	const root = join(dataDir, "agendas");
 	const entries = await readdir(root, { withFileTypes: true }).catch(() => []);
+	const currentCodeRev = currentConductorCodeRev();
 	const out: AgendaSummary[] = [];
 	for (const entry of entries) {
 		if (!entry.isDirectory()) continue;
@@ -205,6 +308,8 @@ export async function listAgendas(dataDir: string): Promise<readonly AgendaSumma
 		if (!loaded.ok || loaded.value === null) continue;
 		const state = loaded.value;
 		const holder = await agendaLockHolder(dataDir, entry.name);
+		const daemonCodeRev = holder?.codeRev ?? null;
+		const codeDrift = holder !== null && holder.pid > 0 && currentCodeRev !== null && daemonCodeRev !== currentCodeRev;
 		out.push({
 			agendaId: state.agendaId,
 			rootKey: state.rootKey,
@@ -212,6 +317,9 @@ export async function listAgendas(dataDir: string): Promise<readonly AgendaSumma
 			daemonAlive: holder !== null,
 			pid: holder?.pid ?? null,
 			pgid: holder?.pgid ?? null,
+			daemonCodeRev,
+			currentCodeRev,
+			codeDrift,
 			pausedAt: state.pausedAt,
 			workspace: state.launch.workspace,
 			activeSeatCount: Object.keys(state.activeSeats).length,

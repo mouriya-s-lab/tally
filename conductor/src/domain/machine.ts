@@ -7,6 +7,7 @@ import {
 	type TransitAssessment,
 } from "../../../skills/gh-contract/src/contract/index.ts";
 import {
+	type ActiveSeat,
 	AGENDA_STATE_VERSION,
 	type AgendaLaunch,
 	type AgendaState,
@@ -93,6 +94,7 @@ export function initPendingAgenda(agendaId: string, rootKey: string, now: Millis
 		launch,
 		pausedAt: null,
 		graphErrors: [],
+		waitingOn: [],
 		items: {},
 		transit: newTransit(rootKey, now),
 		activeSeats: {},
@@ -131,15 +133,42 @@ export function unsettledItems(state: AgendaState): readonly string[] {
 		.map((i) => i.key);
 }
 
-export function unsatisfiedDependencies(spec: TallyNodeSpec, items: Readonly<Record<string, ItemRecord>>): readonly string[] {
-	const waiting: string[] = [];
+export type DependencySplit = {
+	readonly inTree: readonly string[];
+	readonly external: readonly string[];
+};
+
+export function partitionDependencies(
+	spec: TallyNodeSpec,
+	items: Readonly<Record<string, ItemRecord>>,
+	inTreeKeys: ReadonlySet<string>,
+	closedExternalKeys: ReadonlySet<string> = new Set(),
+): DependencySplit {
+	const inTree: string[] = [];
+	const external: string[] = [];
+	const seen = new Set<string>();
 	for (const dep of spec.dependsOn) {
 		const key = refKey(dep);
-		const target = items[key];
-		if (target === undefined) continue;
-		if (!isSettled(target)) waiting.push(key);
+		if (seen.has(key)) continue;
+		seen.add(key);
+		if (inTreeKeys.has(key)) {
+			const target = items[key];
+			if (target !== undefined && !isSettled(target)) inTree.push(key);
+		} else if (!closedExternalKeys.has(key)) {
+			external.push(key);
+		}
 	}
-	return waiting;
+	return { inTree, external };
+}
+
+export function unsatisfiedDependencies(
+	spec: TallyNodeSpec,
+	items: Readonly<Record<string, ItemRecord>>,
+	closedExternalKeys: ReadonlySet<string> = new Set(),
+	inTreeKeys?: ReadonlySet<string>,
+): readonly string[] {
+	const split = partitionDependencies(spec, items, inTreeKeys ?? new Set(Object.keys(items)), closedExternalKeys);
+	return [...split.inTree, ...split.external];
 }
 
 function isItemAction(stage: ItemStage): boolean {
@@ -151,6 +180,7 @@ function isItemAction(stage: ItemStage): boolean {
 			return true;
 		case "pending_deps":
 		case "waiting_mergeable":
+		case "waiting_external_deps":
 		case "merged_to_transit":
 		case "done":
 		case "awaiting_human":
@@ -174,6 +204,7 @@ function isTransitAction(stage: TransitStage): boolean {
 		case "waiting_items":
 		case "waiting_ci":
 		case "waiting_merge_queue":
+		case "waiting_external_deps":
 		case "replaying_evidence":
 		case "done":
 		case "awaiting_human":
@@ -195,14 +226,16 @@ export type ItemInput =
 
 export function reconcileItem(item: ItemRecord, input: ItemInput, policy: ConductorPolicy, now: Millis): ItemRecord {
 	if (input.kind === "waiting") {
-		return item.stage.kind === "blocked" ? item : withItemStage(item, { kind: "pending_deps", waitingOn: input.waitingOn }, now);
+		return item.stage.kind === "blocked" || item.stage.kind === "waiting_external_deps"
+			? item
+			: withItemStage(item, { kind: "pending_deps", waitingOn: input.waitingOn }, now);
 	}
 	const assessment = input.assessment;
 	if (assessment.kind === "closed") return withItemStage(item, { kind: "done" }, now);
 	if (assessment.kind === "merged_to_transit") {
 		return withItemStage(item, { kind: "merged_to_transit", mergeCommit: assessment.mergeCommit, prNumber: assessment.prNumber }, now);
 	}
-	if (item.stage.kind === "blocked") return item;
+	if (item.stage.kind === "blocked" || item.stage.kind === "waiting_external_deps") return item;
 
 	const pr = assessment.pr;
 	const head = pr?.headRefOid ?? null;
@@ -269,7 +302,12 @@ export function reconcileItem(item: ItemRecord, input: ItemInput, policy: Conduc
 }
 
 export function markItemConflict(item: ItemRecord, conflictFiles: readonly string[], policy: ConductorPolicy, now: Millis): ItemRecord {
-	if (item.stage.kind === "blocked" || item.stage.kind === "done" || item.stage.kind === "merged_to_transit") {
+	if (
+		item.stage.kind === "blocked" ||
+		item.stage.kind === "waiting_external_deps" ||
+		item.stage.kind === "done" ||
+		item.stage.kind === "merged_to_transit"
+	) {
 		return item;
 	}
 	const prKey = item.prRef !== null ? refKey(item.prRef) : null;
@@ -305,7 +343,7 @@ function transitHeadFingerprint(assessment: TransitAssessment, prev: string | nu
 
 export function reconcileTransit(rec: TransitRecord, assessment: TransitAssessment, policy: ConductorPolicy, now: Millis): TransitRecord {
 	if (assessment.kind === "closed") return withTransitStage(rec, { kind: "done" }, now);
-	if (rec.stage.kind === "blocked") return rec;
+	if (rec.stage.kind === "blocked" || rec.stage.kind === "waiting_external_deps") return rec;
 
 	let { ciFixCycles, lastFailedHead } = rec;
 	let conflictFixCycles = rec.conflictFixCycles ?? 0;
@@ -477,6 +515,26 @@ function blockTarget(state: AgendaState, targetKey: string, reason: string, now:
 	});
 }
 
+function mergeWaitingOn(a: readonly string[], b: readonly string[]): readonly string[] {
+	const out: string[] = [];
+	const seen = new Set<string>();
+	for (const key of [...a, ...b]) {
+		if (key === "" || seen.has(key)) continue;
+		seen.add(key);
+		out.push(key);
+	}
+	return out;
+}
+
+function withoutActiveSeat(activeSeats: Readonly<Record<string, ActiveSeat>>, seatId: string): Readonly<Record<string, ActiveSeat>> {
+	if (!(seatId in activeSeats)) return activeSeats;
+	const next: Record<string, ActiveSeat> = {};
+	for (const [k, v] of Object.entries(activeSeats)) {
+		if (k !== seatId) next[k] = v;
+	}
+	return next;
+}
+
 function applySeatResult(state: AgendaState, result: Extract<EffectResult, { readonly kind: "seat_finished" }>, now: Millis): AgendaState {
 	const base: AgendaState = { ...state, updatedAt: now };
 	const seat = result.result;
@@ -486,6 +544,36 @@ function applySeatResult(state: AgendaState, result: Extract<EffectResult, { rea
 				item: (i) => ({ ...i, prRef: seat.submittedPr ?? i.prRef, lastSessionId: seat.sessionId ?? i.lastSessionId }),
 				transit: (t) => ({ ...t, lastSessionId: seat.sessionId ?? t.lastSessionId }),
 			});
+		case "waiting_external_deps": {
+			const waitingOn = mergeWaitingOn([], seat.waitingOn);
+			const stage = { kind: "waiting_external_deps" as const, waitingOn, reason: seat.reason };
+			return updateTarget(
+				{
+					...base,
+					waitingOn: mergeWaitingOn(base.waitingOn, waitingOn),
+					activeSeats: withoutActiveSeat(base.activeSeats, result.seatId),
+				},
+				result.targetKey,
+				{
+					item: (i) => ({
+						...i,
+						stage,
+						lastError: null,
+						lastSessionId: seat.sessionId ?? i.lastSessionId,
+						revision: i.revision + 1,
+						updatedAt: now,
+					}),
+					transit: (t) => ({
+						...t,
+						stage,
+						lastError: null,
+						lastSessionId: seat.sessionId ?? t.lastSessionId,
+						revision: t.revision + 1,
+						updatedAt: now,
+					}),
+				},
+			);
+		}
 		case "escalated":
 			return blockTarget(base, result.targetKey, `席位升级：${seat.reason}`, now);
 		case "aborted":
@@ -517,10 +605,78 @@ export function applyResult(state: AgendaState, result: EffectResult, now: Milli
 	}
 }
 
+export function parkAgendaForExternalDeps(state: AgendaState, waitingOn: readonly string[], reason: string, now: Millis): AgendaState {
+	const merged = mergeWaitingOn(state.waitingOn, waitingOn);
+	const waitStage = { kind: "waiting_external_deps" as const, waitingOn: merged, reason };
+	const items: Record<string, ItemRecord> = {};
+	for (const item of Object.values(state.items)) {
+		if (isSettled(item)) {
+			items[item.key] = item;
+			continue;
+		}
+		items[item.key] = withItemStage(item, waitStage, now);
+	}
+	const transit = state.transit.stage.kind === "done" ? state.transit : withTransitStage(state.transit, waitStage, now);
+	return {
+		...state,
+		status: "waiting_external_deps",
+		pausedAt: null,
+		waitingOn: merged,
+		items,
+		transit,
+		activeSeats: {},
+		updatedAt: now,
+	};
+}
+
+export function clearAgendaExternalWait(state: AgendaState, now: Millis): AgendaState {
+	const items: Record<string, ItemRecord> = {};
+	for (const item of Object.values(state.items)) {
+		const reset = item.stage.kind === "waiting_external_deps" || item.stage.kind === "blocked";
+		if (!reset) {
+			items[item.key] = item;
+			continue;
+		}
+		const nextStage: ItemStage = { kind: "pending_deps", waitingOn: [] };
+		items[item.key] = {
+			...item,
+			stage: nextStage,
+			runs: null,
+			lastError: null,
+			revision: sameJson(item.stage, nextStage) ? item.revision : item.revision + 1,
+			updatedAt: now,
+		};
+	}
+	const unmerged = Object.values(items)
+		.filter((i) => !isSettled(i))
+		.map((i) => i.key);
+	const resetTransit = state.transit.stage.kind === "waiting_external_deps" || state.transit.stage.kind === "blocked";
+	const nextTransitStage: TransitStage = resetTransit ? { kind: "waiting_items", unmerged } : state.transit.stage;
+	const transit: TransitRecord = resetTransit
+		? {
+				...state.transit,
+				stage: nextTransitStage,
+				runs: null,
+				lastError: null,
+				revision: sameJson(state.transit.stage, nextTransitStage) ? state.transit.revision : state.transit.revision + 1,
+				updatedAt: now,
+			}
+		: state.transit;
+	return {
+		...state,
+		status: "running",
+		pausedAt: null,
+		waitingOn: [],
+		items,
+		transit,
+		updatedAt: now,
+	};
+}
+
 export function retryAgenda(state: AgendaState, now: Millis): AgendaState {
 	const items: Record<string, ItemRecord> = {};
 	for (const item of Object.values(state.items)) {
-		const stuck = item.stage.kind === "blocked" || item.stage.kind === "awaiting_human";
+		const stuck = item.stage.kind === "blocked" || item.stage.kind === "awaiting_human" || item.stage.kind === "waiting_external_deps";
 		items[item.key] = {
 			...item,
 			stage: stuck ? { kind: "pending_deps", waitingOn: [] } : item.stage,
@@ -531,7 +687,10 @@ export function retryAgenda(state: AgendaState, now: Millis): AgendaState {
 			updatedAt: now,
 		};
 	}
-	const transitStuck = state.transit.stage.kind === "blocked" || state.transit.stage.kind === "awaiting_human";
+	const transitStuck =
+		state.transit.stage.kind === "blocked" ||
+		state.transit.stage.kind === "awaiting_human" ||
+		state.transit.stage.kind === "waiting_external_deps";
 	const transit: TransitRecord = {
 		...state.transit,
 		stage: transitStuck ? { kind: "waiting_items", unmerged: [] } : state.transit.stage,
@@ -544,7 +703,7 @@ export function retryAgenda(state: AgendaState, now: Millis): AgendaState {
 		lastError: null,
 		updatedAt: now,
 	};
-	return { ...state, status: "running", pausedAt: null, items, transit, updatedAt: now };
+	return { ...state, status: "running", pausedAt: null, waitingOn: [], items, transit, updatedAt: now };
 }
 
 export function planEffects(
@@ -634,6 +793,7 @@ export function planEffects(
 			case "waiting_items":
 			case "waiting_ci":
 			case "waiting_merge_queue":
+			case "waiting_external_deps":
 			case "resolving_conflicts":
 			case "fixing_ci":
 			case "collecting_evidence":
@@ -684,6 +844,7 @@ export function planEffects(
 				break;
 			case "pending_deps":
 			case "waiting_mergeable":
+			case "waiting_external_deps":
 			case "landing":
 			case "merged_to_transit":
 			case "done":
@@ -733,6 +894,7 @@ export function planEffects(
 			case "releasing_queue_transaction":
 			case "waiting_ci":
 			case "waiting_merge_queue":
+			case "waiting_external_deps":
 			case "replaying_evidence":
 			case "publishing_evidence":
 			case "landing":
@@ -755,13 +917,25 @@ export function deriveAgendaStatus(
 	if (state.status === "stopped" || state.status === "paused") return state.status;
 	if (state.graphErrors.length > 0) return "blocked";
 	if (Object.values(state.items).every(isSettled) && state.transit.stage.kind === "done") return "completed";
-	if (inflight.size > 0) return "running";
+	if (inflight.size > 0 || Object.keys(state.activeSeats).length > 0) return "running";
 	if (planEffects(state, graph, policy, inflight).length > 0) return "running";
 	const waiting =
 		Object.values(state.items).some((i) => i.stage.kind === "waiting_mergeable") ||
 		state.transit.stage.kind === "waiting_ci" ||
 		state.transit.stage.kind === "waiting_merge_queue";
-	return waiting ? "running" : "blocked";
+	if (waiting) return "running";
+	const hasBlockedOrHuman =
+		Object.values(state.items).some((i) => i.stage.kind === "blocked" || i.stage.kind === "awaiting_human") ||
+		state.transit.stage.kind === "blocked" ||
+		state.transit.stage.kind === "awaiting_human";
+	if (!hasBlockedOrHuman) {
+		const waitingExternal =
+			state.waitingOn.length > 0 ||
+			Object.values(state.items).some((i) => i.stage.kind === "waiting_external_deps") ||
+			state.transit.stage.kind === "waiting_external_deps";
+		if (waitingExternal) return "waiting_external_deps";
+	}
+	return "blocked";
 }
 
 export function lastProgressAt(state: AgendaState): Millis {
@@ -809,7 +983,7 @@ export function detectWaitStall(
 	inflight: InflightEffects,
 	now: Millis,
 ): WaitStallInfo | null {
-	if (state.status === "stopped" || state.status === "paused") return null;
+	if (state.status === "stopped" || state.status === "paused" || state.status === "waiting_external_deps") return null;
 	if (state.graphErrors.length > 0) return null;
 	if (inflight.size > 0 || Object.keys(state.activeSeats).length > 0) return null;
 	if (planEffects(state, graph, policy, inflight).length > 0) return null;

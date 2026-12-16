@@ -4,7 +4,16 @@ import { dirname, join } from "node:path";
 import { initAgenda, newItem } from "../src/domain/machine.ts";
 import type { AgendaState, ItemStage, SeatRole, TransitStage } from "../src/domain/types.ts";
 import { parseAgendaState } from "../src/runtime/state-codec.ts";
-import { loadAgendaState, saveAgendaState, stateFilePath } from "../src/runtime/store.ts";
+import {
+	acquireAgendaLock,
+	currentConductorCodeRev,
+	listAgendas,
+	loadAgendaState,
+	pidFilePath,
+	readPidLock,
+	saveAgendaState,
+	stateFilePath,
+} from "../src/runtime/store.ts";
 import { child, repo, treeGraph } from "./fixtures.ts";
 
 const root = mkdtempSync("/tmp/tally-conductor-codec-");
@@ -16,6 +25,7 @@ const ITEM_STAGES: Record<ItemStage["kind"], ItemStage> = {
 	publishing: { kind: "publishing", prKey: "acme/app#12", reasons: ["正文缺少 ## 实现说明"] },
 	reviewing: { kind: "reviewing", prKey: "acme/app#12", mode: "incremental", cycle: 2 },
 	waiting_mergeable: { kind: "waiting_mergeable", prKey: "acme/app#12" },
+	waiting_external_deps: { kind: "waiting_external_deps", waitingOn: ["acme/upstream#9"], reason: "waiting upstream" },
 	landing: { kind: "landing", prKey: "acme/app#12" },
 	merged_to_transit: { kind: "merged_to_transit", mergeCommit: "f".repeat(40), prNumber: 12 },
 	done: { kind: "done" },
@@ -52,6 +62,7 @@ const TRANSIT_STAGES: Record<TransitStage["kind"], TransitStage> = {
 	publishing_evidence: { kind: "publishing_evidence", target: "acme/app#30", reason: "证据包缺失" },
 	landing: { kind: "landing", treePrs: ["acme/app#30"] },
 	waiting_merge_queue: { kind: "waiting_merge_queue", prs: ["acme/app#30 (native:QUEUED)", "acme/lib#31 (label:processing)"] },
+	waiting_external_deps: { kind: "waiting_external_deps", waitingOn: ["acme/upstream#9", "acme/lib#4"], reason: "upstream open" },
 	done: { kind: "done" },
 	awaiting_human: { kind: "awaiting_human", reason: "3 个不同 HEAD 仍红" },
 	blocked: { kind: "blocked", reason: "no progress" },
@@ -95,8 +106,9 @@ describe("state.json through the store", () => {
 			const b = base();
 			const state: AgendaState = {
 				...b,
-				status: stage.kind === "done" ? "completed" : "paused",
-				pausedAt: stage.kind === "done" ? null : 42,
+				status: stage.kind === "done" ? "completed" : stage.kind === "waiting_external_deps" ? "waiting_external_deps" : "paused",
+				pausedAt: stage.kind === "done" || stage.kind === "waiting_external_deps" ? null : 42,
+				waitingOn: stage.kind === "waiting_external_deps" ? ["acme/upstream#9", "acme/lib#4"] : [],
 				launch: {
 					configPath: "/tmp/conductor.yml",
 					harness: { kind: "omp", profile: "tally" },
@@ -177,12 +189,141 @@ describe("state.json through the store", () => {
 		delete withoutConflictFields.transit.conflictFixCycles;
 		delete withoutConflictFields.transit.lastConflictHead;
 		delete withoutConflictFields.transit.openPrHeads;
+		delete withoutConflictFields.waitingOn;
 		const parsedCompat = parseAgendaState(withoutConflictFields);
 		expect(parsedCompat.ok).toBe(true);
 		if (parsedCompat.ok) {
+			expect(parsedCompat.value.waitingOn).toEqual([]);
 			expect(parsedCompat.value.transit.conflictFixCycles).toBe(0);
 			expect(parsedCompat.value.transit.lastConflictHead).toBeNull();
 			expect(parsedCompat.value.transit.openPrHeads).toBeNull();
+		}
+
+		const badWaitingOn = JSON.parse(JSON.stringify(b));
+		badWaitingOn.waitingOn = [123];
+		const parsedBadWaitingOn = parseAgendaState(badWaitingOn);
+		expect(parsedBadWaitingOn.ok).toBe(false);
+		if (!parsedBadWaitingOn.ok) expect(parsedBadWaitingOn.error).toContain("state.waitingOn[0]");
+
+		const badWaitStage = JSON.parse(JSON.stringify(b));
+		badWaitStage.transit.stage = { kind: "waiting_external_deps", waitingOn: ["acme/upstream#1"] };
+		const parsedBadWaitStage = parseAgendaState(badWaitStage);
+		expect(parsedBadWaitStage.ok).toBe(false);
+		if (!parsedBadWaitStage.ok) expect(parsedBadWaitStage.error).toContain("state.transit.stage.reason");
+	});
+});
+
+describe("zero-spawn codeRev and drift detection", () => {
+	const SHA_A = "a".repeat(40);
+	const SHA_B = "b".repeat(40);
+	const SHA_C = "c".repeat(40);
+
+	test("currentConductorCodeRev resolves current checkout, normal repos, detached HEAD, packed-refs, worktrees, and non-git dirs", () => {
+		const liveRev = currentConductorCodeRev();
+		expect(liveRev).toMatch(/^[0-9a-f]{40}$/);
+
+		const normalRepo = join(root, "git-normal");
+		mkdirSync(join(normalRepo, ".git", "refs", "heads"), { recursive: true });
+		mkdirSync(join(normalRepo, "sub", "nested"), { recursive: true });
+		writeFileSync(join(normalRepo, ".git", "HEAD"), "ref: refs/heads/main\n");
+		writeFileSync(join(normalRepo, ".git", "refs", "heads", "main"), `${SHA_A}\n`);
+		expect(currentConductorCodeRev(join(normalRepo, "sub", "nested"))).toBe(SHA_A);
+
+		writeFileSync(join(normalRepo, ".git", "HEAD"), `${SHA_B}\n`);
+		expect(currentConductorCodeRev(normalRepo)).toBe(SHA_B);
+
+		const packedRepo = join(root, "git-packed");
+		mkdirSync(join(packedRepo, ".git"), { recursive: true });
+		writeFileSync(join(packedRepo, ".git", "HEAD"), "ref: refs/heads/release\n");
+		writeFileSync(
+			join(packedRepo, ".git", "packed-refs"),
+			`# pack-refs with: peeled\n${SHA_A} refs/heads/main\n${SHA_C} refs/heads/release\n^${SHA_B}\n`,
+		);
+		expect(currentConductorCodeRev(packedRepo)).toBe(SHA_C);
+
+		const commonGit = join(root, "git-common", ".git");
+		const wtGitDir = join(commonGit, "worktrees", "wt1");
+		const wtDir = join(root, "git-wt1");
+		mkdirSync(join(commonGit, "refs", "heads"), { recursive: true });
+		mkdirSync(wtGitDir, { recursive: true });
+		mkdirSync(join(wtDir, "conductor", "src"), { recursive: true });
+		writeFileSync(join(wtDir, ".git"), `gitdir: ${wtGitDir}\n`);
+		writeFileSync(join(wtGitDir, "commondir"), "../..\n");
+		writeFileSync(join(wtGitDir, "HEAD"), "ref: refs/heads/wt-branch\n");
+		writeFileSync(join(commonGit, "refs", "heads", "wt-branch"), `${SHA_B}\n`);
+		expect(currentConductorCodeRev(join(wtDir, "conductor", "src"))).toBe(SHA_B);
+
+		writeFileSync(join(wtGitDir, "HEAD"), "ref: refs/heads/packed-wt\n");
+		writeFileSync(join(commonGit, "packed-refs"), `${SHA_C} refs/heads/packed-wt\n`);
+		expect(currentConductorCodeRev(wtDir)).toBe(SHA_C);
+
+		const nonGit = mkdtempSync("/tmp/tally-non-git-");
+		try {
+			expect(currentConductorCodeRev(nonGit)).toBeNull();
+		} finally {
+			rmSync(nonGit, { recursive: true, force: true });
+		}
+	});
+
+	test("PidLock stamps codeRev, decodes legacy pid files without codeRev, and listAgendas computes codeDrift", async () => {
+		const dataDir = join(root, "drift-store");
+		const state = base();
+		await saveAgendaState(dataDir, state);
+
+		const legacyPidPath = pidFilePath(dataDir, state.agendaId);
+		writeFileSync(
+			legacyPidPath,
+			JSON.stringify({
+				pid: 4242,
+				pgid: 4242,
+				agendaId: state.agendaId,
+				rootKey: state.rootKey,
+				startedAt: 100,
+				logPath: "/tmp/daemon.log",
+			}),
+		);
+		const legacyPid = await readPidLock(dataDir, state.agendaId);
+		expect(legacyPid?.codeRev).toBeNull();
+
+		const [deadSummary] = await listAgendas(dataDir);
+		expect(deadSummary?.daemonAlive).toBe(false);
+		expect(deadSummary?.daemonCodeRev).toBeNull();
+		expect(deadSummary?.currentCodeRev).toBe(currentConductorCodeRev());
+		expect(deadSummary?.codeDrift).toBe(false);
+
+		const lock = await acquireAgendaLock(dataDir, state.agendaId, state.rootKey);
+		expect(lock.ok).toBe(true);
+		if (!lock.ok) return;
+		try {
+			expect(lock.value.info.codeRev).toBe(currentConductorCodeRev());
+			const [liveSame] = await listAgendas(dataDir);
+			expect(liveSame?.daemonAlive).toBe(true);
+			expect(liveSame?.daemonCodeRev).toBe(currentConductorCodeRev());
+			expect(liveSame?.codeDrift).toBe(false);
+
+			writeFileSync(legacyPidPath, JSON.stringify({ ...lock.value.info, codeRev: SHA_A }));
+			const [liveDrifted] = await listAgendas(dataDir);
+			expect(liveDrifted?.daemonAlive).toBe(true);
+			expect(liveDrifted?.daemonCodeRev).toBe(SHA_A);
+			expect(liveDrifted?.codeDrift).toBe(true);
+
+			writeFileSync(
+				legacyPidPath,
+				JSON.stringify({
+					pid: lock.value.info.pid,
+					pgid: lock.value.info.pgid,
+					agendaId: state.agendaId,
+					rootKey: state.rootKey,
+					startedAt: lock.value.info.startedAt,
+					logPath: lock.value.info.logPath,
+				}),
+			);
+			const [liveLegacy] = await listAgendas(dataDir);
+			expect(liveLegacy?.daemonAlive).toBe(true);
+			expect(liveLegacy?.daemonCodeRev).toBeNull();
+			expect(liveLegacy?.codeDrift).toBe(true);
+		} finally {
+			await lock.value.release();
 		}
 	});
 });

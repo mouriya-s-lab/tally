@@ -4,11 +4,11 @@ import { DEFAULT_POLICY } from "../src/domain/dsl.ts";
 import { applyMetaToLaunch, mergeAgendaLaunch, parseIssueConductorMeta } from "../src/domain/issue-meta.ts";
 import { applyResult, initAgenda, lastProgressAt, reconcileItem } from "../src/domain/machine.ts";
 import { DEFAULT_RECOVERY, planRecovery, ZERO_COUNTS } from "../src/domain/recovery.ts";
-import { type AgendaState, EMPTY_LAUNCH, type TransitStage } from "../src/domain/types.ts";
+import { type AgendaState, EMPTY_LAUNCH, type SeatRole, type TransitStage } from "../src/domain/types.ts";
 import { decideIssuesEvent } from "../src/launcher/trigger.ts";
 import { mapOarFailure } from "../src/ports/oar-host.ts";
 import { classifyRpcError } from "../src/ports/omp-rpc-host.ts";
-import { dispatchSeatTool, type SeatToolHandlers } from "../src/ports/seat-tools.ts";
+import { dispatchSeatTool, type SeatToolHandlers, seatToolDefinitions } from "../src/ports/seat-tools.ts";
 import { isGitHubRateLimitError } from "../src/runtime/daemon.ts";
 import { parseAgendaState } from "../src/runtime/state-codec.ts";
 import { child, node, prSnap, repo, treeGraph } from "./fixtures.ts";
@@ -94,11 +94,20 @@ describe("seat tool dispatch", () => {
 			return { ok: true, value: "ok" };
 		},
 		recordEvidence: async () => ({ ok: true, value: "ok" }),
-		ask: async () => ({ ok: true, value: "ok" }),
 		escalate: async () => ({ ok: true, value: "ok" }),
 	};
 
 	test("each role reaches only its own handoff tools", async () => {
+		const allRoles: readonly SeatRole[] = ["deliver", "review", "ci_fix", "conflict_fix", "acceptance"];
+		for (const role of allRoles) {
+			const names = seatToolDefinitions(role).map((t) => t.name);
+			expect(names).not.toContain("tally_ask");
+			expect(names).toContain("tally_escalate");
+			const askRes = await dispatchSeatTool("tally_ask", { question: "need clarification?" }, role, handlers);
+			expect(askRes).toEqual({ ok: false, error: `Tool tally_ask is not available for ${role} seat` });
+			const escRes = await dispatchSeatTool("tally_escalate", { reason: "blocked by external contract" }, role, handlers);
+			expect(escRes).toEqual({ ok: true, value: "ok" });
+		}
 		expect(await dispatchSeatTool("tally_submit", { summary: "x" }, "review", handlers)).toEqual({
 			ok: false,
 			error: "Tool tally_submit is not available for review seat",

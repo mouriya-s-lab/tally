@@ -2,14 +2,7 @@ import { parseRef, parseRepo, parseVerdict, type Ref, type Repo, type Verdict } 
 import type { Result, SeatRole } from "../domain/types.ts";
 
 export type SeatToolName =
-	| "tally_seat"
-	| "tally_open_pr"
-	| "tally_file_issue"
-	| "tally_submit"
-	| "tally_verdict"
-	| "tally_record_evidence"
-	| "tally_ask"
-	| "tally_escalate";
+	"tally_seat" | "tally_open_pr" | "tally_file_issue" | "tally_submit" | "tally_verdict" | "tally_record_evidence" | "tally_escalate";
 
 export type SeatToolDefinition = {
 	readonly name: SeatToolName;
@@ -38,7 +31,6 @@ export type SeatToolHandlers = {
 		readonly step: string | null;
 		readonly timeoutSeconds: number | null;
 	}): Promise<Result<string, string>>;
-	ask(input: { readonly question: string }): Promise<Result<string, string>>;
 	escalate(input: { readonly reason: string }): Promise<Result<string, string>>;
 };
 
@@ -123,18 +115,6 @@ const ALL_DEFINITIONS: Readonly<Record<SeatToolName, SeatToolDefinition>> = {
 			additionalProperties: false,
 		},
 	},
-	tally_ask: {
-		name: "tally_ask",
-		description: "Ask tally-conductor a clarifying question when running unattended.",
-		parameters: {
-			type: "object",
-			properties: {
-				question: { type: "string", description: "The concise question needing clarification." },
-			},
-			required: ["question"],
-			additionalProperties: false,
-		},
-	},
 	tally_escalate: {
 		name: "tally_escalate",
 		description: "Escalate an unresolvable blocker or ambiguity to stop automated retries and surface it cleanly.",
@@ -150,11 +130,11 @@ const ALL_DEFINITIONS: Readonly<Record<SeatToolName, SeatToolDefinition>> = {
 };
 
 const ROLE_TOOLS: Readonly<Record<SeatRole, readonly SeatToolName[]>> = {
-	deliver: ["tally_seat", "tally_open_pr", "tally_file_issue", "tally_submit", "tally_ask", "tally_escalate"],
-	review: ["tally_seat", "tally_verdict", "tally_ask", "tally_escalate"],
-	ci_fix: ["tally_seat", "tally_file_issue", "tally_submit", "tally_ask", "tally_escalate"],
-	conflict_fix: ["tally_seat", "tally_file_issue", "tally_submit", "tally_ask", "tally_escalate"],
-	acceptance: ["tally_seat", "tally_file_issue", "tally_submit", "tally_record_evidence", "tally_ask", "tally_escalate"],
+	deliver: ["tally_seat", "tally_open_pr", "tally_file_issue", "tally_submit", "tally_escalate"],
+	review: ["tally_seat", "tally_verdict", "tally_escalate"],
+	ci_fix: ["tally_seat", "tally_file_issue", "tally_submit", "tally_escalate"],
+	conflict_fix: ["tally_seat", "tally_file_issue", "tally_submit", "tally_escalate"],
+	acceptance: ["tally_seat", "tally_file_issue", "tally_submit", "tally_record_evidence", "tally_escalate"],
 };
 
 export function seatToolDefinitions(role: SeatRole): readonly SeatToolDefinition[] {
@@ -265,11 +245,6 @@ export async function dispatchSeatTool(
 				step: step.value,
 				timeoutSeconds,
 			});
-		}
-		case "tally_ask": {
-			const question = asString(args.question, "question");
-			if (!question.ok) return question;
-			return handlers.ask({ question: question.value });
 		}
 		case "tally_escalate": {
 			const reason = asString(args.reason, "reason");

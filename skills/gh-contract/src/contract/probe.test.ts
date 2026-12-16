@@ -18,6 +18,7 @@ import {
   classifyReview,
   type ItemDeps,
   loadTallyGraph,
+  openHeldTransitPrs,
   prMergeQueueState,
   releaseTransitTransaction,
 } from "./probe.ts";
@@ -1314,6 +1315,55 @@ describe("assessTransit judges a transit from its items to the landing", () => {
       { ref: { repo: libRepo, number: 91 }, label: MERGE_QUEUE_LABELS.processing },
       { ref: { repo: libRepo, number: 91 }, label: MERGE_QUEUE_LABELS.preparing },
     ]);
+  });
+
+  test("openHeldTransitPrs returns only open transit PRs holding merge-queue lock labels across graph repos", async () => {
+    const libPrHeld: Ref = { repo: libRepo, number: 91 };
+    const appPrIdle: Ref = { repo, number: 92 };
+    const appPrMerged: Ref = { repo, number: 93 };
+    const appPrActionOnly: Ref = { repo, number: 94 };
+    const g: TallyGraph = {
+      root: ref,
+      rootKey: refKey(ref),
+      rootTitle: "root",
+      rootState: "OPEN",
+      isTree: true,
+      transitBranch: TRANSIT,
+      repos: [repo, libRepo],
+      nodes: [],
+      integrationNode: null,
+      lintErrors: [],
+    };
+    const snapshots = new Map<string, { state: "OPEN" | "CLOSED" | "MERGED"; labels: readonly string[] }>([
+      [refKey(appPr), { state: "OPEN", labels: [GHC_LABEL, MERGE_QUEUE_LABELS.preparing, MERGE_QUEUE_LABELS.processing] }],
+      [refKey(appPrIdle), { state: "OPEN", labels: [GHC_LABEL] }],
+      [refKey(appPrMerged), { state: "MERGED", labels: [GHC_LABEL, MERGE_QUEUE_LABELS.processing] }],
+      [refKey(appPrActionOnly), { state: "OPEN", labels: [GHC_LABEL, MERGE_QUEUE_LABELS.actionRequired] }],
+      [refKey(libPrHeld), { state: "OPEN", labels: [GHC_LABEL, MERGE_QUEUE_LABELS.ready] }],
+    ]);
+    const queriedStates: string[] = [];
+    const held = await openHeldTransitPrs(g, {
+      prsFrom: async (r, head, state) => {
+        expect(head).toBe(TRANSIT);
+        queriedStates.push(state);
+        return sameRepo(r, repo) ? [appPr, appPrIdle, appPrMerged, appPrActionOnly, appPr] : [libPrHeld];
+      },
+      prQueueSnapshot: async (prRef) => {
+        const snap = snapshots.get(refKey(prRef));
+        if (snap === undefined) throw new Error(`unexpected pr ${refKey(prRef)}`);
+        return {
+          state: snap.state,
+          headRefOid: H1,
+          mergeable: "MERGEABLE",
+          isInMergeQueue: false,
+          mergeQueueState: null,
+          labels: snap.labels,
+          latestComment: null,
+        };
+      },
+    });
+    expect(queriedStates).toEqual(["open", "open"]);
+    expect(held).toEqual([appPr, libPrHeld]);
   });
 
   test("assessTransit returns needs_transit_pr_sync when an open transit PR is missing a newly attached sub-issue Closes line", async () => {

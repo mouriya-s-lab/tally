@@ -17,7 +17,10 @@ import {
   MERGE_QUEUE_LABELS,
   type MergedPr,
   type PrData,
+  type PrQueueSnapshot,
   postComment,
+  prQueueSnapshot,
+  prsFrom,
   removeLabel,
 } from "../github.ts";
 import { codeRepo, type IssueBody, isRootText, outcomesDigest, parseIssue, parseRoot } from "../issue.ts";
@@ -698,6 +701,34 @@ export async function releaseTransitTransaction(
       await deps.removeLabel(pr, label);
     }
   }
+}
+
+export type HeldTransitPrsDeps = {
+  readonly prsFrom: (repo: Repo, head: string, state: "open" | "merged") => Promise<Ref[]>;
+  readonly prQueueSnapshot: (ref: Ref) => Promise<PrQueueSnapshot>;
+};
+
+const HELD_TRANSIT_PRS_DEPS: HeldTransitPrsDeps = { prsFrom, prQueueSnapshot };
+
+export async function openHeldTransitPrs(
+  graph: TallyGraph,
+  deps: HeldTransitPrsDeps = HELD_TRANSIT_PRS_DEPS,
+): Promise<readonly Ref[]> {
+  const seen = new Set<string>();
+  const held: Ref[] = [];
+  for (const repo of graph.repos) {
+    const open = await deps.prsFrom(repo, graph.transitBranch, "open");
+    for (const prRef of open) {
+      const key = refKey(prRef);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const snap = await deps.prQueueSnapshot(prRef);
+      if (snap.state === "OPEN" && QUEUE_LOCK_LABELS.some((l) => snap.labels.includes(l))) {
+        held.push(prRef);
+      }
+    }
+  }
+  return held;
 }
 
 export async function openMissingTreePrs(rootRef: Ref, repos: readonly Repo[]): Promise<readonly OpenedTreePr[]> {

@@ -143,6 +143,7 @@ export function contract(over: Partial<TallyContractPort>): TallyContractPort {
 		syncTreePrCloses: unexpected("syncTreePrCloses"),
 		beginTransitTransaction: unexpected("beginTransitTransaction"),
 		releaseTransitTransaction: unexpected("releaseTransitTransaction"),
+		openHeldTransitPrs: async () => [],
 		recordRunEvidence: unexpected("recordRunEvidence"),
 		recordAttachEvidence: unexpected("recordAttachEvidence"),
 		...over,

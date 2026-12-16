@@ -16,7 +16,7 @@ export type FakeLogEntry = {
 	readonly env?: Readonly<Record<string, string | null>>;
 	readonly siblings?: readonly string[];
 };
-export type FakeScenario = "submit" | "push" | "stall_once" | "stall_forever" | "acceptance_evidence";
+export type FakeScenario = "submit" | "push" | "stall_once" | "stall_forever" | "acceptance_evidence" | "escalate";
 
 type FakeCall = { readonly tool: string; readonly args: Readonly<Record<string, unknown>> };
 type FakePlan = { readonly kind: "calls"; readonly calls: readonly FakeCall[] } | { readonly kind: "stall" };
@@ -105,6 +105,11 @@ function plan(scenario: FakeScenario, role: FakeRole, cwd: string, argv: readonl
 					{ tool: "tally_record_evidence", args: { results: [1], shows: "transit head", quotes: ["a"], command: "git rev-parse HEAD" } },
 					{ tool: "tally_submit", args: { summary: "accepted" } },
 				],
+			};
+		case "escalate":
+			return {
+				kind: "calls",
+				calls: [{ tool: "tally_escalate", args: { reason: "cannot proceed without human intervention" } }],
 			};
 	}
 }

@@ -15,12 +15,15 @@ import { applyMetaToLaunch, mergeAgendaLaunch, parseIssueConductorMeta } from ".
 import {
 	applyResult,
 	deriveAgendaStatus,
+	detectWaitStall,
+	escalateWaitStall,
 	initPendingAgenda,
 	itemNodes,
 	pauseAgenda,
 	planEffects,
 	reconcileItem,
 	reconcileTransit,
+	resumeWaitTimestamps,
 	syncGraph,
 	unsatisfiedDependencies,
 	unsettledItems,
@@ -273,13 +276,15 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 		if (loaded.ok && loaded.value !== null) {
 			persistedBaseLaunch = mergeAgendaLaunch(configLaunch, loaded.value.launch);
 			rootEffectiveLaunch = expandLaunchPaths(mergeAgendaLaunch(persistedBaseLaunch, cliLaunch));
+			const startedAt = now();
+			const baseState = loaded.value.status === "paused" ? resumeWaitTimestamps(loaded.value, startedAt) : loaded.value;
 			state = {
-				...loaded.value,
+				...baseState,
 				status: "running",
 				pausedAt: null,
 				launch: rootEffectiveLaunch,
 				activeSeats: {},
-				updatedAt: now(),
+				updatedAt: startedAt,
 			};
 		} else {
 			if (!loaded.ok) await emit("state_reset", loaded.error);
@@ -773,6 +778,24 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 				const status = deriveAgendaStatus(s, graph, activePolicy, inflight);
 				const unsettled = assessed.unreadable > 0 || results.length > 0;
 				s = { ...s, status: status === "blocked" && unsettled && s.graphErrors.length === 0 ? "running" : status };
+				if (s.status === "running" && !unsettled && !options.once) {
+					const stall = detectWaitStall(s, graph, activePolicy, inflight, now());
+					if (stall !== null) {
+						s = escalateWaitStall(s, stall, now());
+						state = s;
+						await persist(s);
+						await emit("wait_stalled", stall.reason, stall.targetKey, {
+							stage: stall.stage,
+							prs: stall.prs,
+							reasons: stall.reasons,
+							stalledSeconds: stall.stalledSeconds,
+							thresholdSeconds: stall.thresholdSeconds,
+							lastProgressAt: stall.lastProgressAt,
+						});
+						await emit("daemon_blocked", `agenda ${rootKey} blocked after wait stall (${stall.stage})`);
+						return { ok: true, value: { state: s, exitCode: 1 } };
+					}
+				}
 				state = s;
 				if (stopMode !== "none") return await handleStopOrPause();
 				if (s.status === "completed") {

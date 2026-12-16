@@ -4,12 +4,16 @@ import { DEFAULT_POLICY } from "../src/domain/dsl.ts";
 import {
 	applyResult,
 	deriveAgendaStatus,
+	detectWaitStall,
+	escalateWaitStall,
 	initAgenda,
 	initPendingAgenda,
+	lastProgressAt,
 	pauseAgenda,
 	planEffects,
 	reconcileItem,
 	reconcileTransit,
+	resumeWaitTimestamps,
 	retryAgenda,
 	stageMark,
 	syncGraph,
@@ -727,5 +731,84 @@ describe("pause and pending persistence", () => {
 		expect(retried.status).toBe("running");
 		expect(retried.pausedAt).toBeNull();
 		expect(retried.launch).toEqual(launch);
+	});
+});
+
+describe("wait-state stall detection and lastProgressAt", () => {
+	const stallPolicy = { ...DEFAULT_POLICY, waitStallTimeoutSeconds: 60 };
+
+	test("lastProgressAt follows authoritative state transitions and ignores poll updatedAt heartbeats", () => {
+		let state = initAgenda("acme__app__7", graph, 1000);
+		expect(lastProgressAt(state)).toBe(1000);
+		state = { ...state, updatedAt: 50_000 };
+		expect(lastProgressAt(state)).toBe(1000);
+
+		state = withItem(
+			state,
+			reconcileItem(state.items[spec.key]!, assessed({ kind: "waiting_mergeable", pr: prSnap(12) }), stallPolicy, 2000),
+		);
+		expect(lastProgressAt(state)).toBe(2000);
+		state = withItem(
+			state,
+			reconcileItem(state.items[spec.key]!, assessed({ kind: "waiting_mergeable", pr: prSnap(12) }), stallPolicy, 90_000),
+		);
+		state = { ...state, updatedAt: 90_000 };
+		expect(lastProgressAt(state)).toBe(2000);
+
+		state = {
+			...state,
+			activeSeats: {
+				s1: {
+					seatId: "s1",
+					targetKey: spec.key,
+					role: "deliver",
+					harness: { kind: "omp", profile: "tally" },
+					worktree: "/tmp/w",
+					sessionId: null,
+					pid: 1,
+					revision: 1,
+					startedAt: 5000,
+				},
+			},
+		};
+		expect(lastProgressAt(state)).toBe(5000);
+	});
+
+	test("detectWaitStall escalates waiting_merge_queue, waiting_ci, and waiting_mergeable only when seatless and past threshold", () => {
+		const c2 = child(2);
+		const tree = treeGraph([c2], null);
+		let mq = settleItems(initAgenda("t", tree, 1000));
+		mq = step(mq, { kind: "waiting_merge_queue", prs: [{ pr: ref(30), mode: "label", state: "queued_for_turn" }] }, 10_000, stallPolicy);
+		expect(detectWaitStall(mq, tree, stallPolicy, none, 69_999)).toBeNull();
+		expect(detectWaitStall(mq, tree, stallPolicy, new Map([[mq.transit.key, "land_transit"]]), 100_000)).toBeNull();
+		const mqStall = detectWaitStall(mq, tree, stallPolicy, none, 70_000);
+		expect(mqStall).not.toBeNull();
+		expect(mqStall?.stage).toBe("waiting_merge_queue");
+		expect(mqStall?.prs).toEqual(["acme/app#30 (label:queued_for_turn)"]);
+		expect(mqStall?.stalledSeconds).toBe(60);
+		expect(mqStall?.lastProgressAt).toBe(10_000);
+		const blockedMq = escalateWaitStall(mq, mqStall!, 70_000);
+		expect(blockedMq.status).toBe("blocked");
+		expect(blockedMq.transit.stage.kind).toBe("blocked");
+		expect(deriveAgendaStatus(blockedMq, tree, stallPolicy, none)).toBe("blocked");
+
+		const resumedMq = resumeWaitTimestamps(mq, 65_000);
+		expect(detectWaitStall(resumedMq, tree, stallPolicy, none, 70_000)).toBeNull();
+
+		let ci = settleItems(initAgenda("t", tree, 1000));
+		ci = step(ci, { kind: "waiting_ci", reasons: ["acme/app#30 test：pending"] }, 10_000, stallPolicy);
+		const ciStall = detectWaitStall(ci, tree, stallPolicy, none, 75_000);
+		expect(ciStall?.stage).toBe("waiting_ci");
+		expect(ciStall?.prs).toEqual(["acme/app#30"]);
+		expect(ciStall?.stalledSeconds).toBe(65);
+
+		let wm = initAgenda("acme__app__7", graph, 1000);
+		wm = withItem(wm, reconcileItem(wm.items[spec.key]!, assessed({ kind: "waiting_mergeable", pr: prSnap(12) }), stallPolicy, 10_000));
+		const wmStall = detectWaitStall(wm, graph, stallPolicy, none, 70_000);
+		expect(wmStall?.stage).toBe("waiting_mergeable");
+		expect(wmStall?.prs).toEqual(["acme/app#12"]);
+		const blockedWm = escalateWaitStall(wm, wmStall!, 70_000);
+		expect(blockedWm.status).toBe("blocked");
+		expect(blockedWm.items[spec.key]!.stage.kind).toBe("blocked");
 	});
 });

@@ -8,6 +8,7 @@ export const DEFAULT_POLICY: ConductorPolicy = {
 	ciPollSeconds: 20,
 	landTimeoutSeconds: 1800,
 	seatIdleTimeoutSeconds: 600,
+	waitStallTimeoutSeconds: 1200,
 	maxReviewCycles: 3,
 	maxReplayAttempts: 2,
 	maxCiFixCycles: 3,
@@ -167,6 +168,8 @@ export function parsePolicyObject(raw: unknown, base: ConductorPolicy = DEFAULT_
 	if (!landTimeoutSeconds.ok) return landTimeoutSeconds;
 	const seatIdleTimeoutSeconds = positiveInt(rec.value.seatIdleTimeoutSeconds, "seatIdleTimeoutSeconds", base.seatIdleTimeoutSeconds);
 	if (!seatIdleTimeoutSeconds.ok) return seatIdleTimeoutSeconds;
+	const waitStallTimeoutSeconds = positiveInt(rec.value.waitStallTimeoutSeconds, "waitStallTimeoutSeconds", base.waitStallTimeoutSeconds);
+	if (!waitStallTimeoutSeconds.ok) return waitStallTimeoutSeconds;
 	const maxReviewCycles = positiveInt(rec.value.maxReviewCycles, "maxReviewCycles", base.maxReviewCycles);
 	if (!maxReviewCycles.ok) return maxReviewCycles;
 	const maxReplayAttempts = positiveInt(rec.value.maxReplayAttempts, "maxReplayAttempts", base.maxReplayAttempts);
@@ -192,6 +195,7 @@ export function parsePolicyObject(raw: unknown, base: ConductorPolicy = DEFAULT_
 			ciPollSeconds: ciPollSeconds.value,
 			landTimeoutSeconds: landTimeoutSeconds.value,
 			seatIdleTimeoutSeconds: seatIdleTimeoutSeconds.value,
+			waitStallTimeoutSeconds: waitStallTimeoutSeconds.value,
 			maxReviewCycles: maxReviewCycles.value,
 			maxReplayAttempts: maxReplayAttempts.value,
 			maxCiFixCycles: maxCiFixCycles.value,

@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 import { parseRef, type Ref, refKey } from "../../../skills/gh-contract/src/contract/index.ts";
 import { parseHarnessSpec } from "../domain/dsl.ts";
 import { mergeAgendaLaunch } from "../domain/issue-meta.ts";
-import { pauseAgenda, retryAgenda } from "../domain/machine.ts";
+import { lastProgressAt, pauseAgenda, retryAgenda } from "../domain/machine.ts";
 import { type AgendaLaunch, type AgendaState, type ConductorPolicy, EMPTY_LAUNCH, type HarnessSpec } from "../domain/types.ts";
 import { isProcessAlive, killProcessTree, signalProcess } from "../ports/flock.ts";
 import { createSeatHost } from "../ports/seat-host.ts";
@@ -407,7 +407,7 @@ async function main(): Promise<number> {
 			for (const a of list) {
 				const st = a.status === "running" && !a.daemonAlive ? "running(dead)" : a.status;
 				process.stdout.write(
-					`${a.rootKey}\tstatus=${st}\tpid=${a.pid ?? "-"}\titems=${a.itemCount}\tseats=${a.activeSeatCount}${a.workspace ? `\tworkspace=${a.workspace}` : ""}\n`,
+					`${a.rootKey}\tstatus=${st}\tpid=${a.pid ?? "-"}\titems=${a.itemCount}\tseats=${a.activeSeatCount}\tlastProgress=${new Date(a.lastProgressAt).toISOString()}${a.workspace ? `\tworkspace=${a.workspace}` : ""}\n`,
 				);
 			}
 			return 0;
@@ -431,14 +431,15 @@ async function main(): Promise<number> {
 				return 1;
 			}
 			const holder = await agendaLockHolder(config.dataDir, agendaId);
+			const progressAt = lastProgressAt(state);
 			if (json) {
 				process.stdout.write(
-					`${JSON.stringify({ state, daemon: { pid: holder?.pid ?? null, pgid: holder?.pgid ?? null, alive: holder !== null } }, null, 2)}\n`,
+					`${JSON.stringify({ state, lastProgressAt: progressAt, daemon: { pid: holder?.pid ?? null, pgid: holder?.pgid ?? null, alive: holder !== null } }, null, 2)}\n`,
 				);
 				return 0;
 			}
 			process.stdout.write(
-				`${state.rootKey} (${state.status}) daemon=${holder !== null ? `pid:${holder.pid}` : "stopped"}${state.launch.workspace ? ` workspace=${state.launch.workspace}` : ""}\n`,
+				`${state.rootKey} (${state.status}) daemon=${holder !== null ? `pid:${holder.pid}` : "stopped"} lastProgress=${new Date(progressAt).toISOString()}${state.launch.workspace ? ` workspace=${state.launch.workspace}` : ""}\n`,
 			);
 			for (const error of state.graphErrors) process.stdout.write(`  issue lint: ${error}\n`);
 			const detail = (stage: { readonly kind: string; readonly reason?: string }, lastError: string | null): string =>

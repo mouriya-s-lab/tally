@@ -502,6 +502,116 @@ describe("agenda daemon with real git, store, seat host and an omp rpc peer", ()
 		expect(syncedEvent?.detail).toBe("acme/app#30 (+acme/app#21)");
 	}, 60_000);
 
+	test("stalled waiting_merge_queue emits wait_stalled, blocks the agenda, and preserves lastProgressAt separately from poll updatedAt", async () => {
+		const r = rig("wait-stall-mq", "submit");
+		const tree = treeGraph([child(2)], null);
+		const stallPolicy: ConductorPolicy = { ...policy, waitStallTimeoutSeconds: 60 };
+		let clock = 1_000_000;
+		let polls = 0;
+		let summaryDuringWait: { updatedAt: number; lastProgressAt: number } | null = null;
+		const events: AgendaEvent[] = [];
+		const port = contract({
+			loadGraph: async () => tree,
+			assessItem: async () => merged(r),
+			assessTransit: async (): Promise<TransitAssessment> => {
+				polls += 1;
+				if (polls === 2) {
+					clock += 30_000;
+				} else if (polls === 3) {
+					const [summary] = await listAgendas(r.dataDir);
+					if (summary !== undefined) {
+						summaryDuringWait = { updatedAt: summary.updatedAt, lastProgressAt: summary.lastProgressAt };
+					}
+					clock += 40_000;
+				} else if (polls > 3) {
+					clock += 40_000;
+				}
+				return { kind: "waiting_merge_queue", prs: [{ pr: ref(30), mode: "label", state: "queued_for_turn" }] };
+			},
+		});
+		const res = await runAgendaDaemon({
+			rootRef: tree.root,
+			dataDir: r.dataDir,
+			policy: stallPolicy,
+			contract: port,
+			seatHost: r.seatHost(),
+			now: () => clock,
+			log: () => {},
+			onEvent: (ev) => events.push(ev),
+		});
+		expect(res.ok).toBe(true);
+		if (!res.ok) return;
+		expect(res.value.exitCode).toBe(1);
+		expect(res.value.state.version).toBe(3);
+		expect(res.value.state.status).toBe("blocked");
+		expect(res.value.state.transit.stage.kind).toBe("blocked");
+		expect(summaryDuringWait).not.toBeNull();
+		expect(summaryDuringWait!.lastProgressAt).toBe(1_000_000);
+		expect(summaryDuringWait!.updatedAt).toBe(1_030_000);
+		const stalledEvent = events.find((e) => e.kind === "wait_stalled");
+		expect(stalledEvent).toBeDefined();
+		expect(stalledEvent?.target).toBe("transit:acme/app#1");
+		expect(stalledEvent?.data?.stage).toBe("waiting_merge_queue");
+		expect(stalledEvent?.data?.prs).toEqual(["acme/app#30 (label:queued_for_turn)"]);
+		expect(stalledEvent?.data?.lastProgressAt).toBe(1_000_000);
+		expect(Number(stalledEvent?.data?.stalledSeconds)).toBeGreaterThanOrEqual(60);
+
+		const cliPath = join(import.meta.dir, "../src/runtime/cli.ts");
+		const env = { ...process.env, TALLY_CONDUCTOR_DATA_DIR: r.dataDir };
+		const lsJson = Bun.spawnSync([process.execPath, cliPath, "ls", "--json"], { env });
+		expect(lsJson.exitCode).toBe(0);
+		const lsRows = JSON.parse(lsJson.stdout.toString()) as { rootKey: string; lastProgressAt: number; status: string }[];
+		expect(lsRows).toHaveLength(1);
+		expect(lsRows[0]?.rootKey).toBe("acme/app#1");
+		expect(lsRows[0]?.status).toBe("blocked");
+		expect(typeof lsRows[0]?.lastProgressAt).toBe("number");
+
+		const statusJson = Bun.spawnSync([process.execPath, cliPath, "status", "acme/app#1", "--json"], { env });
+		expect(statusJson.exitCode).toBe(0);
+		const statusOut = JSON.parse(statusJson.stdout.toString()) as { lastProgressAt: number; state: { version: number; status: string } };
+		expect(statusOut.state.version).toBe(3);
+		expect(statusOut.state.status).toBe("blocked");
+		expect(statusOut.lastProgressAt).toBe(lsRows[0]!.lastProgressAt);
+
+		const lsText = Bun.spawnSync([process.execPath, cliPath, "ls"], { env });
+		expect(lsText.exitCode).toBe(0);
+		expect(lsText.stdout.toString()).toContain("lastProgress=");
+	}, 60_000);
+
+	test("waiting_ci that progresses within waitStallTimeoutSeconds completes normally without triggering wait_stalled", async () => {
+		const r = rig("wait-ci-within-threshold", "submit");
+		const tree = treeGraph([child(2)], null);
+		const stallPolicy: ConductorPolicy = { ...policy, waitStallTimeoutSeconds: 60 };
+		let clock = 1_000_000;
+		let polls = 0;
+		const events: AgendaEvent[] = [];
+		const port = contract({
+			loadGraph: async () => tree,
+			assessItem: async () => merged(r),
+			assessTransit: async (): Promise<TransitAssessment> => {
+				polls += 1;
+				clock += 10_000;
+				if (polls <= 2) return { kind: "waiting_ci", reasons: ["acme/app#30 test：pending"] };
+				return { kind: "closed" };
+			},
+		});
+		const res = await runAgendaDaemon({
+			rootRef: tree.root,
+			dataDir: r.dataDir,
+			policy: stallPolicy,
+			contract: port,
+			seatHost: r.seatHost(),
+			now: () => clock,
+			log: () => {},
+			onEvent: (ev) => events.push(ev),
+		});
+		expect(res.ok).toBe(true);
+		if (!res.ok) return;
+		expect(res.value.exitCode).toBe(0);
+		expect(res.value.state.status).toBe("completed");
+		expect(events.some((e) => e.kind === "wait_stalled")).toBe(false);
+	}, 60_000);
+
 	test("acceptance evidence for a tree is recorded on the acceptance issue inside a read-only checkout of the transit branch", async () => {
 		const r = rig("acceptance-tree", "acceptance_evidence");
 		const transitSha = r.pushBranch("tree/acme-app-1", "transit.txt");

@@ -1,10 +1,11 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { type Ref, refKey } from "../../skills/gh-contract/src/contract/index.ts";
-import { initPendingAgenda, pauseAgenda } from "../src/domain/machine.ts";
+import { type Ref, refKey, type TallyGraph } from "../../skills/gh-contract/src/contract/index.ts";
+import { initPendingAgenda, newItem, parkAgendaForExternalDeps, pauseAgenda } from "../src/domain/machine.ts";
 import { AGENDA_STATE_VERSION, type AgendaState, EMPTY_LAUNCH, type TransitStage } from "../src/domain/types.ts";
 import { serveLauncher } from "../src/launcher/server.ts";
+import { preflightQueueAdd } from "../src/runtime/cli.ts";
 import {
 	enqueuePoolEntry,
 	isHoldingResource,
@@ -22,7 +23,16 @@ import {
 	setPoolMaxParallel,
 	startPoolScheduler,
 } from "../src/runtime/pool.ts";
-import { type AgendaLock, acquireAgendaLock, agendaIdForRef, loadAgendaState, purgeAgenda, saveAgendaState } from "../src/runtime/store.ts";
+import {
+	type AgendaLock,
+	acquireAgendaLock,
+	agendaIdForRef,
+	currentConductorCodeRev,
+	loadAgendaState,
+	pidFilePath,
+	purgeAgenda,
+	saveAgendaState,
+} from "../src/runtime/store.ts";
 
 const root = realpathSync(mkdtempSync("/tmp/tally-conductor-pool-"));
 afterAll(() => rmSync(root, { recursive: true, force: true }));
@@ -75,7 +85,7 @@ async function runCli(
 	env: Record<string, string> = {},
 ): Promise<{ readonly code: number; readonly stdout: string; readonly stderr: string }> {
 	const proc = Bun.spawn([process.execPath, CLI, ...args], {
-		env: { ...process.env, ...env },
+		env: { ...process.env, TALLY_QUEUE_PREFLIGHT: "0", ...env },
 		stdout: "pipe",
 		stderr: "pipe",
 	});
@@ -1115,6 +1125,351 @@ for (;;) {
 		} finally {
 			await scheduler.close();
 			await rig.cleanup();
+		}
+	});
+
+	test("waiting_external_deps syncs state.waitingOn into entry.after and auto-clears & spawns without manual retry", async () => {
+		const dataDir = dir("waiting-external-deps-sync");
+		const rig = createFakeDaemonRig(dataDir);
+		const closedIssues = new Set<string>();
+		const isIssueClosed = async (r: Ref): Promise<boolean> => closedIssues.has(refKey(r));
+
+		try {
+			await setPoolMaxParallel({ dataDir, maxParallel: 2 });
+			await enqueuePoolEntry({ dataDir, reference: "acme/app#10", after: ["ext/repo#1"] });
+
+			const settledItem = {
+				...newItem("acme/app#11", 100),
+				stage: { kind: "merged_to_transit" as const, mergeCommit: "abc1234", prNumber: 55 },
+				lastSessionId: "sess-settled",
+			};
+			const waitingItem = {
+				...newItem("acme/app#12", 100),
+				stage: { kind: "waiting_external_deps" as const, waitingOn: ["ext/repo#2"], reason: "waiting on upstream API" },
+				lastSessionId: "sess-12",
+			};
+			const base = makeState(10, {
+				status: "waiting_external_deps",
+				waitingOn: ["ext/repo#2"],
+				items: { "acme/app#11": settledItem, "acme/app#12": waitingItem },
+			});
+			await saveAgendaState(dataDir, base);
+
+			const r1 = await reconcilePool({ dataDir, spawn: rig.spawn, pause: rig.pause, isIssueClosed, now: () => 500 });
+			expect(r1.ok).toBe(true);
+			if (!r1.ok) throw new Error(r1.error);
+			const e1 = r1.value.state.entries.find((e) => e.rootKey === "acme/app#10");
+			expect(e1?.status).toBe("waiting_external_deps");
+			expect(e1?.after).toEqual(["ext/repo#1", "ext/repo#2"]);
+			expect(rig.spawned).toEqual([]);
+
+			const reloadedPool = await loadPoolState(dataDir);
+			expect(reloadedPool.ok).toBe(true);
+			if (reloadedPool.ok) {
+				expect(reloadedPool.value.version).toBe(POOL_STATE_VERSION);
+				expect(reloadedPool.value.entries[0]?.status).toBe("waiting_external_deps");
+			}
+
+			closedIssues.add("ext/repo#1");
+			const r2 = await reconcilePool({ dataDir, spawn: rig.spawn, pause: rig.pause, isIssueClosed, now: () => 600 });
+			expect(r2.ok).toBe(true);
+			expect(rig.spawned).toEqual([]);
+
+			closedIssues.add("ext/repo#2");
+			const r3 = await reconcilePool({ dataDir, spawn: rig.spawn, pause: rig.pause, isIssueClosed, now: () => 700 });
+			expect(r3.ok).toBe(true);
+			if (!r3.ok) throw new Error(r3.error);
+			expect(rig.spawned).toEqual(["acme/app#10"]);
+			expect(r3.value.state.entries.find((e) => e.rootKey === "acme/app#10")?.status).toBe("running");
+
+			const afterClear = await loadAgendaState(dataDir, agendaIdForRef(makeRef(10)));
+			expect(afterClear.ok).toBe(true);
+			if (!afterClear.ok || afterClear.value === null) throw new Error("missing state");
+			expect(afterClear.value.status).toBe("running");
+			expect(afterClear.value.waitingOn).toEqual([]);
+			expect(afterClear.value.items["acme/app#11"]?.stage.kind).toBe("merged_to_transit");
+			expect(afterClear.value.items["acme/app#12"]?.stage.kind).toBe("pending_deps");
+			expect(afterClear.value.items["acme/app#12"]?.lastSessionId).toBe("sess-12");
+		} finally {
+			await rig.cleanup();
+		}
+	});
+
+	test("blocked entries with open local or external after deps auto-promote to waiting_external_deps while blocked entries with closed after deps stay blocked", async () => {
+		const dataDir = dir("blocked-auto-promote");
+		const rig = createFakeDaemonRig(dataDir);
+		const closedIssues = new Set<string>(["ext/repo#90"]);
+		const checked: string[] = [];
+		const isIssueClosed = async (r: Ref): Promise<boolean> => {
+			const key = refKey(r);
+			checked.push(key);
+			return closedIssues.has(key);
+		};
+
+		try {
+			await setPoolMaxParallel({ dataDir, maxParallel: 3 });
+			await enqueuePoolEntry({ dataDir, reference: "acme/app#1" });
+			await enqueuePoolEntry({ dataDir, reference: "acme/app#2", after: ["acme/app#1"] });
+			await enqueuePoolEntry({ dataDir, reference: "acme/app#3", after: ["ext/repo#80"] });
+			await enqueuePoolEntry({ dataDir, reference: "acme/app#4", after: ["ext/repo#90"] });
+
+			await saveAgendaState(dataDir, { ...makeState(2), status: "blocked" });
+			await saveAgendaState(dataDir, { ...makeState(3), status: "blocked" });
+			await saveAgendaState(dataDir, { ...makeState(4), status: "blocked" });
+
+			const rNoRootCheck = await reconcilePool({
+				dataDir,
+				spawn: rig.spawn,
+				pause: rig.pause,
+				isIssueClosed,
+				checkClosedRoots: false,
+				now: () => 1_000,
+			});
+			expect(rNoRootCheck.ok).toBe(true);
+			if (!rNoRootCheck.ok) throw new Error(rNoRootCheck.error);
+			expect(checked).toEqual([]);
+			expect(rNoRootCheck.value.state.entries.find((e) => e.rootKey === "acme/app#2")?.status).toBe("waiting_external_deps");
+			expect(rNoRootCheck.value.state.entries.find((e) => e.rootKey === "acme/app#3")?.status).toBe("blocked");
+			expect(rNoRootCheck.value.state.entries.find((e) => e.rootKey === "acme/app#4")?.status).toBe("blocked");
+
+			const s2 = await loadAgendaState(dataDir, agendaIdForRef(makeRef(2)));
+			expect(s2.ok && s2.value?.status).toBe("waiting_external_deps");
+			expect(s2.ok && s2.value?.waitingOn).toEqual(["acme/app#1"]);
+
+			const rWithRootCheck = await reconcilePool({
+				dataDir,
+				spawn: rig.spawn,
+				pause: rig.pause,
+				isIssueClosed,
+				checkClosedRoots: true,
+				now: () => 2_000,
+			});
+			expect(rWithRootCheck.ok).toBe(true);
+			if (!rWithRootCheck.ok) throw new Error(rWithRootCheck.error);
+			expect(rWithRootCheck.value.state.entries.find((e) => e.rootKey === "acme/app#3")?.status).toBe("waiting_external_deps");
+			expect(rWithRootCheck.value.state.entries.find((e) => e.rootKey === "acme/app#4")?.status).toBe("blocked");
+			expect(rig.spawned).toEqual(["acme/app#1"]);
+
+			const s3 = await loadAgendaState(dataDir, agendaIdForRef(makeRef(3)));
+			const s4 = await loadAgendaState(dataDir, agendaIdForRef(makeRef(4)));
+			expect(s3.ok && s3.value?.status).toBe("waiting_external_deps");
+			expect(s3.ok && s3.value?.waitingOn).toEqual(["ext/repo#80"]);
+			expect(s4.ok && s4.value?.status).toBe("blocked");
+
+			closedIssues.add("ext/repo#80");
+			const rUnblock3 = await reconcilePool({
+				dataDir,
+				spawn: rig.spawn,
+				pause: rig.pause,
+				isIssueClosed,
+				checkClosedRoots: false,
+				now: () => 3_000,
+			});
+			expect(rUnblock3.ok).toBe(true);
+			expect(rig.spawned).toEqual(["acme/app#1", "acme/app#3"]);
+			expect(rUnblock3.ok && rUnblock3.value.state.entries.find((e) => e.rootKey === "acme/app#4")?.status).toBe("blocked");
+		} finally {
+			await rig.cleanup();
+		}
+	});
+
+	test("enqueuePoolEntry with explicit --after transitions blocked or stopped agenda into waiting_external_deps", async () => {
+		const dataDir = dir("enqueue-blocked-after");
+		await saveAgendaState(dataDir, { ...makeState(5), status: "blocked" });
+		await enqueuePoolEntry({ dataDir, reference: "acme/app#5", now: () => 100 });
+		const updated = await enqueuePoolEntry({ dataDir, reference: "acme/app#5", after: ["ext/repo#77"], now: () => 200 });
+		expect(updated.ok).toBe(true);
+		if (!updated.ok) throw new Error(updated.error);
+		expect(updated.value.entry.status).toBe("waiting_external_deps");
+		expect(updated.value.entry.after).toEqual(["ext/repo#77"]);
+		const st = await loadAgendaState(dataDir, agendaIdForRef(makeRef(5)));
+		expect(st.ok && st.value?.status).toBe("waiting_external_deps");
+		expect(st.ok && st.value?.waitingOn).toEqual(["ext/repo#77"]);
+	});
+
+	test("default startPoolScheduler does zero steady-state GitHub polling and invalidates cache on local removal and notifyIssueClosed", async () => {
+		const dataDir = dir("scheduler-zero-polling-events");
+		const rig = createFakeDaemonRig(dataDir);
+		const closedIssues = new Set<string>();
+		const checked: string[] = [];
+		const isIssueClosed = async (r: Ref): Promise<boolean> => {
+			const key = refKey(r);
+			checked.push(key);
+			return closedIssues.has(key);
+		};
+
+		await setPoolMaxParallel({ dataDir, maxParallel: 3 });
+		await enqueuePoolEntry({ dataDir, reference: "acme/app#1" });
+		await enqueuePoolEntry({ dataDir, reference: "acme/app#2", after: ["acme/app#101"] });
+		await enqueuePoolEntry({ dataDir, reference: "acme/app#3", after: ["ext/repo#202"] });
+		await saveAgendaState(dataDir, parkAgendaForExternalDeps(makeState(2), ["acme/app#101"], "waiting on sub-issue", 100));
+		await saveAgendaState(dataDir, parkAgendaForExternalDeps(makeState(3), ["ext/repo#202"], "waiting on external", 100));
+
+		let clock = 10_000;
+		const scheduler = startPoolScheduler({
+			dataDir,
+			spawn: rig.spawn,
+			pause: rig.pause,
+			isIssueClosed,
+			now: () => clock,
+			fallbackIntervalMs: 30_000,
+			pidWatchIntervalMs: 25,
+			debounceMs: 10,
+		});
+
+		try {
+			await waitFor(() => rig.spawned.includes("acme/app#1"), 3_000);
+			await scheduler.trigger();
+			expect(checked).toContain("acme/app#101");
+			expect(checked).toContain("ext/repo#202");
+
+			checked.length = 0;
+			clock += 24 * 60 * 60 * 1_000;
+			await scheduler.trigger();
+			await scheduler.trigger();
+			expect(checked).toEqual([]);
+
+			closedIssues.add("acme/app#101");
+			await rig.completeAndPurge(1);
+			await scheduler.trigger();
+			expect(rig.spawned).toEqual(["acme/app#1", "acme/app#2"]);
+			expect(checked).toContain("acme/app#101");
+
+			checked.length = 0;
+			scheduler.notifyIssueClosed(makeRef(202, "ext", "repo"));
+			await waitFor(() => rig.spawned.includes("acme/app#3"), 3_000);
+			expect(checked).toEqual([]);
+			expect(rig.spawned).toEqual(["acme/app#1", "acme/app#2", "acme/app#3"]);
+		} finally {
+			await scheduler.close();
+			await rig.cleanup();
+		}
+	});
+
+	test("preflightQueueAdd enforces graph lintErrors, merges meta resources/launch/external deps, and warns on unqueued OPEN deps", async () => {
+		const dataDir = dir("preflight-queue-add");
+		await enqueuePoolEntry({ dataDir, reference: "acme/app#1" });
+
+		const makeGraph = (overrides: Partial<TallyGraph> = {}): TallyGraph => ({
+			root: makeRef(10),
+			rootKey: "acme/app#10",
+			rootTitle: "Root",
+			rootState: "OPEN",
+			rootBody: `<!-- tally-conductor\nworkspace: /ws/meta\nresources:\n  - soroic:acceptance\nenv:\n  META_VAR: from-meta\n  SHARED: meta\n-->`,
+			rootDependsOn: [makeRef(1), makeRef(50, "ext", "repo"), makeRef(51, "ext", "repo")],
+			isTree: false,
+			transitBranch: "tree/acme-app-10",
+			repos: [{ owner: "acme", name: "app" }],
+			nodes: [],
+			integrationNode: null,
+			lintErrors: [],
+			...overrides,
+		});
+
+		const badLint = await preflightQueueAdd({
+			dataDir,
+			reference: "acme/app#10",
+			cliLaunch: EMPTY_LAUNCH,
+			deps: {
+				loadGraph: async () => makeGraph({ lintErrors: ["acme/app#10 缺少 ghc 标签：受管 issue 必须打 ghc 标签"] }),
+			},
+		});
+		expect(badLint.ok).toBe(false);
+		if (!badLint.ok) expect(badLint.error).toContain("缺少 ghc 标签");
+
+		const checkedStates: string[] = [];
+		const ok = await preflightQueueAdd({
+			dataDir,
+			reference: "acme/app#10",
+			cliAfter: ["ext/repo#52"],
+			cliResources: ["gpu-0"],
+			cliLaunch: { ...EMPTY_LAUNCH, env: { SHARED: "cli", CLI_VAR: "yes" } },
+			deps: {
+				loadGraph: async () => makeGraph(),
+				getIssueState: async (r) => {
+					const k = refKey(r);
+					checkedStates.push(k);
+					return k === "ext/repo#51" ? "CLOSED" : "OPEN";
+				},
+			},
+		});
+		expect(ok.ok).toBe(true);
+		if (!ok.ok) throw new Error(ok.error);
+		expect(ok.value.after).toEqual(["acme/app#1", "ext/repo#50", "ext/repo#51", "ext/repo#52"]);
+		expect(ok.value.resources).toEqual(["soroic:acceptance", "gpu-0"]);
+		expect(ok.value.launch.workspace).toBe("/ws/meta");
+		expect(ok.value.launch.env).toEqual({ META_VAR: "from-meta", SHARED: "cli", CLI_VAR: "yes" });
+		expect(checkedStates).toEqual(["ext/repo#50", "ext/repo#51", "ext/repo#52"]);
+		expect(ok.value.warnings).toEqual([
+			"WARN: external prerequisite ext/repo#50 is OPEN and not queued in pool",
+			"WARN: external prerequisite ext/repo#52 is OPEN and not queued in pool",
+		]);
+	});
+
+	test("CLI ls and status display codeRev drift tags, JSON drift fields, and waiting_external_deps waitingOn", async () => {
+		const dataDir = dir("cli-drift-and-wait");
+		const configPath = join(dataDir, "conductor.yml");
+		writeFileSync(configPath, `dataDir: ${JSON.stringify(dataDir)}\n`);
+
+		const ref1 = makeRef(1);
+		const id1 = agendaIdForRef(ref1);
+		const lock1 = await acquireAgendaLock(dataDir, id1, refKey(ref1));
+		if (!lock1.ok) throw new Error("failed to acquire lock1");
+
+		const currentRev = currentConductorCodeRev();
+		const fakeOldRev = "1111111222222233333333444444445555555566";
+		writeFileSync(pidFilePath(dataDir, id1), `${JSON.stringify({ ...lock1.value.info, codeRev: fakeOldRev }, null, 2)}\n`);
+		await saveAgendaState(dataDir, makeState(1));
+
+		const parked2 = parkAgendaForExternalDeps(makeState(2), ["ext/repo#99"], "waiting on upstream fix", 200);
+		await saveAgendaState(dataDir, parked2);
+
+		try {
+			const lsText = await runCli(["ls", "--config", configPath]);
+			expect(lsText.code).toBe(0);
+			if (currentRev !== null) {
+				expect(lsText.stdout).toContain(`[drift:${fakeOldRev.slice(0, 7)}->${currentRev.slice(0, 7)}]`);
+			}
+			expect(lsText.stdout).toContain("status=waiting_external_deps");
+			expect(lsText.stdout).toContain("waitingOn=ext/repo#99");
+
+			const lsJsonRes = await runCli(["ls", "--config", configPath, "--json"]);
+			expect(lsJsonRes.code).toBe(0);
+			const lsJson = JSON.parse(lsJsonRes.stdout) as {
+				readonly rootKey: string;
+				readonly daemonCodeRev: string | null;
+				readonly currentCodeRev: string | null;
+				readonly codeDrift: boolean;
+			}[];
+			const item1 = lsJson.find((x) => x.rootKey === "acme/app#1");
+			expect(item1?.daemonCodeRev).toBe(fakeOldRev);
+			expect(item1?.currentCodeRev).toBe(currentRev);
+			expect(item1?.codeDrift).toBe(currentRev !== null);
+
+			const st1Text = await runCli(["status", "acme/app#1", "--config", configPath]);
+			expect(st1Text.code).toBe(0);
+			if (currentRev !== null) {
+				expect(st1Text.stdout).toContain(`[drift:${fakeOldRev.slice(0, 7)}->${currentRev.slice(0, 7)}]`);
+			}
+
+			const st1JsonRes = await runCli(["status", "acme/app#1", "--config", configPath, "--json"]);
+			expect(st1JsonRes.code).toBe(0);
+			const st1Json = JSON.parse(st1JsonRes.stdout) as {
+				readonly daemonCodeRev: string | null;
+				readonly currentCodeRev: string | null;
+				readonly codeDrift: boolean;
+			};
+			expect(st1Json.daemonCodeRev).toBe(fakeOldRev);
+			expect(st1Json.currentCodeRev).toBe(currentRev);
+			expect(st1Json.codeDrift).toBe(currentRev !== null);
+
+			const st2Text = await runCli(["status", "acme/app#2", "--config", configPath]);
+			expect(st2Text.code).toBe(0);
+			expect(st2Text.stdout).toContain("acme/app#2 (waiting_external_deps)");
+			expect(st2Text.stdout).toContain("waitingOn: ext/repo#99");
+			expect(st2Text.stdout).toContain("waiting_external_deps [ext/repo#99]: waiting on upstream fix");
+		} finally {
+			await lock1.value.release();
 		}
 	});
 });

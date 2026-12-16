@@ -2,11 +2,19 @@
 import { mkdir, open } from "node:fs/promises";
 import { dirname } from "node:path";
 import { fileURLToPath } from "node:url";
-import { parseRef, type Ref, refKey } from "../../../skills/gh-contract/src/contract/index.ts";
+import {
+	collectExternalDependencies,
+	issueState,
+	loadTallyGraph,
+	parseRef,
+	type Ref,
+	refKey,
+	type TallyGraph,
+} from "../../../skills/gh-contract/src/contract/index.ts";
 import { parseHarnessSpec } from "../domain/dsl.ts";
-import { mergeAgendaLaunch } from "../domain/issue-meta.ts";
+import { applyMetaToLaunch, mergeAgendaLaunch, parseIssueConductorMeta } from "../domain/issue-meta.ts";
 import { lastProgressAt, pauseAgenda, retryAgenda } from "../domain/machine.ts";
-import { type AgendaLaunch, type AgendaState, type ConductorPolicy, EMPTY_LAUNCH, type HarnessSpec } from "../domain/types.ts";
+import { type AgendaLaunch, type AgendaState, type ConductorPolicy, EMPTY_LAUNCH, type HarnessSpec, type Result } from "../domain/types.ts";
 import { isProcessAlive, killProcessTree, signalProcess } from "../ports/flock.ts";
 import { createSeatHost } from "../ports/seat-host.ts";
 import { createLiveTallyContractPort, type TallyContractPort } from "../ports/tally-contract.ts";
@@ -19,6 +27,7 @@ import {
 	agendaIdForRef,
 	agendaLockHolder,
 	appendAgendaEvent,
+	currentConductorCodeRev,
 	daemonLogPath,
 	listAgendas,
 	loadAgendaState,
@@ -401,6 +410,128 @@ export async function resumeAgendas(options: {
 	return out;
 }
 
+function formatCodeDriftTag(daemonCodeRev: string | null, currentCodeRev: string | null, codeDrift: boolean): string {
+	if (!codeDrift) return "";
+	const daemonRev7 = daemonCodeRev !== null ? daemonCodeRev.slice(0, 7) : "unknown";
+	const currentRev7 = currentCodeRev !== null ? currentCodeRev.slice(0, 7) : "unknown";
+	return `[drift:${daemonRev7}->${currentRev7}]`;
+}
+
+export type QueueAddPreflightDeps = {
+	readonly loadGraph?: (ref: Ref) => Promise<TallyGraph>;
+	readonly getIssueState?: (ref: Ref) => Promise<"OPEN" | "CLOSED">;
+};
+
+export type QueueAddPreflightInput = {
+	readonly dataDir: string;
+	readonly reference: string;
+	readonly cliAfter?: readonly string[];
+	readonly cliResources?: readonly string[];
+	readonly cliLaunch: AgendaLaunch;
+	readonly skipPreflight?: boolean;
+	readonly deps?: QueueAddPreflightDeps;
+};
+
+export type QueueAddPreflightOutput = {
+	readonly after?: readonly string[];
+	readonly resources?: readonly string[];
+	readonly launch: AgendaLaunch;
+	readonly warnings: readonly string[];
+};
+
+export async function preflightQueueAdd(input: QueueAddPreflightInput): Promise<Result<QueueAddPreflightOutput, string>> {
+	const ref = parseRef(input.reference);
+	if (ref === null) return { ok: false, error: `Invalid issue reference: ${input.reference}` };
+	const rootKey = refKey(ref);
+	if (input.skipPreflight) {
+		return {
+			ok: true,
+			value: {
+				...(input.cliAfter !== undefined ? { after: input.cliAfter } : {}),
+				...(input.cliResources !== undefined ? { resources: input.cliResources } : {}),
+				launch: input.cliLaunch,
+				warnings: [],
+			},
+		};
+	}
+
+	const loadGraph = input.deps?.loadGraph ?? loadTallyGraph;
+	let graph: TallyGraph;
+	try {
+		graph = await loadGraph(ref);
+	} catch (error) {
+		return {
+			ok: false,
+			error: `failed to load issue graph for ${rootKey}: ${error instanceof Error ? error.message : String(error)}`,
+		};
+	}
+	if (graph.lintErrors.length > 0) {
+		return {
+			ok: false,
+			error: `preflight lint failed for ${rootKey}:\n${graph.lintErrors.map((e) => `  - ${e}`).join("\n")}`,
+		};
+	}
+
+	const metaParsed = parseIssueConductorMeta(graph.rootBody ?? "");
+	if (!metaParsed.ok) {
+		return { ok: false, error: `invalid tally-conductor metadata on ${rootKey}: ${metaParsed.error}` };
+	}
+	const meta = metaParsed.value;
+	const launch = mergeAgendaLaunch(applyMetaToLaunch(EMPTY_LAUNCH, meta), input.cliLaunch);
+	const metaResources = meta?.resources ?? [];
+	const hasResources = metaResources.length > 0 || input.cliResources !== undefined;
+	const resources = hasResources ? [...new Set([...metaResources, ...(input.cliResources ?? [])])] : undefined;
+
+	const graphExternalAfter = collectExternalDependencies(graph).map(refKey);
+	const hasAfter = graphExternalAfter.length > 0 || input.cliAfter !== undefined;
+	let after: readonly string[] | undefined;
+	if (hasAfter) {
+		const deduped: string[] = [];
+		const seen = new Set<string>();
+		for (const rawDep of [...graphExternalAfter, ...(input.cliAfter ?? [])]) {
+			const depRef = parseRef(rawDep);
+			if (depRef === null) return { ok: false, error: `Invalid --after reference: ${rawDep}` };
+			const depKey = refKey(depRef);
+			if (depKey === rootKey) return { ok: false, error: `Entry ${rootKey} cannot depend on itself via --after` };
+			if (!seen.has(depKey)) {
+				seen.add(depKey);
+				deduped.push(depKey);
+			}
+		}
+		after = deduped;
+	}
+
+	const warnings: string[] = [];
+	if (after !== undefined && after.length > 0) {
+		const poolLoaded = await loadPoolState(input.dataDir);
+		const queuedKeys = new Set(poolLoaded.ok ? poolLoaded.value.entries.map((e) => e.rootKey) : []);
+		const getIssueState = input.deps?.getIssueState ?? issueState;
+		for (const depKey of after) {
+			if (queuedKeys.has(depKey)) continue;
+			const depRef = parseRef(depKey);
+			if (depRef === null) continue;
+			try {
+				const st = await getIssueState(depRef);
+				if (st === "OPEN") {
+					warnings.push(`WARN: external prerequisite ${depKey} is OPEN and not queued in pool`);
+				}
+			} catch (error) {
+				warnings.push(`WARN: failed to check external prerequisite ${depKey}: ${error instanceof Error ? error.message : String(error)}`);
+			}
+		}
+	}
+
+	return {
+		ok: true,
+		value: {
+			...(after !== undefined ? { after } : {}),
+			...(resources !== undefined ? { resources } : {}),
+			launch,
+			warnings,
+		},
+	};
+}
+
 async function notifyLauncherPoolTick(
 	port: number,
 	dataDir: string,
@@ -464,8 +595,16 @@ async function main(): Promise<number> {
 			}
 			for (const a of list) {
 				const st = a.status === "running" && !a.daemonAlive ? "running(dead)" : a.status;
+				const driftTag = formatCodeDriftTag(a.daemonCodeRev, a.currentCodeRev, a.codeDrift);
+				let waitingOnText = "";
+				if (a.status === "waiting_external_deps") {
+					const loadedState = await loadAgendaState(config.dataDir, a.agendaId);
+					if (loadedState.ok && loadedState.value !== null && loadedState.value.waitingOn.length > 0) {
+						waitingOnText = `\twaitingOn=${loadedState.value.waitingOn.join(",")}`;
+					}
+				}
 				process.stdout.write(
-					`${a.rootKey}\tstatus=${st}\tpid=${a.pid ?? "-"}\titems=${a.itemCount}\tseats=${a.activeSeatCount}\tlastProgress=${new Date(a.lastProgressAt).toISOString()}${a.workspace ? `\tworkspace=${a.workspace}` : ""}\n`,
+					`${a.rootKey}\tstatus=${st}\tpid=${a.pid ?? "-"}${driftTag ? `\t${driftTag}` : ""}\titems=${a.itemCount}\tseats=${a.activeSeatCount}\tlastProgress=${new Date(a.lastProgressAt).toISOString()}${waitingOnText}${a.workspace ? `\tworkspace=${a.workspace}` : ""}\n`,
 				);
 			}
 			return 0;
@@ -489,21 +628,40 @@ async function main(): Promise<number> {
 				return 1;
 			}
 			const holder = await agendaLockHolder(config.dataDir, agendaId);
+			const currentCodeRev = currentConductorCodeRev();
+			const daemonCodeRev = holder?.codeRev ?? null;
+			const codeDrift = holder !== null && holder.pid > 0 && currentCodeRev !== null && daemonCodeRev !== currentCodeRev;
 			const progressAt = lastProgressAt(state);
 			if (json) {
 				process.stdout.write(
-					`${JSON.stringify({ state, lastProgressAt: progressAt, daemon: { pid: holder?.pid ?? null, pgid: holder?.pgid ?? null, alive: holder !== null } }, null, 2)}\n`,
+					`${JSON.stringify(
+						{
+							state,
+							lastProgressAt: progressAt,
+							daemonCodeRev,
+							currentCodeRev,
+							codeDrift,
+							daemon: { pid: holder?.pid ?? null, pgid: holder?.pgid ?? null, alive: holder !== null, codeRev: daemonCodeRev },
+						},
+						null,
+						2,
+					)}\n`,
 				);
 				return 0;
 			}
+			const driftTag = formatCodeDriftTag(daemonCodeRev, currentCodeRev, codeDrift);
 			process.stdout.write(
-				`${state.rootKey} (${state.status}) daemon=${holder !== null ? `pid:${holder.pid}` : "stopped"} lastProgress=${new Date(progressAt).toISOString()}${state.launch.workspace ? ` workspace=${state.launch.workspace}` : ""}\n`,
+				`${state.rootKey} (${state.status}) daemon=${holder !== null ? `pid:${holder.pid}` : "stopped"}${driftTag ? ` ${driftTag}` : ""} lastProgress=${new Date(progressAt).toISOString()}${state.launch.workspace ? ` workspace=${state.launch.workspace}` : ""}\n`,
 			);
+			if (state.waitingOn.length > 0) {
+				process.stdout.write(`  waitingOn: ${state.waitingOn.join(", ")}\n`);
+			}
 			for (const error of state.graphErrors) process.stdout.write(`  issue lint: ${error}\n`);
 			const detail = (
 				stage: {
 					readonly kind: string;
 					readonly reason?: string;
+					readonly waitingOn?: readonly string[];
 					readonly pr?: Ref;
 					readonly remainingCount?: number;
 					readonly cycle?: number;
@@ -512,6 +670,10 @@ async function main(): Promise<number> {
 			): string => {
 				if (stage.kind === "resolving_conflicts" && stage.pr !== undefined) {
 					return `${stage.kind}: ${refKey(stage.pr)} (剩余 ${stage.remainingCount ?? 1} 个冲突 PR, 第 ${stage.cycle ?? 1} 轮)`;
+				}
+				if (stage.kind === "waiting_external_deps") {
+					const deps = stage.waitingOn !== undefined && stage.waitingOn.length > 0 ? ` [${stage.waitingOn.join(", ")}]` : "";
+					return `${stage.kind}${deps}${stage.reason !== undefined ? `: ${stage.reason}` : ""}`;
 				}
 				return `${stage.kind}${stage.reason !== undefined ? `: ${stage.reason}` : lastError !== null ? ` (last: ${lastError})` : ""}`;
 			};
@@ -687,7 +849,13 @@ async function main(): Promise<number> {
 			const effectiveLaunch = mergeAgendaLaunch(config.launchDefaults, cliLaunch);
 			const policy = applyPolicyOverrides(config.policy, effectiveLaunch);
 			const worktrees = createWorktreeManager(`${config.dataDir}/repos`);
-			const seatHost = createSeatHost({ dataDir: config.dataDir, worktrees, idleTimeoutMs: policy.seatIdleTimeoutSeconds * 1000 });
+			const seatHost = createSeatHost({
+				dataDir: config.dataDir,
+				worktrees,
+				idleTimeoutMs: policy.seatIdleTimeoutSeconds * 1000,
+				toolTimeoutMs: (policy.seatToolTimeoutSeconds ?? 1800) * 1000,
+				maxRuntimeMs: (policy.seatMaxRuntimeSeconds ?? 7200) * 1000,
+			});
 			const contract = createLiveTallyContractPort();
 			const result = await runAgendaDaemon({
 				rootRef: ref,
@@ -718,12 +886,24 @@ async function main(): Promise<number> {
 						return 2;
 					}
 					const cliLaunch = extractCliLaunch(args);
+					const preflight = await preflightQueueAdd({
+						dataDir: config.dataDir,
+						reference: refArg,
+						...(args.multi.has("--after") ? { cliAfter: args.multi.get("--after")! } : {}),
+						...(args.multi.has("--resource") ? { cliResources: args.multi.get("--resource")! } : {}),
+						cliLaunch,
+						skipPreflight: process.env.TALLY_QUEUE_PREFLIGHT === "0",
+					});
+					if (!preflight.ok) {
+						process.stderr.write(`tally-conductor queue add: ${preflight.error}\n`);
+						return 2;
+					}
 					const added = await enqueuePoolEntry({
 						dataDir: config.dataDir,
 						reference: refArg,
-						...(args.multi.has("--after") ? { after: args.multi.get("--after")! } : {}),
-						...(args.multi.has("--resource") ? { resources: args.multi.get("--resource")! } : {}),
-						launch: cliLaunch,
+						...(preflight.value.after !== undefined ? { after: preflight.value.after } : {}),
+						...(preflight.value.resources !== undefined ? { resources: preflight.value.resources } : {}),
+						launch: preflight.value.launch,
 					});
 					if (!added.ok) {
 						process.stderr.write(`tally-conductor queue add: ${added.error}\n`);
@@ -734,9 +914,12 @@ async function main(): Promise<number> {
 					const finalEntry = finalState.entries.find((e) => e.rootKey === added.value.entry.rootKey) ?? added.value.entry;
 					if (json) {
 						process.stdout.write(
-							`${JSON.stringify({ entry: finalEntry, state: finalState, created: added.value.created, launcherNotified: tick.ok }, null, 2)}\n`,
+							`${JSON.stringify({ entry: finalEntry, state: finalState, created: added.value.created, launcherNotified: tick.ok, warnings: preflight.value.warnings }, null, 2)}\n`,
 						);
 						return 0;
+					}
+					for (const warning of preflight.value.warnings) {
+						process.stderr.write(`${warning}\n`);
 					}
 					const extra = [
 						finalEntry.after.length > 0 ? `after=${finalEntry.after.join(",")}` : "",

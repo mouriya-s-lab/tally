@@ -5,7 +5,7 @@ import { resolve } from "node:path";
 import type { Ref } from "../../../skills/gh-contract/src/contract/index.ts";
 import { haltAgenda, spawnDetachedConductor } from "../runtime/cli.ts";
 import { loadPoolState, type PoolPauser, type PoolReconcileResult, type PoolSpawner, startPoolScheduler } from "../runtime/pool.ts";
-import { agendaIdForRef, loadAgendaState } from "../runtime/store.ts";
+import { agendaIdForRef, currentConductorCodeRev, loadAgendaState } from "../runtime/store.ts";
 import { isUserNavigation, LAUNCHER_PORT, type LaunchTarget, resolveTarget } from "./link.ts";
 
 export type DaemonLauncher = (
@@ -36,11 +36,13 @@ export type LinkServerOptions = {
 	readonly launch?: DaemonLauncher;
 	readonly log?: (entry: Readonly<Record<string, unknown>>) => void;
 	readonly pool?: LinkServerPoolOptions;
+	readonly codeRev?: string | null;
 };
 
 export type LinkServer = {
 	readonly port: number;
 	triggerPool(opts?: { readonly forceRootClosedCheck?: boolean }): Promise<PoolReconcileResult | null>;
+	notifyIssueClosed(issue: Ref): void;
 	close(): Promise<void>;
 };
 
@@ -104,6 +106,7 @@ function sendJson(response: ServerResponse, status: number, payload: unknown): v
 
 export async function serveLauncher(options: LinkServerOptions): Promise<LinkServer> {
 	const port = options.port ?? LAUNCHER_PORT;
+	const bootCodeRev = options.codeRev !== undefined ? options.codeRev : currentConductorCodeRev();
 	const launch = options.launch ?? createDaemonLauncher(options.dataDir, options.configPath);
 	const log = options.log ?? ((entry) => process.stdout.write(`${JSON.stringify(entry)}\n`));
 	const resolvedDataDir = resolve(options.dataDir);
@@ -168,7 +171,7 @@ export async function serveLauncher(options: LinkServerOptions): Promise<LinkSer
 				sendJson(response, 500, { ok: false, error: loaded.error });
 				return;
 			}
-			sendJson(response, 200, { ok: true, state: loaded.value });
+			sendJson(response, 200, { ok: true, state: loaded.value, codeRev: bootCodeRev });
 			return;
 		}
 		const nav = { mode: header(request, "sec-fetch-mode"), user: header(request, "sec-fetch-user") };
@@ -247,6 +250,9 @@ export async function serveLauncher(options: LinkServerOptions): Promise<LinkSer
 	return {
 		port: boundPort,
 		triggerPool: (opts) => (poolScheduler === null ? Promise.resolve(null) : poolScheduler.trigger(opts)),
+		notifyIssueClosed: (issue) => {
+			poolScheduler?.notifyIssueClosed(issue);
+		},
 		close: async () => {
 			await poolScheduler?.close();
 			const closed = Promise.withResolvers<void>();

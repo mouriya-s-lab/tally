@@ -1,11 +1,14 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { createHmac } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
-import { initPendingAgenda, pauseAgenda } from "../src/domain/machine.ts";
+import { initPendingAgenda, parkAgendaForExternalDeps, pauseAgenda } from "../src/domain/machine.ts";
+import { buildLauncherStatusReport, fetchLauncherCodeRev } from "../src/launcher/cli.ts";
 import { LAUNCHER_ORIGIN, resolveTarget } from "../src/launcher/link.ts";
 import { createDaemonLauncher, serveLauncher } from "../src/launcher/server.ts";
+import { decideIssuesEvent } from "../src/launcher/trigger.ts";
 import { serveWebhook } from "../src/launcher/webhook.ts";
-import { saveAgendaState } from "../src/runtime/store.ts";
+import { enqueuePoolEntry, setPoolMaxParallel } from "../src/runtime/pool.ts";
+import { acquireAgendaLock, agendaIdForRef, currentConductorCodeRev, loadAgendaState, saveAgendaState } from "../src/runtime/store.ts";
 import { repo } from "./fixtures.ts";
 
 const tempRoot = mkdtempSync("/tmp/tally-conductor-launcher-");
@@ -99,5 +102,153 @@ describe("launcher", () => {
 		await saveAgendaState(dataDir, pauseAgenda(initPendingAgenda("acme__app__9", "acme/app#9", 10), 20));
 		const launch = createDaemonLauncher(dataDir, undefined, { respectPaused: true });
 		expect(await launch({ issue: { repo, number: 9 }, reference: "acme/app#9" })).toEqual({ kind: "paused" });
+	});
+
+	test("issues.closed webhook notifies pool scheduler and wakes waiting_external_deps entry without polling GitHub", async () => {
+		const dataDir = `${tempRoot}/webhook-issue-closed`;
+		const secret = "closed-webhook-secret";
+		const checked: string[] = [];
+		const spawned: string[] = [];
+		const depRef = { repo: { owner: "ext", name: "dep" }, number: 42 };
+		const rootRef = { repo, number: 15 };
+		const rootId = agendaIdForRef(rootRef);
+
+		await setPoolMaxParallel({ dataDir, maxParallel: 2 });
+		await enqueuePoolEntry({ dataDir, reference: "acme/app#15", after: ["ext/dep#42"] });
+		await saveAgendaState(
+			dataDir,
+			parkAgendaForExternalDeps(initPendingAgenda(rootId, "acme/app#15", 10), ["ext/dep#42"], "waiting on dep", 20),
+		);
+
+		const decision = decideIssuesEvent(
+			{
+				action: "closed",
+				issue: { number: 42, state: "closed", body: "", author_association: "NONE", labels: [] },
+				repository: { name: "dep", owner: { login: "ext" } },
+			},
+			{ mode: "link", labels: [], associations: ["OWNER"] },
+		);
+		expect(decision).toEqual({ kind: "issue_closed", issue: depRef });
+
+		const locks: { release(): Promise<void> }[] = [];
+		const linkServer = await serveLauncher({
+			port: 0,
+			dataDir,
+			log: () => {},
+			pool: {
+				isIssueClosed: async (r) => {
+					checked.push(`${r.repo.owner}/${r.repo.name}#${r.number}`);
+					return false;
+				},
+				spawn: async (opts) => {
+					const lock = await acquireAgendaLock(dataDir, rootId, opts.reference);
+					if (lock.ok) locks.push(lock.value);
+					spawned.push(opts.reference);
+					return { kind: "started", pid: process.pid, logPath: "/tmp/w.log" };
+				},
+				pause: async () => {},
+				fallbackIntervalMs: 60_000,
+				pidWatchIntervalMs: 50,
+				debounceMs: 10,
+			},
+		});
+		const webhook = await serveWebhook({
+			host: "127.0.0.1",
+			port: 0,
+			log: () => {},
+			launch: async () => ({ kind: "started", pid: 1, logPath: "/tmp/x.log" }),
+			onIssueClosed: (issue) => linkServer.notifyIssueClosed(issue),
+			registration: async () => ({
+				ok: true,
+				value: {
+					kind: "present",
+					path: "/tmp/app.json",
+					app: {
+						id: 1,
+						slug: "s",
+						name: "n",
+						owner: "o",
+						htmlUrl: "u",
+						webhookSecret: secret,
+						pem: "p",
+						clientId: "c",
+						clientSecret: "cs",
+					},
+				},
+			}),
+			settings: async () => ({ ok: true, value: { mode: "link", labels: [], associations: ["OWNER"] } }),
+		});
+
+		try {
+			await linkServer.triggerPool();
+			expect(spawned).toEqual([]);
+			checked.length = 0;
+
+			const payload = JSON.stringify({
+				action: "closed",
+				issue: { number: 42, state: "closed", body: "", author_association: "COLLABORATOR", labels: [] },
+				repository: { name: "dep", owner: { login: "ext" } },
+			});
+			const sig = `sha256=${createHmac("sha256", secret).update(payload).digest("hex")}`;
+			const res = await fetch(`http://127.0.0.1:${webhook.port}/github/webhook`, {
+				method: "POST",
+				headers: { "x-github-event": "issues", "x-hub-signature-256": sig },
+				body: payload,
+			});
+			expect(res.status).toBe(202);
+			expect(await res.json()).toEqual({ outcome: "issue_closed", detail: "ext/dep#42" });
+
+			const deadline = Date.now() + 3_000;
+			while (Date.now() < deadline && spawned.length === 0) {
+				await Bun.sleep(25);
+			}
+			expect(spawned).toEqual(["acme/app#15"]);
+			expect(checked).toEqual([]);
+
+			const stateAfter = await loadAgendaState(dataDir, rootId);
+			expect(stateAfter.ok && stateAfter.value?.status).toBe("running");
+			expect(stateAfter.ok && stateAfter.value?.waitingOn).toEqual([]);
+		} finally {
+			await webhook.close();
+			await linkServer.close();
+			for (const l of locks) await l.release().catch(() => {});
+		}
+	});
+
+	test("/pool/status exposes startup codeRev and launcher status reports codeDrift with install advice", async () => {
+		const dataDir = `${tempRoot}/code-rev-drift`;
+		const staleRev = "aaaaaaa111111122222223333333444444455555";
+		const diskRev = currentConductorCodeRev() ?? "bbbbbbb111111122222223333333444444455555";
+		const server = await serveLauncher({
+			port: 0,
+			dataDir,
+			log: () => {},
+			codeRev: staleRev,
+			pool: { enabled: false },
+		});
+		try {
+			const liveRev = await fetchLauncherCodeRev(server.port);
+			expect(liveRev).toBe(staleRev);
+
+			const drifted = buildLauncherStatusReport(
+				{ plist: "/tmp/p.plist", installed: true, loaded: true, responding: true },
+				liveRev,
+				diskRev,
+			);
+			expect(drifted.daemonCodeRev).toBe(staleRev);
+			expect(drifted.currentCodeRev).toBe(diskRev);
+			expect(drifted.codeDrift).toBe(true);
+			expect(drifted.advice).toContain("bun src/launcher/cli.ts install");
+
+			const aligned = buildLauncherStatusReport(
+				{ plist: "/tmp/p.plist", installed: true, loaded: true, responding: true },
+				diskRev,
+				diskRev,
+			);
+			expect(aligned.codeDrift).toBe(false);
+			expect(aligned.advice).toBeUndefined();
+		} finally {
+			await server.close();
+		}
 	});
 });

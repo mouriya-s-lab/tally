@@ -2,6 +2,7 @@ import { createHmac, timingSafeEqual } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
+import { type Ref, refKey } from "../../../skills/gh-contract/src/contract/index.ts";
 import type { Result } from "../domain/types.ts";
 import { type AppRegistration, WEBHOOK_PATH } from "./github-app.ts";
 import type { DaemonLauncher } from "./server.ts";
@@ -11,6 +12,7 @@ export type WebhookOptions = {
 	readonly host: string;
 	readonly port: number;
 	readonly launch: DaemonLauncher;
+	readonly onIssueClosed?: (issue: Ref) => void | Promise<void>;
 	readonly registration: () => Promise<Result<AppRegistration, string>>;
 	readonly settings: () => Promise<Result<TriggerSettings, string>>;
 	readonly log: (entry: Readonly<Record<string, unknown>>) => void;
@@ -103,6 +105,11 @@ export async function serveWebhook(options: WebhookOptions): Promise<WebhookList
 		const decision = decideIssuesEvent(payload, settings.value);
 		if (decision.kind === "ignored") {
 			answer(202, "ignored", decision.reason);
+			return;
+		}
+		if (decision.kind === "issue_closed") {
+			answer(202, "issue_closed", refKey(decision.issue));
+			await options.onIssueClosed?.(decision.issue);
 			return;
 		}
 		answer(202, "launching", decision.target.reference);

@@ -2,11 +2,18 @@ import { type FSWatcher, watch } from "node:fs";
 import { mkdir, open, readFile, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { issueState, parseRef, parseRepo, type Ref, refKey, repoKey } from "../../../skills/gh-contract/src/contract/index.ts";
-import { parseResourceSpec, type ResourceSpec, TRANSIT_STAGE_KINDS } from "../domain/dsl.ts";
+import {
+	normalizeResources,
+	parseResourceSpec,
+	type ResourceSpec,
+	TRANSIT_STAGE_KINDS,
+	validateResourceScopesAcrossPool,
+} from "../domain/dsl.ts";
 import { mergeAgendaLaunch } from "../domain/issue-meta.ts";
 import { clearAgendaExternalWait, parkAgendaForExternalDeps } from "../domain/machine.ts";
 import { type AgendaLaunch, type AgendaState, EMPTY_LAUNCH, type HarnessSpec, type Millis, type Result } from "../domain/types.ts";
 import { isProcessAlive, lockExclusive } from "../ports/flock.ts";
+import { defaultResourcesForRepo } from "./config.ts";
 import {
 	acquireAgendaLock,
 	agendaIdForRef,
@@ -21,6 +28,12 @@ export { parseResourceSpec, type ResourceSpec, TRANSIT_STAGE_KINDS };
 
 export const POOL_STATE_VERSION = 1 as const;
 export const DEFAULT_MAX_PARALLEL = 2;
+export const DEFAULT_RESERVATION_TTL_MS = 20 * 60_000;
+
+export type PoolReservation = {
+	readonly rootKey: string;
+	readonly reservedAt: Millis;
+};
 
 export type PoolEntryStatus = "queued" | "running" | "paused_for_resource" | "paused" | "blocked" | "stopped" | "waiting_external_deps";
 
@@ -43,6 +56,7 @@ export type PoolState = {
 	readonly version: typeof POOL_STATE_VERSION;
 	readonly maxParallel: number;
 	readonly entries: readonly PoolEntry[];
+	readonly reservations?: Readonly<Record<string, PoolReservation>>;
 	readonly updatedAt: Millis;
 };
 
@@ -83,6 +97,7 @@ export type PoolReconcileOptions = {
 	readonly pause: PoolPauser;
 	readonly checkClosedRoots?: boolean;
 	readonly knownClosedKeys?: ReadonlySet<string>;
+	readonly reservationTtlMs?: number;
 	readonly onAction?: (action: PoolAction) => void;
 };
 
@@ -265,6 +280,25 @@ function parseEntry(v: unknown, path: string): PoolEntry {
 	};
 }
 
+function parseReservations(v: unknown, path: string): Readonly<Record<string, PoolReservation>> {
+	if (v === undefined) return {};
+	const r = rec(v, path);
+	const out: Record<string, PoolReservation> = {};
+	for (const [name, val] of Object.entries(r)) {
+		const parsedName = parseResourceSpec(name);
+		if (!parsedName.ok || parsedName.value.mode !== "whole") {
+			fail(`${path}.${name}`, "valid resource name");
+		}
+		const item = rec(val, `${path}.${name}`);
+		const rootRaw = str(item.rootKey, `${path}.${name}.rootKey`);
+		const rootRef = parseRef(rootRaw);
+		if (rootRef === null) fail(`${path}.${name}.rootKey`, "valid owner/repo#N reference");
+		const reservedAt = int(item.reservedAt, `${path}.${name}.reservedAt`);
+		out[parsedName.value.name] = { rootKey: refKey(rootRef), reservedAt };
+	}
+	return out;
+}
+
 export function parsePoolState(raw: unknown): Result<PoolState, string> {
 	try {
 		const r = rec(raw, "pool");
@@ -281,12 +315,14 @@ export function parsePoolState(raw: unknown): Result<PoolState, string> {
 			seen.add(entry.rootKey);
 			entries.push(entry);
 		}
+		const reservations = parseReservations(r.reservations, "pool.reservations");
 		return {
 			ok: true,
 			value: {
 				version: POOL_STATE_VERSION,
 				maxParallel,
 				entries,
+				reservations,
 				updatedAt: int(r.updatedAt, "pool.updatedAt"),
 			},
 		};
@@ -301,6 +337,7 @@ export function emptyPoolState(now: Millis = Date.now(), maxParallel: number = D
 		version: POOL_STATE_VERSION,
 		maxParallel,
 		entries: [],
+		reservations: {},
 		updatedAt: now,
 	};
 }
@@ -401,20 +438,6 @@ function normalizeAfter(rootKey: string, after: readonly string[]): Result<reado
 	return { ok: true, value: out };
 }
 
-function normalizeResources(resources: readonly string[]): Result<readonly string[], string> {
-	const out: string[] = [];
-	const seen = new Set<string>();
-	for (const raw of resources) {
-		const parsed = parseResourceSpec(raw);
-		if (!parsed.ok) return parsed;
-		if (!seen.has(parsed.value.raw)) {
-			seen.add(parsed.value.raw);
-			out.push(parsed.value.raw);
-		}
-	}
-	return { ok: true, value: out };
-}
-
 function mergeAfterKeys(rootKey: string, existing: readonly string[], extra: readonly string[]): readonly string[] {
 	const out: string[] = [];
 	const seen = new Set<string>();
@@ -455,6 +478,7 @@ export async function enqueuePoolEntry(options: {
 	readonly priority?: boolean;
 	readonly after?: readonly string[];
 	readonly resources?: readonly string[];
+	readonly repoResources?: Readonly<Record<string, readonly string[]>>;
 	readonly launch?: AgendaLaunch;
 	readonly now?: () => Millis;
 }): Promise<Result<{ readonly entry: PoolEntry; readonly state: PoolState; readonly created: boolean }, string>> {
@@ -463,7 +487,8 @@ export async function enqueuePoolEntry(options: {
 	const rootKey = refKey(ref);
 	const after = normalizeAfter(rootKey, options.after ?? []);
 	if (!after.ok) return after;
-	const resources = normalizeResources(options.resources ?? []);
+	const repoDefaults = defaultResourcesForRepo(options.repoResources, repoKey(ref.repo));
+	const resources = normalizeResources([...(options.resources ?? []), ...repoDefaults]);
 	if (!resources.ok) return resources;
 	const now = options.now ?? Date.now;
 
@@ -497,6 +522,8 @@ export async function enqueuePoolEntry(options: {
 
 		if (existingIdx >= 0) {
 			const prev = loaded.value.entries[existingIdx]!;
+			const mergedResources = normalizeResources([...prev.resources, ...resources.value]);
+			if (!mergedResources.ok) return mergedResources;
 			const mergedLaunch = mergeAgendaLaunch(prev.launch, launch);
 			const nextStatus: PoolEntryStatus = alive
 				? "running"
@@ -511,7 +538,7 @@ export async function enqueuePoolEntry(options: {
 				...prev,
 				priority: prev.priority || Boolean(options.priority),
 				after: options.after !== undefined ? after.value : prev.after,
-				resources: options.resources !== undefined ? resources.value : prev.resources,
+				resources: mergedResources.value,
 				launch: mergedLaunch,
 				status: nextStatus,
 				startedAt: alive ? (prev.startedAt ?? ts) : prev.startedAt,
@@ -522,6 +549,8 @@ export async function enqueuePoolEntry(options: {
 			};
 			const entries = [...loaded.value.entries];
 			entries[existingIdx] = updated;
+			const scopeCheck = validateResourceScopesAcrossPool(entries.flatMap((e) => e.resources));
+			if (!scopeCheck.ok) return scopeCheck;
 			const nextState: PoolState = { ...loaded.value, entries, updatedAt: ts };
 			await savePoolState(options.dataDir, nextState);
 			return { ok: true, value: { entry: updated, state: nextState, created: false } };
@@ -541,14 +570,30 @@ export async function enqueuePoolEntry(options: {
 			lastReason: parkedExternalWait ? "queued via --after" : null,
 			updatedAt: ts,
 		};
+		const entries = [...loaded.value.entries, entry];
+		const scopeCheck = validateResourceScopesAcrossPool(entries.flatMap((e) => e.resources));
+		if (!scopeCheck.ok) return scopeCheck;
 		const nextState: PoolState = {
 			...loaded.value,
-			entries: [...loaded.value.entries, entry],
+			entries,
 			updatedAt: ts,
 		};
 		await savePoolState(options.dataDir, nextState);
 		return { ok: true, value: { entry, state: nextState, created: true } };
 	});
+}
+
+function dropReservationsForRoot(
+	reservations: Readonly<Record<string, PoolReservation>> | undefined,
+	rootKey: string,
+): Record<string, PoolReservation> {
+	const out: Record<string, PoolReservation> = {};
+	if (reservations === undefined) return out;
+	const lower = rootKey.toLowerCase();
+	for (const [name, res] of Object.entries(reservations)) {
+		if (res.rootKey.toLowerCase() !== lower) out[name] = res;
+	}
+	return out;
 }
 
 export async function removePoolEntry(options: {
@@ -565,13 +610,15 @@ export async function removePoolEntry(options: {
 		const loaded = await loadPoolState(options.dataDir, now);
 		if (!loaded.ok) return loaded;
 		const filtered = loaded.value.entries.filter((e) => e.rootKey !== rootKey);
-		if (filtered.length === loaded.value.entries.length) {
+		const nextReservations = dropReservationsForRoot(loaded.value.reservations, rootKey);
+		const reservationsChanged = JSON.stringify(nextReservations) !== JSON.stringify(loaded.value.reservations ?? {});
+		if (filtered.length === loaded.value.entries.length && !reservationsChanged) {
 			return { ok: true, value: { removed: false, rootKey, state: loaded.value } };
 		}
 		const ts = now();
-		const nextState: PoolState = { ...loaded.value, entries: filtered, updatedAt: ts };
+		const nextState: PoolState = { ...loaded.value, entries: filtered, reservations: nextReservations, updatedAt: ts };
 		await savePoolState(options.dataDir, nextState);
-		return { ok: true, value: { removed: true, rootKey, state: nextState } };
+		return { ok: true, value: { removed: filtered.length !== loaded.value.entries.length, rootKey, state: nextState } };
 	});
 }
 
@@ -659,10 +706,503 @@ function updateEntry(prev: PoolEntry, patch: Partial<Omit<PoolEntry, "rootKey" |
 
 function poolChanged(prev: PoolState, next: PoolState): boolean {
 	if (prev.maxParallel !== next.maxParallel || prev.entries.length !== next.entries.length) return true;
+	if (JSON.stringify(prev.reservations ?? {}) !== JSON.stringify(next.reservations ?? {})) return true;
 	for (let i = 0; i < prev.entries.length; i += 1) {
 		if (entryDiffers(prev.entries[i]!, next.entries[i]!)) return true;
 	}
 	return false;
+}
+
+function isPostAcceptanceStage(state: AgendaState | null): boolean {
+	if (state === null) return false;
+	if (Object.values(state.activeSeats).some((seat) => seat.role === "acceptance")) return false;
+	const kind = state.transit.stage.kind;
+	return kind === "publishing_evidence" || kind === "landing" || kind === "waiting_merge_queue" || kind === "done";
+}
+
+function isAcceptanceScopedSpec(spec: ResourceSpec): boolean {
+	return (
+		spec.mode === "acceptance" || (spec.mode === "stage" && (spec.stage === "collecting_evidence" || spec.stage === "replaying_evidence"))
+	);
+}
+
+async function pruneReservations(
+	dataDir: string,
+	reservations: Readonly<Record<string, PoolReservation>> | undefined,
+	entries: readonly PoolEntry[],
+	agendaStates: ReadonlyMap<string, AgendaState> | null,
+	now: Millis,
+	ttlMs: number,
+): Promise<Record<string, PoolReservation>> {
+	const out: Record<string, PoolReservation> = {};
+	if (reservations === undefined) return out;
+	const entryByLower = new Map(entries.map((e) => [e.rootKey.toLowerCase(), e]));
+	for (const [name, res] of Object.entries(reservations)) {
+		if (now - res.reservedAt >= ttlMs) continue;
+		const entry = entryByLower.get(res.rootKey.toLowerCase());
+		if (entry === undefined || entry.status !== "running") continue;
+		const ref = parseRef(entry.rootKey);
+		if (ref === null) continue;
+		const agendaId = agendaIdForRef(ref);
+		let agendaState: AgendaState | null = null;
+		if (agendaStates !== null) {
+			agendaState = agendaStates.get(agendaId) ?? null;
+		} else {
+			const loaded = await loadAgendaState(dataDir, agendaId).catch(() => null);
+			agendaState = loaded?.ok ? loaded.value : null;
+		}
+		if (agendaState !== null && agendaState.status !== "running") continue;
+		const specsForName = parseEntryResources(entry).filter((s) => s.name === name);
+		if (specsForName.length > 0 && specsForName.every(isAcceptanceScopedSpec) && isPostAcceptanceStage(agendaState)) {
+			continue;
+		}
+		out[name] = res;
+	}
+	return out;
+}
+
+async function collectActiveHolders(dataDir: string, pool: PoolState, excludeRootKey: string): Promise<Map<string, string>> {
+	const excludeLower = excludeRootKey.toLowerCase();
+	const holders = new Map<string, string>();
+	const entryById = new Map<string, PoolEntry>();
+	const aliveById = new Map<string, { readonly rootKey: string; readonly state: AgendaState | null }>();
+
+	const summaries = await listAgendas(dataDir).catch(() => []);
+	for (const summary of summaries) {
+		if (!summary.daemonAlive) continue;
+		const loaded = await loadAgendaState(dataDir, summary.agendaId);
+		aliveById.set(summary.agendaId, {
+			rootKey: summary.rootKey,
+			state: loaded.ok ? loaded.value : null,
+		});
+	}
+
+	for (const entry of pool.entries) {
+		const ref = parseRef(entry.rootKey);
+		if (ref === null) continue;
+		const id = agendaIdForRef(ref);
+		entryById.set(id, entry);
+		if (!aliveById.has(id)) {
+			const lockHolder = await agendaLockHolder(dataDir, id).catch(() => null);
+			if (lockHolder !== null) {
+				const loaded = await loadAgendaState(dataDir, id);
+				aliveById.set(id, {
+					rootKey: entry.rootKey,
+					state: loaded.ok ? loaded.value : null,
+				});
+			}
+		}
+	}
+
+	for (const [id, info] of aliveById) {
+		if (info.rootKey.toLowerCase() === excludeLower) continue;
+		const poolEntry = entryById.get(id);
+		const rawResources = [...(poolEntry?.resources ?? []), ...(info.state?.resources ?? [])];
+		const seenSpec = new Set<string>();
+		for (const raw of rawResources) {
+			const parsed = parseResourceSpec(raw);
+			if (!parsed.ok || seenSpec.has(parsed.value.raw)) continue;
+			seenSpec.add(parsed.value.raw);
+			if (isHoldingResource(parsed.value, info.state)) {
+				if (!holders.has(parsed.value.name)) {
+					holders.set(parsed.value.name, info.rootKey);
+				}
+			}
+		}
+	}
+	return holders;
+}
+
+export type ResourceClaimOutcome =
+	| { readonly kind: "claimed"; readonly heldResourceNames: readonly string[] }
+	| { readonly kind: "deferred"; readonly resourceName: string; readonly resourceRaw: string; readonly holder: string };
+
+export async function tryClaimOrDeferResources(
+	dataDir: string,
+	rootKey: string,
+	resources: readonly string[],
+	now: Millis = Date.now(),
+	opts?: {
+		readonly launch?: AgendaLaunch;
+		readonly priority?: boolean;
+		readonly reservationTtlMs?: number;
+		readonly onClaimed?: () => Promise<void>;
+	},
+): Promise<Result<ResourceClaimOutcome, string>> {
+	const ref = parseRef(rootKey);
+	if (ref === null) return { ok: false, error: `Invalid issue reference: ${rootKey}` };
+	const normalizedRootKey = refKey(ref);
+	const normalizedRes = normalizeResources(resources);
+	if (!normalizedRes.ok) return normalizedRes;
+	if (normalizedRes.value.length === 0) {
+		if (opts?.onClaimed !== undefined) await opts.onClaimed();
+		return { ok: true, value: { kind: "claimed", heldResourceNames: [] } };
+	}
+	const specs: ResourceSpec[] = [];
+	const seenNames = new Set<string>();
+	for (const raw of normalizedRes.value) {
+		const parsed = parseResourceSpec(raw);
+		if (!parsed.ok) return parsed;
+		if (!seenNames.has(parsed.value.name)) {
+			seenNames.add(parsed.value.name);
+			specs.push(parsed.value);
+		}
+	}
+	const ttlMs = opts?.reservationTtlMs ?? DEFAULT_RESERVATION_TTL_MS;
+
+	return withPoolLock(dataDir, async () => {
+		const loaded = await loadPoolState(dataDir, () => now);
+		if (!loaded.ok) return loaded;
+		const prevPool = loaded.value;
+		const activeHolders = await collectActiveHolders(dataDir, prevPool, normalizedRootKey);
+		const reservations = await pruneReservations(dataDir, prevPool.reservations, prevPool.entries, null, now, ttlMs);
+
+		let blocker: { readonly spec: ResourceSpec; readonly holder: string } | null = null;
+		for (const spec of specs) {
+			const activeHolder = activeHolders.get(spec.name);
+			if (activeHolder !== undefined && activeHolder.toLowerCase() !== normalizedRootKey.toLowerCase()) {
+				blocker = { spec, holder: activeHolder };
+				break;
+			}
+			const reserved = reservations[spec.name];
+			if (reserved !== undefined && reserved.rootKey.toLowerCase() !== normalizedRootKey.toLowerCase()) {
+				blocker = { spec, holder: reserved.rootKey };
+				break;
+			}
+		}
+
+		const existingIdx = prevPool.entries.findIndex((e) => e.rootKey.toLowerCase() === normalizedRootKey.toLowerCase());
+		if (blocker !== null) {
+			const entries = [...prevPool.entries];
+			const reason = `paused for resource ${blocker.spec.raw} (held by ${blocker.holder})`;
+			if (existingIdx >= 0) {
+				const prev = entries[existingIdx]!;
+				const mergedRes = normalizeResources([...prev.resources, ...normalizedRes.value]);
+				entries[existingIdx] = updateEntry(
+					prev,
+					{
+						priority: prev.priority || Boolean(opts?.priority),
+						resources: mergedRes.ok ? mergedRes.value : prev.resources,
+						launch: opts?.launch !== undefined ? mergeAgendaLaunch(prev.launch, opts.launch) : prev.launch,
+						status: "paused_for_resource",
+						pausedForResource: blocker.spec.raw,
+						pausedForResourceAt: now,
+						lastReason: reason,
+					},
+					now,
+				);
+			} else {
+				entries.push({
+					rootKey: normalizedRootKey,
+					priority: Boolean(opts?.priority),
+					after: [],
+					resources: normalizedRes.value,
+					launch: opts?.launch ?? EMPTY_LAUNCH,
+					enqueuedAt: now,
+					status: "paused_for_resource",
+					startedAt: now,
+					pausedForResource: blocker.spec.raw,
+					pausedForResourceAt: now,
+					lastReason: reason,
+					updatedAt: now,
+				});
+			}
+			const nextReservations = dropReservationsForRoot(reservations, normalizedRootKey);
+			const nextPool: PoolState = {
+				...prevPool,
+				entries,
+				reservations: nextReservations,
+				updatedAt: now,
+			};
+			await savePoolState(dataDir, nextPool);
+			return {
+				ok: true,
+				value: {
+					kind: "deferred",
+					resourceName: blocker.spec.name,
+					resourceRaw: blocker.spec.raw,
+					holder: blocker.holder,
+				},
+			};
+		}
+
+		const nextReservations: Record<string, PoolReservation> = { ...reservations };
+		for (const spec of specs) {
+			const own = nextReservations[spec.name];
+			if (own !== undefined && own.rootKey.toLowerCase() === normalizedRootKey.toLowerCase()) {
+				delete nextReservations[spec.name];
+			}
+		}
+		const entries = [...prevPool.entries];
+		if (existingIdx >= 0) {
+			const prev = entries[existingIdx]!;
+			const mergedRes = normalizeResources([...prev.resources, ...normalizedRes.value]);
+			entries[existingIdx] = updateEntry(
+				prev,
+				{
+					resources: mergedRes.ok ? mergedRes.value : prev.resources,
+					status: "running",
+					startedAt: prev.startedAt ?? now,
+					pausedForResource: null,
+					pausedForResourceAt: null,
+					lastReason: null,
+				},
+				now,
+			);
+		}
+		const candidatePool: PoolState = {
+			...prevPool,
+			entries,
+			reservations: nextReservations,
+			updatedAt: now,
+		};
+		if (poolChanged(prevPool, candidatePool)) {
+			await savePoolState(dataDir, candidatePool);
+		}
+		if (opts?.onClaimed !== undefined) await opts.onClaimed();
+		return {
+			ok: true,
+			value: {
+				kind: "claimed",
+				heldResourceNames: specs.map((s) => s.name),
+			},
+		};
+	});
+}
+
+export type DynamicResourceAcquireOutcome =
+	| {
+			readonly kind: "granted";
+			readonly effectiveResources: readonly string[];
+			readonly heldResourceNames: readonly string[];
+	  }
+	| {
+			readonly kind: "deferred";
+			readonly resourceName: string;
+			readonly resourceRaw: string;
+			readonly holder: string;
+			readonly effectiveResources: readonly string[];
+	  };
+
+export async function tryAcquireDynamicResources(
+	dataDir: string,
+	rootKey: string,
+	addResources: readonly string[],
+	launch: AgendaLaunch = EMPTY_LAUNCH,
+	now: Millis = Date.now(),
+	opts?: {
+		readonly existingResources?: readonly string[];
+		readonly priority?: boolean;
+		readonly reservationTtlMs?: number;
+		readonly onGranted?: (effectiveResources: readonly string[]) => Promise<void>;
+	},
+): Promise<Result<DynamicResourceAcquireOutcome, string>> {
+	const ref = parseRef(rootKey);
+	if (ref === null) return { ok: false, error: `Invalid issue reference: ${rootKey}` };
+	const normalizedRootKey = refKey(ref);
+	const normalizedAdd = normalizeResources(addResources);
+	if (!normalizedAdd.ok) return normalizedAdd;
+	if (normalizedAdd.value.length === 0) {
+		return { ok: false, error: "addResources must contain at least one resource tag" };
+	}
+	const addSpecs: ResourceSpec[] = [];
+	const seenAddNames = new Set<string>();
+	for (const raw of normalizedAdd.value) {
+		const parsed = parseResourceSpec(raw);
+		if (!parsed.ok) return parsed;
+		if (!seenAddNames.has(parsed.value.name)) {
+			seenAddNames.add(parsed.value.name);
+			addSpecs.push(parsed.value);
+		}
+	}
+	const ttlMs = opts?.reservationTtlMs ?? DEFAULT_RESERVATION_TTL_MS;
+
+	return withPoolLock(dataDir, async () => {
+		const loaded = await loadPoolState(dataDir, () => now);
+		if (!loaded.ok) return loaded;
+		const prevPool = loaded.value;
+		const existingIdx = prevPool.entries.findIndex((e) => e.rootKey.toLowerCase() === normalizedRootKey.toLowerCase());
+		const prevEntry = existingIdx >= 0 ? prevPool.entries[existingIdx]! : null;
+		const mergedRes = normalizeResources([...(prevEntry?.resources ?? []), ...(opts?.existingResources ?? []), ...normalizedAdd.value]);
+		if (!mergedRes.ok) return mergedRes;
+		const effectiveResources = mergedRes.value;
+
+		const candidateEntries = [...prevPool.entries];
+		if (existingIdx >= 0) {
+			candidateEntries[existingIdx] = { ...prevEntry!, resources: effectiveResources };
+		} else {
+			candidateEntries.push({
+				rootKey: normalizedRootKey,
+				priority: Boolean(opts?.priority),
+				after: [],
+				resources: effectiveResources,
+				launch,
+				enqueuedAt: now,
+				status: "running",
+				startedAt: now,
+				pausedForResource: null,
+				pausedForResourceAt: null,
+				lastReason: null,
+				updatedAt: now,
+			});
+		}
+		const scopeCheck = validateResourceScopesAcrossPool(candidateEntries.flatMap((e) => e.resources));
+		if (!scopeCheck.ok) return scopeCheck;
+
+		const activeHolders = await collectActiveHolders(dataDir, prevPool, normalizedRootKey);
+		const reservations = await pruneReservations(dataDir, prevPool.reservations, prevPool.entries, null, now, ttlMs);
+
+		let blocker: { readonly spec: ResourceSpec; readonly holder: string } | null = null;
+		for (const spec of addSpecs) {
+			const activeHolder = activeHolders.get(spec.name);
+			if (activeHolder !== undefined && activeHolder.toLowerCase() !== normalizedRootKey.toLowerCase()) {
+				blocker = { spec, holder: activeHolder };
+				break;
+			}
+			const reserved = reservations[spec.name];
+			if (reserved !== undefined && reserved.rootKey.toLowerCase() !== normalizedRootKey.toLowerCase()) {
+				blocker = { spec, holder: reserved.rootKey };
+				break;
+			}
+		}
+
+		const entries = [...prevPool.entries];
+		if (blocker !== null) {
+			const reason = `paused for resource ${blocker.spec.raw} (held by ${blocker.holder})`;
+			if (existingIdx >= 0) {
+				const prev = entries[existingIdx]!;
+				entries[existingIdx] = updateEntry(
+					prev,
+					{
+						priority: prev.priority || Boolean(opts?.priority),
+						resources: effectiveResources,
+						launch: mergeAgendaLaunch(prev.launch, launch),
+						status: "paused_for_resource",
+						pausedForResource: blocker.spec.raw,
+						pausedForResourceAt: now,
+						lastReason: reason,
+					},
+					now,
+				);
+			} else {
+				entries.push({
+					rootKey: normalizedRootKey,
+					priority: Boolean(opts?.priority),
+					after: [],
+					resources: effectiveResources,
+					launch,
+					enqueuedAt: now,
+					status: "paused_for_resource",
+					startedAt: now,
+					pausedForResource: blocker.spec.raw,
+					pausedForResourceAt: now,
+					lastReason: reason,
+					updatedAt: now,
+				});
+			}
+			const nextReservations = dropReservationsForRoot(reservations, normalizedRootKey);
+			await savePoolState(dataDir, { ...prevPool, entries, reservations: nextReservations, updatedAt: now });
+			return {
+				ok: true,
+				value: {
+					kind: "deferred",
+					resourceName: blocker.spec.name,
+					resourceRaw: blocker.spec.raw,
+					holder: blocker.holder,
+					effectiveResources,
+				},
+			};
+		}
+
+		const nextReservations: Record<string, PoolReservation> = { ...reservations };
+		for (const spec of addSpecs) {
+			const own = nextReservations[spec.name];
+			if (own !== undefined && own.rootKey.toLowerCase() === normalizedRootKey.toLowerCase()) {
+				delete nextReservations[spec.name];
+			}
+		}
+		if (existingIdx >= 0) {
+			const prev = entries[existingIdx]!;
+			entries[existingIdx] = updateEntry(
+				prev,
+				{
+					priority: prev.priority || Boolean(opts?.priority),
+					resources: effectiveResources,
+					launch: mergeAgendaLaunch(prev.launch, launch),
+					status: "running",
+					startedAt: prev.startedAt ?? now,
+					pausedForResource: null,
+					pausedForResourceAt: null,
+					lastReason: null,
+				},
+				now,
+			);
+		} else {
+			entries.push({
+				rootKey: normalizedRootKey,
+				priority: Boolean(opts?.priority),
+				after: [],
+				resources: effectiveResources,
+				launch,
+				enqueuedAt: now,
+				status: "running",
+				startedAt: now,
+				pausedForResource: null,
+				pausedForResourceAt: null,
+				lastReason: null,
+				updatedAt: now,
+			});
+		}
+		await savePoolState(dataDir, { ...prevPool, entries, reservations: nextReservations, updatedAt: now });
+		if (opts?.onGranted !== undefined) await opts.onGranted(effectiveResources);
+		return {
+			ok: true,
+			value: {
+				kind: "granted",
+				effectiveResources,
+				heldResourceNames: addSpecs.map((s) => s.name),
+			},
+		};
+	});
+}
+
+export async function resourceWaiters(
+	dataDir: string,
+	resourceNames: readonly string[],
+	holderRootKey: string,
+): Promise<readonly string[]> {
+	const wanted = new Set<string>();
+	for (const raw of resourceNames) {
+		const parsed = parseResourceSpec(raw);
+		const name = parsed.ok ? parsed.value.name : raw.trim();
+		if (name !== "") wanted.add(name);
+	}
+	if (wanted.size === 0) return [];
+	const loaded = await loadPoolState(dataDir).catch(() => null);
+	if (loaded === null || !loaded.ok) return [];
+	const holderLower = holderRootKey.toLowerCase();
+	const waiters: string[] = [];
+	for (const entry of loaded.value.entries) {
+		if (entry.rootKey.toLowerCase() === holderLower) continue;
+		if (entry.status === "paused_for_resource") {
+			const pausedSpec = entry.pausedForResource !== null ? parseResourceSpec(entry.pausedForResource) : null;
+			const matchesPaused = pausedSpec?.ok && wanted.has(pausedSpec.value.name);
+			const matchesRes = parseEntryResources(entry).some((s) => wanted.has(s.name));
+			if (matchesPaused || matchesRes) waiters.push(entry.rootKey);
+			continue;
+		}
+		if (entry.status === "queued") {
+			const matchesWhole = parseEntryResources(entry).some((s) => s.mode === "whole" && wanted.has(s.name));
+			const matchesReason =
+				entry.lastReason !== null && [...wanted].some((name) => entry.lastReason!.includes(`waiting on resource ${name}`));
+			if (matchesWhole || matchesReason) waiters.push(entry.rootKey);
+		}
+	}
+	return waiters;
+}
+
+export async function hasResourceWaiters(dataDir: string, resourceNames: readonly string[], holderRootKey: string): Promise<boolean> {
+	return (await resourceWaiters(dataDir, resourceNames, holderRootKey)).length > 0;
 }
 
 function slotLimitFor(entry: PoolEntry, maxParallel: number): number {
@@ -950,6 +1490,8 @@ export async function reconcilePool(options: PoolReconcileOptions): Promise<Resu
 		}
 
 		const entries = [...surviving];
+		const reservationTtlMs = options.reservationTtlMs ?? DEFAULT_RESERVATION_TTL_MS;
+		let nextReservations = await pruneReservations(options.dataDir, prevPool.reservations, entries, agendaStates, ts, reservationTtlMs);
 
 		const claimsByResource = new Map<
 			string,
@@ -981,10 +1523,44 @@ export async function reconcilePool(options: PoolReconcileOptions): Promise<Resu
 		}
 
 		const pausedIndices = new Set<number>();
-		for (const [, contenders] of claimsByResource) {
+		for (const [resName, contenders] of claimsByResource) {
 			const activeContenders = contenders.filter((c) => !pausedIndices.has(c.idx));
-			if (activeContenders.length <= 1) continue;
-			activeContenders.sort((a, b) => {
+			const reserved = nextReservations[resName];
+			if (reserved !== undefined) {
+				for (const intruder of activeContenders) {
+					if (intruder.entry.rootKey.toLowerCase() === reserved.rootKey.toLowerCase()) continue;
+					if (pausedIndices.has(intruder.idx)) continue;
+					const intruderRef = parseRef(intruder.entry.rootKey);
+					if (intruderRef === null) continue;
+					try {
+						await options.pause(intruderRef);
+						pausedIndices.add(intruder.idx);
+						liveAgendaIds.delete(agendaIdForRef(intruderRef));
+						nextReservations = dropReservationsForRoot(nextReservations, intruder.entry.rootKey);
+						entries[intruder.idx] = updateEntry(
+							entries[intruder.idx]!,
+							{
+								status: "paused_for_resource",
+								pausedForResource: intruder.spec.raw,
+								pausedForResourceAt: ts,
+								lastReason: `paused for resource ${intruder.spec.raw} (held by ${reserved.rootKey})`,
+							},
+							ts,
+						);
+						emit({
+							kind: "paused_for_resource",
+							rootKey: intruder.entry.rootKey,
+							resource: intruder.spec.raw,
+							heldBy: reserved.rootKey,
+						});
+					} catch (error) {
+						emit({ kind: "error", rootKey: intruder.entry.rootKey, detail: `pause failed: ${errMsg(error)}` });
+					}
+				}
+			}
+			const remainingContenders = activeContenders.filter((c) => !pausedIndices.has(c.idx));
+			if (remainingContenders.length <= 1) continue;
+			remainingContenders.sort((a, b) => {
 				if (a.enteredAt !== b.enteredAt) return a.enteredAt - b.enteredAt;
 				if (a.entry.priority !== b.entry.priority) return a.entry.priority ? -1 : 1;
 				const aStart = a.entry.startedAt ?? a.entry.enqueuedAt;
@@ -993,8 +1569,8 @@ export async function reconcilePool(options: PoolReconcileOptions): Promise<Resu
 				if (a.entry.enqueuedAt !== b.entry.enqueuedAt) return a.entry.enqueuedAt - b.entry.enqueuedAt;
 				return a.entry.rootKey.localeCompare(b.entry.rootKey);
 			});
-			const winner = activeContenders[0]!;
-			for (const loser of activeContenders.slice(1)) {
+			const winner = remainingContenders[0]!;
+			for (const loser of remainingContenders.slice(1)) {
 				if (pausedIndices.has(loser.idx)) continue;
 				const loserRef = parseRef(loser.entry.rootKey);
 				if (loserRef === null) continue;
@@ -1002,6 +1578,7 @@ export async function reconcilePool(options: PoolReconcileOptions): Promise<Resu
 					await options.pause(loserRef);
 					pausedIndices.add(loser.idx);
 					liveAgendaIds.delete(agendaIdForRef(loserRef));
+					nextReservations = dropReservationsForRoot(nextReservations, loser.entry.rootKey);
 					entries[loser.idx] = updateEntry(
 						entries[loser.idx]!,
 						{
@@ -1037,6 +1614,10 @@ export async function reconcilePool(options: PoolReconcileOptions): Promise<Resu
 			}
 		}
 
+		const effectiveHolder = (resourceName: string): string | undefined => {
+			return heldResources.get(resourceName) ?? nextReservations[resourceName]?.rootKey;
+		};
+
 		const localActiveRootKeys = new Set(entries.map((e) => e.rootKey));
 		for (const tierPriority of [true, false]) {
 			const pausedCandidates = entries
@@ -1060,8 +1641,8 @@ export async function reconcilePool(options: PoolReconcileOptions): Promise<Resu
 				for (const spec of specs) {
 					const needsNow = spec.mode === "whole" || isHoldingResource(spec, agendaState) || entry.pausedForResource === spec.raw;
 					if (!needsNow) continue;
-					const holder = heldResources.get(spec.name);
-					if (holder !== undefined && holder !== entry.rootKey) {
+					const holder = effectiveHolder(spec.name);
+					if (holder !== undefined && holder.toLowerCase() !== entry.rootKey.toLowerCase()) {
 						blocker = { spec, holder };
 						break;
 					}
@@ -1088,6 +1669,9 @@ export async function reconcilePool(options: PoolReconcileOptions): Promise<Resu
 					for (const spec of specs) {
 						if (spec.mode === "whole" || isHoldingResource(spec, agendaState) || entry.pausedForResource === spec.raw) {
 							heldResources.set(spec.name, entry.rootKey);
+							if (spec.mode !== "whole") {
+								nextReservations[spec.name] = { rootKey: entry.rootKey, reservedAt: ts };
+							}
 						}
 					}
 					entries[idx] = updateEntry(
@@ -1163,8 +1747,8 @@ export async function reconcilePool(options: PoolReconcileOptions): Promise<Resu
 				for (const spec of specs) {
 					const needsNow = spec.mode === "whole" || (agendaState !== null && isHoldingResource(spec, agendaState));
 					if (!needsNow) continue;
-					const holder = heldResources.get(spec.name);
-					if (holder !== undefined && holder !== entry.rootKey) {
+					const holder = effectiveHolder(spec.name);
+					if (holder !== undefined && holder.toLowerCase() !== entry.rootKey.toLowerCase()) {
 						resourceBlocker = { spec, holder };
 						break;
 					}
@@ -1224,14 +1808,17 @@ export async function reconcilePool(options: PoolReconcileOptions): Promise<Resu
 			}
 		}
 
-		const nextPool: PoolState = {
+		const candidatePool: PoolState = {
 			version: POOL_STATE_VERSION,
 			maxParallel: prevPool.maxParallel,
 			entries,
-			updatedAt: poolChanged(prevPool, { ...prevPool, entries }) ? ts : prevPool.updatedAt,
+			reservations: nextReservations,
+			updatedAt: prevPool.updatedAt,
 		};
+		const changed = poolChanged(prevPool, candidatePool);
+		const nextPool: PoolState = changed ? { ...candidatePool, updatedAt: ts } : candidatePool;
 
-		if (poolChanged(prevPool, nextPool)) {
+		if (changed) {
 			await savePoolState(options.dataDir, nextPool);
 		}
 

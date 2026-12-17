@@ -5,9 +5,10 @@ import { type Ref, refKey, type TallyGraph } from "../../skills/gh-contract/src/
 import { initPendingAgenda, newItem, parkAgendaForExternalDeps, pauseAgenda } from "../src/domain/machine.ts";
 import { AGENDA_STATE_VERSION, type AgendaState, EMPTY_LAUNCH, type TransitStage } from "../src/domain/types.ts";
 import { serveLauncher } from "../src/launcher/server.ts";
-import { preflightQueueAdd } from "../src/runtime/cli.ts";
+import { haltAgenda, preflightQueueAdd } from "../src/runtime/cli.ts";
 import {
 	enqueuePoolEntry,
+	hasResourceWaiters,
 	isHoldingResource,
 	loadPoolState,
 	POOL_STATE_VERSION,
@@ -22,6 +23,8 @@ import {
 	savePoolState,
 	setPoolMaxParallel,
 	startPoolScheduler,
+	tryAcquireDynamicResources,
+	tryClaimOrDeferResources,
 } from "../src/runtime/pool.ts";
 import {
 	type AgendaLock,
@@ -1922,5 +1925,297 @@ for (;;) {
 		} finally {
 			await rig.cleanup();
 		}
+	});
+
+	test("soft reservations protect woken paused_for_resource trees during 2PL reacquisition, expire on TTL, and clear on removal/block", async () => {
+		const dataDir = dir("reservations-lifecycle");
+		const rig = createFakeDaemonRig(dataDir);
+		try {
+			const legacyNoRes = parsePoolState({
+				version: POOL_STATE_VERSION,
+				maxParallel: 2,
+				entries: [],
+				updatedAt: 1,
+			});
+			expect(legacyNoRes.ok).toBe(true);
+			if (!legacyNoRes.ok) throw new Error(legacyNoRes.error);
+			expect(legacyNoRes.value.reservations).toEqual({});
+
+			const badRes = parsePoolState({
+				version: POOL_STATE_VERSION,
+				maxParallel: 2,
+				entries: [],
+				reservations: { "soroic:acceptance": { rootKey: "acme/app#1", reservedAt: 10 } },
+				updatedAt: 1,
+			});
+			expect(badRes.ok).toBe(false);
+
+			await setPoolMaxParallel({ dataDir, maxParallel: 4, now: () => 10 });
+			expect((await enqueuePoolEntry({ dataDir, reference: "acme/app#1", resources: ["soroic:acceptance"], now: () => 20 })).ok).toBe(true);
+			expect((await enqueuePoolEntry({ dataDir, reference: "acme/app#2", resources: ["soroic:acceptance"], now: () => 30 })).ok).toBe(true);
+			expect((await enqueuePoolEntry({ dataDir, reference: "acme/app#3", resources: ["soroic:acceptance"], now: () => 40 })).ok).toBe(true);
+
+			const boot = await reconcilePool({
+				dataDir,
+				spawn: rig.spawn,
+				pause: rig.pause,
+				isIssueClosed: async () => false,
+				now: () => 50,
+			});
+			expect(boot.ok).toBe(true);
+			expect(rig.spawned).toEqual(["acme/app#1", "acme/app#2", "acme/app#3"]);
+
+			await saveAgendaState(
+				dataDir,
+				withTransit(makeState(1), { kind: "collecting_evidence", target: "acme/app#1", reasons: ["need"], nextActions: [] }, 60),
+			);
+			await saveAgendaState(
+				dataDir,
+				withTransit(makeState(2), { kind: "collecting_evidence", target: "acme/app#2", reasons: ["need"], nextActions: [] }, 70),
+			);
+			await saveAgendaState(dataDir, withTransit(makeState(3), { kind: "waiting_ci", reasons: ["ci"] }, 75));
+
+			const contend = await reconcilePool({
+				dataDir,
+				spawn: rig.spawn,
+				pause: rig.pause,
+				isIssueClosed: async () => false,
+				now: () => 80,
+			});
+			expect(contend.ok).toBe(true);
+			expect(rig.paused).toEqual(["acme/app#2"]);
+			expect(await hasResourceWaiters(dataDir, ["soroic"], "acme/app#1")).toBe(true);
+			expect(await hasResourceWaiters(dataDir, ["gpu"], "acme/app#1")).toBe(false);
+
+			await saveAgendaState(dataDir, withTransit(makeState(1), { kind: "publishing_evidence", target: "acme/app#1", reason: "ok" }, 100));
+
+			const wake2 = await reconcilePool({
+				dataDir,
+				spawn: rig.spawn,
+				pause: rig.pause,
+				isIssueClosed: async () => false,
+				now: () => 110,
+			});
+			expect(wake2.ok).toBe(true);
+			if (!wake2.ok) throw new Error(wake2.error);
+			expect(wake2.value.actions.some((a) => a.kind === "resumed_from_resource" && a.rootKey === "acme/app#2")).toBe(true);
+			expect(wake2.value.state.reservations?.soroic).toEqual({ rootKey: "acme/app#2", reservedAt: 110 });
+
+			await saveAgendaState(dataDir, withTransit(makeState(2), { kind: "beginning_queue_transaction", prs: [makeRef(20)] }, 120));
+
+			const hijackAttempt = await tryClaimOrDeferResources(dataDir, "acme/app#3", ["soroic:acceptance"], 130);
+			expect(hijackAttempt.ok).toBe(true);
+			if (!hijackAttempt.ok) throw new Error(hijackAttempt.error);
+			expect(hijackAttempt.value).toEqual({
+				kind: "deferred",
+				resourceName: "soroic",
+				resourceRaw: "soroic:acceptance",
+				holder: "acme/app#2",
+			});
+
+			const ownerClaim = await tryClaimOrDeferResources(dataDir, "acme/app#2", ["soroic:acceptance"], 140);
+			expect(ownerClaim.ok).toBe(true);
+			if (!ownerClaim.ok) throw new Error(ownerClaim.error);
+			expect(ownerClaim.value).toEqual({ kind: "claimed", heldResourceNames: ["soroic"] });
+			const afterConsume = await loadPoolState(dataDir);
+			expect(afterConsume.ok && afterConsume.value.reservations?.soroic).toBeUndefined();
+
+			const poolBeforeTtl = await loadPoolState(dataDir);
+			if (!poolBeforeTtl.ok) throw new Error(poolBeforeTtl.error);
+			await savePoolState(dataDir, {
+				...poolBeforeTtl.value,
+				reservations: { soroic: { rootKey: "acme/app#2", reservedAt: 1_000 } },
+			});
+			const expiredTick = await reconcilePool({
+				dataDir,
+				spawn: rig.spawn,
+				pause: rig.pause,
+				isIssueClosed: async () => false,
+				reservationTtlMs: 500,
+				now: () => 2_000,
+			});
+			expect(expiredTick.ok).toBe(true);
+			if (!expiredTick.ok) throw new Error(expiredTick.error);
+			expect(expiredTick.value.state.reservations?.soroic).toBeUndefined();
+
+			const poolBeforeRm = await loadPoolState(dataDir);
+			if (!poolBeforeRm.ok) throw new Error(poolBeforeRm.error);
+			await savePoolState(dataDir, {
+				...poolBeforeRm.value,
+				reservations: { soroic: { rootKey: "acme/app#2", reservedAt: 2_100 } },
+			});
+			const removed = await removePoolEntry({ dataDir, reference: "acme/app#2", now: () => 2_200 });
+			expect(removed.ok && removed.value.removed).toBe(true);
+			expect(removed.ok && removed.value.state.reservations?.soroic).toBeUndefined();
+		} finally {
+			await rig.cleanup();
+		}
+	});
+
+	test("enqueuePoolEntry, preflightQueueAdd, and tryAcquireDynamicResources enforce cross-pool resource scopes, repoResources defaults, and monotonic union", async () => {
+		const dataDir = dir("scope-and-defaults");
+		const repoResources = { "acme/e2e": ["soroic:acceptance"] };
+
+		const added1 = await enqueuePoolEntry({
+			dataDir,
+			reference: "acme/e2e#10",
+			repoResources,
+			now: () => 100,
+		});
+		expect(added1.ok).toBe(true);
+		if (!added1.ok) throw new Error(added1.error);
+		expect(added1.value.entry.resources).toEqual(["soroic:acceptance"]);
+
+		const unioned = await enqueuePoolEntry({
+			dataDir,
+			reference: "acme/e2e#10",
+			resources: ["gpu-0:acceptance"],
+			now: () => 110,
+		});
+		expect(unioned.ok).toBe(true);
+		if (!unioned.ok) throw new Error(unioned.error);
+		expect(unioned.value.entry.resources).toEqual(["soroic:acceptance", "gpu-0:acceptance"]);
+
+		const conflictTransit = await enqueuePoolEntry({
+			dataDir,
+			reference: "acme/app#11",
+			resources: ["soroic:transit"],
+			now: () => 120,
+		});
+		expect(conflictTransit.ok).toBe(false);
+		if (conflictTransit.ok) throw new Error("expected scope conflict");
+		expect(conflictTransit.error).toContain("conflicting resource scopes");
+
+		const conflictWhole = await preflightQueueAdd({
+			dataDir,
+			reference: "acme/app#12",
+			cliResources: ["soroic"],
+			cliLaunch: EMPTY_LAUNCH,
+			skipPreflight: true,
+		});
+		expect(conflictWhole.ok).toBe(false);
+
+		const preflightWithDefaults = await preflightQueueAdd({
+			dataDir,
+			reference: "acme/e2e#13",
+			repoResources,
+			cliLaunch: EMPTY_LAUNCH,
+			skipPreflight: true,
+		});
+		expect(preflightWithDefaults.ok).toBe(true);
+		if (!preflightWithDefaults.ok) throw new Error(preflightWithDefaults.error);
+		expect(preflightWithDefaults.value.resources).toEqual(["soroic:acceptance"]);
+
+		const dynConflict = await tryAcquireDynamicResources(dataDir, "acme/app#14", ["soroic:transit"], EMPTY_LAUNCH, 130);
+		expect(dynConflict.ok).toBe(false);
+		if (dynConflict.ok) throw new Error("expected dynamic scope conflict");
+		expect(dynConflict.error).toContain("conflicting resource scopes");
+	});
+
+	test("haltAgenda releaseLocks releases uncommitted 2PL locks on resource pause while preserving default pause, and CLI ls/queue ls --json expose observability metrics", async () => {
+		const dataDir = dir("halt-release-and-cli-metrics");
+		const r = makeRef(42);
+		const stBase = makeState(42, {
+			resources: ["soroic:acceptance"],
+		});
+		const stWithMetrics: AgendaState = {
+			...stBase,
+			status: "running",
+			transit: {
+				...stBase.transit,
+				stage: { kind: "collecting_evidence", target: refKey(r), reasons: ["need"], nextActions: [] },
+				acceptanceCycles: 2,
+				dynamicFindings: 3,
+				dynamicFindingsByRepo: { "acme/app": 2, "acme/lib": 1 },
+				upstreamIssuesFiled: 1,
+				resourceHeldSince: 1_700_000_000_000,
+			},
+		};
+		await saveAgendaState(dataDir, stWithMetrics);
+		await enqueuePoolEntry({ dataDir, reference: refKey(r), resources: ["soroic:acceptance"], now: () => 100 });
+
+		const configPath = join(dataDir, "conductor.yml");
+		writeFileSync(configPath, `dataDir: ${JSON.stringify(dataDir)}\nlauncher:\n  linkPort: 1\n`);
+
+		const lsJson = await runCli(["ls", "--config", configPath, "--json"]);
+		expect(lsJson.code).toBe(0);
+		const lsRows = JSON.parse(lsJson.stdout) as Array<{
+			rootKey: string;
+			resources: string[];
+			acceptanceCycles: number;
+			dynamicFindings: number;
+			resourceHeldSince: number | null;
+		}>;
+		expect(lsRows[0]).toMatchObject({
+			rootKey: "acme/app#42",
+			resources: ["soroic:acceptance"],
+			acceptanceCycles: 2,
+			dynamicFindings: 3,
+			resourceHeldSince: 1_700_000_000_000,
+		});
+
+		const queueLsJson = await runCli(["queue", "ls", "--config", configPath, "--json"]);
+		expect(queueLsJson.code).toBe(0);
+		const queueParsed = JSON.parse(queueLsJson.stdout) as {
+			entries: Array<{
+				rootKey: string;
+				acceptanceCycles: number;
+				dynamicFindings: number;
+				resourceHeldSince: number | null;
+			}>;
+		};
+		expect(queueParsed.entries[0]).toMatchObject({
+			rootKey: "acme/app#42",
+			acceptanceCycles: 2,
+			dynamicFindings: 3,
+			resourceHeldSince: 1_700_000_000_000,
+		});
+
+		const released: string[] = [];
+		const fakeContract = {
+			loadGraph: async (): Promise<TallyGraph> => ({
+				root: r,
+				rootKey: refKey(r),
+				rootTitle: "t",
+				rootState: "OPEN",
+				rootLabels: ["ghc"],
+				rootBody: "",
+				rootDependsOn: [],
+				isTree: false,
+				transitBranch: "tree/acme-app-42",
+				repos: [r.repo],
+				plannedRepos: [r.repo],
+				nodes: [],
+				integrationNode: null,
+				lintErrors: [],
+			}),
+			openHeldTransitPrs: async () => [makeRef(900)],
+			releaseTransitTransaction: async (prs: readonly Ref[]) => {
+				released.push(...prs.map(refKey));
+			},
+		};
+
+		const normalPause = await haltAgenda({
+			dataDir,
+			ref: r,
+			mode: "pause",
+			force: false,
+			graceMs: 1_000,
+			contract: fakeContract,
+		});
+		expect(normalPause.kind).toBe("paused");
+		expect(released).toEqual([]);
+
+		const resourcePause = await haltAgenda({
+			dataDir,
+			ref: r,
+			mode: "pause",
+			force: false,
+			graceMs: 1_000,
+			releaseLocks: true,
+			contract: fakeContract,
+		});
+		expect(resourcePause.kind).toBe("paused");
+		expect(released).toEqual(["acme/app#900"]);
 	});
 });

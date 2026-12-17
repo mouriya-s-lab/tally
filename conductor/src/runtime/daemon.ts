@@ -4,6 +4,7 @@ import {
 	codeRepo,
 	collectExternalDependencies,
 	createTickCache,
+	hasBugLabel,
 	hasGhcLabel,
 	type IssueData,
 	isRootText,
@@ -26,9 +27,16 @@ import {
 	type TransitAssessment,
 	type TreeLandOutcome,
 } from "../../../skills/gh-contract/src/contract/index.ts";
-import { harnessForRole } from "../domain/dsl.ts";
+import {
+	harnessForRole,
+	normalizeResources,
+	parseResourceSpec,
+	type ResourceSpec,
+	validateResourceScopesAcrossPool,
+} from "../domain/dsl.ts";
 import { applyMetaToLaunch, mergeAgendaLaunch, parseIssueConductorMeta } from "../domain/issue-meta.ts";
 import {
+	acceptanceCircuitBreakReason,
 	applyResult,
 	deriveAgendaStatus,
 	detectWaitStall,
@@ -44,6 +52,8 @@ import {
 	planEffects,
 	reconcileItem,
 	reconcileTransit,
+	recordDynamicFinding,
+	recordUpstreamFiled,
 	resumeWaitTimestamps,
 	syncGraph,
 	unsettledItems,
@@ -63,11 +73,19 @@ import {
 	type Result,
 	type SeatRole,
 } from "../domain/types.ts";
-import type { EvidenceInput, SeatHost, SeatLaunchRequest, SeatOutcome } from "../ports/seat-host.ts";
+import type { AcquireResourceOutcome, EvidenceInput, SeatHost, SeatLaunchRequest, SeatOutcome } from "../ports/seat-host.ts";
 import type { TallyContractPort } from "../ports/tally-contract.ts";
 import type { PreparedWorktree, WorktreeManager, WorktreeSpec } from "../ports/worktrees.ts";
-import { expandPath } from "./config.ts";
-import { enqueuePoolEntry, loadPoolState, notifyLauncherPoolTick } from "./pool.ts";
+import { defaultResourcesForRepo, expandPath } from "./config.ts";
+import {
+	enqueuePoolEntry,
+	isHoldingResource,
+	loadPoolState,
+	notifyLauncherPoolTick,
+	resourceWaiters,
+	tryAcquireDynamicResources,
+	tryClaimOrDeferResources,
+} from "./pool.ts";
 import {
 	type AgendaEvent,
 	acquireAgendaLock,
@@ -88,6 +106,8 @@ export type DaemonOptions = {
 	readonly worktrees?: WorktreeManager;
 	readonly launch?: AgendaLaunch;
 	readonly configLaunch?: AgendaLaunch;
+	readonly resources?: readonly string[];
+	readonly repoResources?: Readonly<Record<string, readonly string[]>>;
 	readonly launcherLinkPort?: number | null;
 	readonly once?: boolean;
 	readonly now?: () => Millis;
@@ -191,6 +211,13 @@ function seatResult(outcome: SeatOutcome): Extract<EffectResult, { readonly kind
 					sessionId: outcome.sessionId,
 				};
 			}
+			if (outcome.handoff.kind === "acquire_resource_wait") {
+				return {
+					kind: "aborted",
+					reason: "",
+					sessionId: outcome.sessionId,
+				};
+			}
 			return {
 				kind: "handed_off",
 				submittedPr: outcome.handoff.kind === "submit" ? outcome.handoff.prRef : null,
@@ -201,6 +228,168 @@ function seatResult(outcome: SeatOutcome): Extract<EffectResult, { readonly kind
 		case "aborted":
 			return { kind: "aborted", reason: outcome.reason, sessionId: outcome.sessionId };
 	}
+}
+
+function mergeNormalizedResources(...lists: readonly (readonly string[] | undefined)[]): readonly string[] {
+	const out: string[] = [];
+	const seen = new Set<string>();
+	for (const list of lists) {
+		if (list === undefined) continue;
+		for (const raw of list) {
+			const parsed = parseResourceSpec(raw);
+			if (!parsed.ok || seen.has(parsed.value.raw)) continue;
+			seen.add(parsed.value.raw);
+			out.push(parsed.value.raw);
+		}
+	}
+	return out;
+}
+
+function parseResourcesSilent(resources: readonly string[]): readonly ResourceSpec[] {
+	const out: ResourceSpec[] = [];
+	for (const raw of resources) {
+		const parsed = parseResourceSpec(raw);
+		if (parsed.ok) out.push(parsed.value);
+	}
+	return out;
+}
+
+function holdingResourceSpecs(resources: readonly string[], currentState: AgendaState): readonly ResourceSpec[] {
+	return parseResourcesSilent(resources).filter((spec) => isHoldingResource(spec, currentState));
+}
+
+function projectStateForEffect(currentState: AgendaState, effect: ConductorEffect): AgendaState {
+	if (effect.kind !== "launch_seat") return currentState;
+	return {
+		...currentState,
+		activeSeats: {
+			...currentState.activeSeats,
+			__projected__: {
+				seatId: "__projected__",
+				targetKey: effect.targetKey,
+				role: effect.role,
+				harness: { kind: "omp", profile: "tally" },
+				worktree: "",
+				sessionId: null,
+				pid: null,
+				revision: effect.revision,
+				startedAt: currentState.updatedAt,
+			},
+		},
+	};
+}
+
+function matchingResourceSpecsForEffect(
+	resources: readonly string[],
+	currentState: AgendaState,
+	effect: ConductorEffect,
+): readonly ResourceSpec[] {
+	const projected = projectStateForEffect(currentState, effect);
+	return holdingResourceSpecs(resources, projected);
+}
+
+const META_FENCE_RE = /^\s*(```|~~~)/;
+
+function formatYamlScalar(value: string): string {
+	return /^[A-Za-z0-9._/:@+-]+$/.test(value) ? value : JSON.stringify(value);
+}
+
+function formatConductorMetaYaml(rec: Readonly<Record<string, unknown>>): string {
+	const lines: string[] = [];
+	for (const [k, v] of Object.entries(rec)) {
+		if (v === undefined || v === null) continue;
+		if (typeof v === "string") {
+			lines.push(`${k}: ${formatYamlScalar(v)}`);
+		} else if (Array.isArray(v)) {
+			if (v.length === 0) {
+				lines.push(`${k}: []`);
+			} else {
+				lines.push(`${k}:`);
+				for (const item of v) {
+					lines.push(`  - ${typeof item === "string" ? formatYamlScalar(item) : JSON.stringify(item)}`);
+				}
+			}
+		} else if (typeof v === "object") {
+			const entries = Object.entries(v as Record<string, unknown>);
+			if (entries.length === 0) {
+				lines.push(`${k}: {}`);
+			} else {
+				lines.push(`${k}:`);
+				for (const [subK, subV] of entries) {
+					const keyOut = /^[A-Za-z0-9._/@-]+$/.test(subK) ? subK : JSON.stringify(subK);
+					lines.push(`  ${keyOut}: ${JSON.stringify(subV)}`);
+				}
+			}
+		} else {
+			lines.push(`${k}: ${JSON.stringify(v)}`);
+		}
+	}
+	return lines.join("\n");
+}
+
+function injectConductorResourcesIntoBody(body: string, resources: readonly string[]): string {
+	if (resources.length === 0) return body;
+	const parts = body.split(/(\r?\n)/);
+	const spans: { readonly start: number; readonly end: number; readonly payload: string }[] = [];
+	let offset = 0;
+	let fence: string | null = null;
+	const openOutside: { readonly start: number; readonly end: number }[] = [];
+	let segStart = 0;
+	let inOutside = true;
+	for (let i = 0; i < parts.length; i += 2) {
+		const line = parts[i] ?? "";
+		const eol = parts[i + 1] ?? "";
+		const lineEnd = offset + line.length + eol.length;
+		const m = META_FENCE_RE.exec(line);
+		if (m !== null) {
+			const marker = m[1]!;
+			if (fence === null) {
+				if (inOutside && offset > segStart) openOutside.push({ start: segStart, end: offset });
+				fence = marker;
+				inOutside = false;
+			} else if (fence === marker) {
+				fence = null;
+				inOutside = true;
+				segStart = lineEnd;
+			}
+		}
+		offset = lineEnd;
+	}
+	if (inOutside && offset > segStart) openOutside.push({ start: segStart, end: offset });
+
+	const re = /<!--\s*tally-conductor\b([\s\S]*?)-->/g;
+	for (const seg of openOutside) {
+		const slice = body.slice(seg.start, seg.end);
+		for (const match of slice.matchAll(re)) {
+			const idx = match.index ?? 0;
+			spans.push({
+				start: seg.start + idx,
+				end: seg.start + idx + match[0].length,
+				payload: (match[1] ?? "").trim(),
+			});
+		}
+	}
+
+	if (spans.length === 0) {
+		const yamlBlock = formatConductorMetaYaml({ resources });
+		const trimmed = body.trimEnd();
+		return `${trimmed === "" ? "" : `${trimmed}\n\n`}<!-- tally-conductor\n${yamlBlock}\n-->`;
+	}
+
+	const last = spans[spans.length - 1]!;
+	let parsed: unknown = {};
+	if (last.payload !== "") {
+		try {
+			parsed = Bun.YAML.parse(last.payload);
+		} catch {
+			parsed = {};
+		}
+	}
+	const baseRec: Record<string, unknown> =
+		typeof parsed === "object" && parsed !== null && !Array.isArray(parsed) ? { ...(parsed as Record<string, unknown>) } : {};
+	const mergedBlock = { ...baseRec, resources: [...resources] };
+	const replacement = `<!-- tally-conductor\n${formatConductorMetaYaml(mergedBlock)}\n-->`;
+	return `${body.slice(0, last.start)}${replacement}${body.slice(last.end)}`;
 }
 
 function inTreeKeySet(g: TallyGraph): ReadonlySet<string> {
@@ -403,7 +592,21 @@ type PendingPrOpen = {
 
 type PendingFiledNode = {
 	readonly node: TallyNodeSpec;
+	readonly repo: string;
+	readonly fromAcceptance: boolean;
 };
+
+type DynamicFindingWarning =
+	| {
+			readonly kind: "dynamic_findings_warning";
+			readonly detail: string;
+			readonly data: Readonly<Record<string, unknown>>;
+	  }
+	| {
+			readonly kind: "repeated_repo_rework_warning";
+			readonly detail: string;
+			readonly data: Readonly<Record<string, unknown>>;
+	  };
 
 type WaitingQueuePr = {
 	readonly pr: Ref;
@@ -483,7 +686,17 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 	const filedUpstreamByKey = new Map<string, { readonly issueKey: string; readonly url: string; readonly title: string }>();
 	const inflight = new Map<string, ConductorEffect["kind"]>();
 	const seats = new Map<string, ActiveSeat>();
+	const currentlyHeldResourceNames = new Set<string>();
+	let pendingUpstreamFiledCount = 0;
+	let resourceHoldWarnedAt: Millis | null = null;
+	let circuitBreakEmittedForKey: string | null = null;
+	let deferredResourceWait: {
+		readonly resources: readonly string[];
+		readonly reason: string;
+		readonly sessionId: string | null;
+	} | null = null;
 	let exitedWaitingExternalDeps = false;
+	let exitedForResource = false;
 	const report = (result: EffectResult): void => {
 		results.push(result);
 		triggerWake();
@@ -580,12 +793,16 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 		if (existing === undefined) {
 			if (!registerIfMissing) return;
 			const rootMetaParsed = graph?.rootBody !== undefined ? parseIssueConductorMeta(graph.rootBody) : null;
-			const rootResources = rootMetaParsed?.ok && rootMetaParsed.value !== null ? rootMetaParsed.value.resources : [];
+			const rootResources = mergeNormalizedResources(
+				state.resources,
+				rootMetaParsed?.ok && rootMetaParsed.value !== null ? rootMetaParsed.value.resources : undefined,
+			);
 			await enqueuePoolEntry({
 				dataDir: options.dataDir,
 				reference: rootKey,
 				...(filtered.length > 0 ? { after: filtered } : {}),
 				...(rootResources.length > 0 ? { resources: rootResources } : {}),
+				...(options.repoResources !== undefined ? { repoResources: options.repoResources } : {}),
 				launch: rootEffectiveLaunch,
 				now,
 			}).catch(() => {});
@@ -641,14 +858,45 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 		s: AgendaState,
 		g: TallyGraph,
 		activePolicy: ConductorPolicy,
-	): { readonly state: AgendaState; readonly graph: TallyGraph } => {
-		if (pendingFiledNodes.length === 0) return { state: s, graph: g };
+	): { readonly state: AgendaState; readonly graph: TallyGraph; readonly warnings: readonly DynamicFindingWarning[] } => {
+		if (pendingFiledNodes.length === 0) return { state: s, graph: g, warnings: [] };
 		let nextGraph = g;
+		let nextState = s;
 		const items = { ...s.items };
 		let nextWaitingOn = s.waitingOn;
+		const warnings: DynamicFindingWarning[] = [];
 		for (const entry of pendingFiledNodes.splice(0)) {
 			nextGraph = insertNodeIntoGraph(nextGraph, entry.node);
 			if (entry.node.kind === "integration") continue;
+			const recorded = recordDynamicFinding(nextState, entry.repo, entry.fromAcceptance, now());
+			nextState = recorded.state;
+			const isStandaloneBug = hasBugLabel(nextGraph.rootLabels) && !nextGraph.isTree;
+			const findingsThreshold = isStandaloneBug ? 2 : 3;
+			if (nextState.transit.dynamicFindings >= findingsThreshold) {
+				warnings.push({
+					kind: "dynamic_findings_warning",
+					detail: `dynamic findings reached ${nextState.transit.dynamicFindings} (threshold ${findingsThreshold} for ${isStandaloneBug ? "standalone bug" : "plan tree"}) via ${entry.node.key}`,
+					data: {
+						dynamicFindings: nextState.transit.dynamicFindings,
+						threshold: findingsThreshold,
+						isStandaloneBug,
+						repo: entry.repo,
+						issueKey: entry.node.key,
+					},
+				});
+			}
+			if (recorded.isRepeatedRepoRework) {
+				warnings.push({
+					kind: "repeated_repo_rework_warning",
+					detail: `repeated dynamic findings in ${entry.repo}: count=${recorded.repoCount} via ${entry.node.key}`,
+					data: {
+						repo: entry.repo,
+						repoCount: recorded.repoCount,
+						dynamicFindingsByRepo: nextState.transit.dynamicFindingsByRepo,
+						issueKey: entry.node.key,
+					},
+				});
+			}
 			if (items[entry.node.key] !== undefined) continue;
 			const created = newItem(entry.node.key, now());
 			const inTreeKeys = inTreeKeySet(nextGraph);
@@ -673,7 +921,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 				);
 			}
 		}
-		let nextState: AgendaState = { ...s, items, waitingOn: nextWaitingOn };
+		nextState = { ...nextState, items, waitingOn: nextWaitingOn };
 		const unmerged = unsettledItems(nextState);
 		if (unmerged.length > 0) {
 			nextState = {
@@ -683,28 +931,41 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 			waitingQueuePrs = [];
 			dirtyTransit = false;
 		}
-		return { state: nextState, graph: nextGraph };
+		return { state: nextState, graph: nextGraph, warnings };
 	};
 
 	try {
 		await options.seatHost.discardStale(agendaId);
 		const loaded = await loadAgendaState(options.dataDir, agendaId);
+		const initialPool = await loadPoolState(options.dataDir, now).catch(() => null);
+		const initialPoolEntry = initialPool?.ok
+			? initialPool.value.entries.find((e) => e.rootKey.toLowerCase() === rootKey.toLowerCase())
+			: undefined;
+		const initialRepoDefaults = defaultResourcesForRepo(options.repoResources, repoKey(options.rootRef.repo));
 		if (loaded.ok && loaded.value !== null) {
 			persistedBaseLaunch = mergeAgendaLaunch(configLaunch, loaded.value.launch);
 			rootEffectiveLaunch = expandLaunchPaths(mergeAgendaLaunch(persistedBaseLaunch, cliLaunch));
 			const startedAt = now();
 			const baseState = loaded.value.status === "paused" ? resumeWaitTimestamps(loaded.value, startedAt) : loaded.value;
+			const mergedResources = mergeNormalizedResources(
+				baseState.resources,
+				options.resources,
+				initialPoolEntry?.resources,
+				initialRepoDefaults,
+			);
 			state = {
 				...baseState,
 				status: "running",
 				pausedAt: null,
 				launch: rootEffectiveLaunch,
+				resources: mergedResources,
 				activeSeats: {},
 				updatedAt: startedAt,
 			};
 		} else {
 			if (!loaded.ok) await emit("state_reset", loaded.error);
-			state = initPendingAgenda(agendaId, rootKey, now(), rootEffectiveLaunch);
+			const initialResources = mergeNormalizedResources(options.resources, initialPoolEntry?.resources, initialRepoDefaults);
+			state = initPendingAgenda(agendaId, rootKey, now(), rootEffectiveLaunch, initialResources);
 		}
 		await persist(state);
 		await emit("daemon_started", `root=${rootKey} pid=${process.pid}`);
@@ -736,7 +997,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 			};
 
 		const fileIssueFor =
-			(seatTargetKey: string, defaultRepo: Repo, allowedRepos: readonly Repo[], rootRef: Ref, g: TallyGraph) =>
+			(seatTargetKey: string, role: SeatRole, defaultRepo: Repo, allowedRepos: readonly Repo[], rootRef: Ref, g: TallyGraph) =>
 			async (input: { readonly repo: Repo | null; readonly title: string; readonly body: string }): Promise<Result<string, string>> => {
 				const targetRepo = input.repo ?? defaultRepo;
 				const currentGraph = graph ?? g;
@@ -769,7 +1030,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 						body: input.body,
 					});
 					seatFiledIssue.add(seatTargetKey);
-					pendingFiledNodes.push({ node: created.node });
+					pendingFiledNodes.push({ node: created.node, repo: repoKey(targetRepo), fromAcceptance: role === "acceptance" });
 					await emit("child_issue_filed", created.node.key, seatTargetKey, {
 						url: created.node.url,
 						title: created.node.title,
@@ -788,9 +1049,16 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 				}
 			};
 
+		const UPSTREAM_WAIT_NOTICE = "严禁在 shell 内轮询等待上游单关闭，请立即调用 tally_wait_upstream 挂起放锁。";
+
 		const fileUpstreamIssueFor =
 			(seatTargetKey: string, role: SeatRole, seatRepo: Repo, g: TallyGraph) =>
-			async (input: { readonly repo: Repo; readonly title: string; readonly body: string }): Promise<Result<string, string>> => {
+			async (input: {
+				readonly repo: Repo;
+				readonly title: string;
+				readonly body: string;
+				readonly resources: readonly string[];
+			}): Promise<Result<string, string>> => {
 				const currentGraph = graph ?? g;
 				const plannedRepos = currentGraph.plannedRepos;
 				if (sameRepo(input.repo, seatRepo)) {
@@ -816,6 +1084,23 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 						error: `Standalone upstream issue body ## 上下文 **Repo** (${repoKey(declaredRepo)}) must match target repository ${repoKey(input.repo)}.`,
 					};
 				}
+				const parsedInputMeta = parseIssueConductorMeta(input.body);
+				if (!parsedInputMeta.ok) {
+					return { ok: false, error: `Invalid tally-conductor metadata in upstream issue body: ${parsedInputMeta.error}` };
+				}
+				const combinedRes = normalizeResources([
+					...input.resources,
+					...defaultResourcesForRepo(options.repoResources, repoKey(input.repo)),
+					...(parsedInputMeta.value?.resources ?? []),
+				]);
+				if (!combinedRes.ok) return combinedRes;
+				const effectiveResources = combinedRes.value;
+				if (effectiveResources.length > 0) {
+					const currentPool = await loadPoolState(options.dataDir, now).catch(() => null);
+					const poolRes = currentPool?.ok ? currentPool.value.entries.flatMap((e) => e.resources) : [];
+					const scopeCheck = validateResourceScopesAcrossPool([...poolRes, ...effectiveResources]);
+					if (!scopeCheck.ok) return scopeCheck;
+				}
 				const dedupKey = `${repoKey(input.repo).toLowerCase()}\0${input.title.trim()}`;
 				const existing = filedUpstreamByKey.get(dedupKey);
 				if (existing !== undefined) {
@@ -827,11 +1112,14 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 							issueKey: existing.issueKey,
 							url: existing.url,
 							title: existing.title,
+							resources: effectiveResources,
 							deduplicated: true,
 							enqueued: true,
+							notice: UPSTREAM_WAIT_NOTICE,
 						}),
 					};
 				}
+				const effectiveBody = effectiveResources.length > 0 ? injectConductorResourcesIntoBody(input.body, effectiveResources) : input.body;
 				const inTreeKeysLower = new Set<string>([
 					currentGraph.rootKey.toLowerCase(),
 					...currentGraph.nodes.map((n) => n.key.toLowerCase()),
@@ -842,7 +1130,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 					created = await contract.createStandaloneIssue({
 						repo: input.repo,
 						title: input.title,
-						body: input.body,
+						body: effectiveBody,
 						forbidDependsOn: inTreeKeysLower,
 						bug: true,
 					});
@@ -863,17 +1151,19 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 				const parsedNewMeta = parseIssueConductorMeta(created.issue.body);
 				const newMeta = parsedNewMeta.ok ? parsedNewMeta.value : null;
 				const upstreamLaunch = expandLaunchPaths(applyMetaToLaunch(rootEffectiveLaunch, newMeta));
-				const upstreamResources = newMeta !== null && newMeta.resources.length > 0 ? newMeta.resources : [];
+				const finalUpstreamResources = mergeNormalizedResources(effectiveResources, newMeta?.resources);
 				const enqueuedRes = await enqueuePoolEntry({
 					dataDir: options.dataDir,
 					reference: newKey,
 					priority: true,
 					...(newAfter.length > 0 ? { after: newAfter } : {}),
-					...(upstreamResources.length > 0 ? { resources: upstreamResources } : {}),
+					...(finalUpstreamResources.length > 0 ? { resources: finalUpstreamResources } : {}),
+					...(options.repoResources !== undefined ? { repoResources: options.repoResources } : {}),
 					launch: upstreamLaunch,
 					now,
 				});
 				const enqueued = enqueuedRes.ok;
+				pendingUpstreamFiledCount += 1;
 				await syncPoolForWaitingExternal([newKey], true);
 				await triggerLauncherPoolTick();
 				filedUpstreamByKey.set(dedupKey, {
@@ -889,6 +1179,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 				await emit("upstream_issue_filed", newKey, seatTargetKey, {
 					url: created.issue.url,
 					title: created.issue.title,
+					resources: finalUpstreamResources,
 					enqueued,
 				});
 				triggerWake();
@@ -898,14 +1189,22 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 						issueKey: newKey,
 						url: created.issue.url,
 						title: created.issue.title,
+						resources: finalUpstreamResources,
 						enqueued,
+						notice: UPSTREAM_WAIT_NOTICE,
 					}),
 				};
 			};
 
 		const waitUpstreamFor =
 			(g: TallyGraph) =>
-			async (input: { readonly issues: readonly Ref[]; readonly reason: string }): Promise<Result<void, string>> => {
+			async (input: {
+				readonly issues: readonly Ref[];
+				readonly reason: string;
+				readonly resources?: readonly string[];
+			}): Promise<Result<void, string>> => {
+				const normalizedExtraRes = normalizeResources(input.resources ?? []);
+				if (!normalizedExtraRes.ok) return normalizedExtraRes;
 				const currentGraph = graph ?? g;
 				const inTreeLower = new Set<string>([
 					currentGraph.rootKey.toLowerCase(),
@@ -958,7 +1257,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 					const parsedDepMeta = parseIssueConductorMeta(issue.body);
 					const depMeta = parsedDepMeta.ok ? parsedDepMeta.value : null;
 					const depLaunch = expandLaunchPaths(applyMetaToLaunch(rootEffectiveLaunch, depMeta));
-					const depResources = depMeta !== null && depMeta.resources.length > 0 ? depMeta.resources : [];
+					const depRepoDefaults = defaultResourcesForRepo(options.repoResources, repoKey(depRef.repo));
 					const poolLoaded = await loadPoolState(options.dataDir, now).catch(() => null);
 					const existingEntry = poolLoaded?.ok
 						? poolLoaded.value.entries.find((e) => e.rootKey.toLowerCase() === key.toLowerCase())
@@ -971,14 +1270,14 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 							: depAfter.length > 0
 								? depAfter
 								: undefined;
-					const mergedResources =
-						existingEntry !== undefined
-							? depResources.length > 0
-								? [...new Set([...existingEntry.resources, ...depResources])]
-								: undefined
-							: depResources.length > 0
-								? depResources
-								: undefined;
+					const combinedResources = normalizeResources([
+						...(existingEntry?.resources ?? []),
+						...(depMeta?.resources ?? []),
+						...depRepoDefaults,
+						...normalizedExtraRes.value,
+					]);
+					if (!combinedResources.ok) return combinedResources;
+					const mergedResources = combinedResources.value.length > 0 ? combinedResources.value : undefined;
 					const effectiveDepLaunch = existingEntry !== undefined ? mergeAgendaLaunch(depLaunch, existingEntry.launch) : depLaunch;
 					const enqueuedRes = await enqueuePoolEntry({
 						dataDir: options.dataDir,
@@ -986,19 +1285,94 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 						priority: true,
 						...(mergedAfter !== undefined ? { after: mergedAfter } : {}),
 						...(mergedResources !== undefined ? { resources: mergedResources } : {}),
+						...(options.repoResources !== undefined ? { repoResources: options.repoResources } : {}),
 						launch: effectiveDepLaunch,
 						now,
 					});
+					if (!enqueuedRes.ok && normalizedExtraRes.value.length > 0) {
+						return { ok: false, error: enqueuedRes.error };
+					}
 					promotedAny = true;
 					await emit("upstream_issue_promoted", key, undefined, {
 						promoted,
 						enqueued: enqueuedRes.ok,
+						...(mergedResources !== undefined ? { resources: mergedResources } : {}),
 					});
 				}
 				if (promotedAny) {
 					await triggerLauncherPoolTick();
 				}
 				return { ok: true, value: undefined };
+			};
+
+		const acquireResourceFor =
+			(seatTargetKey: string, g: TallyGraph) =>
+			async (input: {
+				readonly resources: readonly string[];
+				readonly reason: string;
+			}): Promise<Result<AcquireResourceOutcome, string>> => {
+				const at = now();
+				const currentGraph = graph ?? g;
+				const acquired = await tryAcquireDynamicResources(options.dataDir, rootKey, input.resources, rootEffectiveLaunch, at, {
+					existingResources: state.resources,
+					priority: hasBugLabel(currentGraph.rootLabels),
+					onGranted: async (effectiveResources) => {
+						state = {
+							...state,
+							resources: effectiveResources,
+							transit: {
+								...state.transit,
+								resourceHeldSince: state.transit.resourceHeldSince ?? at,
+							},
+							updatedAt: at,
+						};
+						await persist(state);
+					},
+				});
+				if (!acquired.ok) return acquired;
+				if (acquired.value.kind === "granted") {
+					for (const name of acquired.value.heldResourceNames) currentlyHeldResourceNames.add(name);
+					const heldResources = [...currentlyHeldResourceNames];
+					await emit("resource_acquired", `acquired ${input.resources.join(", ")}: ${input.reason}`, seatTargetKey, {
+						resources: input.resources,
+						effectiveResources: acquired.value.effectiveResources,
+						heldResources,
+						reason: input.reason,
+					});
+					return {
+						ok: true,
+						value: {
+							kind: "granted",
+							heldResources,
+							message: `Resource lock granted for ${acquired.value.heldResourceNames.join(", ")}. You may now proceed with shared testbed operations.`,
+						},
+					};
+				}
+				state = {
+					...state,
+					resources: acquired.value.effectiveResources,
+					updatedAt: at,
+				};
+				await persist(state);
+				await emit(
+					"resource_deferred",
+					`deferred for resource ${acquired.value.resourceRaw} (held by ${acquired.value.holder}): ${input.reason}`,
+					seatTargetKey,
+					{
+						resource: acquired.value.resourceRaw,
+						resourceName: acquired.value.resourceName,
+						holder: acquired.value.holder,
+						resources: input.resources,
+						reason: input.reason,
+					},
+				);
+				return {
+					ok: true,
+					value: {
+						kind: "paused_for_resource",
+						message: `Resource ${acquired.value.resourceRaw} is currently held by ${acquired.value.holder}. Stopping seat and parking in paused_for_resource until released.`,
+					},
+				};
 			};
 
 		const resolveLaunchForBody = async (body: string | undefined, targetKey: string): Promise<AgendaLaunch> => {
@@ -1054,6 +1428,33 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 			}
 		};
 
+		const heldResourcesForSeat = (
+			s: AgendaState,
+			targetKey: string,
+			role: SeatRole,
+			revision: number,
+			reason: string,
+		): readonly string[] => {
+			if (role === "review") return [];
+			const matched = matchingResourceSpecsForEffect(s.resources, s, {
+				kind: "launch_seat",
+				targetKey,
+				role,
+				revision,
+				reason,
+				mark: "",
+			});
+			const names: string[] = [];
+			const seen = new Set<string>();
+			for (const spec of matched) {
+				if (currentlyHeldResourceNames.has(spec.name) && !seen.has(spec.name)) {
+					seen.add(spec.name);
+					names.push(spec.name);
+				}
+			}
+			return names;
+		};
+
 		const buildLaunchRequest = async (
 			g: TallyGraph,
 			targetKey: string,
@@ -1062,6 +1463,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 			reason: string,
 		): Promise<Result<SeatLaunchRequest, string>> => {
 			const s = state;
+			const seatHeldResources = heldResourcesForSeat(s, targetKey, role, revision, reason);
 			if (role === "ci_fix" || role === "conflict_fix" || role === "acceptance") {
 				const transit = s.transit;
 				if (targetKey !== transit.key) return { ok: false, error: `Unknown transit target ${targetKey}` };
@@ -1085,6 +1487,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 						ok: true,
 						value: {
 							agendaId,
+							agendaRootKey: rootKey,
 							targetKey,
 							role,
 							revision,
@@ -1099,6 +1502,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 							workspace: seatLaunch.workspace,
 							repos: seatLaunch.repos,
 							env: seatLaunch.env,
+							heldResources: seatHeldResources,
 							brief: (worktree, companions) =>
 								renderTemplate(template, {
 									rootKey: g.rootKey,
@@ -1133,14 +1537,17 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 									detail: resolving.detail,
 									remainingCount: resolving.remainingCount,
 									items,
+									resources: state.resources,
+									heldResources: [...currentlyHeldResourceNames],
 									workspace: seatLaunch.workspace,
 									stage: state.transit.stage,
 								}),
-							onFileIssue: fileIssueFor(targetKey, resolving.repo, [resolving.repo], g.root, g),
+							onFileIssue: fileIssueFor(targetKey, role, resolving.repo, [resolving.repo], g.root, g),
 							onFileUpstreamIssue: fileUpstreamIssueFor(targetKey, role, resolving.repo, g),
 							onVerdict: refuse("Conflict resolution seat cannot submit review verdicts"),
 							onRecordEvidence: refuse("Conflict resolution seat does not record evidence"),
 							onWaitUpstream: waitUpstreamFor(g),
+							onAcquireResource: acquireResourceFor(targetKey, g),
 						},
 					};
 				}
@@ -1155,6 +1562,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 						ok: true,
 						value: {
 							agendaId,
+							agendaRootKey: rootKey,
 							targetKey,
 							role,
 							revision,
@@ -1164,6 +1572,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 							workspace: seatLaunch.workspace,
 							repos: seatLaunch.repos,
 							env: seatLaunch.env,
+							heldResources: seatHeldResources,
 							brief: (worktree, companions) =>
 								renderTemplate(template, {
 									rootKey: g.rootKey,
@@ -1185,14 +1594,17 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 									transitBranch: g.transitBranch,
 									transitPrs,
 									body: g.rootBody ?? "",
+									resources: state.resources,
+									heldResources: [...currentlyHeldResourceNames],
 									workspace: seatLaunch.workspace,
 									stage: state.transit.stage,
 								}),
-							onFileIssue: fileIssueFor(targetKey, failingRepo, g.isTree ? g.plannedRepos : [rootCodeRepoOf(g)], g.root, g),
+							onFileIssue: fileIssueFor(targetKey, role, failingRepo, g.isTree ? g.plannedRepos : [rootCodeRepoOf(g)], g.root, g),
 							onFileUpstreamIssue: fileUpstreamIssueFor(targetKey, role, failingRepo, g),
 							onVerdict: refuse("CI fix seat cannot submit review verdicts"),
 							onRecordEvidence: refuse("CI fix seat does not record evidence"),
 							onWaitUpstream: waitUpstreamFor(g),
+							onAcquireResource: acquireResourceFor(targetKey, g),
 						},
 					};
 				}
@@ -1210,6 +1622,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 					ok: true,
 					value: {
 						agendaId,
+						agendaRootKey: rootKey,
 						targetKey,
 						role,
 						revision,
@@ -1219,6 +1632,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 						workspace: seatLaunch.workspace,
 						repos: seatLaunch.repos,
 						env: seatLaunch.env,
+						heldResources: seatHeldResources,
 						brief: async (worktree, companions) => {
 							const mat = await materializeForSeat(g, recordIssue, targetKey, worktree, companions);
 							materialized = mat.materialized;
@@ -1243,15 +1657,18 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 								recordIssueKey: recordIssue.key,
 								transitBranch: g.transitBranch,
 								items,
+								resources: state.resources,
+								heldResources: [...currentlyHeldResourceNames],
 								...materializedSeatFields(materialized),
 								workspace: seatLaunch.workspace,
 								stage: state.transit.stage,
 							}),
-						onFileIssue: fileIssueFor(targetKey, primaryRepo, g.isTree ? g.plannedRepos : [rootCodeRepoOf(g)], g.root, g),
+						onFileIssue: fileIssueFor(targetKey, role, primaryRepo, g.isTree ? g.plannedRepos : [rootCodeRepoOf(g)], g.root, g),
 						onFileUpstreamIssue: fileUpstreamIssueFor(targetKey, role, primaryRepo, g),
 						onVerdict: refuse("Acceptance seat cannot submit review verdicts"),
 						onRecordEvidence: recordEvidenceOn(recordIssue.ref, seatLaunch.env),
 						onWaitUpstream: waitUpstreamFor(g),
+						onAcquireResource: acquireResourceFor(targetKey, g),
 					},
 				};
 			}
@@ -1277,6 +1694,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 					ok: true,
 					value: {
 						agendaId,
+						agendaRootKey: rootKey,
 						targetKey,
 						role,
 						revision,
@@ -1285,6 +1703,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 						workspace: seatLaunch.workspace,
 						repos: seatLaunch.repos,
 						env: seatLaunch.env,
+						heldResources: [],
 						brief: async (worktree, companions) => {
 							const mat = await materializeForSeat(g, spec, targetKey, worktree, companions);
 							materialized = mat.materialized;
@@ -1305,6 +1724,8 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 								prKey,
 								prUrl,
 								mode,
+								resources: state.resources,
+								heldResources: [...currentlyHeldResourceNames],
 								...materializedSeatFields(materialized),
 								workspace: seatLaunch.workspace,
 								stage: state.items[targetKey]?.stage,
@@ -1335,6 +1756,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 				ok: true,
 				value: {
 					agendaId,
+					agendaRootKey: rootKey,
 					targetKey,
 					role,
 					revision,
@@ -1343,6 +1765,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 					workspace: seatLaunch.workspace,
 					repos: seatLaunch.repos,
 					env: seatLaunch.env,
+					heldResources: seatHeldResources,
 					brief: async (worktree, companions) => {
 						const mat = await materializeForSeat(g, spec, targetKey, worktree, companions);
 						materialized = mat.materialized;
@@ -1371,6 +1794,8 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 							prKey: currentPrRef !== null ? refKey(currentPrRef) : "none",
 							prUrl: currentPrUrl ?? "none",
 							targetBase: spec.targetBase,
+							resources: state.resources,
+							heldResources: [...currentlyHeldResourceNames],
 							...materializedSeatFields(materialized),
 							workspace: seatLaunch.workspace,
 							stage: currentItem?.stage,
@@ -1400,11 +1825,12 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 							return { ok: false, error: message(error) };
 						}
 					},
-					onFileIssue: fileIssueFor(targetKey, spec.codeRepo, [spec.codeRepo], g.root, g),
+					onFileIssue: fileIssueFor(targetKey, role, spec.codeRepo, [spec.codeRepo], g.root, g),
 					onFileUpstreamIssue: fileUpstreamIssueFor(targetKey, role, spec.codeRepo, g),
 					onVerdict: refuse("Deliver seat cannot submit review verdicts"),
 					onRecordEvidence: refuse("Deliver seat does not record evidence; evidence is collected on the transit branch"),
 					onWaitUpstream: waitUpstreamFor(g),
+					onAcquireResource: acquireResourceFor(targetKey, g),
 				},
 			};
 		};
@@ -1602,6 +2028,13 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 				.launch(built.value, (seat, outcome) => {
 					seats.delete(seat.seatId);
 					inflight.delete(effect.targetKey);
+					if (outcome.kind === "handed_off" && outcome.handoff.kind === "acquire_resource_wait") {
+						deferredResourceWait = {
+							resources: outcome.handoff.resources,
+							reason: outcome.handoff.reason,
+							sessionId: outcome.sessionId,
+						};
+					}
 					void emit(`seat_${outcome.kind}`, outcome.kind === "handed_off" ? outcome.handoff.kind : outcome.reason, seat.targetKey, {
 						role: seat.role,
 						seatId: seat.seatId,
@@ -1658,7 +2091,16 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 			if (!isPause && graph !== null) {
 				await releaseHeldTransitLocks(state, graph);
 			}
-			state = isPause ? pauseAgenda(state, now()) : { ...state, status: "stopped", activeSeats: {}, updatedAt: now() };
+			state = isPause
+				? pauseAgenda(state, now())
+				: {
+						...state,
+						status: "stopped",
+						transit: state.transit.resourceHeldSince !== null ? { ...state.transit, resourceHeldSince: null } : state.transit,
+						activeSeats: {},
+						updatedAt: now(),
+					};
+			currentlyHeldResourceNames.clear();
 			await persist(state);
 			await emit(isPause ? "daemon_paused" : "daemon_stopped", isPause ? "received pause signal" : "received signal");
 			return { ok: true, value: { state, exitCode: 0 } };
@@ -1730,6 +2172,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 					graph = loadedGraph;
 					needInitialSync = false;
 					needGraphReload = false;
+					let rootMetaResources: readonly string[] = [];
 					if (graph.rootBody !== undefined) {
 						const parsedRootMeta = parseIssueConductorMeta(graph.rootBody);
 						if (!parsedRootMeta.ok) {
@@ -1739,13 +2182,19 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 							}
 						} else {
 							lastMetaError = null;
+							rootMetaResources = parsedRootMeta.value?.resources ?? [];
 							rootEffectiveLaunch = expandLaunchPaths(
 								mergeAgendaLaunch(applyMetaToLaunch(persistedBaseLaunch, parsedRootMeta.value), cliLaunch),
 							);
 						}
 					}
+					const graphRepoDefaults = mergeNormalizedResources(
+						defaultResourcesForRepo(options.repoResources, repoKey(graph.root.repo)),
+						defaultResourcesForRepo(options.repoResources, repoKey(rootCodeRepoOf(graph))),
+					);
+					const nextResources = mergeNormalizedResources(state.resources, options.resources, rootMetaResources, graphRepoDefaults);
 					const activePolicy = policyWithLaunch(basePolicy, rootEffectiveLaunch);
-					state = applyLoadedGraph({ ...state, launch: rootEffectiveLaunch }, graph, activePolicy, isBootSync);
+					state = applyLoadedGraph({ ...state, launch: rootEffectiveLaunch, resources: nextResources }, graph, activePolicy, isBootSync);
 				} catch (error) {
 					unreadable += 1;
 					if (await recordGitHubError(error, "graph_error")) rateLimitHitThisTick = true;
@@ -1761,6 +2210,13 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 				const filed = applyPendingFiledNodes(s, graph, activePolicy);
 				s = filed.state;
 				graph = filed.graph;
+				for (const warning of filed.warnings) {
+					await emit(warning.kind, warning.detail, s.transit.key, warning.data);
+				}
+				while (pendingUpstreamFiledCount > 0) {
+					s = recordUpstreamFiled(s, now());
+					pendingUpstreamFiledCount -= 1;
+				}
 
 				const drained = results.splice(0);
 				for (const result of drained) {
@@ -1857,10 +2313,43 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 						} else if (result.action === "land_transit") {
 							if (result.landTransitMerged === true) needGraphReload = true;
 							dirtyTransit = true;
+						} else if (result.action === "release_queue_transaction") {
+							const isStandaloneBug = hasBugLabel(graph.rootLabels) && !graph.isTree;
+							const breakReason =
+								result.note === null && s.transit.stage.kind !== "done"
+									? acceptanceCircuitBreakReason(s.transit, activePolicy, { isStandaloneBug })
+									: null;
+							if (breakReason !== null) {
+								s = {
+									...s,
+									transit: {
+										...s.transit,
+										stage: { kind: "awaiting_human", reason: breakReason },
+										resourceHeldSince: null,
+										revision: s.transit.revision + 1,
+										updatedAt: now(),
+									},
+								};
+								dirtyTransit = false;
+							} else {
+								dirtyTransit = true;
+							}
 						} else if (result.targetKey === s.transit.key) {
 							dirtyTransit = true;
 						}
 					}
+				}
+
+				if (deferredResourceWait !== null) {
+					deferredResourceWait = null;
+					await options.seatHost.cancelAll("paused for resource");
+					await releaseHeldTransitLocks(s, graph);
+					currentlyHeldResourceNames.clear();
+					s = pauseAgenda(s, now());
+					state = s;
+					await persist(s);
+					exitedForResource = true;
+					return { ok: true, value: { state: s, exitCode: 0 } };
 				}
 
 				if (needGraphReload) {
@@ -2088,7 +2577,34 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 								const assessment: TransitAssessment = await contract.assessTransit(graph, tickCache);
 								dirtyTransit = false;
 								waitingQueuePrs = assessment.kind === "waiting_merge_queue" ? assessment.prs : [];
-								s = { ...s, transit: reconcileTransit(s.transit, assessment, activePolicy, now()) };
+								const isStandaloneBug = hasBugLabel(graph.rootLabels) && !graph.isTree;
+								const mayBreak = assessment.kind === "needs_evidence" || assessment.kind === "evidence_replayable";
+								const breakReason =
+									mayBreak && s.transit.stage.kind !== "done"
+										? acceptanceCircuitBreakReason(s.transit, activePolicy, { isStandaloneBug })
+										: null;
+								const openHeld = breakReason !== null ? await contract.openHeldTransitPrs(graph).catch(() => []) : [];
+								const nextTransit = reconcileTransit(s.transit, assessment, activePolicy, now(), {
+									isStandaloneBug,
+									...(breakReason !== null ? { releaseQueuePrs: openHeld } : {}),
+								});
+								s = { ...s, transit: nextTransit };
+								if (
+									breakReason !== null &&
+									(nextTransit.stage.kind === "awaiting_human" || nextTransit.stage.kind === "releasing_queue_transaction")
+								) {
+									const breakKey = `${s.transit.acceptanceCycles}:${s.transit.dynamicFindings}:${breakReason}`;
+									if (circuitBreakEmittedForKey !== breakKey) {
+										circuitBreakEmittedForKey = breakKey;
+										await emit("acceptance_circuit_broken", breakReason, s.transit.key, {
+											acceptanceCycles: s.transit.acceptanceCycles,
+											dynamicFindings: s.transit.dynamicFindings,
+											dynamicFindingsByRepo: s.transit.dynamicFindingsByRepo,
+											isStandaloneBug,
+											releasingPrs: openHeld.map(refKey),
+										});
+									}
+								}
 							} catch (error) {
 								unreadable += 1;
 								if (await recordGitHubError(error, "assess_error", s.transit.key)) rateLimitHitThisTick = true;
@@ -2106,6 +2622,36 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 
 				lastTickUnreadable = unreadable;
 				s = { ...s, activeSeats: Object.fromEntries(seats), updatedAt: now() };
+				if (seats.size === 0 && inflight.size === 0 && holdingResourceSpecs(s.resources, s).length === 0) {
+					currentlyHeldResourceNames.clear();
+					if (s.transit.resourceHeldSince !== null) {
+						s = { ...s, transit: { ...s.transit, resourceHeldSince: null } };
+						resourceHoldWarnedAt = null;
+					}
+				}
+				if (s.transit.resourceHeldSince !== null && resourceHoldWarnedAt !== s.transit.resourceHeldSince) {
+					const heldMs = now() - s.transit.resourceHeldSince;
+					if (heldMs >= activePolicy.warnResourceHoldSeconds * 1000) {
+						const heldNames = [...new Set([...currentlyHeldResourceNames, ...holdingResourceSpecs(s.resources, s).map((sp) => sp.name)])];
+						if (heldNames.length > 0) {
+							const waiters = await resourceWaiters(options.dataDir, heldNames, rootKey);
+							if (waiters.length > 0) {
+								resourceHoldWarnedAt = s.transit.resourceHeldSince;
+								await emit(
+									"resource_hold_warning",
+									`holding shared resource ${heldNames.join(", ")} for ${Math.round(heldMs / 1000)}s while waiters are blocked: ${waiters.join(", ")}`,
+									s.transit.key,
+									{
+										resources: heldNames,
+										heldSeconds: Math.round(heldMs / 1000),
+										thresholdSeconds: activePolicy.warnResourceHoldSeconds,
+										waiters,
+									},
+								);
+							}
+						}
+					}
+				}
 				const status = deriveAgendaStatus(s, graph, activePolicy, inflight);
 				const unsettled = unreadable > 0 || results.length > 0 || pendingFiledNodes.length > 0 || pendingPrOpens.length > 0;
 				const keepRunning = (status === "blocked" || status === "waiting_external_deps") && unsettled && s.graphErrors.length === 0;
@@ -2114,6 +2660,11 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 					const stall = detectWaitStall(s, graph, activePolicy, inflight, now());
 					if (stall !== null) {
 						s = escalateWaitStall(s, stall, now());
+						s = {
+							...s,
+							transit: s.transit.resourceHeldSince !== null ? { ...s.transit, resourceHeldSince: null } : s.transit,
+						};
+						currentlyHeldResourceNames.clear();
 						state = s;
 						await emit("wait_stalled", stall.reason, stall.targetKey, {
 							stage: stall.stage,
@@ -2133,11 +2684,18 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 				if (stopMode !== "none") return await handleStopOrPause();
 				if (s.status === "completed") {
 					completed = true;
+					currentlyHeldResourceNames.clear();
 					await emit("daemon_completed", `agenda ${rootKey} completed`);
 					return { ok: true, value: { state: s, exitCode: 0 } };
 				}
 				if (s.graphErrors.length > 0) await emit("graph_invalid", s.graphErrors.join("；"));
 				if (s.status === "waiting_external_deps") {
+					currentlyHeldResourceNames.clear();
+					s = {
+						...s,
+						transit: s.transit.resourceHeldSince !== null ? { ...s.transit, resourceHeldSince: null } : s.transit,
+					};
+					state = s;
 					if (!options.once) {
 						await releaseHeldTransitLocks(s, graph);
 						if (s.waitingOn.length > 0) await syncPoolForWaitingExternal(s.waitingOn, false);
@@ -2153,16 +2711,86 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 					return { ok: true, value: { state: s, exitCode: 0 } };
 				}
 				if (s.status === "blocked") {
+					currentlyHeldResourceNames.clear();
+					s = {
+						...s,
+						transit: s.transit.resourceHeldSince !== null ? { ...s.transit, resourceHeldSince: null } : s.transit,
+					};
+					state = s;
 					if (!options.once) await releaseHeldTransitLocks(s, graph);
 					await persist(s);
 					await emit("daemon_blocked", `agenda ${rootKey} blocked with no runnable work`);
 					return { ok: true, value: { state: s, exitCode: 1 } };
 				}
-				await persist(s);
-				if (options.once) return { ok: true, value: { state: s, exitCode: 0 } };
+				if (options.once) {
+					await persist(s);
+					return { ok: true, value: { state: s, exitCode: 0 } };
+				}
 				const stale = new Set(results.map((r) => r.targetKey));
-				for (const effect of planEffects(s, graph, activePolicy, inflight)) {
-					if (!stale.has(effect.targetKey)) void dispatch(graph, effect, activePolicy);
+				const plannedEffects = planEffects(s, graph, activePolicy, inflight).filter((e) => !stale.has(e.targetKey));
+				const neededSpecs: ResourceSpec[] = [];
+				const seenNeeded = new Set<string>();
+				for (const effect of plannedEffects) {
+					for (const spec of matchingResourceSpecsForEffect(s.resources, s, effect)) {
+						if (!seenNeeded.has(spec.raw)) {
+							seenNeeded.add(spec.raw);
+							neededSpecs.push(spec);
+						}
+					}
+				}
+				if (neededSpecs.length > 0) {
+					const claimAt = now();
+					const claim = await tryClaimOrDeferResources(
+						options.dataDir,
+						rootKey,
+						neededSpecs.map((sp) => sp.raw),
+						claimAt,
+						{
+							launch: rootEffectiveLaunch,
+							priority: hasBugLabel(graph.rootLabels),
+							onClaimed: async () => {
+								s = {
+									...s,
+									transit: {
+										...s.transit,
+										resourceHeldSince: s.transit.resourceHeldSince ?? claimAt,
+									},
+								};
+								state = s;
+								await persist(s);
+							},
+						},
+					);
+					if (claim.ok && claim.value.kind === "deferred") {
+						if (seats.size > 0) await options.seatHost.cancelAll("paused for resource");
+						await releaseHeldTransitLocks(s, graph);
+						currentlyHeldResourceNames.clear();
+						s = pauseAgenda(s, now());
+						state = s;
+						await persist(s);
+						await emit(
+							"resource_deferred",
+							`deferred for resource ${claim.value.resourceRaw} (held by ${claim.value.holder})`,
+							s.transit.key,
+							{
+								resource: claim.value.resourceRaw,
+								resourceName: claim.value.resourceName,
+								holder: claim.value.holder,
+							},
+						);
+						exitedForResource = true;
+						return { ok: true, value: { state: s, exitCode: 0 } };
+					}
+					if (claim.ok && claim.value.kind === "claimed") {
+						for (const name of claim.value.heldResourceNames) currentlyHeldResourceNames.add(name);
+					} else {
+						await persist(s);
+					}
+				} else {
+					await persist(s);
+				}
+				for (const effect of plannedEffects) {
+					void dispatch(graph, effect, activePolicy);
 				}
 			} else {
 				lastTickUnreadable = unreadable;
@@ -2177,6 +2805,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 					(state.transit.stage.kind === "waiting_ci" || state.transit.stage.kind === "waiting_merge_queue") &&
 					!inflight.has(state.transit.key);
 				const needRetry = graph === null || needInitialSync || needGraphReload || lastTickUnreadable > 0;
+				const needsHoldWarnWatch = state.transit.resourceHeldSince !== null && resourceHoldWarnedAt !== state.transit.resourceHeldSince;
 				if (rateLimitBackoffMs > 0) {
 					const delayMs = rateLimitBackoffMs;
 					rateLimitBackoffMs = 0;
@@ -2199,6 +2828,16 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 					const sleepMs = Math.min(pollSeconds * 1000, remainingWaitStallMs);
 					const winner = await Promise.race([wakeup.promise.then(() => "wake" as const), Bun.sleep(sleepMs).then(() => "timer" as const)]);
 					wokeFromExternalTimer = winner === "timer";
+				} else if (needsHoldWarnWatch && state.transit.resourceHeldSince !== null) {
+					const thresholdMs = activePolicy.warnResourceHoldSeconds * 1000;
+					const elapsedMs = Math.max(0, now() - state.transit.resourceHeldSince);
+					const remainingMs =
+						elapsedMs >= thresholdMs ? activePolicy.recomputeIntervalSeconds * 1000 : Math.max(10, thresholdMs - elapsedMs);
+					const winner = await Promise.race([
+						wakeup.promise.then(() => "wake" as const),
+						Bun.sleep(remainingMs).then(() => "timer" as const),
+					]);
+					wokeFromExternalTimer = winner === "timer";
 				} else {
 					wokeFromExternalTimer = false;
 					await wakeup.promise;
@@ -2215,7 +2854,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 			await purgeAgenda(options.dataDir, agendaId).catch(() => {});
 		}
 		await lock.value.release().catch(() => {});
-		if (exitedWaitingExternalDeps) {
+		if (exitedWaitingExternalDeps || exitedForResource) {
 			await triggerLauncherPoolTick();
 		}
 	}

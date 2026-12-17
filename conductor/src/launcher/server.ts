@@ -118,7 +118,8 @@ export async function serveLauncher(options: LinkServerOptions): Promise<LinkSer
 					configPath: options.configPath,
 					spawn: options.pool?.spawn ?? spawnDetachedConductor,
 					pause:
-						options.pool?.pause ?? ((ref) => haltAgenda({ dataDir: options.dataDir, ref, mode: "pause", force: false, graceMs: 5_000 })),
+						options.pool?.pause ??
+						((ref) => haltAgenda({ dataDir: options.dataDir, ref, mode: "pause", force: false, graceMs: 5_000, releaseLocks: true })),
 					isIssueClosed: options.pool?.isIssueClosed,
 					fallbackIntervalMs: options.pool?.fallbackIntervalMs,
 					pidWatchIntervalMs: options.pool?.pidWatchIntervalMs,

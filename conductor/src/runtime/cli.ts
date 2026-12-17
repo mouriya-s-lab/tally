@@ -10,9 +10,10 @@ import {
 	parseRef,
 	type Ref,
 	refKey,
+	repoKey,
 	type TallyGraph,
 } from "../../../skills/gh-contract/src/contract/index.ts";
-import { parseHarnessSpec } from "../domain/dsl.ts";
+import { normalizeResources, parseHarnessSpec, validateResourceScopesAcrossPool } from "../domain/dsl.ts";
 import { applyMetaToLaunch, mergeAgendaLaunch, parseIssueConductorMeta } from "../domain/issue-meta.ts";
 import { lastProgressAt, pauseAgenda, retryAgenda } from "../domain/machine.ts";
 import { type AgendaLaunch, type AgendaState, type ConductorPolicy, EMPTY_LAUNCH, type HarnessSpec, type Result } from "../domain/types.ts";
@@ -20,7 +21,7 @@ import { isProcessAlive, killProcessTree, signalProcess } from "../ports/flock.t
 import { createSeatHost } from "../ports/seat-host.ts";
 import { createLiveTallyContractPort, type TallyContractPort } from "../ports/tally-contract.ts";
 import { createWorktreeManager } from "../ports/worktrees.ts";
-import { expandPath, loadConductorConfig } from "./config.ts";
+import { defaultResourcesForRepo, expandPath, loadConductorConfig } from "./config.ts";
 import { runAgendaDaemon } from "./daemon.ts";
 import {
 	enqueuePoolEntry,
@@ -256,6 +257,7 @@ export async function haltAgenda(options: {
 	readonly mode: "pause" | "stop";
 	readonly force: boolean;
 	readonly graceMs: number;
+	readonly releaseLocks?: boolean;
 	readonly contract?: Pick<TallyContractPort, "loadGraph" | "openHeldTransitPrs" | "releaseTransitTransaction">;
 }): Promise<HaltOutcome> {
 	const rootKey = refKey(options.ref);
@@ -268,7 +270,7 @@ export async function haltAgenda(options: {
 		return { kind: "not_found", rootKey };
 	}
 	const targetStatus = options.mode === "pause" ? "paused" : "stopped";
-	if (holder === null && beforeState !== null && beforeState.status === targetStatus) {
+	if (holder === null && beforeState !== null && beforeState.status === targetStatus && options.releaseLocks !== true) {
 		return { kind: "already", status: targetStatus, rootKey };
 	}
 
@@ -315,8 +317,11 @@ export async function haltAgenda(options: {
 			const worktrees = createWorktreeManager(`${options.dataDir}/repos`);
 			await worktrees.discardStale(worktreeAgendaDir(options.dataDir, agendaId));
 			const loaded = await loadAgendaState(options.dataDir, agendaId);
-			if (loaded.ok && loaded.value !== null && loaded.value.status !== targetStatus) {
-				if (options.mode === "stop" && loaded.value.transit.stage.kind !== "done") {
+			if (loaded.ok && loaded.value !== null) {
+				const shouldReleaseLocks =
+					loaded.value.transit.stage.kind !== "done" &&
+					(options.releaseLocks === true || (options.mode === "stop" && loaded.value.status !== targetStatus));
+				if (shouldReleaseLocks) {
 					try {
 						const contract = options.contract ?? createLiveTallyContractPort();
 						const graph = await contract.loadGraph(options.ref);
@@ -337,16 +342,18 @@ export async function haltAgenda(options: {
 						});
 					}
 				}
-				const now = Date.now();
-				const next: AgendaState =
-					options.mode === "pause"
-						? pauseAgenda(loaded.value, now)
-						: { ...loaded.value, status: "stopped", activeSeats: {}, updatedAt: now };
-				await saveAgendaState(options.dataDir, next);
-				await appendAgendaEvent(options.dataDir, agendaId, {
-					kind: options.mode === "pause" ? "daemon_paused" : "daemon_stopped",
-					detail: forced ? `force-killed all processes and marked ${targetStatus}` : `marked ${targetStatus}`,
-				});
+				if (loaded.value.status !== targetStatus) {
+					const now = Date.now();
+					const next: AgendaState =
+						options.mode === "pause"
+							? pauseAgenda(loaded.value, now)
+							: { ...loaded.value, status: "stopped", activeSeats: {}, updatedAt: now };
+					await saveAgendaState(options.dataDir, next);
+					await appendAgendaEvent(options.dataDir, agendaId, {
+						kind: options.mode === "pause" ? "daemon_paused" : "daemon_stopped",
+						detail: forced ? `force-killed all processes and marked ${targetStatus}` : `marked ${targetStatus}`,
+					});
+				}
 			}
 		} finally {
 			await lock.value.release();
@@ -437,6 +444,7 @@ export type QueueAddPreflightInput = {
 	readonly cliPriority?: boolean;
 	readonly cliAfter?: readonly string[];
 	readonly cliResources?: readonly string[];
+	readonly repoResources?: Readonly<Record<string, readonly string[]>>;
 	readonly cliLaunch: AgendaLaunch;
 	readonly skipPreflight?: boolean;
 	readonly deps?: QueueAddPreflightDeps;
@@ -454,13 +462,24 @@ export async function preflightQueueAdd(input: QueueAddPreflightInput): Promise<
 	const ref = parseRef(input.reference);
 	if (ref === null) return { ok: false, error: `Invalid issue reference: ${input.reference}` };
 	const rootKey = refKey(ref);
+	const refRepoDefaults = defaultResourcesForRepo(input.repoResources, repoKey(ref.repo));
 	if (input.skipPreflight) {
+		const rawResources = [...refRepoDefaults, ...(input.cliResources ?? [])];
+		const normalized = normalizeResources(rawResources);
+		if (!normalized.ok) return normalized;
+		const hasResources = normalized.value.length > 0 || input.cliResources !== undefined;
+		if (normalized.value.length > 0) {
+			const poolLoaded = await loadPoolState(input.dataDir);
+			const existingRes = poolLoaded.ok ? poolLoaded.value.entries.flatMap((e) => e.resources) : [];
+			const scopeCheck = validateResourceScopesAcrossPool([...existingRes, ...normalized.value]);
+			if (!scopeCheck.ok) return scopeCheck;
+		}
 		return {
 			ok: true,
 			value: {
 				priority: Boolean(input.cliPriority),
 				...(input.cliAfter !== undefined ? { after: input.cliAfter } : {}),
-				...(input.cliResources !== undefined ? { resources: input.cliResources } : {}),
+				...(hasResources ? { resources: normalized.value } : {}),
 				launch: input.cliLaunch,
 				warnings: [],
 			},
@@ -490,9 +509,19 @@ export async function preflightQueueAdd(input: QueueAddPreflightInput): Promise<
 	}
 	const meta = metaParsed.value;
 	const launch = mergeAgendaLaunch(applyMetaToLaunch(EMPTY_LAUNCH, meta), input.cliLaunch);
+	const targetRepo = graph.nodes.find((n) => n.key === graph.rootKey)?.codeRepo ?? graph.plannedRepos[0] ?? graph.root.repo;
+	const targetRepoDefaults = defaultResourcesForRepo(input.repoResources, repoKey(targetRepo));
 	const metaResources = meta?.resources ?? [];
-	const hasResources = metaResources.length > 0 || input.cliResources !== undefined;
-	const resources = hasResources ? [...new Set([...metaResources, ...(input.cliResources ?? [])])] : undefined;
+	const normalizedRes = normalizeResources([...refRepoDefaults, ...targetRepoDefaults, ...metaResources, ...(input.cliResources ?? [])]);
+	if (!normalizedRes.ok) return normalizedRes;
+	const hasResources = normalizedRes.value.length > 0 || input.cliResources !== undefined;
+	const resources = hasResources ? normalizedRes.value : undefined;
+	const poolLoaded = await loadPoolState(input.dataDir);
+	if (resources !== undefined && resources.length > 0) {
+		const existingRes = poolLoaded.ok ? poolLoaded.value.entries.flatMap((e) => e.resources) : [];
+		const scopeCheck = validateResourceScopesAcrossPool([...existingRes, ...resources]);
+		if (!scopeCheck.ok) return scopeCheck;
+	}
 
 	const graphExternalAfter = collectExternalDependencies(graph).map(refKey);
 	const hasAfter = graphExternalAfter.length > 0 || input.cliAfter !== undefined;
@@ -515,7 +544,6 @@ export async function preflightQueueAdd(input: QueueAddPreflightInput): Promise<
 
 	const warnings: string[] = [];
 	if (after !== undefined && after.length > 0) {
-		const poolLoaded = await loadPoolState(input.dataDir);
 		const queuedKeys = new Set(poolLoaded.ok ? poolLoaded.value.entries.map((e) => e.rootKey) : []);
 		const getIssueState = input.deps?.getIssueState ?? issueState;
 		for (const depKey of after) {
@@ -598,8 +626,17 @@ async function main(): Promise<number> {
 						waitingOnText = `\twaitingOn=${loadedState.value.waitingOn.join(",")}`;
 					}
 				}
+				const metricsText = [
+					a.resources.length > 0 ? `resources=${a.resources.join(",")}` : "",
+					a.acceptanceCycles > 0 ? `acceptanceCycles=${a.acceptanceCycles}` : "",
+					a.dynamicFindings > 0 ? `dynamicFindings=${a.dynamicFindings}` : "",
+					a.resourceHeldSince !== null ? `resourceHeldSince=${new Date(a.resourceHeldSince).toISOString()}` : "",
+				]
+					.filter((x) => x !== "")
+					.map((x) => `\t${x}`)
+					.join("");
 				process.stdout.write(
-					`${a.rootKey}\tstatus=${st}\tpid=${a.pid ?? "-"}${driftTag ? `\t${driftTag}` : ""}\titems=${a.itemCount}\tseats=${a.activeSeatCount}\tlastProgress=${new Date(a.lastProgressAt).toISOString()}${waitingOnText}${a.workspace ? `\tworkspace=${a.workspace}` : ""}\n`,
+					`${a.rootKey}\tstatus=${st}\tpid=${a.pid ?? "-"}${driftTag ? `\t${driftTag}` : ""}\titems=${a.itemCount}\tseats=${a.activeSeatCount}\tlastProgress=${new Date(a.lastProgressAt).toISOString()}${waitingOnText}${metricsText}${a.workspace ? `\tworkspace=${a.workspace}` : ""}\n`,
 				);
 			}
 			return 0;
@@ -852,6 +889,10 @@ async function main(): Promise<number> {
 				maxRuntimeMs: (policy.seatMaxRuntimeSeconds ?? 7200) * 1000,
 			});
 			const contract = createLiveTallyContractPort();
+			const poolLoaded = await loadPoolState(config.dataDir);
+			const poolEntry = poolLoaded.ok
+				? poolLoaded.value.entries.find((e) => e.rootKey.toLowerCase() === refKey(ref).toLowerCase())
+				: undefined;
 			const result = await runAgendaDaemon({
 				rootRef: ref,
 				dataDir: config.dataDir,
@@ -861,6 +902,8 @@ async function main(): Promise<number> {
 				worktrees,
 				launch: cliLaunch,
 				configLaunch: config.launchDefaults,
+				...(poolEntry !== undefined && poolEntry.resources.length > 0 ? { resources: poolEntry.resources } : {}),
+				...(config.repoResources !== undefined ? { repoResources: config.repoResources } : {}),
 				launcherLinkPort: config.launcher.linkPort,
 				once: args.bools.has("--once"),
 				...(json ? { log: (line: string) => process.stderr.write(`${line}\n`) } : {}),
@@ -888,6 +931,7 @@ async function main(): Promise<number> {
 						cliPriority: args.bools.has("--priority"),
 						...(args.multi.has("--after") ? { cliAfter: args.multi.get("--after")! } : {}),
 						...(args.multi.has("--resource") ? { cliResources: args.multi.get("--resource")! } : {}),
+						...(config.repoResources !== undefined ? { repoResources: config.repoResources } : {}),
 						cliLaunch,
 						skipPreflight: process.env.TALLY_QUEUE_PREFLIGHT === "0",
 					});
@@ -901,6 +945,7 @@ async function main(): Promise<number> {
 						priority: preflight.value.priority,
 						...(preflight.value.after !== undefined ? { after: preflight.value.after } : {}),
 						...(preflight.value.resources !== undefined ? { resources: preflight.value.resources } : {}),
+						...(config.repoResources !== undefined ? { repoResources: config.repoResources } : {}),
 						launch: preflight.value.launch,
 					});
 					if (!added.ok) {
@@ -938,8 +983,24 @@ async function main(): Promise<number> {
 						return 1;
 					}
 					const state = poolLoaded.value;
+					const summaries = await listAgendas(config.dataDir);
+					const summaryByRoot = new Map(summaries.map((s) => [s.rootKey.toLowerCase(), s]));
 					if (json) {
-						process.stdout.write(`${JSON.stringify(state, null, 2)}\n`);
+						const enriched = {
+							...state,
+							entries: state.entries.map((entry) => {
+								const summary = summaryByRoot.get(entry.rootKey.toLowerCase());
+								return {
+									...entry,
+									acceptanceCycles: summary?.acceptanceCycles ?? 0,
+									dynamicFindings: summary?.dynamicFindings ?? 0,
+									dynamicFindingsByRepo: summary?.dynamicFindingsByRepo ?? {},
+									upstreamIssuesFiled: summary?.upstreamIssuesFiled ?? 0,
+									resourceHeldSince: summary?.resourceHeldSince ?? null,
+								};
+							}),
+						};
+						process.stdout.write(`${JSON.stringify(enriched, null, 2)}\n`);
 						return 0;
 					}
 					if (state.entries.length === 0) {
@@ -948,6 +1009,7 @@ async function main(): Promise<number> {
 					}
 					process.stdout.write(`max-parallel=${state.maxParallel}\tentries=${state.entries.length}\n`);
 					for (const e of state.entries) {
+						const summary = summaryByRoot.get(e.rootKey.toLowerCase());
 						const parts = [
 							e.rootKey,
 							`status=${e.status}`,
@@ -955,6 +1017,11 @@ async function main(): Promise<number> {
 							...(e.after.length > 0 ? [`after=${e.after.join(",")}`] : []),
 							...(e.resources.length > 0 ? [`resources=${e.resources.join(",")}`] : []),
 							...(e.pausedForResource !== null ? [`pausedFor=${e.pausedForResource}`] : []),
+							...(summary !== undefined && summary.acceptanceCycles > 0 ? [`acceptanceCycles=${summary.acceptanceCycles}`] : []),
+							...(summary !== undefined && summary.dynamicFindings > 0 ? [`dynamicFindings=${summary.dynamicFindings}`] : []),
+							...(summary !== undefined && summary.resourceHeldSince !== null
+								? [`resourceHeldSince=${new Date(summary.resourceHeldSince).toISOString()}`]
+								: []),
 							...(e.lastReason !== null ? [`reason=${e.lastReason}`] : []),
 						];
 						process.stdout.write(`${parts.join("\t")}\n`);
@@ -1024,7 +1091,7 @@ async function main(): Promise<number> {
 							dataDir: config.dataDir,
 							configPath: args.values.get("--config"),
 							spawn: spawnDetachedConductor,
-							pause: (ref) => haltAgenda({ dataDir: config.dataDir, ref, mode: "pause", force: false, graceMs: 5_000 }),
+							pause: (ref) => haltAgenda({ dataDir: config.dataDir, ref, mode: "pause", force: false, graceMs: 5_000, releaseLocks: true }),
 						});
 						if (!local.ok) {
 							process.stderr.write(`tally-conductor queue tick: ${local.error}\n`);

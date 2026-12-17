@@ -1,13 +1,15 @@
 import { describe, expect, test } from "bun:test";
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   attachSubIssueOnGitHub,
+  BUG_LABEL,
   createManagedIssueOnGitHub,
   createOrUpdatePrOnGitHub,
   GHC_LABEL,
   getIssue,
   getPr,
+  hasBugLabel,
   issueState,
   KEEPALIVE_MARKER,
   postQueueKeepalive,
@@ -559,6 +561,158 @@ describe("github lean GraphQL reads, REST helpers, and mutations", () => {
         target: { kind: "issue", ref: "acme/app#99" },
         data: { ref: "acme/app#99", number: 99, nodeId: "I_CHILD", parent: "acme/app#7" },
       });
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("hasBugLabel matches case-insensitively and ghc issue create --bug labels standalone issues while rejecting parent and root templates", () => {
+    expect(hasBugLabel(undefined)).toBe(false);
+    expect(hasBugLabel([GHC_LABEL])).toBe(false);
+    expect(hasBugLabel([GHC_LABEL, BUG_LABEL])).toBe(true);
+    expect(hasBugLabel(["BUG"])).toBe(true);
+
+    const tmp = mkdtempSync("/tmp/ghc-issue-bug-");
+    try {
+      const fakeBin = join(tmp, "bin");
+      const payloadsFile = join(tmp, "payloads.log");
+      Bun.spawnSync(["mkdir", "-p", fakeBin]);
+      const fakeGh = [
+        "#!/bin/sh",
+        'if [ "$1" = api ] && [ "$2" = -X ] && [ "$3" = POST ] && [ "$4" = /repos/acme/app/issues ]; then',
+        `  body=$(cat); printf 'ISSUE:%s\\n' "$body" >> '${payloadsFile}'`,
+        '  echo \'{"number":101,"node_id":"I_BUG","html_url":"https://github.com/acme/app/issues/101"}\'',
+        '  exit 0',
+        'fi',
+        'if [ "$1" = api ] && [ "$2" = -X ] && [ "$3" = POST ] && [ "$4" = repos/acme/app/labels ]; then',
+        `  body=$(cat); printf 'LABEL:%s\\n' "$body" >> '${payloadsFile}'`,
+        '  echo \'{}\'',
+        '  exit 0',
+        'fi',
+        'echo "unexpected gh args: $*" >&2',
+        'exit 1',
+      ].join("\n");
+      writeFileSync(join(fakeBin, "gh"), fakeGh);
+      chmodSync(join(fakeBin, "gh"), 0o755);
+
+      const standaloneFile = join(tmp, "standalone.md");
+      writeFileSync(
+        standaloneFile,
+        [
+          "场景：工具行为",
+          "Session：omp 01a2426c-b9b9-732e-a936-0f577e60011f",
+          "",
+          "## 原始意图",
+          "修复运行时阻塞 bug。",
+          "",
+          "## 现场",
+          "### 观察 1",
+          "- 入口：x",
+          "- 看到：`a`",
+          "- 本该：b",
+          "",
+          "## 目标",
+          "x",
+          "",
+          "## 上下文",
+          "- **Repo**: acme/app",
+          "- **Anchors**: a.ts",
+          "",
+          "## 原因",
+          "x",
+          "",
+          "## 预期结果",
+          "- 结果 1 [新]：输出 ok",
+          "",
+          "## 范围边界",
+          "- **不应残留**: 无",
+          "- **不在范围**: 无",
+          "",
+          "## 影响范围",
+          "- cli",
+          "",
+          "## 测试形态",
+          "e2e",
+          "",
+        ].join("\n"),
+      );
+      const rootFile = join(tmp, "root.md");
+      writeFileSync(rootFile, "树形：发现成组\nSession：omp 01a2426c-b9b9-732e-a936-0f577e60011f\n\n## 目标\nx\n");
+      const env = { ...process.env, PATH: `${fakeBin}:${process.env.PATH}` };
+
+      const withParent = Bun.spawnSync(
+        [
+          process.execPath,
+          join(import.meta.dir, "main.ts"),
+          "issue",
+          "create",
+          "--repo",
+          "acme/app",
+          "--title",
+          "Bad bug child",
+          "--body-file",
+          standaloneFile,
+          "--parent",
+          "acme/app#7",
+          "--bug",
+          "--json",
+        ],
+        { env },
+      );
+      expect(withParent.exitCode).toBe(2);
+      expect(JSON.parse(withParent.stdout.toString())).toMatchObject({ ok: false, command: "issue create" });
+
+      const withRoot = Bun.spawnSync(
+        [
+          process.execPath,
+          join(import.meta.dir, "main.ts"),
+          "issue",
+          "create",
+          "--repo",
+          "acme/app",
+          "--title",
+          "Bad bug root",
+          "--body-file",
+          rootFile,
+          "--bug",
+          "--json",
+        ],
+        { env },
+      );
+      expect(withRoot.exitCode).toBe(2);
+      expect(JSON.parse(withRoot.stdout.toString())).toMatchObject({ ok: false, command: "issue create" });
+
+      const created = Bun.spawnSync(
+        [
+          process.execPath,
+          join(import.meta.dir, "main.ts"),
+          "issue",
+          "create",
+          "--repo",
+          "acme/app",
+          "--title",
+          "Urgent fix",
+          "--body-file",
+          standaloneFile,
+          "--bug",
+          "--json",
+        ],
+        { env },
+      );
+      expect(created.exitCode).toBe(0);
+      const parsed = JSON.parse(created.stdout.toString());
+      expect(parsed).toMatchObject({
+        ok: true,
+        command: "issue create",
+        status: "pass",
+        target: { kind: "issue", ref: "acme/app#101" },
+        data: { ref: "acme/app#101", number: 101, nodeId: "I_BUG", parent: null, labels: ["ghc", "bug"] },
+      });
+      expect(parsed.summary).toContain("--label ghc,bug");
+      const payloads = readFileSync(payloadsFile, "utf8");
+      expect(payloads).toContain('"name":"bug"');
+      expect(payloads).toContain('"color":"d73a4a"');
+      expect(payloads).toContain('"labels":["ghc","bug"]');
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }

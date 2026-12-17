@@ -6,8 +6,10 @@ import { type ReplayOptions, type ReplayReport, replayEvidence, selectReplayCand
 import { scanSecrets } from "../evidence/secrets.ts";
 import { gateEntries, headerFor, latestValid, type Verdict, verdictText } from "../gate.ts";
 import {
+  addLabel,
   addLabels,
   attachSubIssueOnGitHub,
+  BUG_LABEL,
   type Check,
   type Comment,
   createManagedIssueOnGitHub,
@@ -16,6 +18,7 @@ import {
   GHC_LABEL,
   getIssue,
   getPr,
+  hasBugLabel,
   hasGhcLabel,
   type IssueData,
   MERGE_QUEUE_LABELS,
@@ -829,6 +832,8 @@ export async function assessTransit(
     if (missingCloses.length > 0) return { kind: "needs_transit_pr_sync", prs: missingCloses, ...headsField };
   }
 
+  const isExpressBug = hasBugLabel(root.labels) && status.repos.length <= 1;
+
   const openEntries: OpenPrEntry[] = [];
   for (const pr of openPrs) {
     const labels = pr.labels ?? [];
@@ -848,7 +853,7 @@ export async function assessTransit(
       if (mode === "label" && hasPreparing && hasProcessing) {
         behindBy = await d.prBehindBy(pr.ref, baseBranch, pr.headRefOid);
       } else if (
-        mode === "direct" &&
+        (mode === "direct" || (isExpressBug && mode === "label" && !hasPreparing)) &&
         (pr.mergeStateStatus === "DIRTY" ||
           pr.mergeStateStatus === "UNKNOWN" ||
           pr.mergeable === "CONFLICTING" ||
@@ -950,6 +955,72 @@ export async function assessTransit(
     if (pending.length > 0) return { kind: "waiting_ci", reasons: pending, ...headsField };
     return null;
   };
+
+  if (isExpressBug) {
+    if (openUncommittedPreparingPrs.length > 0) {
+      return {
+        kind: "needs_queue_release",
+        prs: openUncommittedPreparingPrs,
+        reason: "bug 快速通道无需持有 preparing 事务锁，释放残留 preparing 锁后直通验证与快速合入",
+        ...headsField,
+      };
+    }
+    const inQueue = openEntries.filter((x) => x.mq.kind === "in_queue");
+    if (inQueue.length > 0) {
+      return {
+        kind: "waiting_merge_queue",
+        prs: inQueue.map((x) => ({
+          pr: x.pr.ref,
+          mode: x.mode === "native" ? ("native" as const) : ("label" as const),
+          state: x.mq.kind === "in_queue" ? x.mq.state : "ready",
+        })),
+        ...headsField,
+      };
+    }
+    const unrecoverable = openEntries.filter(isUnrecoverableEvicted);
+    if (unrecoverable.length > 0) {
+      return {
+        kind: "blocked",
+        problems: unrecoverable.map(evictedDiagnostic),
+        ...headsField,
+      };
+    }
+    const evictedConflicts = openLabel.filter(
+      (x) => x.mq.kind === "evicted" && (x.mq.reason === "conflict" || x.mq.reason === "patch_changed"),
+    );
+    if (evictedConflicts.length > 0) {
+      const conflicts = evictedConflicts.map((x) => {
+        const ev = x.mq as Extract<PrMergeQueueState, { readonly kind: "evicted" }>;
+        const detail =
+          ev.reason === "patch_changed"
+            ? `merge queue 移出（patch_changed），rebase 后补丁变化，需在中转分支 rebase 后重验：${ev.detail}`
+            : `merge queue 移出（conflict），需在中转分支 rebase 并解决冲突：${ev.detail}`;
+        return activeConflictFor(x, detail);
+      });
+      return {
+        kind: "needs_conflict_resolution",
+        head: conflicts
+          .map((c) => `${repoKey(c.repo)}@${c.headRefOid}`)
+          .sort()
+          .join(","),
+        conflicts,
+        ...headsField,
+      };
+    }
+    const directIssue = assessDirectPrs(openEntries);
+    if (directIssue !== null) return directIssue;
+    const ciIssue = assessChecks(openPrs);
+    if (ciIssue !== null) return ciIssue;
+    const evidence = await evaluateEvidence();
+    if (evidence !== null) return evidence;
+    if (status.blocking.length > 0) {
+      return { kind: "blocked", problems: status.blocking, ...headsField };
+    }
+    if (status.waiting.length > 0) {
+      return { kind: "waiting_ci", reasons: status.waiting.map((p) => `${p.where}: ${p.message}`), ...headsField };
+    }
+    return { kind: "ready_to_land", treePrs: status.treePrs, repos: status.repos, ...headsField };
+  }
 
   const anyLabelCommitting = openLabel.some((x) => x.mq.kind === "in_queue");
   let someRepoMerged = false;
@@ -1092,7 +1163,7 @@ export async function assessTransit(
     const labels = firstUnreadyLabel.pr.labels ?? [];
     const holdsLock =
       labels.includes(MERGE_QUEUE_LABELS.processing) && labels.includes(MERGE_QUEUE_LABELS.preparing);
-    if (!holdsLock) {
+    if (!holdsLock && firstUnreadyLabel.mq.kind !== "queued_for_turn") {
       const highWithLocks = openLabel.filter((rh) => rh.rankKey > firstUnreadyLabel.rankKey && hasAnyLockLabel(rh.pr));
       if (highWithLocks.length > 0) {
         return {
@@ -1503,12 +1574,16 @@ export type CreateManagedIssueInput = {
   readonly body: string;
   readonly parent?: Ref | null;
   readonly forbidDependsOn?: ReadonlySet<string>;
+  readonly bug?: boolean;
 };
 
 export async function createManagedIssue(
   input: CreateManagedIssueInput,
   deps: CreateChildIssueDeps = CREATE_CHILD_ISSUE_DEPS,
 ): Promise<{ readonly issue: IssueData; readonly node: TallyNodeSpec | null }> {
+  if (input.bug === true && input.parent != null) {
+    throw new UsageError("bug 标签仅用于独立单仓 issue，不能与 --parent 同时使用");
+  }
   if (input.parent != null) {
     return createChildIssue({ parent: input.parent, repo: input.repo, title: input.title, body: input.body }, deps);
   }
@@ -1516,6 +1591,9 @@ export async function createManagedIssue(
   if (title === "") throw new UsageError("issue title 不能为空");
   if (input.body.trim() === "") throw new UsageError("issue body 不能为空");
   const isRoot = isRootText(input.body);
+  if (input.bug === true && isRoot) {
+    throw new UsageError("bug 标签仅用于独立单仓 issue，不能用于树根模板（树形：）");
+  }
   const parsedRoot = isRoot ? parseRoot(input.body, input.repo) : null;
   const parsedIssue = isRoot ? null : parseIssue(input.body, { repo: input.repo, hasParent: false });
   const diags = parsedRoot !== null ? parsedRoot.diagnostics : (parsedIssue?.diagnostics ?? []);
@@ -1552,7 +1630,11 @@ export async function createManagedIssue(
     }
   }
   await deps.ensureLabel(input.repo, GHC_LABEL);
-  const created = await deps.createIssue(input.repo, title, input.body, [GHC_LABEL]);
+  const labels = input.bug === true ? [GHC_LABEL, BUG_LABEL] : [GHC_LABEL];
+  if (input.bug === true) {
+    await deps.ensureLabel(input.repo, BUG_LABEL, "d73a4a", "Something isn't working");
+  }
+  const created = await deps.createIssue(input.repo, title, input.body, labels);
   const createdAt = new Date().toISOString();
   const issue: IssueData = {
     ref: created.ref,
@@ -1567,9 +1649,61 @@ export async function createManagedIssue(
     parent: null,
     subIssues: [],
     comments: [],
-    labels: [GHC_LABEL],
+    labels,
   };
   return { issue, node: isRoot ? null : nodeSpecOf(issue) };
+}
+
+export type PromoteStandaloneBugDeps = {
+  readonly getIssue: (ref: Ref) => Promise<IssueData>;
+  readonly prsFrom: (repo: Repo, head: string, state: "open" | "merged") => Promise<Ref[]>;
+  readonly getPr: (ref: Ref) => Promise<PrData>;
+  readonly ensureLabel: (repo: Repo, name: string, color?: string, description?: string) => Promise<void>;
+  readonly addLabel: (ref: Ref, label: string) => Promise<void>;
+};
+
+const PROMOTE_STANDALONE_BUG_DEPS: PromoteStandaloneBugDeps = {
+  getIssue,
+  prsFrom,
+  getPr,
+  ensureLabel,
+  addLabel,
+};
+
+export async function promoteStandaloneIssueToBug(
+  ref: Ref,
+  deps: PromoteStandaloneBugDeps = PROMOTE_STANDALONE_BUG_DEPS,
+): Promise<boolean> {
+  const issue = await deps.getIssue(ref);
+  if (issue.state !== "OPEN" || issue.parent !== null || isRootText(issue.body) || !hasGhcLabel(issue.labels)) {
+    return false;
+  }
+  let changed = false;
+  const ensuredRepos = new Set<string>();
+  const ensureBug = async (repo: Repo): Promise<void> => {
+    const key = repoKey(repo);
+    if (ensuredRepos.has(key)) return;
+    await deps.ensureLabel(repo, BUG_LABEL, "d73a4a", "Something isn't working");
+    ensuredRepos.add(key);
+  };
+  if (!hasBugLabel(issue.labels)) {
+    await ensureBug(issue.ref.repo);
+    await deps.addLabel(issue.ref, BUG_LABEL);
+    changed = true;
+  }
+  const targetRepo = codeRepo(issue.body, issue.ref.repo);
+  const transit = treeBranch(issue.ref);
+  const openPrRefs = await deps.prsFrom(targetRepo, transit, "open");
+  for (const prRef of openPrRefs) {
+    const pr = await deps.getPr(prRef);
+    if (pr.state !== "OPEN" || pr.headRefName !== transit) continue;
+    if (!hasBugLabel(pr.labels)) {
+      await ensureBug(pr.ref.repo);
+      await deps.addLabel(pr.ref, BUG_LABEL);
+      changed = true;
+    }
+  }
+  return changed;
 }
 
 export type OpenDeliveryPrInput = {

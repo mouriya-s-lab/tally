@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { GHC_LABEL, type IssueData, type MergedPr, type PrData } from "./github.ts";
+import { BUG_LABEL, GHC_LABEL, type IssueData, type MergedPr, type PrData } from "./github.ts";
 import { checkTreePr, firstLine } from "./pr.ts";
 import { parseRef, type Ref, type Repo } from "./ref.ts";
 import { appendTreePrCloses, missingTreePrCloses, openTreePrs, renderTreePrBody, syncTreePrCloses, treePrLines } from "./tree-pr.ts";
@@ -196,6 +196,54 @@ describe("tree PR body", () => {
       { ref: { repo, number: 91 }, labels: [GHC_LABEL] },
       { ref: { repo: lib, number: 92 }, labels: [GHC_LABEL] },
       { ref: { repo: zeta, number: 93 }, labels: [GHC_LABEL] },
+    ]);
+  });
+
+  test("openTreePrs applies bug label alongside ghc only for single-repo managed bug roots", async () => {
+    const ensured: { repo: Repo; name: string; color?: string; description?: string }[] = [];
+    const atomicCalls: { ref: Ref; labels: readonly string[] }[] = [];
+    const singleBugRoot = issue(1, { title: "Fix crash", body: "## 目标\nx", labels: [GHC_LABEL, "Bug"] });
+    const openedSingle = await openTreePrs(singleBugRoot.ref, [repo], {
+      getIssue: async () => singleBugRoot,
+      repoDefaultBranch: async () => "main",
+      transitMerge: async () => null,
+      createPr: async () => "https://github.com/acme/app/pull/95\n",
+      ensureLabel: async (r, name, color, description) => {
+        ensured.push({ repo: r, name, color, description });
+      },
+      addLabel: async () => {
+        throw new Error("addLabel must not be called when addLabels is provided");
+      },
+      addLabels: async (r, labels) => {
+        atomicCalls.push({ ref: r, labels });
+      },
+    });
+    expect(openedSingle).toEqual([{ repo, pr: { repo, number: 95 }, url: "https://github.com/acme/app/pull/95" }]);
+    expect(ensured).toEqual([
+      { repo, name: GHC_LABEL, color: undefined, description: undefined },
+      { repo, name: BUG_LABEL, color: "d73a4a", description: "Something isn't working" },
+    ]);
+    expect(atomicCalls).toEqual([{ ref: { repo, number: 95 }, labels: [GHC_LABEL, BUG_LABEL] }]);
+
+    const multiAtomic: { ref: Ref; labels: readonly string[] }[] = [];
+    let prNum = 95;
+    await openTreePrs(singleBugRoot.ref, [lib, repo], {
+      getIssue: async () => singleBugRoot,
+      repoDefaultBranch: async () => "main",
+      transitMerge: async () => null,
+      createPr: async ({ repo: r }) => {
+        prNum += 1;
+        return `https://github.com/${r.owner}/${r.name}/pull/${prNum}\n`;
+      },
+      ensureLabel: async () => {},
+      addLabel: async () => {},
+      addLabels: async (r, labels) => {
+        multiAtomic.push({ ref: r, labels });
+      },
+    });
+    expect(multiAtomic).toEqual([
+      { ref: { repo, number: 96 }, labels: [GHC_LABEL] },
+      { ref: { repo: lib, number: 97 }, labels: [GHC_LABEL] },
     ]);
   });
 

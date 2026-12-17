@@ -3,10 +3,12 @@ import { parsePack } from "./evidence/render.ts";
 import {
   addLabel,
   addLabels,
+  BUG_LABEL,
   ensureLabel,
   GHC_LABEL,
   getIssue,
   getPr,
+  hasBugLabel,
   hasGhcLabel,
   type IssueData,
   type MergedPr,
@@ -200,6 +202,7 @@ export async function openTreePrs(
     const kb = repoKey(b).toLowerCase();
     return ka < kb ? -1 : ka > kb ? 1 : 0;
   });
+  const expressBug = managed && hasBugLabel(root.labels) && sortedRepos.length <= 1;
   for (const repo of sortedRepos) {
     const body = renderTreePrBody(root, await treePrLines(root, repo, subs, (sub) => deps.transitMerge(sub, cache)));
     const base = await deps.repoDefaultBranch(repo);
@@ -216,10 +219,16 @@ export async function openTreePrs(
     const pr: Ref = { repo, number };
     if (managed) {
       await deps.ensureLabel(repo, GHC_LABEL);
+      const labels = expressBug ? [GHC_LABEL, BUG_LABEL] : [GHC_LABEL];
+      if (expressBug) {
+        await deps.ensureLabel(repo, BUG_LABEL, "d73a4a", "Something isn't working");
+      }
       if (deps.addLabels !== undefined) {
-        await deps.addLabels(pr, [GHC_LABEL]);
+        await deps.addLabels(pr, labels);
       } else {
-        await deps.addLabel(pr, GHC_LABEL);
+        for (const label of labels) {
+          await deps.addLabel(pr, label);
+        }
       }
     }
     opened.push({ repo, pr, url });

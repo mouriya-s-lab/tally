@@ -168,6 +168,7 @@ export type TreeStatus = {
   readonly root: IssueData;
   readonly repos: readonly Repo[];
   readonly treePrs: readonly { readonly repo: Repo; readonly pr: Ref }[];
+  readonly treePrHeads?: Readonly<Record<string, string>>;
   readonly transitTips: readonly { readonly repo: Repo; readonly head: string }[];
   readonly problems: readonly Diagnostic[];
   readonly missingTreePrRepos: readonly Repo[];
@@ -429,6 +430,7 @@ export async function treeStatus(rootRef: Ref, deps: TreeDeps = TREE_DEPS, opts:
     }
   }
   const treePrs: { repo: Repo; pr: Ref }[] = [];
+  const treePrHeads: Record<string, string> = {};
   const transitTips: { repo: Repo; head: string }[] = [];
   const ordered = [...repos.filter((r) => !sameRepo(r, rootRepo)), ...repos.filter((r) => sameRepo(r, rootRepo))];
   for (const repo of ordered) {
@@ -477,10 +479,11 @@ export async function treeStatus(rootRef: Ref, deps: TreeDeps = TREE_DEPS, opts:
         d.push(...(await transitAcceptanceProblems(pr, root, acceptanceBody, deps)));
       }
       treePrs.push({ repo, pr: r });
+      treePrHeads[refKey(r)] = pr.headRefOid;
     }
   }
   const blocking = d.filter((x) => x.severity === "error" && !waiting.includes(x) && !missingTreePr.includes(x));
-  return { root, repos, treePrs, transitTips, problems: d, missingTreePrRepos, waiting, blocking };
+  return { root, repos, treePrs, treePrHeads, transitTips, problems: d, missingTreePrRepos, waiting, blocking };
 }
 
 export async function treeMergeReady(rootRef: Ref, deps: TreeDeps = TREE_DEPS): Promise<Diagnostic[]> {

@@ -33,8 +33,8 @@ const HELP = `ghc — GitHub issue/PR 内容契约
   ghc scene publish <name> [--json]           发布到公开 Silo bucket，输出要写进 issue 头部的 现场包/Session 行
   ghc template --scene <场景> | --role <角色> --scene <场景> | --shape <树形> | --no-code [--child] | --integration | --pr
                                               输出 issue 空模板，或普通 PR 正文模板（--pr，无证据要求）
-  ghc issue create --repo <owner/repo> --title <t> --body-file <f> [--parent <owner/repo#N>] [--json]
-                                              校验草稿并通过 ghc 创建带 ghc 标签的 issue（指定 --parent 时同时挂载为 sub-issue）
+  ghc issue create --repo <owner/repo> --title <t> --body-file <f> [--parent <owner/repo#N>] [--bug] [--json]
+                                              校验草稿并通过 ghc 创建带 ghc 标签的 issue（指定 --parent 时挂载为 sub-issue；--bug 仅用于独立单仓 issue 并同时打 bug 标签）
   ghc lint <ref> [--tree] [--json]            检查 issue / PR / 整棵 issue 树
   ghc lint --file <草稿.md> [--child] [--repo owner/repo] [--json]
                                               发布前离线检查一份 issue 草稿（--child：树内 child）
@@ -169,9 +169,9 @@ issue 的 --checkout 是现场包对比用的已有检出（可多个）；PR �
   ghc template --integration [--json]
   ghc template --pr [--json]`,
   issue: `用法：
-  ghc issue create --repo <owner/repo> --title <标题> --body-file <文件|-> [--parent <owner/repo#N>] [--json]`,
-  "issue create": `用法：ghc issue create --repo <owner/repo> --title <标题> --body-file <文件|-> [--parent <owner/repo#N>] [--json]
-先离线运行 ghc lint 校验正文，通过后在目标仓库确保 ghc 标签、创建 issue，并在指定 --parent 时通过 addSubIssue 挂载为子 issue。`,
+  ghc issue create --repo <owner/repo> --title <标题> --body-file <文件|-> [--parent <owner/repo#N>] [--bug] [--json]`,
+  "issue create": `用法：ghc issue create --repo <owner/repo> --title <标题> --body-file <文件|-> [--parent <owner/repo#N>] [--bug] [--json]
+先离线运行 ghc lint 校验正文，通过后在目标仓库确保 ghc 标签、创建 issue，并在指定 --parent 时通过 addSubIssue 挂载为子 issue；--bug 仅用于独立单仓 issue（与 --parent 和树根模板互斥），同时打上 bug 标签进入快速通道。`,
   lint: `用法：
   ghc lint <ref> [--tree] [--json]
   ghc lint --file <草稿.md> [--child] [--repo owner/repo] [--json]
@@ -610,7 +610,7 @@ async function main(argv: readonly string[], json: boolean): Promise<number> {
       if (sub !== "create") {
         throw new UsageError(sub === undefined ? "issue 需要子命令：create" : `未知子命令 issue ${sub}；运行 ghc help issue 查看用法`);
       }
-      const f = parseFlags(rest, ["--repo", "--title", "--body-file", "--parent"], []);
+      const f = parseFlags(rest, ["--repo", "--title", "--body-file", "--parent"], ["--bug"]);
       ensureMaxPositional(f, 0, "issue create");
       const rawRepo = one(f, "--repo");
       if (rawRepo === null) throw new UsageError("issue create 缺少 --repo <owner/repo>");
@@ -623,12 +623,17 @@ async function main(argv: readonly string[], json: boolean): Promise<number> {
       const body = bodyFile === "-" ? await new Response(Bun.stdin.stream()).text() : await Bun.file(bodyFile).text();
       const rawParent = one(f, "--parent");
       const parent = rawParent === null ? null : parseRefArg(rawParent, "--parent");
-      const created = await createManagedIssue({ repo, title, body, parent });
+      const bug = f.bools.has("--bug");
+      if (bug && parent !== null) {
+        throw new UsageError("issue create --bug 仅用于独立单仓 issue，不能与 --parent 同时使用");
+      }
+      const created = await createManagedIssue({ repo, title, body, parent, ...(bug ? { bug: true } : {}) });
       const key = refKey(created.issue.ref);
+      const labelDesc = bug ? "--label ghc,bug" : "--label ghc";
       const summary =
         parent === null
-          ? `已创建 ${key}（--label ghc）：${created.issue.url}`
-          : `已创建 ${key}（--label ghc）并挂载到 ${refKey(parent)}：${created.issue.url}`;
+          ? `已创建 ${key}（${labelDesc}）：${created.issue.url}`
+          : `已创建 ${key}（${labelDesc}）并挂载到 ${refKey(parent)}：${created.issue.url}`;
       if (json) {
         writeJson({
           ok: true,
@@ -645,6 +650,7 @@ async function main(argv: readonly string[], json: boolean): Promise<number> {
             nodeId: created.issue.nodeId,
             url: created.issue.url,
             parent: parent === null ? null : refKey(parent),
+            labels: created.issue.labels ?? (bug ? ["ghc", "bug"] : ["ghc"]),
           },
         });
         return 0;

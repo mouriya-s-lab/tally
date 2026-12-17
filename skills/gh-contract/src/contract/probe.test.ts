@@ -4,7 +4,7 @@ import { transitMerge } from "../evidence/publish.ts";
 import type { EvidenceRecord } from "../evidence/record.ts";
 import { renderPack, toPack } from "../evidence/render.ts";
 import { renderHeader } from "../gate.ts";
-import { type Comment, GHC_LABEL, type IssueData, MERGE_QUEUE_LABELS, type MergeQueueMode, type MergedPr, type PrData } from "../github.ts";
+import { BUG_LABEL, type Comment, GHC_LABEL, type IssueData, MERGE_QUEUE_LABELS, type MergeQueueMode, type MergedPr, type PrData } from "../github.ts";
 import { parseIssue, type TypedOutcome } from "../issue.ts";
 import type { TreeDeps } from "../merge.ts";
 import type { PatchIds } from "../patch.ts";
@@ -25,6 +25,7 @@ import {
   openDeliveryPr,
   openHeldTransitPrs,
   prMergeQueueState,
+  promoteStandaloneIssueToBug,
   releaseTransitTransaction,
 } from "./probe.ts";
 import type { PrSnapshot, TallyGraph, TallyNodeSpec } from "./protocol.ts";
@@ -1804,6 +1805,26 @@ describe("assessTransit judges a transit from its items to the landing", () => {
       expect(rankInversion.res.prs).toEqual([libPr]);
     }
 
+    const lowPreemptedQueuedKeepHigh = await assess({
+      ...multiTree,
+      queueMode: labelQueue,
+      prBehindBy: trackBehind({ "acme/lib#91": 0 }),
+      pr: {
+        labels: [GHC_LABEL, MERGE_QUEUE_LABELS.preparing, MERGE_QUEUE_LABELS.ready],
+        ...GREEN,
+      },
+      libPr: {
+        labels: [GHC_LABEL, MERGE_QUEUE_LABELS.preparing, MERGE_QUEUE_LABELS.processing],
+        mergeable: "MERGEABLE",
+        ...GREEN,
+      },
+    });
+    expect(lowPreemptedQueuedKeepHigh.res).toEqual({
+      kind: "waiting_merge_queue",
+      prs: [{ pr: appPr, mode: "label", state: "queued_for_turn" }],
+      openPrHeads: `acme/app@${H1},acme/lib@${HL}`,
+    });
+
     const appAlignedLibBegin = await assess({
       ...multiTree,
       queueMode: labelQueue,
@@ -1871,6 +1892,101 @@ describe("assessTransit judges a transit from its items to the landing", () => {
       prs: [appPr],
       openPrHeads: `acme/app@${H1}`,
     });
+  });
+
+  test("assessTransit runs single-repo bug roots lock-free on label queues, self-heals stale preparing, and routes conflict/patch_changed evictions", async () => {
+    const labelQueue = async (): Promise<MergeQueueMode> => "label";
+    const outcome = outcomeOf(STANDARD);
+    const proofs = proofsFor(outcome);
+    const bugRoot = issueData(7, { body: STANDARD, labels: [GHC_LABEL, BUG_LABEL] });
+
+    const needsEvidence = await assess({
+      root: bugRoot,
+      merged: [7],
+      queueMode: labelQueue,
+      pr: { labels: [GHC_LABEL, BUG_LABEL], ...GREEN },
+      check: checkOf(outcome, proofs.missing, { complete: false, reasons: ["缺少记录"], nextActions: ["ghc ev run"] }),
+    });
+    expect(needsEvidence.res.kind).toBe("needs_evidence");
+
+    const readyCheck = checkOf(outcome, proofs.byTest);
+    const readyToLand = await assess({
+      root: bugRoot,
+      merged: [7],
+      queueMode: labelQueue,
+      pr: { labels: [GHC_LABEL, BUG_LABEL], ...GREEN },
+      check: readyCheck,
+    });
+    expect(readyToLand.res).toEqual({
+      kind: "ready_to_land",
+      treePrs: [{ repo, pr: appPr }],
+      repos: [repo],
+      openPrHeads: `acme/app@${H1}`,
+    });
+
+    const submittedInQueue = await assess({
+      root: bugRoot,
+      merged: [7],
+      queueMode: labelQueue,
+      pr: { labels: [GHC_LABEL, BUG_LABEL, MERGE_QUEUE_LABELS.ready], ...GREEN },
+    });
+    expect(submittedInQueue.res).toEqual({
+      kind: "waiting_merge_queue",
+      prs: [{ pr: appPr, mode: "label", state: "ready" }],
+      openPrHeads: `acme/app@${H1}`,
+    });
+
+    const stalePreparing = await assess({
+      root: bugRoot,
+      merged: [7],
+      queueMode: labelQueue,
+      pr: { labels: [GHC_LABEL, BUG_LABEL, MERGE_QUEUE_LABELS.preparing, MERGE_QUEUE_LABELS.ready], ...GREEN },
+    });
+    expect(stalePreparing.res).toEqual({
+      kind: "needs_queue_release",
+      prs: [appPr],
+      reason: "bug 快速通道无需持有 preparing 事务锁，释放残留 preparing 锁后直通验证与快速合入",
+      openPrHeads: `acme/app@${H1}`,
+    });
+
+    const evictedConflict = await assess({
+      root: bugRoot,
+      merged: [7],
+      queueMode: labelQueue,
+      pr: {
+        labels: [GHC_LABEL, BUG_LABEL, MERGE_QUEUE_LABELS.actionRequired],
+        comments: [comment(1, `<!-- merge-queue:evicted head=${H1} reason=conflict -->\nrebase conflict`)],
+        ...GREEN,
+      },
+    });
+    expect(evictedConflict.res.kind).toBe("needs_conflict_resolution");
+
+    const evictedPatchChanged = await assess({
+      root: bugRoot,
+      merged: [7],
+      queueMode: labelQueue,
+      pr: {
+        labels: [GHC_LABEL, BUG_LABEL, MERGE_QUEUE_LABELS.actionRequired],
+        comments: [comment(2, `<!-- merge-queue:evicted head=${H1} reason=patch_changed -->\npatch-id changed`)],
+        ...GREEN,
+      },
+    });
+    expect(evictedPatchChanged.res.kind).toBe("needs_conflict_resolution");
+    if (evictedPatchChanged.res.kind === "needs_conflict_resolution") {
+      expect(evictedPatchChanged.res.conflicts[0]?.detail).toContain("patch_changed");
+    }
+
+    const evictedUnrecoverable = await assess({
+      root: bugRoot,
+      merged: [7],
+      queueMode: labelQueue,
+      pr: {
+        labels: [GHC_LABEL, BUG_LABEL, MERGE_QUEUE_LABELS.actionRequired],
+        comments: [comment(3, `<!-- merge-queue:evicted head=${H1} reason=fork_pr -->\nfork pr`)],
+        ...GREEN,
+      },
+    });
+    expect(evictedUnrecoverable.res.kind).toBe("blocked");
   });
 
   test("releaseTransitTransaction removes ready, processing, and preparing labels in safe order for each PR", async () => {
@@ -2338,6 +2454,173 @@ describe("assessTransit judges a transit from its items to the landing", () => {
     expect(created.issue.ref).toEqual({ repo: libRepo, number: 42 });
     expect(created.issue.parent).toBeNull();
     expect(created.node?.codeRepo).toEqual(libRepo);
+
+    let bugGhCalled = false;
+    await expect(
+      createManagedIssue(
+        {
+          repo: libRepo,
+          title: "Invalid child bug",
+          body: issueText(true, "acme/lib"),
+          parent: ref,
+          bug: true,
+        },
+        {
+          getIssue: async () => {
+            bugGhCalled = true;
+            throw new Error("should not call");
+          },
+          ensureLabel: async () => {
+            bugGhCalled = true;
+          },
+          createIssue: async () => {
+            bugGhCalled = true;
+            throw new Error("should not call");
+          },
+          attachSubIssue: async () => {
+            bugGhCalled = true;
+          },
+        },
+      ),
+    ).rejects.toThrow("--parent");
+
+    await expect(
+      createManagedIssue(
+        {
+          repo: libRepo,
+          title: "Invalid root bug",
+          body: "树形：发现成组\nSession：omp 01a2426c-b9b9-732e-a936-0f577e60011f\n\n## 目标\nx\n",
+          parent: null,
+          bug: true,
+        },
+        {
+          getIssue: async () => {
+            bugGhCalled = true;
+            throw new Error("should not call");
+          },
+          ensureLabel: async () => {
+            bugGhCalled = true;
+          },
+          createIssue: async () => {
+            bugGhCalled = true;
+            throw new Error("should not call");
+          },
+          attachSubIssue: async () => {
+            bugGhCalled = true;
+          },
+        },
+      ),
+    ).rejects.toThrow("树根模板");
+    expect(bugGhCalled).toBe(false);
+
+    const bugCalls: string[] = [];
+    const createdBug = await createManagedIssue(
+      {
+        repo: libRepo,
+        title: "Standalone bug",
+        body: validBody,
+        parent: null,
+        bug: true,
+      },
+      {
+        getIssue: async () => {
+          throw new Error("should not call getIssue");
+        },
+        ensureLabel: async (r, label, color) => {
+          bugCalls.push(`ensureLabel:${r.owner}/${r.name}:${label}:${color ?? ""}`);
+        },
+        createIssue: async (r, title, _body, labels) => {
+          bugCalls.push(`createIssue:${r.owner}/${r.name}:${title}:${labels.join(",")}`);
+          return { ref: { repo: r, number: 43 }, nodeId: "I_43", url: "https://github.com/acme/lib/issues/43" };
+        },
+        attachSubIssue: async () => {
+          throw new Error("should not call attachSubIssue");
+        },
+      },
+    );
+    expect(bugCalls).toEqual([
+      "ensureLabel:acme/lib:ghc:",
+      "ensureLabel:acme/lib:bug:d73a4a",
+      "createIssue:acme/lib:Standalone bug:ghc,bug",
+    ]);
+    expect(createdBug.issue.labels).toEqual([GHC_LABEL, BUG_LABEL]);
+  });
+
+  test("promoteStandaloneIssueToBug labels eligible standalone issues and syncs bug label to existing open transit PRs", async () => {
+    const ops: string[] = [];
+    const standalone = issueData(7, { labels: [GHC_LABEL] });
+    const transitPrRef: Ref = { repo, number: 90 };
+    const openTransit = transitPr(standalone, [], repo, { labels: [GHC_LABEL] });
+
+    const promotedBoth = await promoteStandaloneIssueToBug(ref, {
+      getIssue: async () => standalone,
+      prsFrom: async () => [transitPrRef],
+      getPr: async () => openTransit,
+      ensureLabel: async (r, name, color) => {
+        ops.push(`ensure:${r.owner}/${r.name}:${name}:${color ?? ""}`);
+      },
+      addLabel: async (r, label) => {
+        ops.push(`add:${refKey(r)}:${label}`);
+      },
+    });
+    expect(promotedBoth).toBe(true);
+    expect(ops).toEqual([
+      "ensure:acme/app:bug:d73a4a",
+      "add:acme/app#7:bug",
+      "add:acme/app#90:bug",
+    ]);
+
+    const prOnlyOps: string[] = [];
+    const promotedPrOnly = await promoteStandaloneIssueToBug(ref, {
+      getIssue: async () => ({ ...standalone, labels: [GHC_LABEL, BUG_LABEL] }),
+      prsFrom: async () => [transitPrRef],
+      getPr: async () => openTransit,
+      ensureLabel: async (r, name) => {
+        prOnlyOps.push(`ensure:${r.owner}/${r.name}:${name}`);
+      },
+      addLabel: async (r, label) => {
+        prOnlyOps.push(`add:${refKey(r)}:${label}`);
+      },
+    });
+    expect(promotedPrOnly).toBe(true);
+    expect(prOnlyOps).toEqual(["ensure:acme/app:bug", "add:acme/app#90:bug"]);
+
+    const noopOps: string[] = [];
+    const alreadyLabeled = await promoteStandaloneIssueToBug(ref, {
+      getIssue: async () => ({ ...standalone, labels: [GHC_LABEL, BUG_LABEL] }),
+      prsFrom: async () => [transitPrRef],
+      getPr: async () => ({ ...openTransit, labels: [GHC_LABEL, BUG_LABEL] }),
+      ensureLabel: async () => {
+        noopOps.push("ensure");
+      },
+      addLabel: async () => {
+        noopOps.push("add");
+      },
+    });
+    expect(alreadyLabeled).toBe(false);
+    expect(noopOps).toEqual([]);
+
+    for (const ineligible of [
+      issueData(8, { parent: ref, body: issueText(true), labels: [GHC_LABEL] }),
+      issueData(9, { body: "树形：发现成组\n\n## 目标\nx\n", labels: [GHC_LABEL] }),
+      issueData(10, { labels: [] }),
+      issueData(11, { state: "CLOSED", labels: [GHC_LABEL] }),
+    ]) {
+      let wrote = false;
+      const changed = await promoteStandaloneIssueToBug(ineligible.ref, {
+        getIssue: async () => ineligible,
+        prsFrom: async () => [transitPrRef],
+        getPr: async () => openTransit,
+        ensureLabel: async () => {
+          wrote = true;
+        },
+        addLabel: async () => {
+          wrote = true;
+        },
+      });
+      expect(changed).toBe(false);
+      expect(wrote).toBe(false);
+    }
   });
 
   test("openDeliveryPr validates Closes and body sections before calling GitHub, then creates or updates PR with ghc label", async () => {

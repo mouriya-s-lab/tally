@@ -5,6 +5,7 @@ import {
 	type CreateChildIssueInput,
 	createChildIssue,
 	createManagedIssue,
+	createPrLightProbeCache,
 	evAttach,
 	evRun,
 	getIssue,
@@ -14,6 +15,7 @@ import {
 	type LandOutcome,
 	landIssueTree,
 	landItemPr,
+	latestRateLimit,
 	loadTallyGraph,
 	type MaterializedIssueContext,
 	type MaterializeIssueInput,
@@ -25,11 +27,13 @@ import {
 	openMissingTreePrs,
 	type PostedVerdict,
 	type PrData,
+	type PrLightProbeDelta,
 	type PrQueueWatch,
 	type PublishEvidenceResult,
 	postReviewVerdict,
 	prLabelsRest,
 	prMergeableRest,
+	probePrLight,
 	promoteStandaloneIssueToBug,
 	prQueueWatchRest,
 	publishTargetEvidence,
@@ -67,6 +71,8 @@ export type TallyContractPort = {
 	openDeliveryPr(input: OpenDeliveryPrInput): Promise<{ readonly ref: Ref; readonly url: string }>;
 	prLabels(ref: Ref): Promise<readonly string[]>;
 	prQueueWatch?(ref: Ref): Promise<PrQueueWatch>;
+	prLightProbe?(ref: Ref, opts?: { readonly includeChecks?: boolean }): Promise<PrLightProbeDelta>;
+	rateLimitRemaining?(): number | null;
 	prMergeable(ref: Ref): Promise<PrData["mergeable"]>;
 	replayEvidence(target: Ref, opts?: ReplayOptions): Promise<ReplayReport>;
 	publishEvidence(target: Ref): Promise<PublishEvidenceResult>;
@@ -91,6 +97,7 @@ export type TallyContractPort = {
 };
 
 export function createLiveTallyContractPort(): TallyContractPort {
+	const prLightCache = createPrLightProbeCache();
 	return {
 		loadGraph: (rootRef, cache) => loadTallyGraph(rootRef, undefined, cache),
 		getIssue: (ref) => getIssue(ref),
@@ -103,6 +110,8 @@ export function createLiveTallyContractPort(): TallyContractPort {
 		openDeliveryPr: (input) => openDeliveryPr(input),
 		prLabels: (ref) => prLabelsRest(ref),
 		prQueueWatch: (ref) => prQueueWatchRest(ref),
+		prLightProbe: (ref, opts) => probePrLight(ref, { cache: prLightCache, includeChecks: opts?.includeChecks }),
+		rateLimitRemaining: () => latestRateLimit()?.remaining ?? null,
 		prMergeable: (ref) => prMergeableRest(ref),
 		replayEvidence: replayTargetEvidence,
 		publishEvidence: publishTargetEvidence,

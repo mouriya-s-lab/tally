@@ -33,6 +33,11 @@ export type SeatLaunchRequest = {
 		readonly title: string;
 		readonly body: string;
 	}) => Promise<Result<string, string>>;
+	readonly onFileUpstreamIssue?: (input: {
+		readonly repo: Repo;
+		readonly title: string;
+		readonly body: string;
+	}) => Promise<Result<string, string>>;
 	readonly onVerdict: (input: {
 		readonly verdict: Extract<SeatHandoff, { readonly kind: "verdict" }>["verdict"];
 		readonly body: string;
@@ -440,6 +445,10 @@ export function createSeatHost(options: SeatHostOptions): SeatHost {
 					req.onFileIssue !== undefined
 						? req.onFileIssue(input)
 						: Promise.resolve({ ok: false, error: "tally_file_issue is not available for this seat" }),
+				fileUpstreamIssue: (input) =>
+					req.onFileUpstreamIssue !== undefined
+						? req.onFileUpstreamIssue(input)
+						: Promise.resolve({ ok: false, error: "tally_file_upstream_issue is not available for this seat" }),
 				async submit(input) {
 					if (handoff !== null) return { ok: false, error: "Seat has already handed off" };
 					markHandoff({ kind: "submit", prRef: input.prRef, summary: input.summary });

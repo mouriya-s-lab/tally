@@ -92,6 +92,10 @@ describe("seat tool dispatch", () => {
 			calls.push(`fileIssue ${input.repo === null ? "default" : `${input.repo.owner}/${input.repo.name}`} ${input.title}`);
 			return { ok: true, value: "ok" };
 		},
+		fileUpstreamIssue: async (input) => {
+			calls.push(`fileUpstreamIssue ${input.repo.owner}/${input.repo.name} ${input.title}`);
+			return { ok: true, value: "ok" };
+		},
 		submit: async (input) => {
 			calls.push(`submit ${input.prRef === null ? "none" : `${input.prRef.repo.name}#${input.prRef.number}`}`);
 			return { ok: true, value: "ok" };
@@ -122,13 +126,25 @@ describe("seat tool dispatch", () => {
 		expect((await dispatchSeatTool("tally_open_pr", { title: "t", body: "b" }, "ci_fix", handlers)).ok).toBe(false);
 		expect((await dispatchSeatTool("tally_open_pr", { title: "t", body: "b" }, "acceptance", handlers)).ok).toBe(false);
 		expect((await dispatchSeatTool("tally_file_issue", { title: "t", body: "b" }, "review", handlers)).ok).toBe(false);
+		expect(await dispatchSeatTool("tally_file_upstream_issue", { repo: "acme/lib", title: "t", body: "b" }, "review", handlers)).toEqual({
+			ok: false,
+			error: "Tool tally_file_upstream_issue is not available for review seat",
+		});
 		expect(await dispatchSeatTool("tally_wait_upstream", { issues: ["acme/lib#4"], reason: "blocked" }, "review", handlers)).toEqual({
 			ok: false,
 			error: "Tool tally_wait_upstream is not available for review seat",
 		});
 		expect(seatToolDefinitions("review").map((t) => t.name)).not.toContain("tally_wait_upstream");
+		expect(seatToolDefinitions("review").map((t) => t.name)).not.toContain("tally_file_upstream_issue");
 		for (const role of ["deliver", "ci_fix", "conflict_fix", "acceptance"] as const) {
-			expect(seatToolDefinitions(role).map((t) => t.name)).toContain("tally_wait_upstream");
+			const defs = seatToolDefinitions(role);
+			const names = defs.map((t) => t.name);
+			expect(names).toContain("tally_wait_upstream");
+			expect(names).toContain("tally_file_upstream_issue");
+			const upstreamDef = defs.find((t) => t.name === "tally_file_upstream_issue");
+			expect(upstreamDef?.parameters.required).toEqual(["repo", "title", "body"]);
+			const childDef = defs.find((t) => t.name === "tally_file_issue");
+			expect(childDef?.description).toContain("tally_file_upstream_issue");
 		}
 	});
 
@@ -141,6 +157,28 @@ describe("seat tool dispatch", () => {
 		).toBe(false);
 		expect((await dispatchSeatTool("tally_open_pr", { title: "", body: "b" }, "deliver", handlers)).ok).toBe(false);
 		expect((await dispatchSeatTool("tally_file_issue", { title: "t", body: "b", repo: "invalid" }, "ci_fix", handlers)).ok).toBe(false);
+		expect((await dispatchSeatTool("tally_file_upstream_issue", { title: "t", body: "b" }, "deliver", handlers)).ok).toBe(false);
+		expect((await dispatchSeatTool("tally_file_upstream_issue", { repo: "  ", title: "t", body: "b" }, "deliver", handlers)).ok).toBe(
+			false,
+		);
+		expect((await dispatchSeatTool("tally_file_upstream_issue", { repo: "invalid", title: "t", body: "b" }, "deliver", handlers)).ok).toBe(
+			false,
+		);
+		expect((await dispatchSeatTool("tally_file_upstream_issue", { repo: "acme/lib", title: " ", body: "b" }, "ci_fix", handlers)).ok).toBe(
+			false,
+		);
+		expect(
+			(await dispatchSeatTool("tally_file_upstream_issue", { repo: "acme/lib", title: "t", body: "" }, "conflict_fix", handlers)).ok,
+		).toBe(false);
+		expect(
+			await dispatchSeatTool("tally_file_upstream_issue", { repo: "acme/lib", title: "t", body: "b" }, "acceptance", {
+				...handlers,
+				fileUpstreamIssue: undefined,
+			}),
+		).toEqual({
+			ok: false,
+			error: "tally_file_upstream_issue is not available for this seat",
+		});
 		expect((await dispatchSeatTool("tally_wait_upstream", { issues: [], reason: "blocked" }, "deliver", handlers)).ok).toBe(false);
 		expect((await dispatchSeatTool("tally_wait_upstream", { issues: "acme/lib#4", reason: "blocked" }, "deliver", handlers)).ok).toBe(
 			false,
@@ -153,6 +191,13 @@ describe("seat tool dispatch", () => {
 		await dispatchSeatTool("tally_open_pr", { title: "PR title", body: "Closes acme/app#7" }, "deliver", handlers);
 		await dispatchSeatTool("tally_file_issue", { title: "Fix CI", body: "body" }, "ci_fix", handlers);
 		await dispatchSeatTool("tally_file_issue", { title: "Fix App", body: "body", repo: "acme/lib" }, "acceptance", handlers);
+		const upstreamFiled = await dispatchSeatTool(
+			"tally_file_upstream_issue",
+			{ repo: " other/backend ", title: " Fix upstream 404 ", body: " standalone body " },
+			"deliver",
+			handlers,
+		);
+		expect(upstreamFiled).toEqual({ ok: true, value: "ok" });
 		await dispatchSeatTool("tally_submit", { summary: "x", pr: "acme/app#12" }, "deliver", handlers);
 		await dispatchSeatTool("tally_verdict", { result: "FAIL@Gate3", body: "x" }, "review", handlers);
 		const waited = await dispatchSeatTool(
@@ -169,6 +214,7 @@ describe("seat tool dispatch", () => {
 			"openPr PR title",
 			"fileIssue default Fix CI",
 			"fileIssue acme/lib Fix App",
+			"fileUpstreamIssue other/backend Fix upstream 404",
 			"submit app#12",
 			"verdict fail",
 			"waitUpstream acme/lib#4,other/repo#9 waiting on upstream fix",

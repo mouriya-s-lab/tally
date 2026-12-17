@@ -3,6 +3,7 @@ import { access } from "node:fs/promises";
 import { basename, join } from "node:path";
 import type { RuntimeRegistry } from "@botiverse/oar";
 import { type Ref, type Repo, refKey, repoKey } from "../../../skills/gh-contract/src/contract/index.ts";
+import { parseResourceSpec } from "../domain/dsl.ts";
 import { DEFAULT_RECOVERY, planRecovery, type RecoveryPolicy, type SeatFailure, ZERO_COUNTS } from "../domain/recovery.ts";
 import type { ActiveSeat, HarnessSpec, Millis, Result, SeatRole } from "../domain/types.ts";
 import { type ConductorMcpServer, startConductorMcpServer } from "./mcp-server.ts";
@@ -13,8 +14,13 @@ import type { PreparedWorktree, WorktreeIsolation, WorktreeManager, WorktreeSpec
 
 export type EvidenceInput = Parameters<SeatToolHandlers["recordEvidence"]>[0];
 
+export type AcquireResourceOutcome =
+	| { readonly kind: "granted"; readonly message: string; readonly heldResources?: readonly string[] }
+	| { readonly kind: "paused_for_resource"; readonly message: string };
+
 export type SeatLaunchRequest = {
 	readonly agendaId: string;
+	readonly agendaRootKey?: string;
 	readonly targetKey: string;
 	readonly role: SeatRole;
 	readonly revision: number;
@@ -24,6 +30,7 @@ export type SeatLaunchRequest = {
 	readonly workspace?: string | null;
 	readonly repos?: Readonly<Record<string, string>>;
 	readonly env?: Readonly<Record<string, string>>;
+	readonly heldResources?: readonly string[];
 	readonly brief: (worktree: string, companions: Readonly<Record<string, string>>) => string | Promise<string>;
 	readonly priorSessionId?: string | null;
 	readonly seatContext: () => Promise<string>;
@@ -37,6 +44,7 @@ export type SeatLaunchRequest = {
 		readonly repo: Repo;
 		readonly title: string;
 		readonly body: string;
+		readonly resources: readonly string[];
 	}) => Promise<Result<string, string>>;
 	readonly onVerdict: (input: {
 		readonly verdict: Extract<SeatHandoff, { readonly kind: "verdict" }>["verdict"];
@@ -44,7 +52,15 @@ export type SeatLaunchRequest = {
 		readonly design: string | null;
 	}) => Promise<Result<string, string>>;
 	readonly onRecordEvidence: (input: EvidenceInput, checkouts: readonly string[]) => Promise<Result<string, string>>;
-	readonly onWaitUpstream?: (input: { readonly issues: readonly Ref[]; readonly reason: string }) => Promise<Result<void, string>>;
+	readonly onWaitUpstream?: (input: {
+		readonly issues: readonly Ref[];
+		readonly reason: string;
+		readonly resources?: readonly string[];
+	}) => Promise<Result<void, string>>;
+	readonly onAcquireResource?: (input: {
+		readonly resources: readonly string[];
+		readonly reason: string;
+	}) => Promise<Result<AcquireResourceOutcome, string>>;
 };
 
 export type SeatOutcome =
@@ -137,6 +153,20 @@ function formatMaxRuntimeReason(elapsedMs: number, limitMs: number): string {
 	return `Seat exceeded maximum wall-clock runtime (${elapsedSec}s >= ${limitSec}s)`;
 }
 
+function formatHeldResourcesEnv(resources: readonly string[] | undefined): string {
+	if (resources === undefined || resources.length === 0) return "";
+	const names: string[] = [];
+	const seen = new Set<string>();
+	for (const raw of resources) {
+		const parsed = parseResourceSpec(raw);
+		const token = parsed.ok ? parsed.value.name : raw.trim();
+		if (token === "" || seen.has(token)) continue;
+		seen.add(token);
+		names.push(token);
+	}
+	return names.join(",");
+}
+
 type WatchedPromptOutcome =
 	{ readonly kind: "done"; readonly failure: SeatFailure | null } | { readonly kind: "max_runtime_exceeded"; readonly reason: string };
 
@@ -157,6 +187,7 @@ export function createSeatHost(options: SeatHostOptions): SeatHost {
 		agendaWorktreeRoot: string,
 		sessionDir: string,
 		handlers: SeatToolHandlers,
+		seatEnv: () => Readonly<Record<string, string>>,
 	): Promise<Result<OpenedSeat, string>> => {
 		const seatWorktreeBase = join(agendaWorktreeRoot, seatId);
 		const companions: PreparedWorktree[] = [];
@@ -203,7 +234,7 @@ export function createSeatHost(options: SeatHostOptions): SeatHost {
 					sessionDir,
 					handlers,
 					worktree: { kind: "enter_wt", branch: primary.branch, worktreeDir: seatWorktreeBase },
-					...(req.env !== undefined ? { env: req.env } : {}),
+					env: seatEnv(),
 					...(options.ompBin !== undefined ? { ompBin: options.ompBin } : {}),
 					now,
 				});
@@ -264,7 +295,7 @@ export function createSeatHost(options: SeatHostOptions): SeatHost {
 						sessionDir,
 						handlers,
 						worktree: { kind: "resumed", worktreeDir: seatWorktreeBase, resume },
-						...(req.env !== undefined ? { env: req.env } : {}),
+						env: seatEnv(),
 						...(options.ompBin !== undefined ? { ompBin: options.ompBin } : {}),
 						now,
 					});
@@ -422,8 +453,15 @@ export function createSeatHost(options: SeatHostOptions): SeatHost {
 
 			let handoff: SeatHandoff | null = null;
 			let resolvedCheckouts: readonly string[] | null = null;
+			let currentHeldResources: readonly string[] = req.heldResources ?? [];
 			let handoffTimer: ReturnType<typeof setTimeout> | null = null;
 			const handoffReady = Promise.withResolvers<void>();
+			const seatEnv = (): Readonly<Record<string, string>> => ({
+				...(req.env ?? {}),
+				TALLY_SEAT_ID: seatId,
+				TALLY_AGENDA_ROOT: req.agendaRootKey ?? req.agendaId,
+				TALLY_HELD_RESOURCES: formatHeldResourcesEnv(currentHeldResources),
+			});
 			const markHandoff = (next: SeatHandoff): void => {
 				handoff = next;
 				if (handoffTimer === null) {
@@ -478,8 +516,52 @@ export function createSeatHost(options: SeatHostOptions): SeatHost {
 					}
 					const verified = await req.onWaitUpstream(input);
 					if (!verified.ok) return verified;
-					markHandoff({ kind: "wait_upstream", issues: input.issues, reason: input.reason });
-					return { ok: true, value: JSON.stringify({ ok: true, accepted: "wait_upstream", issues: input.issues.map(refKey) }) };
+					markHandoff({
+						kind: "wait_upstream",
+						issues: input.issues,
+						reason: input.reason,
+						...(input.resources !== undefined ? { resources: input.resources } : {}),
+					});
+					return {
+						ok: true,
+						value: JSON.stringify({
+							ok: true,
+							accepted: "wait_upstream",
+							issues: input.issues.map(refKey),
+							...(input.resources !== undefined ? { resources: input.resources } : {}),
+						}),
+					};
+				},
+				async acquireResource(input) {
+					if (handoff !== null) return { ok: false, error: "Seat has already handed off" };
+					if (req.onAcquireResource === undefined) {
+						return { ok: false, error: "tally_acquire_resource is not available for this seat" };
+					}
+					const decision = await req.onAcquireResource(input);
+					if (!decision.ok) return decision;
+					if (decision.value.kind === "granted") {
+						currentHeldResources = decision.value.heldResources ?? [...new Set([...currentHeldResources, ...input.resources])];
+						return {
+							ok: true,
+							value: JSON.stringify({
+								ok: true,
+								status: "granted",
+								resources: input.resources,
+								heldResources: currentHeldResources,
+								message: decision.value.message,
+							}),
+						};
+					}
+					markHandoff({ kind: "acquire_resource_wait", resources: input.resources, reason: input.reason });
+					return {
+						ok: true,
+						value: JSON.stringify({
+							ok: true,
+							status: "paused_for_resource",
+							resources: input.resources,
+							message: decision.value.message,
+						}),
+					};
 				},
 				async escalate(input) {
 					if (handoff !== null) return { ok: false, error: "Seat has already handed off" };
@@ -488,7 +570,7 @@ export function createSeatHost(options: SeatHostOptions): SeatHost {
 				},
 			};
 
-			const opened = await openSeat(req, seatId, worktreeBase, sessionDir, handlers);
+			const opened = await openSeat(req, seatId, worktreeBase, sessionDir, handlers, seatEnv);
 			if (!opened.ok) return opened;
 			const { worktree, companions, companionPaths, seatWorktreeBase, companionBase, session, cleanupMcp } = opened.value;
 			resolvedCheckouts = [worktree.path, ...companions.map((c) => c.path)];

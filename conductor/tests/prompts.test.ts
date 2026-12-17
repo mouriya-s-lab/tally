@@ -106,6 +106,14 @@ describe("built-in seat prompt contracts", () => {
 			expect(blockerSection).toContain("测试形态：e2e");
 			expect(blockerSection).toContain("## 依赖关系");
 			expect(blockerSection).toContain("tally_file_upstream_issue");
+			expect(blockerSection).toContain("{ repo, title, body, resources }");
+			expect(blockerSection).toContain('["soroic:acceptance"]');
+			expect(blockerSection).toContain("$TALLY_HELD_RESOURCES");
+			expect(blockerSection).toContain("tally_acquire_resource");
+			expect(blockerSection).toContain('{ resources: ["soroic:acceptance"], reason }');
+			expect(blockerSection).toContain("NEVER poll, sleep, or loop in the shell");
+			expect(blockerSection).toContain("PEPGENT_*_REF");
+			expect(blockerSection).toContain("treat the testbed as dirty");
 			expect(blockerSection).toContain("tally_submit");
 			expect(blockerSection).toContain("product/contract contradiction");
 			expect(blockerSection).toContain("external infra, runner, or permission outage");
@@ -142,6 +150,7 @@ describe("built-in seat prompt contracts", () => {
 		expect(rendered).toContain("tally_verdict");
 		expect(rendered).not.toContain("tally_wait_upstream");
 		expect(rendered).not.toContain("tally_file_upstream_issue");
+		expect(rendered).not.toContain("tally_acquire_resource");
 		expect(rendered).not.toContain("## Blocker & Escalation Rules");
 	});
 });

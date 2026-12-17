@@ -7,6 +7,7 @@ import {
 	refKey,
 	type Verdict,
 } from "../../../skills/gh-contract/src/contract/index.ts";
+import { parseResourceSpec } from "../domain/dsl.ts";
 import type { Result, SeatRole } from "../domain/types.ts";
 
 export type SeatToolName =
@@ -19,6 +20,7 @@ export type SeatToolName =
 	| "tally_record_evidence"
 	| "tally_ask"
 	| "tally_wait_upstream"
+	| "tally_acquire_resource"
 	| "tally_escalate";
 
 export type SeatToolDefinition = {
@@ -30,7 +32,8 @@ export type SeatToolDefinition = {
 export type SeatHandoff =
 	| { readonly kind: "submit"; readonly prRef: Ref | null; readonly summary: string }
 	| { readonly kind: "verdict"; readonly verdict: Verdict; readonly body: string; readonly design: string | null }
-	| { readonly kind: "wait_upstream"; readonly issues: readonly Ref[]; readonly reason: string }
+	| { readonly kind: "wait_upstream"; readonly issues: readonly Ref[]; readonly reason: string; readonly resources?: readonly string[] }
+	| { readonly kind: "acquire_resource_wait"; readonly resources: readonly string[]; readonly reason: string }
 	| { readonly kind: "escalate"; readonly reason: string };
 
 export type SeatToolHandlers = {
@@ -41,6 +44,7 @@ export type SeatToolHandlers = {
 		readonly repo: Repo;
 		readonly title: string;
 		readonly body: string;
+		readonly resources: readonly string[];
 	}) => Promise<Result<string, string>>;
 	submit(input: { readonly prRef: Ref | null; readonly summary: string }): Promise<Result<string, string>>;
 	verdict(input: { readonly verdict: Verdict; readonly body: string; readonly design: string | null }): Promise<Result<string, string>>;
@@ -55,7 +59,12 @@ export type SeatToolHandlers = {
 		readonly timeoutSeconds: number | null;
 	}): Promise<Result<string, string>>;
 	ask(input: { readonly question: string }): Promise<Result<string, string>>;
-	waitUpstream(input: { readonly issues: readonly Ref[]; readonly reason: string }): Promise<Result<string, string>>;
+	waitUpstream(input: {
+		readonly issues: readonly Ref[];
+		readonly reason: string;
+		readonly resources?: readonly string[];
+	}): Promise<Result<string, string>>;
+	readonly acquireResource?: (input: { readonly resources: readonly string[]; readonly reason: string }) => Promise<Result<string, string>>;
 	escalate(input: { readonly reason: string }): Promise<Result<string, string>>;
 };
 
@@ -101,7 +110,7 @@ const ALL_DEFINITIONS: Readonly<Record<SeatToolName, SeatToolDefinition>> = {
 	tally_file_upstream_issue: {
 		name: "tally_file_upstream_issue",
 		description:
-			"Validate and create a standalone top-level (parent = null) managed bug issue with `--label ghc` in another deliverable repository and auto-enqueue it for independent pool scheduling. Follow up with tally_wait_upstream to release held locks and park until it lands.",
+			'Validate and create a standalone top-level (parent = null) managed bug issue with `--label ghc` in another deliverable repository and auto-enqueue it for independent pool scheduling. You MUST pass `resources` explicitly: pass the discovering seat\'s shared resource(s) (for example ["soroic:acceptance"]) whenever accepting the upstream issue requires deploying a branch to or touching a shared testbed (PEPGENT_*_REF, Komodo, soroic E2E, live gui or iac face); pass [] ONLY when all expected outcomes can be verified in an isolated worktree or local temporary process. NEVER poll or sleep in the shell waiting for the newly filed upstream issue to close — follow up with tally_wait_upstream to release held locks and park until it lands.',
 		parameters: {
 			type: "object",
 			properties: {
@@ -116,8 +125,14 @@ const ALL_DEFINITIONS: Readonly<Record<SeatToolName, SeatToolDefinition>> = {
 					description:
 						"Standalone top-level managed issue markdown body drafted with `ghc template --scene <场景>` (no `角色：` line, `测试形态：e2e`, `## 上下文` `**Repo**` equal to `repo`, and `## 依赖关系` must not reverse-depend on the current task or tree).",
 				},
+				resources: {
+					type: "array",
+					items: { type: "string" },
+					description:
+						'Required shared resource specs needed for acceptance of this upstream issue (for example ["soroic:acceptance"] when deploying to a shared testbed such as soroic/Komodo/PEPGENT_*_REF/live gui or iac; pass [] ONLY when all outcomes verify purely locally in an isolated worktree/process).',
+				},
 			},
-			required: ["repo", "title", "body"],
+			required: ["repo", "title", "body", "resources"],
 			additionalProperties: false,
 		},
 	},
@@ -181,7 +196,8 @@ const ALL_DEFINITIONS: Readonly<Record<SeatToolName, SeatToolDefinition>> = {
 	},
 	tally_wait_upstream: {
 		name: "tally_wait_upstream",
-		description: "Park this seat cleanly when blocked on one or more already-open external GitHub issues outside the current issue tree.",
+		description:
+			"Park this seat cleanly and release held locks when blocked on one or more already-open external GitHub issues outside the current issue tree. Optionally pass resources to monotonically union shared resource requirements onto the waited external issue(s).",
 		parameters: {
 			type: "object",
 			properties: {
@@ -191,8 +207,35 @@ const ALL_DEFINITIONS: Readonly<Record<SeatToolName, SeatToolDefinition>> = {
 					description: "Nonempty list of open external GitHub issue references in owner/repo#N format.",
 				},
 				reason: { type: "string", description: "Concise explanation of why this seat must wait on those upstream issues." },
+				resources: {
+					type: "array",
+					items: { type: "string" },
+					description:
+						'Optional shared resource specs (for example ["soroic:acceptance"]) to monotonically union onto the waited external issue(s) when promoting/enqueuing them.',
+				},
 			},
 			required: ["issues", "reason"],
+			additionalProperties: false,
+		},
+	},
+	tally_acquire_resource: {
+		name: "tally_acquire_resource",
+		description:
+			'Dynamically claim one or more shared resources (such as ["soroic:acceptance"]) before touching a shared testbed when this seat does not already hold them in $TALLY_HELD_RESOURCES. If free, conductor grants ownership and this seat may continue; if held by another agenda, conductor cleanly parks this seat in paused_for_resource until the resource is free.',
+		parameters: {
+			type: "object",
+			properties: {
+				resources: {
+					type: "array",
+					items: { type: "string" },
+					description: 'Nonempty list of shared resource specs to acquire (for example ["soroic:acceptance"]).',
+				},
+				reason: {
+					type: "string",
+					description: "Concise explanation of why this seat needs exclusive access to the shared resource(s).",
+				},
+			},
+			required: ["resources", "reason"],
 			additionalProperties: false,
 		},
 	},
@@ -218,6 +261,7 @@ const ROLE_TOOLS: Readonly<Record<SeatRole, readonly SeatToolName[]>> = {
 		"tally_file_upstream_issue",
 		"tally_submit",
 		"tally_wait_upstream",
+		"tally_acquire_resource",
 		"tally_ask",
 		"tally_escalate",
 	],
@@ -228,6 +272,7 @@ const ROLE_TOOLS: Readonly<Record<SeatRole, readonly SeatToolName[]>> = {
 		"tally_file_upstream_issue",
 		"tally_submit",
 		"tally_wait_upstream",
+		"tally_acquire_resource",
 		"tally_ask",
 		"tally_escalate",
 	],
@@ -237,6 +282,7 @@ const ROLE_TOOLS: Readonly<Record<SeatRole, readonly SeatToolName[]>> = {
 		"tally_file_upstream_issue",
 		"tally_submit",
 		"tally_wait_upstream",
+		"tally_acquire_resource",
 		"tally_ask",
 		"tally_escalate",
 	],
@@ -247,6 +293,7 @@ const ROLE_TOOLS: Readonly<Record<SeatRole, readonly SeatToolName[]>> = {
 		"tally_submit",
 		"tally_record_evidence",
 		"tally_wait_upstream",
+		"tally_acquire_resource",
 		"tally_ask",
 		"tally_escalate",
 	],
@@ -265,6 +312,30 @@ function asOptionalString(value: unknown, field: string): Result<string | null, 
 	if (value === undefined || value === null || value === "") return { ok: true, value: null };
 	if (typeof value !== "string") return { ok: false, error: `${field} must be a string` };
 	return { ok: true, value: value.trim() };
+}
+
+function parseResources(value: unknown, field: string, opts: { readonly allowEmpty: boolean }): Result<readonly string[], string> {
+	if (!Array.isArray(value)) {
+		return { ok: false, error: `${field} must be an array of resource specs` };
+	}
+	if (!opts.allowEmpty && value.length === 0) {
+		return { ok: false, error: `${field} must be a nonempty array of resource specs` };
+	}
+	const seen = new Set<string>();
+	const out: string[] = [];
+	for (const raw of value) {
+		if (typeof raw !== "string" || raw.trim() === "") {
+			return { ok: false, error: `${field} must contain only nonempty resource strings` };
+		}
+		const parsed = parseResourceSpec(raw);
+		if (!parsed.ok) {
+			return { ok: false, error: `${field}: ${parsed.error}` };
+		}
+		if (seen.has(parsed.value.raw)) continue;
+		seen.add(parsed.value.raw);
+		out.push(parsed.value.raw);
+	}
+	return { ok: true, value: out };
 }
 
 export async function dispatchSeatTool(
@@ -309,10 +380,12 @@ export async function dispatchSeatTool(
 			if (!title.ok) return title;
 			const body = asString(args.body, "body");
 			if (!body.ok) return body;
+			const resources = parseResources(args.resources, "resources", { allowEmpty: true });
+			if (!resources.ok) return resources;
 			if (handlers.fileUpstreamIssue === undefined) {
 				return { ok: false, error: "tally_file_upstream_issue is not available for this seat" };
 			}
-			return handlers.fileUpstreamIssue({ repo, title: title.value, body: body.value });
+			return handlers.fileUpstreamIssue({ repo, title: title.value, body: body.value, resources: resources.value });
 		}
 		case "tally_submit": {
 			const summary = asString(args.summary, "summary");
@@ -401,7 +474,23 @@ export async function dispatchSeatTool(
 			}
 			const reason = asString(args.reason, "reason");
 			if (!reason.ok) return reason;
-			return handlers.waitUpstream({ issues, reason: reason.value });
+			let resources: readonly string[] | undefined;
+			if (args.resources !== undefined) {
+				const parsedResources = parseResources(args.resources, "resources", { allowEmpty: true });
+				if (!parsedResources.ok) return parsedResources;
+				resources = parsedResources.value;
+			}
+			return handlers.waitUpstream({ issues, reason: reason.value, ...(resources !== undefined ? { resources } : {}) });
+		}
+		case "tally_acquire_resource": {
+			const resources = parseResources(args.resources, "resources", { allowEmpty: false });
+			if (!resources.ok) return resources;
+			const reason = asString(args.reason, "reason");
+			if (!reason.ok) return reason;
+			if (handlers.acquireResource === undefined) {
+				return { ok: false, error: "tally_acquire_resource is not available for this seat" };
+			}
+			return handlers.acquireResource({ resources: resources.value, reason: reason.value });
 		}
 		case "tally_escalate": {
 			const reason = asString(args.reason, "reason");

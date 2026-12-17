@@ -1020,10 +1020,14 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 			...(data ? { data } : {}),
 		};
 		options.onEvent?.(entry);
-		if (!completed) {
-			await appendAgendaEvent(options.dataDir, agendaId, { kind, detail, ...(target ? { target } : {}), ...(data ? { data } : {}) });
-		}
 		log(`[${entry.at}] ${kind}${target ? ` (${target})` : ""}: ${detail}`);
+		const write = saveChain.then(async () => {
+			if (!completed) {
+				await appendAgendaEvent(options.dataDir, agendaId, { kind, detail, ...(target ? { target } : {}), ...(data ? { data } : {}) });
+			}
+		});
+		saveChain = write.catch(() => {});
+		await write;
 	};
 
 	const results: EffectResult[] = [];
@@ -2983,6 +2987,10 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 								dirtyTransit = true;
 							} else {
 								for (const entry of classified.mergeablePrs) {
+									if (entry.expected === "MERGEABLE") {
+										dirtyTransit = true;
+										break;
+									}
 									try {
 										const mergeable = await contract.prMergeable(entry.pr);
 										if (mergeable !== entry.expected) {
@@ -3656,8 +3664,8 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 		process.off("SIGUSR1", onPauseSignal);
 		process.off("SIGINT", onStopSignal);
 		process.off("SIGTERM", onStopSignal);
-		await saveChain.catch(() => {});
 		await options.seatHost.dispose().catch(() => {});
+		await saveChain.catch(() => {});
 		if (completed) {
 			await purgeAgenda(options.dataDir, agendaId).catch(() => {});
 		}

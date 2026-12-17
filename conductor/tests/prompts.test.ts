@@ -88,6 +88,7 @@ describe("built-in seat prompt contracts", () => {
 
 			expect(rendered).not.toMatch(/\{\{[A-Za-z0-9_]+\}\}/);
 			expect(protocolPrefix).toContain("tally_wait_upstream");
+			expect(protocolPrefix).toContain("tally_file_upstream_issue");
 			expect(blockerSection).toContain("## Blocker & Escalation Rules");
 			expect(blockerSection).toContain("tally_wait_upstream");
 			expect(blockerSection).toContain('{ issues: ["owner/repo#N", ...], reason }');
@@ -99,11 +100,16 @@ describe("built-in seat prompt contracts", () => {
 			expect(blockerSection).toContain("NEVER call `tally_escalate` for open external issues");
 			expect(blockerSection).toContain("角色：发现");
 			expect(blockerSection).toContain("tally_file_issue");
+			expect(blockerSection).toContain("NEVER attach a bug from another repository under the current root via `tally_file_issue`");
+			expect(blockerSection).toContain("Newly discovered bug in another repository (no open upstream issue)");
+			expect(blockerSection).toContain("ghc template --scene <场景>");
+			expect(blockerSection).toContain("测试形态：e2e");
+			expect(blockerSection).toContain("## 依赖关系");
+			expect(blockerSection).toContain("tally_file_upstream_issue");
 			expect(blockerSection).toContain("tally_submit");
 			expect(blockerSection).toContain("product/contract contradiction");
 			expect(blockerSection).toContain("external infra, runner, or permission outage");
-			expect(blockerSection).toContain("## 范围边界");
-			expect(blockerSection).toContain("不在范围");
+			expect(blockerSection).toContain("third-party external repository without write permission");
 			expect(blockerSection).toContain("gh issue list -R <owner/repo> --state open");
 			expect(blockerSection).toContain("NEVER run raw `gh issue create`");
 
@@ -123,6 +129,7 @@ describe("built-in seat prompt contracts", () => {
 		expect(rendered).not.toMatch(/\{\{[A-Za-z0-9_]+\}\}/);
 		expect(rendered).toContain("tally_verdict");
 		expect(rendered).not.toContain("tally_wait_upstream");
+		expect(rendered).not.toContain("tally_file_upstream_issue");
 		expect(rendered).not.toContain("## Blocker & Escalation Rules");
 	});
 });

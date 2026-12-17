@@ -13,6 +13,7 @@ export type SeatToolName =
 	| "tally_seat"
 	| "tally_open_pr"
 	| "tally_file_issue"
+	| "tally_file_upstream_issue"
 	| "tally_submit"
 	| "tally_verdict"
 	| "tally_record_evidence"
@@ -36,6 +37,11 @@ export type SeatToolHandlers = {
 	seat(): Promise<Result<string, string>>;
 	openPr(input: { readonly title: string; readonly body: string }): Promise<Result<string, string>>;
 	fileIssue(input: { readonly repo: Repo | null; readonly title: string; readonly body: string }): Promise<Result<string, string>>;
+	readonly fileUpstreamIssue?: (input: {
+		readonly repo: Repo;
+		readonly title: string;
+		readonly body: string;
+	}) => Promise<Result<string, string>>;
 	submit(input: { readonly prRef: Ref | null; readonly summary: string }): Promise<Result<string, string>>;
 	verdict(input: { readonly verdict: Verdict; readonly body: string; readonly design: string | null }): Promise<Result<string, string>>;
 	recordEvidence(input: {
@@ -76,15 +82,42 @@ const ALL_DEFINITIONS: Readonly<Record<SeatToolName, SeatToolDefinition>> = {
 	tally_file_issue: {
 		name: "tally_file_issue",
 		description:
-			"Validate and create a managed child issue via ghc (with ghc label), attach it under the root issue, and register it immediately in tally-conductor.",
+			"Validate and create a managed `角色：发现` child issue via ghc (with ghc label), attach it under the root issue, and register it immediately in tally-conductor. Strictly limited to the current seat repository (or planned repositories of a multi-repo tree for transit seats); NEVER attach a bug from another repository under the current root (use tally_file_upstream_issue instead).",
 		parameters: {
 			type: "object",
 			properties: {
-				repo: { type: "string", description: "Optional repository in owner/repo format (defaults to current issue/root repo)." },
+				repo: {
+					type: "string",
+					description:
+						"Optional repository in owner/repo format (defaults to current issue/root repo; must be the seat repo or a planned repo of this tree).",
+				},
 				title: { type: "string", description: "Issue title." },
-				body: { type: "string", description: "Full child issue markdown body passing ghc lint." },
+				body: { type: "string", description: "Full `角色：发现` child issue markdown body passing ghc lint." },
 			},
 			required: ["title", "body"],
+			additionalProperties: false,
+		},
+	},
+	tally_file_upstream_issue: {
+		name: "tally_file_upstream_issue",
+		description:
+			"Validate and create a standalone top-level (parent = null) managed bug issue with `--label ghc` in another deliverable repository and auto-enqueue it for independent pool scheduling. Follow up with tally_wait_upstream to release held locks and park until it lands.",
+		parameters: {
+			type: "object",
+			properties: {
+				repo: {
+					type: "string",
+					description:
+						"Target repository in owner/repo format (must be another deliverable repository outside the current seat/tree scope).",
+				},
+				title: { type: "string", description: "Standalone upstream issue title." },
+				body: {
+					type: "string",
+					description:
+						"Standalone top-level managed issue markdown body drafted with `ghc template --scene <场景>` (no `角色：` line, `测试形态：e2e`, `## 上下文` `**Repo**` equal to `repo`, and `## 依赖关系` must not reverse-depend on the current task or tree).",
+				},
+			},
+			required: ["repo", "title", "body"],
 			additionalProperties: false,
 		},
 	},
@@ -178,13 +211,39 @@ const ALL_DEFINITIONS: Readonly<Record<SeatToolName, SeatToolDefinition>> = {
 };
 
 const ROLE_TOOLS: Readonly<Record<SeatRole, readonly SeatToolName[]>> = {
-	deliver: ["tally_seat", "tally_open_pr", "tally_file_issue", "tally_submit", "tally_wait_upstream", "tally_ask", "tally_escalate"],
+	deliver: [
+		"tally_seat",
+		"tally_open_pr",
+		"tally_file_issue",
+		"tally_file_upstream_issue",
+		"tally_submit",
+		"tally_wait_upstream",
+		"tally_ask",
+		"tally_escalate",
+	],
 	review: ["tally_seat", "tally_verdict", "tally_ask", "tally_escalate"],
-	ci_fix: ["tally_seat", "tally_file_issue", "tally_submit", "tally_wait_upstream", "tally_ask", "tally_escalate"],
-	conflict_fix: ["tally_seat", "tally_file_issue", "tally_submit", "tally_wait_upstream", "tally_ask", "tally_escalate"],
+	ci_fix: [
+		"tally_seat",
+		"tally_file_issue",
+		"tally_file_upstream_issue",
+		"tally_submit",
+		"tally_wait_upstream",
+		"tally_ask",
+		"tally_escalate",
+	],
+	conflict_fix: [
+		"tally_seat",
+		"tally_file_issue",
+		"tally_file_upstream_issue",
+		"tally_submit",
+		"tally_wait_upstream",
+		"tally_ask",
+		"tally_escalate",
+	],
 	acceptance: [
 		"tally_seat",
 		"tally_file_issue",
+		"tally_file_upstream_issue",
 		"tally_submit",
 		"tally_record_evidence",
 		"tally_wait_upstream",
@@ -240,6 +299,20 @@ export async function dispatchSeatTool(
 				if (repo === null) return { ok: false, error: `repo "${repoText.value}" is not a valid owner/repo reference` };
 			}
 			return handlers.fileIssue({ repo, title: title.value, body: body.value });
+		}
+		case "tally_file_upstream_issue": {
+			const repoText = asString(args.repo, "repo");
+			if (!repoText.ok) return repoText;
+			const repo = parseRepo(repoText.value);
+			if (repo === null) return { ok: false, error: `repo "${repoText.value}" is not a valid owner/repo reference` };
+			const title = asString(args.title, "title");
+			if (!title.ok) return title;
+			const body = asString(args.body, "body");
+			if (!body.ok) return body;
+			if (handlers.fileUpstreamIssue === undefined) {
+				return { ok: false, error: "tally_file_upstream_issue is not available for this seat" };
+			}
+			return handlers.fileUpstreamIssue({ repo, title: title.value, body: body.value });
 		}
 		case "tally_submit": {
 			const summary = asString(args.summary, "summary");

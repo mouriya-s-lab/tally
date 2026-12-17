@@ -1798,6 +1798,7 @@ export async function reconcilePool(options: PoolReconcileOptions): Promise<Resu
 		}
 
 		const heldResources = new Map<string, string>();
+		const inFlightResourceGates = new Map<string, string>();
 		for (const entry of entries) {
 			if (entry.status !== "running") continue;
 			const ref = parseRef(entry.rootKey);
@@ -1806,12 +1807,14 @@ export async function reconcilePool(options: PoolReconcileOptions): Promise<Resu
 			for (const spec of parseEntryResources(entry)) {
 				if (isHoldingResource(spec, agendaState)) {
 					heldResources.set(spec.name, entry.rootKey);
+				} else if (entryNeedsResourceNow(spec, entry, agendaState) && !inFlightResourceGates.has(spec.name)) {
+					inFlightResourceGates.set(spec.name, entry.rootKey);
 				}
 			}
 		}
 
 		const effectiveHolder = (resourceName: string): string | undefined => {
-			return heldResources.get(resourceName) ?? nextReservations[resourceName]?.rootKey;
+			return heldResources.get(resourceName) ?? nextReservations[resourceName]?.rootKey ?? inFlightResourceGates.get(resourceName);
 		};
 
 		const localActiveRootKeys = new Set(entries.map((e) => e.rootKey));
@@ -1864,8 +1867,12 @@ export async function reconcilePool(options: PoolReconcileOptions): Promise<Resu
 					liveAgendaIds.add(agendaId);
 					for (const spec of specs) {
 						if (entryNeedsResourceNow(spec, entry, agendaState)) {
-							heldResources.set(spec.name, entry.rootKey);
-							if (spec.mode !== "whole") {
+							inFlightResourceGates.set(spec.name, entry.rootKey);
+							const shouldReserve = entry.pausedForResource === spec.raw || isHoldingResource(spec, agendaState);
+							if (spec.mode === "whole" || shouldReserve) {
+								heldResources.set(spec.name, entry.rootKey);
+							}
+							if (spec.mode !== "whole" && shouldReserve) {
 								nextReservations[spec.name] = { rootKey: entry.rootKey, reservedAt: ts };
 							}
 						}
@@ -1980,9 +1987,9 @@ export async function reconcilePool(options: PoolReconcileOptions): Promise<Resu
 					liveAgendaIds.add(agendaId);
 					for (const spec of specs) {
 						if (entryNeedsResourceNow(spec, entry, agendaState)) {
-							heldResources.set(spec.name, entry.rootKey);
-							if (spec.mode !== "whole") {
-								nextReservations[spec.name] = { rootKey: entry.rootKey, reservedAt: ts };
+							inFlightResourceGates.set(spec.name, entry.rootKey);
+							if (spec.mode === "whole" || isHoldingResource(spec, agendaState)) {
+								heldResources.set(spec.name, entry.rootKey);
 							}
 						}
 					}

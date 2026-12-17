@@ -14,6 +14,7 @@ import {
 	MERGE_QUEUE_LABELS,
 	parseIssue,
 	parseRef,
+	parseRoot,
 	type Ref,
 	type ReplayOptions,
 	type Repo,
@@ -73,7 +74,14 @@ import {
 	type Result,
 	type SeatRole,
 } from "../domain/types.ts";
-import type { AcquireResourceOutcome, EvidenceInput, SeatHost, SeatLaunchRequest, SeatOutcome } from "../ports/seat-host.ts";
+import type {
+	AcquireResourceOutcome,
+	EvidenceInput,
+	SeatHost,
+	SeatLaunchRequest,
+	SeatOutcome,
+	WaitUpstreamCallbackResult,
+} from "../ports/seat-host.ts";
 import type { TallyContractPort } from "../ports/tally-contract.ts";
 import type { PreparedWorktree, WorktreeManager, WorktreeSpec } from "../ports/worktrees.ts";
 import { defaultResourcesForRepo, expandPath } from "./config.ts";
@@ -84,6 +92,7 @@ import {
 	loadPoolState,
 	markPoolEntryPausedForResource,
 	notifyLauncherPoolTick,
+	type PoolEntry,
 	resourceWaiters,
 	tryAcquireDynamicResources,
 	tryClaimOrDeferResources,
@@ -134,7 +143,10 @@ const DEFAULT_LOW_RATE_LIMIT_THRESHOLD = 400;
 const DEFAULT_QUEUE_ACQUISITION_POLL_MS: readonly number[] = [2_000, 4_000, 8_000, 15_000];
 const MAX_PARENT_CHAIN_DEPTH = 16;
 const LEADING_PR_REF_RE = /^([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+#\d+)\b/;
-const MERGEABLE_UNKNOWN_REASON_RE = /^([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+#\d+):\s*mergeable\s*=\s*UNKNOWN\b/;
+const MERGEABLE_UNSETTLED_REASON_RE = /^([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+#\d+):\s*mergeable\s*=\s*([A-Z_]+)/;
+const PENDING_CHECK_REASON_RE = /^([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+#\d+)(?::\s*|\s+)(.+?)：pending(?:\b|（|$)/;
+const DEPENDS_ON_LINE_RE = /^\s*(?:[-*]\s*)?Depends on\s*[：:]\s*(.*)$/i;
+const INLINE_REF_RE = /(?:[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)?#\d+/g;
 
 function slugifyBranch(key: string): string {
 	return `tally/${key
@@ -194,25 +206,145 @@ function parseLeadingPrRef(text: string): Ref | null {
 	return match?.[1] !== undefined ? parseRef(match[1]) : null;
 }
 
-function extractMergeableUnknownPrs(reasons: readonly string[]): readonly Ref[] | null {
-	if (reasons.length === 0) return null;
-	const prs: Ref[] = [];
-	const seen = new Set<string>();
-	for (const reason of reasons) {
-		const match = MERGEABLE_UNKNOWN_REASON_RE.exec(reason);
-		if (match?.[1] === undefined) return null;
-		const parsed = parseRef(match[1]);
-		if (parsed === null) return null;
-		const key = refKey(parsed).toLowerCase();
-		if (seen.has(key)) continue;
-		seen.add(key);
-		prs.push(parsed);
+export type WaitingCiReasonClassification = {
+	readonly mergeablePrs: readonly { readonly pr: Ref; readonly expected: string }[];
+	readonly ciPrs: readonly Ref[];
+	readonly pendingByPr: ReadonlyMap<string, ReadonlySet<string>>;
+	readonly hasUnrecognized: boolean;
+};
+
+export function classifyWaitingCiReasons(reasons: readonly string[]): WaitingCiReasonClassification {
+	if (reasons.length === 0) {
+		return { mergeablePrs: [], ciPrs: [], pendingByPr: new Map(), hasUnrecognized: true };
 	}
-	return prs.length > 0 ? prs : null;
+	const mergeablePrs: { readonly pr: Ref; readonly expected: string }[] = [];
+	const seenMergeable = new Set<string>();
+	const ciPrs: Ref[] = [];
+	const seenCi = new Set<string>();
+	const pendingByPr = new Map<string, Set<string>>();
+	let hasUnrecognized = false;
+	for (const reason of reasons) {
+		const mergeableMatch = MERGEABLE_UNSETTLED_REASON_RE.exec(reason);
+		if (mergeableMatch?.[1] !== undefined && mergeableMatch[2] !== undefined) {
+			const parsed = parseRef(mergeableMatch[1]);
+			if (parsed === null) {
+				hasUnrecognized = true;
+				continue;
+			}
+			const lower = refKey(parsed).toLowerCase();
+			if (!seenMergeable.has(lower)) {
+				seenMergeable.add(lower);
+				mergeablePrs.push({ pr: parsed, expected: mergeableMatch[2] });
+			}
+			continue;
+		}
+		const pendingMatch = PENDING_CHECK_REASON_RE.exec(reason);
+		if (pendingMatch?.[1] !== undefined && pendingMatch[2] !== undefined) {
+			const parsed = parseRef(pendingMatch[1]);
+			if (parsed === null) {
+				hasUnrecognized = true;
+				continue;
+			}
+			const lower = refKey(parsed).toLowerCase();
+			if (!seenCi.has(lower)) {
+				seenCi.add(lower);
+				ciPrs.push(parsed);
+			}
+			const names = pendingByPr.get(lower) ?? new Set<string>();
+			names.add(pendingMatch[2]);
+			pendingByPr.set(lower, names);
+			continue;
+		}
+		hasUnrecognized = true;
+	}
+	return { mergeablePrs, ciPrs, pendingByPr, hasUnrecognized };
+}
+
+function extractIssueDependsOnKeys(issue: IssueData): readonly string[] {
+	const out: string[] = [];
+	const seen = new Set<string>();
+	const selfLower = refKey(issue.ref).toLowerCase();
+	const addRef = (r: Ref): void => {
+		const key = refKey(r);
+		const lower = key.toLowerCase();
+		if (lower === selfLower || seen.has(lower)) return;
+		seen.add(lower);
+		out.push(key);
+	};
+	const structured = isRootText(issue.body)
+		? (parseRoot(issue.body, issue.ref.repo).value?.deps.dependsOn ?? [])
+		: (parseIssue(issue.body, { repo: issue.ref.repo, hasParent: issue.parent !== null }).value?.deps.dependsOn ?? []);
+	for (const r of structured) addRef(r);
+	for (const line of issue.body.split(/\r?\n/)) {
+		const match = DEPENDS_ON_LINE_RE.exec(line);
+		if (match?.[1] === undefined) continue;
+		for (const tokenMatch of match[1].matchAll(INLINE_REF_RE)) {
+			const parsed = parseRef(tokenMatch[0], issue.ref.repo);
+			if (parsed !== null) addRef(parsed);
+		}
+	}
+	return out;
+}
+
+export function findUpstreamDependencyCycle(
+	currentRootKey: string,
+	inTreeLower: ReadonlySet<string>,
+	candidateKey: string,
+	candidateDirectDeps: readonly string[],
+	poolEntries: readonly PoolEntry[],
+): readonly string[] | null {
+	const displayByLower = new Map<string, string>();
+	displayByLower.set(currentRootKey.toLowerCase(), currentRootKey);
+	displayByLower.set(candidateKey.toLowerCase(), candidateKey);
+	const edges = new Map<string, Set<string>>();
+	const addEdge = (fromKey: string, toKey: string): void => {
+		const fromLower = fromKey.toLowerCase();
+		const toLower = toKey.toLowerCase();
+		if (!displayByLower.has(fromLower)) displayByLower.set(fromLower, fromKey);
+		if (!displayByLower.has(toLower)) displayByLower.set(toLower, toKey);
+		const set = edges.get(fromLower) ?? new Set<string>();
+		set.add(toLower);
+		edges.set(fromLower, set);
+	};
+	for (const entry of poolEntries) {
+		for (const dep of entry.after) {
+			addEdge(entry.rootKey, dep);
+		}
+	}
+	for (const dep of candidateDirectDeps) {
+		addEdge(candidateKey, dep);
+	}
+	const start = candidateKey.toLowerCase();
+	const visited = new Set<string>([start]);
+	const parentOf = new Map<string, string>();
+	const queue: string[] = [start];
+	while (queue.length > 0) {
+		const cur = queue.shift()!;
+		const neighbors = edges.get(cur);
+		if (neighbors === undefined) continue;
+		for (const next of neighbors) {
+			if (inTreeLower.has(next)) {
+				const chain: string[] = [displayByLower.get(next) ?? next];
+				let back: string | undefined = cur;
+				while (back !== undefined) {
+					chain.push(displayByLower.get(back) ?? back);
+					back = parentOf.get(back);
+				}
+				chain.push(currentRootKey);
+				return chain.reverse();
+			}
+			if (visited.has(next)) continue;
+			visited.add(next);
+			parentOf.set(next, cur);
+			queue.push(next);
+		}
+	}
+	return null;
 }
 
 export type ResolvedUpstreamIssue = {
 	readonly requestedKey: string;
+	readonly requestedIssue?: IssueData;
 	readonly resolvedRef: Ref;
 	readonly resolvedKey: string;
 	readonly issue: IssueData;
@@ -249,6 +381,7 @@ export async function resolveUpstreamIssueToRoot(
 			ok: true,
 			value: {
 				requestedKey,
+				requestedIssue: initial,
 				resolvedRef: depRef,
 				resolvedKey: requestedKey,
 				issue: initial,
@@ -301,6 +434,7 @@ export async function resolveUpstreamIssueToRoot(
 		ok: true,
 		value: {
 			requestedKey,
+			requestedIssue: initial,
 			resolvedRef: cur.ref,
 			resolvedKey: rootOwnerKey,
 			issue: cur,
@@ -948,7 +1082,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 	let waitingQueuePrs: readonly WaitingQueuePr[] = [];
 	let rateLimitStreak = 0;
 	let rateLimitedSince: Millis | null = null;
-	let rateLimitBackoffMs = 0;
+	let rateLimitUntilMs = 0;
 	let pendingRateLimitedActionTarget: string | null = null;
 	let lowRateLimitWarned = false;
 	let lastWaitingCiKey: string | null = null;
@@ -1076,7 +1210,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 				hint.retryAfterMs !== null && hint.retryAfterMs > 0
 					? Math.min(Math.max(expBackoffMs, hint.retryAfterMs), rateLimitMaxMs)
 					: expBackoffMs;
-			if (backoffMs > rateLimitBackoffMs) rateLimitBackoffMs = backoffMs;
+			rateLimitUntilMs = Math.max(rateLimitUntilMs, at + backoffMs);
 			await emit("rate_limited", message(error), target, {
 				streak: rateLimitStreak,
 				backoffSeconds: Math.round(backoffMs / 1000),
@@ -1467,7 +1601,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 				readonly issues: readonly Ref[];
 				readonly reason: string;
 				readonly resources?: readonly string[];
-			}): Promise<Result<string, string>> => {
+			}): Promise<Result<WaitUpstreamCallbackResult, string>> => {
 				const normalizedExtraRes = normalizeResources(input.resources ?? []);
 				if (!normalizedExtraRes.ok) return normalizedExtraRes;
 				const currentGraph = graph ?? g;
@@ -1486,20 +1620,43 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 					}
 				}
 				const resolvedList: ResolvedUpstreamIssue[] = [];
-				const validated: { readonly depRef: Ref; readonly key: string; readonly issue: IssueData }[] = [];
+				const validated: {
+					readonly depRef: Ref;
+					readonly key: string;
+					readonly issue: IssueData;
+					readonly directDeps: readonly string[];
+				}[] = [];
 				const seenResolved = new Set<string>();
 				for (const depRef of input.issues) {
 					const resolved = await resolveUpstreamIssueToRoot(depRef, currentGraph, inTreeLower, contract.getIssue);
 					if (!resolved.ok) return resolved;
 					resolvedList.push(resolved.value);
 					const lower = resolved.value.resolvedKey.toLowerCase();
+					const rootDeps = extractIssueDependsOnKeys(resolved.value.issue);
+					const requestedDeps =
+						resolved.value.requestedIssue !== undefined && resolved.value.requestedIssue !== resolved.value.issue
+							? extractIssueDependsOnKeys(resolved.value.requestedIssue)
+							: [];
+					const combinedDeps = mergeWaitingKeys(rootDeps, requestedDeps);
 					if (!seenResolved.has(lower)) {
 						seenResolved.add(lower);
 						validated.push({
 							depRef: resolved.value.resolvedRef,
 							key: resolved.value.resolvedKey,
 							issue: resolved.value.issue,
+							directDeps: combinedDeps,
 						});
+					}
+				}
+				const poolForCycle = await loadPoolState(options.dataDir, now).catch(() => null);
+				const poolEntries = poolForCycle?.ok ? poolForCycle.value.entries : [];
+				for (const { key, directDeps } of validated) {
+					const cycle = findUpstreamDependencyCycle(currentGraph.rootKey, inTreeLower, key, directDeps, poolEntries);
+					if (cycle !== null) {
+						return {
+							ok: false,
+							error: `Circular upstream dependency detected: ${cycle.join(" -> ")}; refusing to wait on ${key}`,
+						};
 					}
 				}
 				for (const item of resolvedList) {
@@ -1513,15 +1670,17 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 				}
 				let promotedAny = false;
 				for (const { depRef, key, issue } of validated) {
-					if (!hasGhcLabel(issue.labels) || issue.parent !== null || isRootText(issue.body)) continue;
+					if (!hasGhcLabel(issue.labels) || issue.parent !== null) continue;
+					const isTreeRoot = isRootText(issue.body);
 					let promoted = false;
-					try {
-						promoted = await contract.promoteStandaloneBug(depRef);
-					} catch (error) {
-						await emit("upstream_promote_error", message(error), key);
+					if (!isTreeRoot) {
+						try {
+							promoted = await contract.promoteStandaloneBug(depRef);
+						} catch (error) {
+							await emit("upstream_promote_error", message(error), key);
+						}
 					}
-					const parsedDepIssue = parseIssue(issue.body, { repo: issue.ref.repo, hasParent: false });
-					const depAfter = (parsedDepIssue.value?.deps.dependsOn ?? []).map(refKey).filter((k) => k.toLowerCase() !== key.toLowerCase());
+					const depAfter = extractIssueDependsOnKeys(issue).filter((k) => k.toLowerCase() !== key.toLowerCase());
 					const parsedDepMeta = parseIssueConductorMeta(issue.body);
 					const depMeta = parsedDepMeta.ok ? parsedDepMeta.value : null;
 					const depLaunch = expandLaunchPaths(applyMetaToLaunch(rootEffectiveLaunch, depMeta));
@@ -1572,7 +1731,13 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 				}
 				return {
 					ok: true,
-					value: formatWaitUpstreamResponse(resolvedList, normalizedExtraRes.value.length > 0 ? normalizedExtraRes.value : undefined),
+					value: {
+						responseJson: formatWaitUpstreamResponse(
+							resolvedList,
+							normalizedExtraRes.value.length > 0 ? normalizedExtraRes.value : undefined,
+						),
+						resolvedIssues: validated.map((v) => v.depRef),
+					},
 				};
 			};
 
@@ -2483,11 +2648,37 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 			return null;
 		};
 
+		const normalizeEffectResult = (result: EffectResult): EffectResult => {
+			if (result.kind !== "seat_finished") return result;
+			const filedUpstream = pendingUpstreamByTarget.get(result.targetKey) ?? [];
+			pendingUpstreamByTarget.delete(result.targetKey);
+			if (result.result.kind === "waiting_external_deps") {
+				const normalizedWaiting = result.result.waitingOn.map((k) => resolvedUpstreamByRawKey.get(k.toLowerCase()) ?? k);
+				return {
+					...result,
+					result: {
+						...result.result,
+						waitingOn: mergeWaitingKeys(normalizedWaiting, filedUpstream),
+					},
+				};
+			}
+			if (filedUpstream.length > 0 && result.result.kind === "handed_off") {
+				return {
+					...result,
+					result: {
+						...result.result,
+						filedUpstream,
+					},
+				};
+			}
+			return result;
+		};
+
 		const handleStopOrPause = async (): Promise<Result<DaemonResult, string>> => {
 			const isPause = stopMode === "pause";
 			await options.seatHost.cancelAll(isPause ? "" : "daemon received stop signal");
 			state = applyPendingPrOpens(state);
-			for (const result of results.splice(0)) state = applyResult(state, result, now());
+			for (const result of results.splice(0)) state = applyResult(state, normalizeEffectResult(result), now());
 			if (graph !== null) {
 				await releaseHeldTransitLocks(state, graph);
 			}
@@ -2558,7 +2749,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 
 			const fromExternalTimer = wokeFromExternalTimer;
 			wokeFromExternalTimer = false;
-			const deferForRateLimit = rateLimitBackoffMs > 0;
+			const deferForRateLimit = Math.max(0, rateLimitUntilMs - now()) > 0;
 			let unreadable = deferForRateLimit ? 1 : 0;
 			let rateLimitHitThisTick = deferForRateLimit;
 			let tickCache: TickCache | undefined;
@@ -2623,29 +2814,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 
 				const drained = results.splice(0);
 				for (const result of drained) {
-					let effectiveResult = result;
-					const filedUpstream = result.kind === "seat_finished" ? (pendingUpstreamByTarget.get(result.targetKey) ?? []) : [];
-					if (result.kind === "seat_finished") {
-						pendingUpstreamByTarget.delete(result.targetKey);
-						if (result.result.kind === "waiting_external_deps") {
-							const normalizedWaiting = result.result.waitingOn.map((k) => resolvedUpstreamByRawKey.get(k.toLowerCase()) ?? k);
-							effectiveResult = {
-								...result,
-								result: {
-									...result.result,
-									waitingOn: mergeWaitingKeys(normalizedWaiting, filedUpstream),
-								},
-							};
-						} else if (filedUpstream.length > 0 && result.result.kind === "handed_off") {
-							effectiveResult = {
-								...result,
-								result: {
-									...result.result,
-									filedUpstream,
-								},
-							};
-						}
-					}
+					const effectiveResult = normalizeEffectResult(result);
 					s = applyResult(s, effectiveResult, now());
 					if (result.kind === "seat_finished") {
 						const filedViaTool = seatFiledIssue.delete(result.targetKey);
@@ -2806,47 +2975,17 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 					}
 
 					if (!rateLimitHitThisTick && s.transit.stage.kind === "waiting_ci" && !inflight.has(s.transit.key)) {
-						const unknownPrs = extractMergeableUnknownPrs(s.transit.stage.reasons);
-						if (unknownPrs !== null && !itemDeadlineReached) {
-							for (const prRef of unknownPrs) {
-								try {
-									const mergeable = await contract.prMergeable(prRef);
-									if (mergeable !== "UNKNOWN") {
-										dirtyTransit = true;
-										break;
-									}
-								} catch (error) {
-									unreadable += 1;
-									if (await recordGitHubError(error, "assess_error", s.transit.key)) rateLimitHitThisTick = true;
-									break;
-								}
-							}
-						} else if (
-							!itemDeadlineReached &&
-							contract.prLightProbe !== undefined &&
-							s.transit.stage.reasons.length > 0 &&
-							s.transit.stage.reasons.every((r) => LEADING_PR_REF_RE.test(r))
-						) {
-							const seenPr = new Set<string>();
-							const ciPrs: Ref[] = [];
-							for (const reason of s.transit.stage.reasons) {
-								const m = LEADING_PR_REF_RE.exec(reason);
-								const parsed = m?.[1] !== undefined ? parseRef(m[1]) : null;
-								if (parsed !== null) {
-									const k = refKey(parsed).toLowerCase();
-									if (!seenPr.has(k)) {
-										seenPr.add(k);
-										ciPrs.push(parsed);
-									}
-								}
-							}
-							if (ciPrs.length === 0) {
+						if (itemDeadlineReached) {
+							dirtyTransit = true;
+						} else {
+							const classified = classifyWaitingCiReasons(s.transit.stage.reasons);
+							if (classified.hasUnrecognized || (classified.mergeablePrs.length === 0 && classified.ciPrs.length === 0)) {
 								dirtyTransit = true;
 							} else {
-								for (const prRef of ciPrs) {
+								for (const entry of classified.mergeablePrs) {
 									try {
-										const delta = await contract.prLightProbe(prRef, { includeChecks: true });
-										if (delta.kind === "changed" || delta.snapshot === null || delta.snapshot.state !== "OPEN") {
+										const mergeable = await contract.prMergeable(entry.pr);
+										if (mergeable !== entry.expected) {
 											dirtyTransit = true;
 											break;
 										}
@@ -2856,9 +2995,42 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 										break;
 									}
 								}
+								if (!dirtyTransit && !rateLimitHitThisTick && classified.ciPrs.length > 0) {
+									if (contract.prLightProbe === undefined) {
+										dirtyTransit = true;
+									} else {
+										for (const prRef of classified.ciPrs) {
+											try {
+												const delta = await contract.prLightProbe(prRef, { includeChecks: true });
+												const snap = delta.snapshot;
+												const waitedPending = classified.pendingByPr.get(refKey(prRef).toLowerCase());
+												const missingWaitedPending =
+													waitedPending !== undefined &&
+													snap !== null &&
+													snap.checks !== null &&
+													[...waitedPending].some((name) => !snap.checks!.pendingChecks.includes(name));
+												if (
+													delta.kind === "changed" ||
+													snap === null ||
+													snap.state !== "OPEN" ||
+													snap.mergeable === "CONFLICTING" ||
+													snap.checks === null ||
+													snap.checks.failedChecks.length > 0 ||
+													snap.checks.pendingChecks.length === 0 ||
+													missingWaitedPending
+												) {
+													dirtyTransit = true;
+													break;
+												}
+											} catch (error) {
+												unreadable += 1;
+												if (await recordGitHubError(error, "assess_error", s.transit.key)) rateLimitHitThisTick = true;
+												break;
+											}
+										}
+									}
+								}
 							}
-						} else {
-							dirtyTransit = true;
 						}
 					} else if (!rateLimitHitThisTick && s.transit.stage.kind === "waiting_merge_queue" && !inflight.has(s.transit.key)) {
 						if (queueDeadlineReached) {
@@ -3392,10 +3564,16 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 					!inflight.has(state.transit.key);
 				const needRetry = graph === null || needInitialSync || needGraphReload || lastTickUnreadable > 0;
 				const needsHoldWarnWatch = state.transit.resourceHeldSince !== null && resourceHoldWarnedAt !== state.transit.resourceHeldSince;
-				if (rateLimitBackoffMs > 0) {
-					const delayMs = rateLimitBackoffMs;
-					rateLimitBackoffMs = 0;
-					const winner = await Promise.race([wakeup.promise.then(() => "wake" as const), Bun.sleep(delayMs).then(() => "timer" as const)]);
+				const rateLimitRemainingMs = Math.max(0, rateLimitUntilMs - now());
+				if (rateLimitRemainingMs > 0) {
+					const sleepTargetUntil = rateLimitUntilMs;
+					const winner = await Promise.race([
+						wakeup.promise.then(() => "wake" as const),
+						Bun.sleep(rateLimitRemainingMs).then(() => "timer" as const),
+					]);
+					if (winner === "timer" && rateLimitUntilMs === sleepTargetUntil) {
+						rateLimitUntilMs = 0;
+					}
 					wokeFromExternalTimer = winner === "timer";
 				} else if (needRetry) {
 					const winner = await Promise.race([

@@ -59,20 +59,42 @@ export type EvidenceRecord = {
   readonly attachments: readonly Attachment[];
 };
 
+function assertSafePathSegment(segment: string, label: string): string {
+  if (
+    segment.length === 0 ||
+    segment === "." ||
+    segment === ".." ||
+    segment.includes("/") ||
+    segment.includes("\\") ||
+    segment.includes("..") ||
+    segment.includes("\0")
+  ) {
+    throw new EnvError(`unsafe path segment for ${label}: ${segment}`);
+  }
+  return segment;
+}
+
 export function storeDir(issue: Ref): string {
   const base = process.env.XDG_STATE_HOME ?? join(homedir(), ".local", "state");
-  return join(base, "ghc", issue.repo.owner, issue.repo.name, String(issue.number));
+  const owner = assertSafePathSegment(issue.repo.owner, "issue.repo.owner");
+  const name = assertSafePathSegment(issue.repo.name, "issue.repo.name");
+  const number = assertSafePathSegment(String(issue.number), "issue.number");
+  return join(base, "ghc", owner, name, number);
 }
 
 export function failedStoreDir(issue: Ref): string {
   const base = process.env.XDG_STATE_HOME ?? join(homedir(), ".local", "state");
-  return join(base, "ghc", "failed", issue.repo.owner, issue.repo.name, String(issue.number));
+  const owner = assertSafePathSegment(issue.repo.owner, "issue.repo.owner");
+  const name = assertSafePathSegment(issue.repo.name, "issue.repo.name");
+  const number = assertSafePathSegment(String(issue.number), "issue.number");
+  return join(base, "ghc", "failed", owner, name, number);
 }
 
 export async function moveToFailedDir(issue: Ref, id: string, dir: string): Promise<string> {
+  const safeId = assertSafePathSegment(id, "id");
   const parent = failedStoreDir(issue);
   await mkdir(parent, { recursive: true });
-  const target = join(parent, `failed-${id}`);
+  const target = join(parent, `failed-${safeId}`);
   await rename(dir, target);
   return target;
 }

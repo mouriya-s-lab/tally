@@ -42,6 +42,7 @@ export {
   parseHttpResponse,
   parseRateLimitHeaders,
   parseRestCheckRuns,
+  parseRestCommitStatus,
   postComment,
   postQueueKeepalive,
   prBehindBy,
@@ -70,7 +71,7 @@ export {
   resetRateLimitState,
   type RestResponse,
 } from "../github.ts";
-export { codeRepo, isRootText, parseIssue } from "../issue.ts";
+export { codeRepo, isRootText, parseIssue, parseRoot } from "../issue.ts";
 export type { LandOutcome, TreeLandOutcome } from "../land.ts";
 export { isDynamicFindingChild, plannedReposOfTree } from "../lint.ts";
 export {

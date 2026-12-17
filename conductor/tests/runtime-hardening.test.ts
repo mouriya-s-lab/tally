@@ -23,10 +23,13 @@ import {
 	stageMark,
 } from "../src/domain/machine.ts";
 import { type AgendaState, type ConductorPolicy, EMPTY_LAUNCH, type ItemRecord, type TransitStage } from "../src/domain/types.ts";
-import type { SeatHost, SeatLaunchRequest } from "../src/ports/seat-host.ts";
+import { openOmpRpcSession } from "../src/ports/omp-rpc-host.ts";
+import { createSeatHost, type SeatHost, type SeatLaunchRequest, type SeatOutcome } from "../src/ports/seat-host.ts";
 import type { TallyContractPort } from "../src/ports/tally-contract.ts";
 import { haltAgenda } from "../src/runtime/cli.ts";
 import {
+	classifyWaitingCiReasons,
+	findUpstreamDependencyCycle,
 	formatWaitUpstreamResponse,
 	isGitHubRateLimitError,
 	parseRateLimitHint,
@@ -41,9 +44,10 @@ import {
 	reconcilePool,
 	savePoolState,
 	setPoolMaxParallel,
+	tryClaimOrDeferResources,
 } from "../src/runtime/pool.ts";
 import { type AgendaEvent, acquireAgendaLock, agendaIdForRef, loadAgendaState, saveAgendaState } from "../src/runtime/store.ts";
-import { check, issueData, contract as makeContractPort } from "./fixtures.ts";
+import { check, issueData, contract as makeContractPort, prSnap } from "./fixtures.ts";
 
 const rootTmp = mkdtempSync(join(tmpdir(), "tally-runtime-hardening-"));
 afterAll(() => {
@@ -518,7 +522,7 @@ describe("P0-2b: pool entryNeedsResourceNow gates transit-ready trees on busy or
 				expect(tick3.ok).toBe(true);
 				expect(spawned).toEqual(["acme/app#3", "acme/app#2"]);
 				if (!tick3.ok) return;
-				expect(tick3.value.state.reservations?.soroic?.rootKey).toBe("acme/app#2");
+				expect(tick3.value.state.reservations?.soroic).toBeUndefined();
 				const e4After = tick3.value.state.entries.find((e) => e.rootKey === "acme/app#4");
 				expect(e4After?.status).toBe("queued");
 				expect(e4After?.lastReason).toContain("waiting on resource soroic:acceptance (held by acme/app#2)");
@@ -996,5 +1000,718 @@ describe("P2-2a/b: wait_stalled active-holder awareness and multi-repo 2PL fast 
 		expect(res.value.state.status).toBe("completed");
 		expect(begunOrder).toEqual(["acme/alpha#10", "acme/beta#20", "acme/gamma#30"]);
 		expect(elapsedMs).toBeLessThan(2_000);
+	});
+});
+
+describe("R2 hardening regressions (P0 #1-#2, P1 #3-#4, P2 path safety)", () => {
+	test("P0 #1: classifyWaitingCiReasons splits mixed mergeable/pending reasons and daemon level-triggers on 304 cached green/missing pending", async () => {
+		const mixed = classifyWaitingCiReasons([
+			"acme/app#10: mergeable = CONFLICTING（GitHub 正在更新可合并性缓存，稍后重试）",
+			"acme/lib#20 test：pending",
+			"acme/web#30: deploy/preview：pending（检查仍在运行，等待完成）",
+		]);
+		expect(mixed.hasUnrecognized).toBe(false);
+		expect(mixed.mergeablePrs).toEqual([{ pr: ref(10, "app"), expected: "CONFLICTING" }]);
+		expect(mixed.ciPrs).toEqual([ref(20, "lib"), ref(30, "web")]);
+		expect([...(mixed.pendingByPr.get("acme/lib#20") ?? [])]).toEqual(["test"]);
+		expect([...(mixed.pendingByPr.get("acme/web#30") ?? [])]).toEqual(["deploy/preview"]);
+
+		const dataDir = makeDir("r2-p0-1-level-trigger-304");
+		const spec = makeNode(701);
+		const graph = makeStandaloneGraph(spec);
+		let assessCalls = 0;
+		let lightProbes = 0;
+		const noopSeatHost: SeatHost = {
+			launch: async () => ({ ok: false, error: "unused" }),
+			discardStale: async () => {},
+			cancelAll: async () => {},
+			dispose: async () => {},
+		};
+		const port = makeContractPort({
+			loadGraph: async () => graph,
+			assessItem: async () => ({ kind: "merged_to_transit", mergeCommit: "abc", prNumber: 711, mergedAt: "2026-12-01T00:00:00Z" }),
+			assessTransit: async (): Promise<TransitAssessment> => {
+				assessCalls += 1;
+				if (assessCalls === 1) {
+					return { kind: "waiting_ci", reasons: ["acme/app#711 test：pending"] };
+				}
+				return { kind: "closed" };
+			},
+			prLightProbe: async () => {
+				lightProbes += 1;
+				return {
+					kind: "unchanged",
+					snapshot: {
+						ref: ref(711),
+						state: "OPEN",
+						isDraft: false,
+						headSha: "a".repeat(40),
+						headRefName: graph.transitBranch,
+						baseRefName: "main",
+						baseSha: "b".repeat(40),
+						labels: [GHC_LABEL],
+						mergeable: "MERGEABLE",
+						mergeableState: "clean",
+						checks: {
+							headSha: "a".repeat(40),
+							checks: [{ name: "test", state: "success" }],
+							totalCount: 1,
+							summary: "success",
+							pendingChecks: [],
+							failedChecks: [],
+							hasTestCheck: true,
+						},
+					},
+					rateLimit: null,
+					rateLimitState: { kind: "unknown" },
+				};
+			},
+		});
+		const res = await runAgendaDaemon({
+			rootRef: graph.root,
+			dataDir,
+			policy: { ...fastPolicy, recomputeIntervalSeconds: 0.03, ciPollSeconds: 0.02 },
+			contract: port,
+			seatHost: noopSeatHost,
+			log: () => {},
+		});
+		expect(res.ok).toBe(true);
+		if (!res.ok) return;
+		expect(res.value.exitCode).toBe(0);
+		expect(res.value.state.status).toBe("completed");
+		expect(lightProbes).toBeGreaterThanOrEqual(1);
+		expect(assessCalls).toBe(2);
+
+		const dataDirMissing = makeDir("r2-p0-1-missing-pending-304");
+		let missingAssess = 0;
+		const portMissing = makeContractPort({
+			loadGraph: async () => graph,
+			assessItem: async () => ({ kind: "merged_to_transit", mergeCommit: "abc", prNumber: 711, mergedAt: "2026-12-01T00:00:00Z" }),
+			assessTransit: async (): Promise<TransitAssessment> => {
+				missingAssess += 1;
+				if (missingAssess === 1) {
+					return { kind: "waiting_ci", reasons: ["acme/app#711 deploy/preview：pending"] };
+				}
+				return { kind: "closed" };
+			},
+			prLightProbe: async () => ({
+				kind: "unchanged",
+				snapshot: {
+					ref: ref(711),
+					state: "OPEN",
+					isDraft: false,
+					headSha: "a".repeat(40),
+					headRefName: graph.transitBranch,
+					baseRefName: "main",
+					baseSha: "b".repeat(40),
+					labels: [GHC_LABEL],
+					mergeable: "MERGEABLE",
+					mergeableState: "clean",
+					checks: {
+						headSha: "a".repeat(40),
+						checks: [{ name: "other-check", state: "pending" }],
+						totalCount: 1,
+						summary: "pending",
+						pendingChecks: ["other-check"],
+						failedChecks: [],
+						hasTestCheck: false,
+					},
+				},
+				rateLimit: null,
+				rateLimitState: { kind: "unknown" },
+			}),
+		});
+		const resMissing = await runAgendaDaemon({
+			rootRef: graph.root,
+			dataDir: dataDirMissing,
+			policy: { ...fastPolicy, recomputeIntervalSeconds: 0.03, ciPollSeconds: 0.02 },
+			contract: portMissing,
+			seatHost: noopSeatHost,
+			log: () => {},
+		});
+		expect(resMissing.ok).toBe(true);
+		if (!resMissing.ok) return;
+		expect(resMissing.value.exitCode).toBe(0);
+		expect(missingAssess).toBe(2);
+
+		const dataDirMixed = makeDir("r2-p0-1-mixed-mergeable");
+		let mixedAssess = 0;
+		const mergeablePolled: string[] = [];
+		const lightPolled: string[] = [];
+		const portMixed = makeContractPort({
+			loadGraph: async () => graph,
+			assessItem: async () => ({ kind: "merged_to_transit", mergeCommit: "abc", prNumber: 711, mergedAt: "2026-12-01T00:00:00Z" }),
+			assessTransit: async (): Promise<TransitAssessment> => {
+				mixedAssess += 1;
+				if (mixedAssess === 1) {
+					return {
+						kind: "waiting_ci",
+						reasons: ["acme/app#711: mergeable = CONFLICTING（GitHub 正在更新可合并性缓存，稍后重试）", "acme/lib#712 test：pending"],
+					};
+				}
+				return { kind: "closed" };
+			},
+			prMergeable: async (pr) => {
+				mergeablePolled.push(refKey(pr));
+				return "MERGEABLE";
+			},
+			prLightProbe: async (pr) => {
+				lightPolled.push(refKey(pr));
+				return { kind: "unchanged", snapshot: null, rateLimit: null, rateLimitState: { kind: "unknown" } };
+			},
+		});
+		const resMixed = await runAgendaDaemon({
+			rootRef: graph.root,
+			dataDir: dataDirMixed,
+			policy: { ...fastPolicy, recomputeIntervalSeconds: 0.03, ciPollSeconds: 0.02 },
+			contract: portMixed,
+			seatHost: noopSeatHost,
+			log: () => {},
+		});
+		expect(resMixed.ok).toBe(true);
+		if (!resMixed.ok) return;
+		expect(resMixed.value.exitCode).toBe(0);
+		expect(mergeablePolled).toEqual(["acme/app#711"]);
+		expect(lightPolled).toEqual([]);
+		expect(mixedAssess).toBe(2);
+	});
+
+	test("P0 #2: inFlightResourceGates blocks queued pre-2PL peer while running tree is in waiting_ci without persisting pre-2PL reservations", async () => {
+		const dataDir = makeDir("r2-p0-2-in-flight-gates");
+		await setPoolMaxParallel({ dataDir, maxParallel: 4, now: () => 10 });
+		await enqueuePoolEntry({ dataDir, reference: "acme/app#721", resources: ["soroic:acceptance"], now: () => 20 });
+		await enqueuePoolEntry({ dataDir, reference: "acme/app#722", resources: ["soroic:acceptance"], now: () => 30 });
+		await enqueuePoolEntry({ dataDir, reference: "acme/app#723", resources: ["soroic:acceptance"], now: () => 40 });
+
+		const lockB = await acquireAgendaLock(dataDir, agendaIdForRef(ref(721)), "acme/app#721");
+		expect(lockB.ok).toBe(true);
+		if (!lockB.ok) return;
+		try {
+			const stB = initPendingAgenda(agendaIdForRef(ref(721)), "acme/app#721", 20, EMPTY_LAUNCH, ["soroic:acceptance"]);
+			await saveAgendaState(dataDir, {
+				...stB,
+				items: {
+					"acme/app#7211": makeItem("acme/app#7211", { kind: "merged_to_transit", mergeCommit: "c1", prNumber: 7211 }),
+				},
+				transit: { ...stB.transit, stage: { kind: "waiting_ci", reasons: ["acme/app#7211 test：pending"] } },
+			});
+			const stA = initPendingAgenda(agendaIdForRef(ref(722)), "acme/app#722", 30, EMPTY_LAUNCH, ["soroic:acceptance"]);
+			await saveAgendaState(dataDir, {
+				...stA,
+				items: {
+					"acme/app#7221": makeItem("acme/app#7221", { kind: "merged_to_transit", mergeCommit: "c2", prNumber: 7221 }),
+				},
+				transit: { ...stA.transit, stage: { kind: "waiting_items", unmerged: [] } },
+			});
+			const stC = initPendingAgenda(agendaIdForRef(ref(723)), "acme/app#723", 40, EMPTY_LAUNCH, ["soroic:acceptance"]);
+			await saveAgendaState(dataDir, {
+				...stC,
+				items: {
+					"acme/app#7231": makeItem("acme/app#7231", { kind: "merged_to_transit", mergeCommit: "c3", prNumber: 7231 }),
+				},
+				transit: { ...stC.transit, stage: { kind: "waiting_items", unmerged: [] } },
+			});
+
+			const spawned: string[] = [];
+			const paused: string[] = [];
+			const tick1 = await reconcilePool({
+				dataDir,
+				spawn: async (opts) => {
+					spawned.push(opts.reference);
+					return { kind: "started", pid: 9101, logPath: "/tmp/log" };
+				},
+				pause: async (r) => {
+					paused.push(refKey(r));
+				},
+				isIssueClosed: async () => false,
+				now: () => 100,
+			});
+			expect(tick1.ok).toBe(true);
+			if (!tick1.ok) return;
+			expect(spawned).toEqual([]);
+			expect(paused).toEqual([]);
+			expect(tick1.value.state.reservations).toEqual({});
+			expect(tick1.value.state.entries.find((e) => e.rootKey === "acme/app#722")?.lastReason).toContain(
+				"waiting on resource soroic:acceptance (held by acme/app#721)",
+			);
+
+			const claimedB = await tryClaimOrDeferResources(dataDir, "acme/app#721", ["soroic:acceptance"], 120);
+			expect(claimedB.ok).toBe(true);
+			if (claimedB.ok) expect(claimedB.value.kind).toBe("claimed");
+
+			await saveAgendaState(dataDir, {
+				...stB,
+				items: {
+					"acme/app#7211": makeItem("acme/app#7211", { kind: "merged_to_transit", mergeCommit: "c1", prNumber: 7211 }),
+				},
+				transit: { ...stB.transit, stage: { kind: "publishing_evidence", target: "acme/app#721", reason: "done" } },
+			});
+			const tick2 = await reconcilePool({
+				dataDir,
+				spawn: async (opts) => {
+					spawned.push(opts.reference);
+					return { kind: "started", pid: 9102, logPath: "/tmp/log" };
+				},
+				pause: async (r) => {
+					paused.push(refKey(r));
+				},
+				isIssueClosed: async () => false,
+				now: () => 150,
+			});
+			expect(tick2.ok).toBe(true);
+			if (!tick2.ok) return;
+			expect(spawned).toEqual(["acme/app#722"]);
+			expect(tick2.value.state.reservations).toEqual({});
+			expect(tick2.value.state.entries.find((e) => e.rootKey === "acme/app#723")?.status).toBe("queued");
+			expect(tick2.value.state.entries.find((e) => e.rootKey === "acme/app#723")?.lastReason).toContain(
+				"waiting on resource soroic:acceptance (held by acme/app#722)",
+			);
+		} finally {
+			await lockB.value.release();
+		}
+	});
+
+	test("P0 #2: pausedCandidates only writes nextReservations for pausedForResource or held specs, never incidental pre-2PL specs", async () => {
+		const dataDir = makeDir("r2-p0-2-paused-reserve-scope");
+		await setPoolMaxParallel({ dataDir, maxParallel: 4, now: () => 10 });
+		await enqueuePoolEntry({ dataDir, reference: "acme/app#731", resources: ["other:acceptance", "soroic:acceptance"], now: () => 20 });
+		await enqueuePoolEntry({ dataDir, reference: "acme/app#732", resources: ["soroic:acceptance"], now: () => 30 });
+
+		const loaded = await loadPoolState(dataDir, () => 40);
+		expect(loaded.ok).toBe(true);
+		if (!loaded.ok) return;
+		await savePoolState(dataDir, {
+			...loaded.value,
+			entries: loaded.value.entries.map((e) =>
+				e.rootKey === "acme/app#731"
+					? { ...e, status: "paused_for_resource", pausedForResource: "other:acceptance", pausedForResourceAt: 35 }
+					: e,
+			),
+		});
+		const st731 = initPendingAgenda(agendaIdForRef(ref(731)), "acme/app#731", 20, EMPTY_LAUNCH, ["other:acceptance", "soroic:acceptance"]);
+		await saveAgendaState(dataDir, {
+			...st731,
+			items: { "acme/app#7311": makeItem("acme/app#7311", { kind: "merged_to_transit", mergeCommit: "c1", prNumber: 7311 }) },
+			transit: { ...st731.transit, stage: { kind: "waiting_items", unmerged: [] } },
+		});
+		const st732 = initPendingAgenda(agendaIdForRef(ref(732)), "acme/app#732", 30, EMPTY_LAUNCH, ["soroic:acceptance"]);
+		await saveAgendaState(dataDir, {
+			...st732,
+			items: { "acme/app#7321": makeItem("acme/app#7321", { kind: "merged_to_transit", mergeCommit: "c2", prNumber: 7321 }) },
+			transit: { ...st732.transit, stage: { kind: "waiting_items", unmerged: [] } },
+		});
+
+		const spawned: string[] = [];
+		const tick = await reconcilePool({
+			dataDir,
+			spawn: async (opts) => {
+				spawned.push(opts.reference);
+				return { kind: "started", pid: 9201, logPath: "/tmp/log" };
+			},
+			pause: async () => {},
+			isIssueClosed: async () => false,
+			now: () => 100,
+		});
+		expect(tick.ok).toBe(true);
+		if (!tick.ok) return;
+		expect(spawned).toEqual(["acme/app#731"]);
+		expect(tick.value.state.reservations?.other).toEqual({ rootKey: "acme/app#731", reservedAt: 100 });
+		expect(tick.value.state.reservations?.soroic).toBeUndefined();
+		expect(tick.value.state.entries.find((e) => e.rootKey === "acme/app#732")?.status).toBe("queued");
+	});
+
+	test("P1 #3: waitUpstreamFor blocks pool transitive and body Depends on cycles, promotes tree rootOwner in pool without bug label, and normalizes on SIGUSR1 pause", async () => {
+		const cycleEntries: PoolEntry[] = [
+			{
+				rootKey: "acme/tree#459",
+				priority: false,
+				after: ["acme/mid#50"],
+				resources: [],
+				launch: EMPTY_LAUNCH,
+				enqueuedAt: 1,
+				startedAt: null,
+				pausedForResource: null,
+				pausedForResourceAt: null,
+				status: "queued",
+				lastReason: null,
+				updatedAt: 1,
+			},
+			{
+				rootKey: "acme/mid#50",
+				priority: false,
+				after: ["acme/e2e#4"],
+				resources: [],
+				launch: EMPTY_LAUNCH,
+				enqueuedAt: 2,
+				startedAt: null,
+				pausedForResource: null,
+				pausedForResourceAt: null,
+				status: "queued",
+				lastReason: null,
+				updatedAt: 2,
+			},
+		];
+		const detected = findUpstreamDependencyCycle("acme/e2e#4", new Set(["acme/e2e#4"]), "acme/tree#459", [], cycleEntries);
+		expect(detected).toEqual(["acme/e2e#4", "acme/tree#459", "acme/mid#50", "acme/e2e#4"]);
+
+		const dataDir = makeDir("r2-p1-3-cycle-and-root-promote");
+		const spec = makeNode(4, { ref: ref(4, "e2e") });
+		const graph = makeStandaloneGraph(spec);
+		await enqueuePoolEntry({ dataDir, reference: "acme/e2e#4", now: () => 10 });
+		await enqueuePoolEntry({ dataDir, reference: "acme/tree#459", after: ["acme/mid#50"], priority: false, now: () => 11 });
+		await enqueuePoolEntry({ dataDir, reference: "acme/mid#50", after: ["acme/e2e#4"], priority: false, now: () => 12 });
+		await enqueuePoolEntry({ dataDir, reference: "acme/tree#800", priority: false, now: () => 13 });
+
+		const promotedBugCalls: string[] = [];
+		const callbackResults: { readonly label: string; readonly ok: boolean; readonly detail: string }[] = [];
+		const seatHost: SeatHost = {
+			launch: async (req, onDone) => {
+				const seat = {
+					seatId: "seat-p1-3",
+					targetKey: req.targetKey,
+					role: req.role,
+					harness: req.harness,
+					worktree: "/tmp/wt",
+					sessionId: "sess-p1-3",
+					pid: null,
+					revision: req.revision,
+					startedAt: 100,
+				};
+				queueMicrotask(async () => {
+					const rPoolCycle = await req.onWaitUpstream!({ issues: [ref(18, "e2e")], reason: "child of downstream pool tree" });
+					callbackResults.push({
+						label: "pool_cycle",
+						ok: rPoolCycle.ok,
+						detail: rPoolCycle.ok ? "ok" : rPoolCycle.error,
+					});
+
+					const rBodyCycle = await req.onWaitUpstream!({ issues: [ref(19, "e2e")], reason: "child of reverse dependsOn tree" });
+					callbackResults.push({
+						label: "body_cycle",
+						ok: rBodyCycle.ok,
+						detail: rBodyCycle.ok ? "ok" : rBodyCycle.error,
+					});
+
+					const rTreeRoot = await req.onWaitUpstream!({ issues: [ref(801, "e2e")], reason: "child of valid upstream tree root" });
+					callbackResults.push({
+						label: "valid_tree_root",
+						ok: rTreeRoot.ok,
+						detail:
+							rTreeRoot.ok && rTreeRoot.value !== undefined && typeof rTreeRoot.value !== "string"
+								? rTreeRoot.value.resolvedIssues.map(refKey).join(",")
+								: "unexpected",
+					});
+
+					onDone(seat, {
+						kind: "handed_off",
+						handoff: { kind: "wait_upstream", issues: [ref(801, "e2e")], reason: "child of valid upstream tree root" },
+						sessionId: "sess-p1-3",
+					});
+					process.emit("SIGUSR1", "SIGUSR1");
+				});
+				return { ok: true, value: seat };
+			},
+			discardStale: async () => {},
+			cancelAll: async () => {},
+			dispose: async () => {},
+		};
+		const port = makeContractPort({
+			loadGraph: async () => graph,
+			assessItem: async () => ({ kind: "needs_implementation", pr: null, reason: "wip" }),
+			getIssue: async (r) => {
+				const k = refKey(r);
+				if (k === "acme/e2e#18") return makeIssue(r, { state: "OPEN", parent: ref(459, "tree") });
+				if (k === "acme/tree#459") return makeIssue(r, { state: "OPEN", parent: null, body: "树形：跨仓特性\nSession：omp s1\n" });
+				if (k === "acme/e2e#19") return makeIssue(r, { state: "OPEN", parent: ref(460, "tree") });
+				if (k === "acme/tree#460") {
+					return makeIssue(r, {
+						state: "OPEN",
+						parent: null,
+						body: "树形：跨仓特性\nSession：omp s2\n\n## 依赖关系\n- Depends on: acme/e2e#4\n",
+					});
+				}
+				if (k === "acme/e2e#801") return makeIssue(r, { state: "OPEN", parent: ref(800, "tree") });
+				if (k === "acme/tree#800") {
+					return makeIssue(r, {
+						state: "OPEN",
+						parent: null,
+						labels: [GHC_LABEL],
+						body: "树形：跨仓特性\nSession：omp s3\n",
+					});
+				}
+				throw new Error(`unexpected getIssue ${k}`);
+			},
+			promoteStandaloneBug: async (r) => {
+				promotedBugCalls.push(refKey(r));
+				return true;
+			},
+		});
+
+		const res = await runAgendaDaemon({
+			rootRef: graph.root,
+			dataDir,
+			policy: fastPolicy,
+			contract: port,
+			seatHost,
+			log: () => {},
+		});
+		expect(res.ok).toBe(true);
+		if (!res.ok) return;
+		expect(callbackResults).toEqual([
+			{
+				label: "pool_cycle",
+				ok: false,
+				detail:
+					"Circular upstream dependency detected: acme/e2e#4 -> acme/tree#459 -> acme/mid#50 -> acme/e2e#4; refusing to wait on acme/tree#459",
+			},
+			{
+				label: "body_cycle",
+				ok: false,
+				detail: "Circular upstream dependency detected: acme/e2e#4 -> acme/tree#460 -> acme/e2e#4; refusing to wait on acme/tree#460",
+			},
+			{
+				label: "valid_tree_root",
+				ok: true,
+				detail: "acme/tree#800",
+			},
+		]);
+		expect(promotedBugCalls).toEqual([]);
+		expect(res.value.state.waitingOn).toEqual(["acme/tree#800"]);
+		expect(res.value.state.items[spec.key]?.stage).toEqual({
+			kind: "waiting_external_deps",
+			waitingOn: ["acme/tree#800"],
+			reason: "child of valid upstream tree root",
+		});
+		const poolAfter = await loadPoolState(dataDir);
+		expect(poolAfter.ok).toBe(true);
+		if (!poolAfter.ok) return;
+		expect(poolAfter.value.entries.find((e) => e.rootKey === "acme/tree#800")?.priority).toBe(true);
+	});
+
+	test("P1 #3: seat-host markHandoff stores normalized resolvedIssues returned by onWaitUpstream", async () => {
+		const dataDir = makeDir("r2-p1-3-seat-host-norm");
+		const fakeOmp = join(dataDir, "fake-omp-norm-wu");
+		await Bun.write(
+			fakeOmp,
+			`#!/usr/bin/env bun
+const write = (obj: unknown) => process.stdout.write(JSON.stringify(obj) + "\\n");
+let promptId = "";
+let buf = "";
+const dec = new TextDecoder();
+for await (const chunk of Bun.stdin.stream()) {
+	buf += dec.decode(chunk, { stream: true });
+	for (let idx = buf.indexOf("\\n"); idx !== -1; idx = buf.indexOf("\\n")) {
+		const line = buf.slice(0, idx).trim();
+		buf = buf.slice(idx + 1);
+		if (line === "") continue;
+		const msg = JSON.parse(line);
+		if (msg.type === "set_host_tools") {
+			write({ id: msg.id, type: "response", command: "set_host_tools", success: true });
+		} else if (msg.type === "get_state") {
+			write({ id: msg.id, type: "response", command: "get_state", success: true, data: { sessionId: "sess-norm", sessionFile: "/tmp/s.jsonl" } });
+		} else if (msg.type === "prompt") {
+			promptId = msg.id;
+			write({ id: msg.id, type: "response", command: "prompt", success: true });
+			write({
+				type: "host_tool_call",
+				id: "tc-1",
+				toolCallId: "tc-1",
+				toolName: "tally_wait_upstream",
+				arguments: { issues: ["acme/e2e#18"], reason: "child" },
+			});
+		} else if (msg.type === "abort") {
+			write({ id: msg.id, type: "response", command: "abort", success: true });
+			write({ type: "prompt_result", id: promptId, agentInvoked: true, status: "aborted", sessionSettled: true });
+		}
+	}
+}
+`,
+		);
+		await Bun.$`chmod 755 ${fakeOmp}`;
+		const wtDir = makeDir("r2-p1-3-seat-host-wt");
+		const host = createSeatHost({
+			dataDir,
+			worktrees: {
+				withPrimaryCheckout: async (_spec, branch, work) => work({ repoRoot: wtDir, head: "a".repeat(40), baseRef: "origin/main", branch }),
+				prepare: async (worktreePath, spec) => {
+					mkdirSync(worktreePath, { recursive: true });
+					return {
+						ok: true,
+						value: {
+							repoRoot: wtDir,
+							path: worktreePath,
+							head: "a".repeat(40),
+							baseRef: `origin/${spec.targetBase}`,
+							localBranch: spec.kind === "branch" ? spec.branchName : null,
+							isolation: { kind: "omp_git" },
+						},
+					};
+				},
+				linkWorkspaceSiblings: async () => [],
+				resolveOvnfsCommand: async () => "ovnfs",
+				release: async () => ({ ok: true, value: null }),
+				discardStale: async () => {},
+			},
+			idleTimeoutMs: 5_000,
+			ompBin: fakeOmp,
+			abortGraceMs: 500,
+		});
+		const done = Promise.withResolvers<SeatOutcome>();
+		try {
+			const launched = await host.launch(
+				{
+					agendaId: "agenda-norm",
+					targetKey: "acme/app#1",
+					role: "deliver",
+					revision: 1,
+					harness: { kind: "omp", profile: "tally" },
+					worktreeSpec: { kind: "branch", repo: repo("app"), targetBase: "main", branchName: "tally/norm" },
+					brief: () => "deliver",
+					seatContext: async () => "{}",
+					onVerdict: async () => ({ ok: false, error: "unused" }),
+					onRecordEvidence: async () => ({ ok: false, error: "unused" }),
+					onWaitUpstream: async () => ({
+						ok: true,
+						value: {
+							responseJson: JSON.stringify({
+								ok: true,
+								accepted: "wait_upstream",
+								issues: ["acme/tree#459"],
+								resolvedToRoot: "acme/tree#459",
+							}),
+							resolvedIssues: [ref(459, "tree")],
+						},
+					}),
+				},
+				(_seat, outcome) => done.resolve(outcome),
+			);
+			expect(launched.ok).toBe(true);
+			const outcome = await done.promise;
+			expect(outcome).toEqual({
+				kind: "handed_off",
+				handoff: {
+					kind: "wait_upstream",
+					issues: [ref(459, "tree")],
+					reason: "child",
+				},
+				sessionId: "sess-norm",
+			});
+		} finally {
+			await host.dispose();
+		}
+	});
+
+	test("P1 #4: rateLimitUntilMs prevents concurrent triggerWake() from breaching 429 backoff window", async () => {
+		const dataDir = makeDir("r2-p1-4-rate-limit-until");
+		const n1 = makeNode(801);
+		const n2 = makeNode(802);
+		const graph: TallyGraph = {
+			...makeStandaloneGraph(n1),
+			isTree: true,
+			root: ref(800),
+			rootKey: "acme/app#800",
+			nodes: [n1, n2],
+		};
+
+		let n1AssessCalls = 0;
+		let hit429At = 0;
+		let nextCallAfter429At = 0;
+		let n2Merged = false;
+		const seatHost: SeatHost = {
+			launch: async (req, onDone) => {
+				const seat = {
+					seatId: `seat-${req.targetKey}`,
+					targetKey: req.targetKey,
+					role: req.role,
+					harness: req.harness,
+					worktree: "/tmp/wt",
+					sessionId: "sess-rl",
+					pid: null,
+					revision: req.revision,
+					startedAt: Date.now(),
+				};
+				setTimeout(() => {
+					n2Merged = true;
+					onDone(seat, {
+						kind: "handed_off",
+						handoff: { kind: "submit", prRef: ref(8020), summary: "done" },
+						sessionId: "sess-rl",
+					});
+				}, 20);
+				return { ok: true, value: seat };
+			},
+			discardStale: async () => {},
+			cancelAll: async () => {},
+			dispose: async () => {},
+		};
+		const port = makeContractPort({
+			loadGraph: async () => graph,
+			assessItem: async (node) => {
+				if (node.key === n2.key) {
+					if (!n2Merged) return { kind: "needs_implementation", pr: null, reason: "wip" };
+					return { kind: "merged_to_transit", mergeCommit: "c2", prNumber: 8020, mergedAt: "2026-12-01T00:00:00Z" };
+				}
+				n1AssessCalls += 1;
+				if (n1AssessCalls === 1) {
+					return { kind: "waiting_mergeable", pr: prSnap(8010) };
+				}
+				if (n1AssessCalls === 2) {
+					hit429At = Date.now();
+					throw new Error("gh api failed: HTTP 429 API rate limit exceeded");
+				}
+				if (nextCallAfter429At === 0) {
+					nextCallAfter429At = Date.now();
+				}
+				return { kind: "merged_to_transit", mergeCommit: "c1", prNumber: 8010, mergedAt: "2026-12-01T00:00:00Z" };
+			},
+			prMergeable: async () => "MERGEABLE",
+			assessTransit: async () => ({ kind: "closed" }),
+		});
+
+		const res = await runAgendaDaemon({
+			rootRef: graph.root,
+			dataDir,
+			policy: { ...fastPolicy, recomputeIntervalSeconds: 0.01, ciPollSeconds: 0.01 },
+			contract: port,
+			seatHost,
+			rateLimitBaseBackoffMs: 140,
+			rateLimitMaxBackoffMs: 280,
+			log: () => {},
+		});
+		expect(res.ok).toBe(true);
+		if (!res.ok) return;
+		expect(res.value.exitCode).toBe(0);
+		expect(res.value.state.status).toBe("completed");
+		expect(hit429At).toBeGreaterThan(0);
+		expect(nextCallAfter429At).toBeGreaterThan(0);
+		expect(nextCallAfter429At - hit429At).toBeGreaterThanOrEqual(115);
+	});
+
+	test("P2: openOmpRpcSession rejects unsafe seatId path segments before spawning", async () => {
+		const sessionDir = makeDir("r2-p2-seat-id-safe");
+		for (const badSeatId of ["../escape", "a/b", "a\\b", "..", "."]) {
+			const res = await openOmpRpcSession({
+				harness: { kind: "omp", profile: "tally" },
+				role: "deliver",
+				cwd: sessionDir,
+				sessionDir,
+				seatId: badSeatId,
+				handlers: {
+					seat: async () => ({ ok: true, value: "{}" }),
+					openPr: async () => ({ ok: false, error: "unused" }),
+					fileIssue: async () => ({ ok: false, error: "unused" }),
+					fileUpstreamIssue: async () => ({ ok: false, error: "unused" }),
+					submit: async () => ({ ok: false, error: "unused" }),
+					verdict: async () => ({ ok: false, error: "unused" }),
+					recordEvidence: async () => ({ ok: false, error: "unused" }),
+					ask: async () => ({ ok: false, error: "unused" }),
+					waitUpstream: async () => ({ ok: false, error: "unused" }),
+					acquireResource: async () => ({ ok: false, error: "unused" }),
+					escalate: async () => ({ ok: false, error: "unused" }),
+				},
+			});
+			expect(res.ok).toBe(false);
+			if (!res.ok) expect(res.error).toContain("Invalid seatId path segment");
+		}
 	});
 });

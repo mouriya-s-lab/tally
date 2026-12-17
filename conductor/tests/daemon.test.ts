@@ -4164,7 +4164,15 @@ for await (const chunk of Bun.stdin.stream()) {
 		expect(res.value.exitCode).toBe(0);
 		expect(res.value.state.status).toBe("waiting_external_deps");
 		expect(promotedRefs).toEqual(["acme/other#88", "acme/other#89"]);
-		expect(events.filter((e) => e.kind === "upstream_issue_promoted").map((e) => e.detail)).toEqual(["acme/other#88", "acme/other#89"]);
+		expect(
+			events
+				.filter((e) => e.kind === "upstream_issue_promoted")
+				.map((e) => ({ detail: e.detail, promoted: e.data?.promoted, enqueued: e.data?.enqueued })),
+		).toEqual([
+			{ detail: "acme/other#88", promoted: true, enqueued: true },
+			{ detail: "acme/other#89", promoted: true, enqueued: true },
+			{ detail: "acme/tree#90", promoted: false, enqueued: true },
+		]);
 
 		const poolLoaded = await loadPoolState(r.dataDir);
 		expect(poolLoaded.ok).toBe(true);
@@ -4183,7 +4191,8 @@ for await (const chunk of Bun.stdin.stream()) {
 		expect(entry89?.priority).toBe(true);
 		expect(entry89?.after).toEqual(["acme/pre#1"]);
 		expect(entry89?.resources).toEqual([]);
-		expect(entry90).toBeUndefined();
+		expect(entry90).toBeDefined();
+		expect(entry90?.priority).toBe(true);
 		expect(entry91).toBeUndefined();
 	}, 60_000);
 

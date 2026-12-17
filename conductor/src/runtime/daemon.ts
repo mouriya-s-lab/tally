@@ -1910,8 +1910,11 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 						) {
 							for (const waited of waitingQueuePrs) {
 								try {
-									const labels = await contract.prLabels(waited.pr);
-									if (!labelsStillMatchQueueState(waited.state, labels)) {
+									const watch =
+										contract.prQueueWatch !== undefined
+											? await contract.prQueueWatch(waited.pr)
+											: { open: true, labels: await contract.prLabels(waited.pr) };
+									if (!watch.open || !labelsStillMatchQueueState(waited.state, watch.labels)) {
 										dirtyTransit = true;
 										break;
 									}

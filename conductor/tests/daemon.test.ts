@@ -1348,6 +1348,43 @@ describe("agenda daemon with real git, store, seat host and an omp rpc peer", ()
 		expect(r.entries()[1]?.brief).toContain("acme/app#21");
 	}, 60_000);
 
+	test("waiting_merge_queue wakes immediately when PR closes even if merge-queue: ready label remains", async () => {
+		const r = rig("rest-closed-ready-pr", "submit");
+		let watchCalls = 0;
+		let assessTransitCalls = 0;
+		const port = contract({
+			loadGraph: async () => graph,
+			assessItem: async () => merged(r),
+			prQueueWatch: async () => {
+				watchCalls += 1;
+				return watchCalls === 1
+					? { open: true, labels: ["bug", GHC_LABEL, MERGE_QUEUE_LABELS.ready] }
+					: { open: false, labels: ["bug", GHC_LABEL, MERGE_QUEUE_LABELS.ready] };
+			},
+			assessTransit: async (): Promise<TransitAssessment> => {
+				assessTransitCalls += 1;
+				if (assessTransitCalls === 1) {
+					return { kind: "waiting_merge_queue", prs: [{ pr: ref(48), mode: "label", state: "ready" }] };
+				}
+				return { kind: "closed" };
+			},
+		});
+		const res = await runAgendaDaemon({
+			rootRef: graph.root,
+			dataDir: r.dataDir,
+			policy: { ...policy, queueWaitStallTimeoutSeconds: 7200 },
+			contract: port,
+			seatHost: r.seatHost(),
+			log: () => {},
+		});
+		expect(res.ok).toBe(true);
+		if (!res.ok) return;
+		expect(res.value.exitCode).toBe(0);
+		expect(res.value.state.status).toBe("completed");
+		expect(watchCalls).toBe(2);
+		expect(assessTransitCalls).toBe(2);
+	});
+
 	test("external waits use REST prLabels and prMergeable with zero loadGraph/assessItem churn and fire wait_stalled on deadline", async () => {
 		const r = rig("rest-external-wait", "submit");
 		const tree = treeGraph([child(2)], null);

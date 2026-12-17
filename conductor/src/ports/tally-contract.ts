@@ -25,11 +25,13 @@ import {
 	openMissingTreePrs,
 	type PostedVerdict,
 	type PrData,
+	type PrQueueWatch,
 	type PublishEvidenceResult,
 	postReviewVerdict,
 	prLabelsRest,
 	prMergeableRest,
 	promoteStandaloneIssueToBug,
+	prQueueWatchRest,
 	publishTargetEvidence,
 	type Ref,
 	type ReplayOptions,
@@ -64,6 +66,7 @@ export type TallyContractPort = {
 	promoteStandaloneBug(ref: Ref): Promise<boolean>;
 	openDeliveryPr(input: OpenDeliveryPrInput): Promise<{ readonly ref: Ref; readonly url: string }>;
 	prLabels(ref: Ref): Promise<readonly string[]>;
+	prQueueWatch?(ref: Ref): Promise<PrQueueWatch>;
 	prMergeable(ref: Ref): Promise<PrData["mergeable"]>;
 	replayEvidence(target: Ref, opts?: ReplayOptions): Promise<ReplayReport>;
 	publishEvidence(target: Ref): Promise<PublishEvidenceResult>;
@@ -99,6 +102,7 @@ export function createLiveTallyContractPort(): TallyContractPort {
 		promoteStandaloneBug: (ref) => promoteStandaloneIssueToBug(ref),
 		openDeliveryPr: (input) => openDeliveryPr(input),
 		prLabels: (ref) => prLabelsRest(ref),
+		prQueueWatch: (ref) => prQueueWatchRest(ref),
 		prMergeable: (ref) => prMergeableRest(ref),
 		replayEvidence: replayTargetEvidence,
 		publishEvidence: publishTargetEvidence,

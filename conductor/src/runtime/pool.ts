@@ -358,6 +358,26 @@ function poolLaunchToCliArgs(launch: AgendaLaunch): readonly string[] {
 	return args;
 }
 
+export async function notifyLauncherPoolTick(
+	port: number,
+	dataDir: string,
+): Promise<{ readonly ok: true; readonly result: PoolReconcileResult } | { readonly ok: false }> {
+	try {
+		const res = await fetch(`http://127.0.0.1:${port}/pool/tick`, {
+			method: "POST",
+			headers: { "content-type": "application/json", "x-tally-cli": "1" },
+			body: JSON.stringify({ dataDir }),
+			signal: AbortSignal.timeout(1_500),
+		});
+		if (!res.ok) return { ok: false };
+		const body = (await res.json()) as { readonly ok?: boolean; readonly result?: PoolReconcileResult };
+		if (body.ok !== true || body.result === undefined) return { ok: false };
+		return { ok: true, result: body.result };
+	} catch {
+		return { ok: false };
+	}
+}
+
 export async function isGitHubIssueClosed(ref: Ref): Promise<boolean> {
 	return (await issueState(ref)) === "CLOSED";
 }

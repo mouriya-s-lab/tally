@@ -1366,6 +1366,7 @@ for (;;) {
 			isTree: false,
 			transitBranch: "tree/acme-app-10",
 			repos: [{ owner: "acme", name: "app" }],
+			plannedRepos: [{ owner: "acme", name: "app" }],
 			nodes: [],
 			integrationNode: null,
 			lintErrors: [],
@@ -1536,6 +1537,126 @@ for (;;) {
 			expect(checked).toEqual([]);
 		} finally {
 			await scheduler.close();
+			await rig.cleanup();
+		}
+	});
+
+	test("dynamically enqueued upstream standalone issues and originally-unqueued parked discoverer auto-link after, run upstreams concurrently, and wake discoverer via clearAgendaExternalWait", async () => {
+		const dataDir = dir("dynamic-upstream-unqueued-discoverer");
+		const rig = createFakeDaemonRig(dataDir);
+		const closedIssues = new Set<string>();
+		const isIssueClosed = async (r: Ref): Promise<boolean> => closedIssues.has(refKey(r));
+
+		const discovererRef = makeRef(6, "acme", "e2e");
+		const discovererKey = refKey(discovererRef);
+		const discovererId = agendaIdForRef(discovererRef);
+		const up1Ref = makeRef(22, "acme", "bb");
+		const up1Key = refKey(up1Ref);
+		const up2Ref = makeRef(494, "acme", "core");
+		const up2Key = refKey(up2Ref);
+
+		const completeExternal = async (r: Ref): Promise<void> => {
+			const key = refKey(r);
+			const id = agendaIdForRef(r);
+			const running = rig.active.get(key);
+			if (running !== undefined) {
+				await running.lock.release();
+				rig.active.delete(key);
+			}
+			await purgeAgenda(dataDir, id);
+			closedIssues.add(key);
+		};
+
+		try {
+			await setPoolMaxParallel({ dataDir, maxParallel: 2 });
+
+			const initialLock = await acquireAgendaLock(dataDir, discovererId, discovererKey);
+			if (!initialLock.ok) throw new Error("failed to acquire discoverer lock");
+			const discovererLaunch = {
+				...EMPTY_LAUNCH,
+				workspace: "/tmp/ws",
+				harness: { kind: "omp" as const, profile: "tally" },
+				env: { LAB_FLAG: "1" },
+			};
+			const discovererState = initPendingAgenda(discovererId, discovererKey, 100, discovererLaunch);
+			await saveAgendaState(dataDir, discovererState);
+
+			await enqueuePoolEntry({ dataDir, reference: up1Key, launch: discovererLaunch, now: () => 200 });
+			await enqueuePoolEntry({
+				dataDir,
+				reference: discovererKey,
+				after: [up1Key],
+				resources: ["soroic:acceptance"],
+				launch: discovererLaunch,
+				now: () => 210,
+			});
+			await enqueuePoolEntry({ dataDir, reference: up2Key, launch: discovererLaunch, now: () => 220 });
+			await enqueuePoolEntry({
+				dataDir,
+				reference: discovererKey,
+				after: [up1Key, up2Key],
+				now: () => 230,
+			});
+
+			const parkedState = parkAgendaForExternalDeps(discovererState, [up1Key, up2Key], "filed two upstream bugs", 240);
+			await saveAgendaState(dataDir, parkedState);
+			await initialLock.value.release();
+
+			const tick1 = await reconcilePool({
+				dataDir,
+				spawn: rig.spawn,
+				pause: rig.pause,
+				isIssueClosed,
+				now: () => 300,
+			});
+			expect(tick1.ok).toBe(true);
+			if (!tick1.ok) throw new Error(tick1.error);
+			const discEntry1 = tick1.value.state.entries.find((e) => e.rootKey === discovererKey);
+			expect(discEntry1?.status).toBe("waiting_external_deps");
+			expect(discEntry1?.after).toEqual([up1Key, up2Key]);
+			expect(discEntry1?.resources).toEqual(["soroic:acceptance"]);
+			const up1Entry1 = tick1.value.state.entries.find((e) => e.rootKey === up1Key);
+			const up2Entry1 = tick1.value.state.entries.find((e) => e.rootKey === up2Key);
+			expect(up1Entry1?.status).toBe("running");
+			expect(up1Entry1?.resources).toEqual([]);
+			expect(up2Entry1?.status).toBe("running");
+			expect(up2Entry1?.resources).toEqual([]);
+			expect(rig.spawned).toEqual([up1Key, up2Key]);
+
+			await completeExternal(up1Ref);
+			const tick2 = await reconcilePool({
+				dataDir,
+				spawn: rig.spawn,
+				pause: rig.pause,
+				isIssueClosed,
+				now: () => 400,
+			});
+			expect(tick2.ok).toBe(true);
+			if (!tick2.ok) throw new Error(tick2.error);
+			expect(tick2.value.actions.some((a) => a.kind === "removed" && a.rootKey === up1Key)).toBe(true);
+			expect(tick2.value.state.entries.find((e) => e.rootKey === discovererKey)?.status).toBe("waiting_external_deps");
+			expect(rig.spawned).toEqual([up1Key, up2Key]);
+
+			await completeExternal(up2Ref);
+			const tick3 = await reconcilePool({
+				dataDir,
+				spawn: rig.spawn,
+				pause: rig.pause,
+				isIssueClosed,
+				now: () => 500,
+			});
+			expect(tick3.ok).toBe(true);
+			if (!tick3.ok) throw new Error(tick3.error);
+			expect(tick3.value.actions.some((a) => a.kind === "removed" && a.rootKey === up2Key)).toBe(true);
+			expect(tick3.value.actions.some((a) => a.kind === "started" && a.rootKey === discovererKey)).toBe(true);
+			expect(rig.spawned).toEqual([up1Key, up2Key, discovererKey]);
+			expect(tick3.value.state.entries.find((e) => e.rootKey === discovererKey)?.status).toBe("running");
+
+			const woken = await loadAgendaState(dataDir, discovererId);
+			expect(woken.ok && woken.value?.status).toBe("running");
+			expect(woken.ok && woken.value?.waitingOn).toEqual([]);
+			expect(woken.ok && woken.value?.transit.stage.kind).toBe("waiting_items");
+		} finally {
 			await rig.cleanup();
 		}
 	});

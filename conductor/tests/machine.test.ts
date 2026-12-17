@@ -7,6 +7,7 @@ import {
 	deriveAgendaStatus,
 	detectWaitStall,
 	escalateWaitStall,
+	healResolvedExternalWaits,
 	initAgenda,
 	initPendingAgenda,
 	lastProgressAt,
@@ -1208,5 +1209,47 @@ describe("fail-closed dependency partitioning and waiting_external_deps transiti
 		expect(retried.items[c2.key]!.stage).toEqual({ kind: "pending_deps", waitingOn: [] });
 		expect(retried.items[c3.key]!.stage).toEqual({ kind: "pending_deps", waitingOn: [] });
 		expect(retried.transit.stage).toEqual({ kind: "waiting_items", unmerged: [] });
+	});
+
+	test("applyResult merges handed_off filedUpstream into waitingOn and healResolvedExternalWaits strips closed deps and resets waiting stages", () => {
+		let state = initAgenda("t", tree, 10);
+		state = applyResult(
+			state,
+			{
+				kind: "seat_finished",
+				targetKey: c2.key,
+				seatId: "s1",
+				mark: "m1",
+				result: {
+					kind: "handed_off",
+					submittedPr: ref(20),
+					sessionId: "sess-filed",
+					filedUpstream: [extKey, "acme/lib#4"],
+				},
+			},
+			20,
+		);
+		expect(state.waitingOn).toEqual([extKey, "acme/lib#4"]);
+		expect(state.items[c2.key]?.prRef).toEqual(ref(20));
+
+		const parked = parkAgendaForExternalDeps(state, [extKey, "acme/lib#4"], "waiting on two upstreams", 30);
+		const partial = healResolvedExternalWaits(parked, new Set([extKey]), 40);
+		expect(partial.waitingOn).toEqual(["acme/lib#4"]);
+		expect(partial.items[c2.key]?.stage).toEqual({
+			kind: "waiting_external_deps",
+			waitingOn: ["acme/lib#4"],
+			reason: "waiting on two upstreams",
+		});
+		expect(partial.transit.stage).toEqual({
+			kind: "waiting_external_deps",
+			waitingOn: ["acme/lib#4"],
+			reason: "waiting on two upstreams",
+		});
+
+		const healed = healResolvedExternalWaits(partial, new Set(["acme/lib#4"]), 50);
+		expect(healed.waitingOn).toEqual([]);
+		expect(healed.items[c2.key]?.stage).toEqual({ kind: "pending_deps", waitingOn: [] });
+		expect(healed.items[c3.key]?.stage).toEqual({ kind: "pending_deps", waitingOn: [] });
+		expect(healed.transit.stage).toEqual({ kind: "waiting_items", unmerged: [c2.key, c3.key] });
 	});
 });

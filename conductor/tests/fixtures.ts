@@ -3,6 +3,8 @@ import {
 	type IssueData,
 	type PrSnapshot,
 	type Ref,
+	type Repo,
+	sameRepo,
 	type TallyGraph,
 	type TallyNodeSpec,
 	treeBranch,
@@ -44,14 +46,24 @@ export function standaloneGraph(spec: TallyNodeSpec, lintErrors: readonly string
 		rootState: "OPEN",
 		isTree: false,
 		transitBranch: treeBranch(spec.ref),
-		repos: [repo],
+		repos: [spec.codeRepo],
+		plannedRepos: [spec.codeRepo],
 		nodes: [spec],
 		integrationNode: null,
 		lintErrors,
 	};
 }
 
+function uniqueRepos(repos: readonly Repo[]): readonly Repo[] {
+	const out: Repo[] = [];
+	for (const r of repos) {
+		if (!out.some((existing) => sameRepo(existing, r))) out.push(r);
+	}
+	return out;
+}
+
 export function treeGraph(children: readonly TallyNodeSpec[], integration: TallyNodeSpec | null): TallyGraph {
+	const plannedRepos = uniqueRepos([repo, ...children.map((c) => c.codeRepo), ...(integration !== null ? [integration.codeRepo] : [])]);
 	return {
 		root: ref(1),
 		rootKey: "acme/app#1",
@@ -59,7 +71,8 @@ export function treeGraph(children: readonly TallyNodeSpec[], integration: Tally
 		rootState: "OPEN",
 		isTree: true,
 		transitBranch: "tree/acme-app-1",
-		repos: [repo],
+		repos: plannedRepos,
+		plannedRepos,
 		nodes: integration === null ? children : [...children, integration],
 		integrationNode: integration,
 		lintErrors: [],
@@ -156,6 +169,7 @@ export function contract(over: Partial<TallyContractPort>): TallyContractPort {
 		assessItem: unexpected("assessItem"),
 		assessTransit: unexpected("assessTransit"),
 		createChildIssue: unexpected("createChildIssue"),
+		createStandaloneIssue: unexpected("createStandaloneIssue"),
 		openDeliveryPr: unexpected("openDeliveryPr"),
 		prLabels: async () => [],
 		prMergeable: async () => "MERGEABLE",

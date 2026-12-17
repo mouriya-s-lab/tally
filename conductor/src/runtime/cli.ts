@@ -21,7 +21,15 @@ import { createLiveTallyContractPort, type TallyContractPort } from "../ports/ta
 import { createWorktreeManager } from "../ports/worktrees.ts";
 import { expandPath, loadConductorConfig } from "./config.ts";
 import { runAgendaDaemon } from "./daemon.ts";
-import { enqueuePoolEntry, loadPoolState, type PoolReconcileResult, reconcilePool, removePoolEntry, setPoolMaxParallel } from "./pool.ts";
+import {
+	enqueuePoolEntry,
+	loadPoolState,
+	notifyLauncherPoolTick,
+	type PoolReconcileResult,
+	reconcilePool,
+	removePoolEntry,
+	setPoolMaxParallel,
+} from "./pool.ts";
 import {
 	acquireAgendaLock,
 	agendaIdForRef,
@@ -532,26 +540,6 @@ export async function preflightQueueAdd(input: QueueAddPreflightInput): Promise<
 	};
 }
 
-async function notifyLauncherPoolTick(
-	port: number,
-	dataDir: string,
-): Promise<{ readonly ok: true; readonly result: PoolReconcileResult } | { readonly ok: false }> {
-	try {
-		const res = await fetch(`http://127.0.0.1:${port}/pool/tick`, {
-			method: "POST",
-			headers: { "content-type": "application/json", "x-tally-cli": "1" },
-			body: JSON.stringify({ dataDir }),
-			signal: AbortSignal.timeout(1_500),
-		});
-		if (!res.ok) return { ok: false };
-		const body = (await res.json()) as { readonly ok?: boolean; readonly result?: PoolReconcileResult };
-		if (body.ok !== true || body.result === undefined) return { ok: false };
-		return { ok: true, result: body.result };
-	} catch {
-		return { ok: false };
-	}
-}
-
 async function main(): Promise<number> {
 	const raw = process.argv.slice(2);
 	const args = parseArgs(raw);
@@ -866,6 +854,7 @@ async function main(): Promise<number> {
 				worktrees,
 				launch: cliLaunch,
 				configLaunch: config.launchDefaults,
+				launcherLinkPort: config.launcher.linkPort,
 				once: args.bools.has("--once"),
 				...(json ? { log: (line: string) => process.stderr.write(`${line}\n`) } : {}),
 			});

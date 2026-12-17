@@ -224,7 +224,12 @@ export type ConductorEffect =
 	| { readonly kind: "land_transit"; readonly targetKey: string; readonly rootRef: Ref; readonly mark: string };
 
 export type SeatResult =
-	| { readonly kind: "handed_off"; readonly submittedPr: Ref | null; readonly sessionId: string | null }
+	| {
+			readonly kind: "handed_off";
+			readonly submittedPr: Ref | null;
+			readonly sessionId: string | null;
+			readonly filedUpstream?: readonly string[];
+	  }
 	| {
 			readonly kind: "waiting_external_deps";
 			readonly waitingOn: readonly string[];

@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import {
+	codeRepo,
 	collectExternalDependencies,
 	createTickCache,
 	type IssueData,
@@ -29,6 +30,7 @@ import {
 	deriveAgendaStatus,
 	detectWaitStall,
 	escalateWaitStall,
+	healResolvedExternalWaits,
 	initPendingAgenda,
 	itemNodes,
 	lastProgressAt,
@@ -62,6 +64,7 @@ import type { EvidenceInput, SeatHost, SeatLaunchRequest, SeatOutcome } from "..
 import type { TallyContractPort } from "../ports/tally-contract.ts";
 import type { PreparedWorktree, WorktreeManager, WorktreeSpec } from "../ports/worktrees.ts";
 import { expandPath } from "./config.ts";
+import { enqueuePoolEntry, loadPoolState, notifyLauncherPoolTick } from "./pool.ts";
 import {
 	type AgendaEvent,
 	acquireAgendaLock,
@@ -82,6 +85,7 @@ export type DaemonOptions = {
 	readonly worktrees?: WorktreeManager;
 	readonly launch?: AgendaLaunch;
 	readonly configLaunch?: AgendaLaunch;
+	readonly launcherLinkPort?: number | null;
 	readonly once?: boolean;
 	readonly now?: () => Millis;
 	readonly rateLimitBaseBackoffMs?: number;
@@ -347,13 +351,19 @@ function companionSpecsFor(repos: readonly Repo[], primary: Repo, transitBranch:
 
 function insertNodeIntoGraph(g: TallyGraph, newNode: TallyNodeSpec): TallyGraph {
 	if (g.nodes.some((n) => n.key === newNode.key)) return g;
-	const repos = g.repos.some((r) => sameRepo(r, newNode.codeRepo)) ? g.repos : [...g.repos, newNode.codeRepo];
+	const allowedInTree = g.plannedRepos.some((r) => sameRepo(r, newNode.codeRepo));
+	const repos = !allowedInTree || g.repos.some((r) => sameRepo(r, newNode.codeRepo)) ? g.repos : [...g.repos, newNode.codeRepo];
 	return {
 		...g,
 		repos,
 		nodes: [...g.nodes, newNode],
 		integrationNode: g.integrationNode ?? (newNode.kind === "integration" ? newNode : null),
 	};
+}
+
+function rootCodeRepoOf(g: TallyGraph): Repo {
+	const rootNode = g.nodes.find((n) => n.key === g.rootKey);
+	return rootNode?.codeRepo ?? g.plannedRepos[0] ?? g.root.repo;
 }
 
 function labelsStillMatchQueueState(queueState: string, labels: readonly string[]): boolean {
@@ -466,8 +476,11 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 	const knownPrByTarget = new Map<string, { readonly prRef: Ref; readonly prUrl: string; readonly prBranch: string }>();
 	const landConflictDispatchedHead = new Map<string, string>();
 	const seatFiledIssue = new Set<string>();
+	const pendingUpstreamByTarget = new Map<string, readonly string[]>();
+	const filedUpstreamByKey = new Map<string, { readonly issueKey: string; readonly url: string; readonly title: string }>();
 	const inflight = new Map<string, ConductorEffect["kind"]>();
 	const seats = new Map<string, ActiveSeat>();
+	let exitedWaitingExternalDeps = false;
 	const report = (result: EffectResult): void => {
 		results.push(result);
 		triggerWake();
@@ -493,8 +506,32 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 	let wokeFromExternalTimer = false;
 	let lastTickUnreadable = 0;
 
-	const resolveExternalDeps = async (g: TallyGraph, cache?: TickCache): Promise<void> => {
-		const extRefs = collectExternalDependencies(g);
+	const isExternalClosed = (key: string): boolean => externalDepState.get(key.toLowerCase()) === "CLOSED";
+
+	const resolveExternalDeps = async (g: TallyGraph, currentState: AgendaState, cache?: TickCache): Promise<void> => {
+		const inTreeLower = new Set<string>([
+			g.rootKey.toLowerCase(),
+			...g.nodes.map((n) => n.key.toLowerCase()),
+			...(g.integrationNode !== null ? [g.integrationNode.key.toLowerCase()] : []),
+		]);
+		const extRefs: Ref[] = [];
+		const seenRefLower = new Set<string>();
+		const addExtRef = (depRef: Ref): void => {
+			const lower = refKey(depRef).toLowerCase();
+			if (inTreeLower.has(lower) || seenRefLower.has(lower)) return;
+			seenRefLower.add(lower);
+			extRefs.push(depRef);
+		};
+		for (const depRef of collectExternalDependencies(g)) addExtRef(depRef);
+		const stateWaitingKeys = [
+			...currentState.waitingOn,
+			...Object.values(currentState.items).flatMap((i) => (i.stage.kind === "waiting_external_deps" ? i.stage.waitingOn : [])),
+			...(currentState.transit.stage.kind === "waiting_external_deps" ? currentState.transit.stage.waitingOn : []),
+		];
+		for (const rawKey of stateWaitingKeys) {
+			const depRef = parseRef(rawKey);
+			if (depRef !== null) addExtRef(depRef);
+		}
 		for (const depRef of extRefs) {
 			const lower = refKey(depRef).toLowerCase();
 			if (externalDepState.has(lower)) continue;
@@ -506,29 +543,60 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 			const st = await contract.issueState(depRef);
 			externalDepState.set(lower, st);
 		}
-		const inTreeLower = new Set<string>([
-			g.rootKey.toLowerCase(),
-			...g.nodes.map((n) => n.key.toLowerCase()),
-			...(g.integrationNode !== null ? [g.integrationNode.key.toLowerCase()] : []),
-		]);
-		const allRefs: readonly Ref[] = [
-			...(g.rootDependsOn ?? []),
-			...g.nodes.flatMap((n) => n.dependsOn),
-			...(g.integrationNode !== null ? g.integrationNode.dependsOn : []),
+		const allKeys = [
+			...(g.rootDependsOn ?? []).map(refKey),
+			...g.nodes.flatMap((n) => n.dependsOn.map(refKey)),
+			...(g.integrationNode !== null ? g.integrationNode.dependsOn.map(refKey) : []),
+			...stateWaitingKeys,
 		];
-		for (const depRef of allRefs) {
-			const key = refKey(depRef);
+		for (const key of allKeys) {
 			const lower = key.toLowerCase();
 			if (inTreeLower.has(lower)) continue;
 			const st = externalDepState.get(lower);
 			if (st === "CLOSED") {
 				closedExternalKeys.add(key);
 				openExternalKeys.delete(key);
-			} else {
+			} else if (st === "OPEN") {
 				openExternalKeys.add(key);
 				closedExternalKeys.delete(key);
 			}
 		}
+	};
+
+	const triggerLauncherPoolTick = async (): Promise<void> => {
+		const port = options.launcherLinkPort;
+		if (port === undefined || port === null || port <= 0) return;
+		await notifyLauncherPoolTick(port, options.dataDir).catch(() => {});
+	};
+
+	const syncPoolForWaitingExternal = async (waitingKeys: readonly string[], registerIfMissing: boolean): Promise<void> => {
+		const filtered = waitingKeys.filter((k) => k !== "" && k.toLowerCase() !== rootKey.toLowerCase());
+		const poolLoaded = await loadPoolState(options.dataDir, now).catch(() => null);
+		if (poolLoaded === null || !poolLoaded.ok) return;
+		const existing = poolLoaded.value.entries.find((e) => e.rootKey.toLowerCase() === rootKey.toLowerCase());
+		if (existing === undefined) {
+			if (!registerIfMissing) return;
+			const rootMetaParsed = graph?.rootBody !== undefined ? parseIssueConductorMeta(graph.rootBody) : null;
+			const rootResources = rootMetaParsed?.ok && rootMetaParsed.value !== null ? rootMetaParsed.value.resources : [];
+			await enqueuePoolEntry({
+				dataDir: options.dataDir,
+				reference: rootKey,
+				...(filtered.length > 0 ? { after: filtered } : {}),
+				...(rootResources.length > 0 ? { resources: rootResources } : {}),
+				launch: rootEffectiveLaunch,
+				now,
+			}).catch(() => {});
+			return;
+		}
+		if (filtered.length === 0) return;
+		const mergedAfter = mergeWaitingKeys(existing.after, filtered);
+		if (mergedAfter.length === existing.after.length) return;
+		await enqueuePoolEntry({
+			dataDir: options.dataDir,
+			reference: rootKey,
+			after: mergedAfter,
+			now,
+		}).catch(() => {});
 	};
 
 	const recordGitHubError = async (error: unknown, kind: "graph_error" | "assess_error", target?: string): Promise<boolean> => {
@@ -665,12 +733,35 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 			};
 
 		const fileIssueFor =
-			(seatTargetKey: string, defaultRepo: Repo, rootRef: Ref) =>
+			(seatTargetKey: string, defaultRepo: Repo, allowedRepos: readonly Repo[], rootRef: Ref, g: TallyGraph) =>
 			async (input: { readonly repo: Repo | null; readonly title: string; readonly body: string }): Promise<Result<string, string>> => {
+				const targetRepo = input.repo ?? defaultRepo;
+				const currentGraph = graph ?? g;
+				const plannedRepos = currentGraph.plannedRepos;
+				if (!allowedRepos.some((r) => sameRepo(r, targetRepo))) {
+					const inPlanned = plannedRepos.some((r) => sameRepo(r, targetRepo));
+					if (!inPlanned) {
+						return {
+							ok: false,
+							error: `Repository ${repoKey(targetRepo)} is outside this task's planned scope (${plannedRepos.map(repoKey).join(", ")}); never attach cross-repo bugs under ${refKey(rootRef)}. Use tally_file_upstream_issue for a newly discovered bug or tally_wait_upstream if an open upstream issue already exists.`,
+						};
+					}
+					return {
+						ok: false,
+						error: `Repository ${repoKey(targetRepo)} is already in this tree's planned repositories (${plannedRepos.map(repoKey).join(", ")}), but this single-repo seat (${repoKey(defaultRepo)}) cannot file child issues into another repository. Rely on in-tree dependencies or call tally_escalate for cross-unit contract gaps.`,
+					};
+				}
+				const declaredRepo = codeRepo(input.body, targetRepo);
+				if (!sameRepo(declaredRepo, targetRepo)) {
+					return {
+						ok: false,
+						error: `Issue body ## 上下文 **Repo** (${repoKey(declaredRepo)}) must match target repository ${repoKey(targetRepo)}; do not target another repository via tally_file_issue.`,
+					};
+				}
 				try {
 					const created = await contract.createChildIssue({
 						parent: rootRef,
-						repo: input.repo ?? defaultRepo,
+						repo: targetRepo,
 						title: input.title,
 						body: input.body,
 					});
@@ -692,6 +783,119 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 				} catch (error) {
 					return { ok: false, error: message(error) };
 				}
+			};
+
+		const fileUpstreamIssueFor =
+			(seatTargetKey: string, role: SeatRole, seatRepo: Repo, g: TallyGraph) =>
+			async (input: { readonly repo: Repo; readonly title: string; readonly body: string }): Promise<Result<string, string>> => {
+				const currentGraph = graph ?? g;
+				const plannedRepos = currentGraph.plannedRepos;
+				if (sameRepo(input.repo, seatRepo)) {
+					return {
+						ok: false,
+						error: `Repository ${repoKey(input.repo)} is the current seat repository; same-repo defects belong on this transit branch via tally_file_issue, not tally_file_upstream_issue.`,
+					};
+				}
+				if (plannedRepos.some((r) => sameRepo(r, input.repo))) {
+					const guidance =
+						role === "ci_fix" || role === "acceptance"
+							? "file a same-tree finding via tally_file_issue instead of tally_file_upstream_issue"
+							: "wait on in-tree sibling dependencies or call tally_escalate for cross-unit contract gaps instead of tally_file_upstream_issue";
+					return {
+						ok: false,
+						error: `Repository ${repoKey(input.repo)} is already in this tree's planned repositories (${plannedRepos.map(repoKey).join(", ")}); ${guidance}.`,
+					};
+				}
+				const declaredRepo = codeRepo(input.body, input.repo);
+				if (!sameRepo(declaredRepo, input.repo)) {
+					return {
+						ok: false,
+						error: `Standalone upstream issue body ## 上下文 **Repo** (${repoKey(declaredRepo)}) must match target repository ${repoKey(input.repo)}.`,
+					};
+				}
+				const dedupKey = `${repoKey(input.repo).toLowerCase()}\0${input.title.trim()}`;
+				const existing = filedUpstreamByKey.get(dedupKey);
+				if (existing !== undefined) {
+					const prevPending = pendingUpstreamByTarget.get(seatTargetKey) ?? [];
+					pendingUpstreamByTarget.set(seatTargetKey, mergeWaitingKeys(prevPending, [existing.issueKey]));
+					return {
+						ok: true,
+						value: JSON.stringify({
+							issueKey: existing.issueKey,
+							url: existing.url,
+							title: existing.title,
+							deduplicated: true,
+							enqueued: true,
+						}),
+					};
+				}
+				const inTreeKeysLower = new Set<string>([
+					currentGraph.rootKey.toLowerCase(),
+					...currentGraph.nodes.map((n) => n.key.toLowerCase()),
+					...(currentGraph.integrationNode !== null ? [currentGraph.integrationNode.key.toLowerCase()] : []),
+				]);
+				let created: { readonly issue: IssueData; readonly node: TallyNodeSpec | null };
+				try {
+					created = await contract.createStandaloneIssue({
+						repo: input.repo,
+						title: input.title,
+						body: input.body,
+						forbidDependsOn: inTreeKeysLower,
+					});
+				} catch (error) {
+					const detail = message(error);
+					const isPermissionFailure = /403|404|permission|forbidden|not accessible|push access|write access|read-only|ensureLabel/i.test(
+						detail,
+					);
+					return {
+						ok: false,
+						error: isPermissionFailure
+							? `Failed to create standalone upstream issue in ${repoKey(input.repo)} (target repository may be read-only or lack write permission): ${detail}. Call tally_escalate to report this external blocker.`
+							: detail,
+					};
+				}
+				const newKey = refKey(created.issue.ref);
+				const newAfter = (created.node?.dependsOn ?? []).map(refKey).filter((k) => k.toLowerCase() !== newKey.toLowerCase());
+				const parsedNewMeta = parseIssueConductorMeta(created.issue.body);
+				const newMeta = parsedNewMeta.ok ? parsedNewMeta.value : null;
+				const upstreamLaunch = expandLaunchPaths(applyMetaToLaunch(rootEffectiveLaunch, newMeta));
+				const upstreamResources = newMeta !== null && newMeta.resources.length > 0 ? newMeta.resources : [];
+				const enqueuedRes = await enqueuePoolEntry({
+					dataDir: options.dataDir,
+					reference: newKey,
+					...(newAfter.length > 0 ? { after: newAfter } : {}),
+					...(upstreamResources.length > 0 ? { resources: upstreamResources } : {}),
+					launch: upstreamLaunch,
+					now,
+				});
+				const enqueued = enqueuedRes.ok;
+				await syncPoolForWaitingExternal([newKey], true);
+				await triggerLauncherPoolTick();
+				filedUpstreamByKey.set(dedupKey, {
+					issueKey: newKey,
+					url: created.issue.url,
+					title: created.issue.title,
+				});
+				const prevPending = pendingUpstreamByTarget.get(seatTargetKey) ?? [];
+				pendingUpstreamByTarget.set(seatTargetKey, mergeWaitingKeys(prevPending, [newKey]));
+				externalDepState.set(newKey.toLowerCase(), "OPEN");
+				openExternalKeys.add(newKey);
+				closedExternalKeys.delete(newKey);
+				await emit("upstream_issue_filed", newKey, seatTargetKey, {
+					url: created.issue.url,
+					title: created.issue.title,
+					enqueued,
+				});
+				triggerWake();
+				return {
+					ok: true,
+					value: JSON.stringify({
+						issueKey: newKey,
+						url: created.issue.url,
+						title: created.issue.title,
+						enqueued,
+					}),
+				};
 			};
 
 		const waitUpstreamFor =
@@ -871,7 +1075,8 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 									workspace: seatLaunch.workspace,
 									stage: state.transit.stage,
 								}),
-							onFileIssue: fileIssueFor(targetKey, resolving.repo, g.root),
+							onFileIssue: fileIssueFor(targetKey, resolving.repo, [resolving.repo], g.root, g),
+							onFileUpstreamIssue: fileUpstreamIssueFor(targetKey, role, resolving.repo, g),
 							onVerdict: refuse("Conflict resolution seat cannot submit review verdicts"),
 							onRecordEvidence: refuse("Conflict resolution seat does not record evidence"),
 							onWaitUpstream: waitUpstreamFor(g),
@@ -922,7 +1127,8 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 									workspace: seatLaunch.workspace,
 									stage: state.transit.stage,
 								}),
-							onFileIssue: fileIssueFor(targetKey, g.root.repo, g.root),
+							onFileIssue: fileIssueFor(targetKey, failingRepo, g.isTree ? g.plannedRepos : [rootCodeRepoOf(g)], g.root, g),
+							onFileUpstreamIssue: fileUpstreamIssueFor(targetKey, role, failingRepo, g),
 							onVerdict: refuse("CI fix seat cannot submit review verdicts"),
 							onRecordEvidence: refuse("CI fix seat does not record evidence"),
 							onWaitUpstream: waitUpstreamFor(g),
@@ -980,7 +1186,8 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 								workspace: seatLaunch.workspace,
 								stage: state.transit.stage,
 							}),
-						onFileIssue: fileIssueFor(targetKey, g.root.repo, g.root),
+						onFileIssue: fileIssueFor(targetKey, primaryRepo, g.isTree ? g.plannedRepos : [rootCodeRepoOf(g)], g.root, g),
+						onFileUpstreamIssue: fileUpstreamIssueFor(targetKey, role, primaryRepo, g),
 						onVerdict: refuse("Acceptance seat cannot submit review verdicts"),
 						onRecordEvidence: recordEvidenceOn(recordIssue.ref, seatLaunch.env),
 						onWaitUpstream: waitUpstreamFor(g),
@@ -1132,7 +1339,8 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 							return { ok: false, error: message(error) };
 						}
 					},
-					onFileIssue: fileIssueFor(targetKey, spec.ref.repo, g.root),
+					onFileIssue: fileIssueFor(targetKey, spec.codeRepo, [spec.codeRepo], g.root, g),
+					onFileUpstreamIssue: fileUpstreamIssueFor(targetKey, role, spec.codeRepo, g),
 					onVerdict: refuse("Deliver seat cannot submit review verdicts"),
 					onRecordEvidence: refuse("Deliver seat does not record evidence; evidence is collected on the transit branch"),
 					onWaitUpstream: waitUpstreamFor(g),
@@ -1402,7 +1610,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 			isBootSync: boolean,
 		): AgendaState => {
 			const prevItemKeys = new Set(Object.keys(prevState.items));
-			let next = syncGraph(prevState, loadedGraph, now());
+			let next = healResolvedExternalWaits(syncGraph(prevState, loadedGraph, now()), closedExternalKeys, now());
 			const syncedItems = { ...next.items };
 			for (const node of itemNodes(loadedGraph)) {
 				const item = syncedItems[node.key];
@@ -1456,7 +1664,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 				try {
 					const loadedGraph = await contract.loadGraph(options.rootRef, tickCache);
 					if (loadedGraph.lintErrors.length === 0 && loadedGraph.rootState !== "CLOSED") {
-						await resolveExternalDeps(loadedGraph, tickCache);
+						await resolveExternalDeps(loadedGraph, state, tickCache);
 					}
 					graph = loadedGraph;
 					needInitialSync = false;
@@ -1495,7 +1703,29 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 
 				const drained = results.splice(0);
 				for (const result of drained) {
-					s = applyResult(s, result, now());
+					let effectiveResult = result;
+					const filedUpstream = result.kind === "seat_finished" ? (pendingUpstreamByTarget.get(result.targetKey) ?? []) : [];
+					if (result.kind === "seat_finished") {
+						pendingUpstreamByTarget.delete(result.targetKey);
+						if (filedUpstream.length > 0 && result.result.kind === "waiting_external_deps") {
+							effectiveResult = {
+								...result,
+								result: {
+									...result.result,
+									waitingOn: mergeWaitingKeys(result.result.waitingOn, filedUpstream),
+								},
+							};
+						} else if (filedUpstream.length > 0 && result.result.kind === "handed_off") {
+							effectiveResult = {
+								...result,
+								result: {
+									...result.result,
+									filedUpstream,
+								},
+							};
+						}
+					}
+					s = applyResult(s, effectiveResult, now());
 					if (result.kind === "seat_finished") {
 						const filedViaTool = seatFiledIssue.delete(result.targetKey);
 						if (result.targetKey === s.transit.key) {
@@ -1577,7 +1807,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 					try {
 						const loadedGraph = await contract.loadGraph(options.rootRef, tickCache);
 						if (loadedGraph.lintErrors.length === 0 && loadedGraph.rootState !== "CLOSED") {
-							await resolveExternalDeps(loadedGraph, tickCache);
+							await resolveExternalDeps(loadedGraph, s, tickCache);
 						}
 						graph = loadedGraph;
 						needGraphReload = false;
@@ -1741,7 +1971,10 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 						graph.integrationNode !== null && graph.integrationNode.state !== "CLOSED"
 							? partitionDependencies(graph.integrationNode, s.items, inTreeKeys, closedExternalKeys).external
 							: [];
-					if (integrationExternal.length > 0 && graph.rootState !== "CLOSED" && s.transit.stage.kind !== "done") {
+					const inTreeLower = new Set<string>([...inTreeKeys].map((k) => k.toLowerCase()));
+					const stateExternal = s.waitingOn.filter((k) => !inTreeLower.has(k.toLowerCase()) && !isExternalClosed(k));
+					const transitExternal = mergeWaitingKeys(integrationExternal, stateExternal);
+					if (transitExternal.length > 0 && graph.rootState !== "CLOSED" && s.transit.stage.kind !== "done") {
 						if (
 							s.transit.stage.kind !== "blocked" &&
 							s.transit.stage.kind !== "awaiting_human" &&
@@ -1749,20 +1982,35 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 						) {
 							s = {
 								...s,
-								waitingOn: mergeWaitingKeys(s.waitingOn, integrationExternal),
+								waitingOn: mergeWaitingKeys(s.waitingOn, transitExternal),
 								transit: {
 									...s.transit,
 									stage: {
 										kind: "waiting_external_deps",
-										waitingOn: integrationExternal,
-										reason: `等待外部前置 issue 关闭：${integrationExternal.join(", ")}`,
+										waitingOn: transitExternal,
+										reason: `等待外部前置 issue 关闭：${transitExternal.join(", ")}`,
 									},
 									revision: s.transit.revision + 1,
 									updatedAt: now(),
 								},
 							};
+						} else if (s.transit.stage.kind === "waiting_external_deps") {
+							const mergedStageWaiting = mergeWaitingKeys(s.transit.stage.waitingOn, transitExternal);
+							s = {
+								...s,
+								waitingOn: mergeWaitingKeys(s.waitingOn, transitExternal),
+								transit:
+									mergedStageWaiting.length === s.transit.stage.waitingOn.length
+										? s.transit
+										: {
+												...s.transit,
+												stage: { ...s.transit.stage, waitingOn: mergedStageWaiting },
+												revision: s.transit.revision + 1,
+												updatedAt: now(),
+											},
+							};
 						} else {
-							s = { ...s, waitingOn: mergeWaitingKeys(s.waitingOn, integrationExternal) };
+							s = { ...s, waitingOn: mergeWaitingKeys(s.waitingOn, transitExternal) };
 						}
 						waitingQueuePrs = [];
 						dirtyTransit = false;
@@ -1826,7 +2074,10 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 				}
 				if (s.graphErrors.length > 0) await emit("graph_invalid", s.graphErrors.join("；"));
 				if (s.status === "waiting_external_deps") {
-					if (!options.once) await releaseHeldTransitLocks(s, graph);
+					if (!options.once) {
+						await releaseHeldTransitLocks(s, graph);
+						if (s.waitingOn.length > 0) await syncPoolForWaitingExternal(s.waitingOn, false);
+					}
 					await persist(s);
 					await emit(
 						"daemon_waiting_external_deps",
@@ -1834,6 +2085,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 						undefined,
 						{ waitingOn: s.waitingOn },
 					);
+					exitedWaitingExternalDeps = !options.once;
 					return { ok: true, value: { state: s, exitCode: 0 } };
 				}
 				if (s.status === "blocked") {
@@ -1899,5 +2151,8 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 			await purgeAgenda(options.dataDir, agendaId).catch(() => {});
 		}
 		await lock.value.release().catch(() => {});
+		if (exitedWaitingExternalDeps) {
+			await triggerLauncherPoolTick();
+		}
 	}
 }

@@ -1714,4 +1714,55 @@ for await (const chunk of Bun.stdin.stream()) {
 			if (!res.ok) expect(res.error).toContain("Invalid seatId path segment");
 		}
 	});
+
+	test("P1 #1b: waiting_ci with mergeable = MERGEABLE refreshes transit instead of polling prMergeable forever", async () => {
+		const dataDir = makeDir("r2-p1-1b-mergeable-refresh");
+		const spec = makeNode(805);
+		const graph = makeStandaloneGraph(spec);
+		let assessTransitCalls = 0;
+		let prMergeableCalls = 0;
+		const port = makeContractPort({
+			loadGraph: async () => graph,
+			assessItem: async () => ({
+				kind: "merged_to_transit",
+				mergeCommit: "abc",
+				prNumber: 1,
+				mergedAt: "2026-12-01T00:00:00Z",
+			}),
+			prMergeable: async () => {
+				prMergeableCalls += 1;
+				return "MERGEABLE";
+			},
+			assessTransit: async () => {
+				assessTransitCalls += 1;
+				if (assessTransitCalls === 1) {
+					return {
+						kind: "waiting_ci",
+						prs: [prSnap(50)],
+						reasons: ["acme/app#50: mergeable = MERGEABLE（GitHub 正在更新可合并性缓存，稍后重试）"],
+					};
+				}
+				return { kind: "closed" };
+			},
+		});
+		const res = await runAgendaDaemon({
+			rootRef: graph.root,
+			dataDir,
+			policy: { ...fastPolicy, recomputeIntervalSeconds: 0.01, ciPollSeconds: 0.01, waitStallTimeoutSeconds: 2 },
+			contract: port,
+			seatHost: {
+				launch: async () => ({ ok: false, error: "unused" }),
+				discardStale: async () => {},
+				cancelAll: async () => {},
+				dispose: async () => {},
+			},
+			log: () => {},
+		});
+		expect(res.ok).toBe(true);
+		if (!res.ok) return;
+		expect(res.value.exitCode).toBe(0);
+		expect(res.value.state.status).toBe("completed");
+		expect(assessTransitCalls).toBeGreaterThanOrEqual(2);
+		expect(prMergeableCalls).toBe(0);
+	});
 });

@@ -93,6 +93,7 @@ import {
 	acquireAgendaLock,
 	agendaDir,
 	agendaIdForRef,
+	agendaLockHolder,
 	appendAgendaEvent,
 	loadAgendaState,
 	purgeAgenda,
@@ -115,6 +116,9 @@ export type DaemonOptions = {
 	readonly now?: () => Millis;
 	readonly rateLimitBaseBackoffMs?: number;
 	readonly rateLimitMaxBackoffMs?: number;
+	readonly rateLimitRemaining?: () => number | null;
+	readonly lowRateLimitThreshold?: number;
+	readonly queueAcquisitionPollScheduleMs?: readonly number[];
 	readonly log?: (line: string) => void;
 	readonly onEvent?: (event: AgendaEvent) => void;
 };
@@ -126,6 +130,11 @@ export type DaemonResult = {
 
 const DEFAULT_RATE_LIMIT_BASE_MS = 120_000;
 const DEFAULT_RATE_LIMIT_MAX_MS = 900_000;
+const DEFAULT_LOW_RATE_LIMIT_THRESHOLD = 400;
+const DEFAULT_QUEUE_ACQUISITION_POLL_MS: readonly number[] = [2_000, 4_000, 8_000, 15_000];
+const MAX_PARENT_CHAIN_DEPTH = 16;
+const LEADING_PR_REF_RE = /^([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+#\d+)\b/;
+const MERGEABLE_UNKNOWN_REASON_RE = /^([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+#\d+):\s*mergeable\s*=\s*UNKNOWN\b/;
 
 function slugifyBranch(key: string): string {
 	return `tally/${key
@@ -139,7 +148,190 @@ function message(error: unknown): string {
 }
 
 export function isGitHubRateLimitError(error: unknown): boolean {
-	return /rate\s*limit|API rate limit exceeded|secondary rate limit|HTTP 429|abuse detection/i.test(message(error));
+	return /rate\s*limit|rate_limited|API rate limit exceeded|secondary rate limit|HTTP 429|429 Too Many Requests|abuse detection|submitted too quickly|x-ratelimit-remaining:\s*0\b|\bremaining[=:]\s*0\b/i.test(
+		message(error),
+	);
+}
+
+export type RateLimitHint = {
+	readonly retryAfterMs: number | null;
+	readonly remaining: number | null;
+};
+
+export function parseRateLimitHint(error: unknown, nowMs: Millis): RateLimitHint {
+	const text = message(error);
+	let retryAfterMs: number | null = null;
+	const retryAfterMatch = /retry-after\s*[:=]\s*(\d+)/i.exec(text);
+	if (retryAfterMatch?.[1] !== undefined) {
+		const seconds = Number(retryAfterMatch[1]);
+		if (Number.isFinite(seconds) && seconds > 0) retryAfterMs = seconds * 1000;
+	}
+	if (retryAfterMs === null) {
+		const epochMatch = /(?:x-ratelimit-reset|reset)\s*[:=]\s*(\d{9,11})\b/i.exec(text);
+		if (epochMatch?.[1] !== undefined) {
+			const resetMs = Number(epochMatch[1]) * 1000;
+			if (Number.isFinite(resetMs) && resetMs > nowMs) retryAfterMs = resetMs - nowMs;
+		}
+	}
+	if (retryAfterMs === null) {
+		const isoMatch = /resets?\s+at\s+(\d{4}-\d{2}-\d{2}T[0-9:.+-]+Z?)/i.exec(text);
+		if (isoMatch?.[1] !== undefined) {
+			const resetMs = Date.parse(isoMatch[1]);
+			if (Number.isFinite(resetMs) && resetMs > nowMs) retryAfterMs = resetMs - nowMs;
+		}
+	}
+	let remaining: number | null = null;
+	const remMatch = /(?:x-ratelimit-remaining|remaining)\s*[:=]\s*(\d+)\b/i.exec(text);
+	if (remMatch?.[1] !== undefined) {
+		const parsed = Number(remMatch[1]);
+		if (Number.isFinite(parsed) && parsed >= 0) remaining = parsed;
+	}
+	return { retryAfterMs, remaining };
+}
+
+function parseLeadingPrRef(text: string): Ref | null {
+	const match = LEADING_PR_REF_RE.exec(text);
+	return match?.[1] !== undefined ? parseRef(match[1]) : null;
+}
+
+function extractMergeableUnknownPrs(reasons: readonly string[]): readonly Ref[] | null {
+	if (reasons.length === 0) return null;
+	const prs: Ref[] = [];
+	const seen = new Set<string>();
+	for (const reason of reasons) {
+		const match = MERGEABLE_UNKNOWN_REASON_RE.exec(reason);
+		if (match?.[1] === undefined) return null;
+		const parsed = parseRef(match[1]);
+		if (parsed === null) return null;
+		const key = refKey(parsed).toLowerCase();
+		if (seen.has(key)) continue;
+		seen.add(key);
+		prs.push(parsed);
+	}
+	return prs.length > 0 ? prs : null;
+}
+
+export type ResolvedUpstreamIssue = {
+	readonly requestedKey: string;
+	readonly resolvedRef: Ref;
+	readonly resolvedKey: string;
+	readonly issue: IssueData;
+	readonly resolvedToRoot: string | null;
+};
+
+export async function resolveUpstreamIssueToRoot(
+	depRef: Ref,
+	currentGraph: TallyGraph,
+	inTreeLower: ReadonlySet<string>,
+	getIssue: (ref: Ref) => Promise<IssueData>,
+): Promise<Result<ResolvedUpstreamIssue, string>> {
+	const requestedKey = refKey(depRef);
+	let initial: IssueData;
+	try {
+		initial = await getIssue(depRef);
+	} catch (error) {
+		return { ok: false, error: `Failed to verify upstream issue ${requestedKey}: ${message(error)}` };
+	}
+	if (initial.parent !== null && sameRef(initial.parent, currentGraph.root)) {
+		return {
+			ok: false,
+			error: `Issue ${requestedKey} belongs to the current tree; use tally_file_issue or wait for in-tree items instead`,
+		};
+	}
+	if (initial.state !== "OPEN") {
+		return {
+			ok: false,
+			error: `Issue ${requestedKey} is already CLOSED on GitHub; pull/redeploy latest default branch and continue`,
+		};
+	}
+	if (initial.parent === null) {
+		return {
+			ok: true,
+			value: {
+				requestedKey,
+				resolvedRef: depRef,
+				resolvedKey: requestedKey,
+				issue: initial,
+				resolvedToRoot: null,
+			},
+		};
+	}
+	const visited = new Set<string>([requestedKey.toLowerCase()]);
+	let cur = initial;
+	for (let depth = 0; depth < MAX_PARENT_CHAIN_DEPTH && cur.parent !== null; depth += 1) {
+		const parentRef = cur.parent;
+		const parentKey = refKey(parentRef);
+		const parentLower = parentKey.toLowerCase();
+		if (sameRef(parentRef, currentGraph.root) || inTreeLower.has(parentLower)) {
+			return {
+				ok: false,
+				error: `Issue ${requestedKey} belongs to the current tree; use tally_file_issue or wait for in-tree items instead`,
+			};
+		}
+		if (visited.has(parentLower)) {
+			return {
+				ok: false,
+				error: `Upstream issue ${requestedKey} has a cyclic parent chain at ${parentKey}`,
+			};
+		}
+		visited.add(parentLower);
+		try {
+			cur = await getIssue(parentRef);
+		} catch (error) {
+			return {
+				ok: false,
+				error: `Failed to resolve parent ${parentKey} for upstream issue ${requestedKey}: ${message(error)}`,
+			};
+		}
+	}
+	if (cur.parent !== null) {
+		return {
+			ok: false,
+			error: `Upstream issue ${requestedKey} parent chain exceeded max depth ${MAX_PARENT_CHAIN_DEPTH}`,
+		};
+	}
+	const rootOwnerKey = refKey(cur.ref);
+	if (cur.state !== "OPEN") {
+		return {
+			ok: false,
+			error: `Upstream issue ${requestedKey} is OPEN but its root owner ${rootOwnerKey} is already CLOSED; refusing to wait on stale child issue`,
+		};
+	}
+	return {
+		ok: true,
+		value: {
+			requestedKey,
+			resolvedRef: cur.ref,
+			resolvedKey: rootOwnerKey,
+			issue: cur,
+			resolvedToRoot: rootOwnerKey,
+		},
+	};
+}
+
+export function formatWaitUpstreamResponse(resolved: readonly ResolvedUpstreamIssue[], resources?: readonly string[]): string {
+	const issues: string[] = [];
+	const seen = new Set<string>();
+	const resolvedMap: Record<string, string> = {};
+	for (const item of resolved) {
+		const lower = item.resolvedKey.toLowerCase();
+		if (!seen.has(lower)) {
+			seen.add(lower);
+			issues.push(item.resolvedKey);
+		}
+		if (item.resolvedToRoot !== null) {
+			resolvedMap[item.requestedKey] = item.resolvedToRoot;
+		}
+	}
+	const resolvedKeys = Object.keys(resolvedMap);
+	const singleRoot = resolvedKeys.length === 1 ? resolvedMap[resolvedKeys[0]!] : null;
+	return JSON.stringify({
+		ok: true,
+		accepted: "wait_upstream",
+		issues,
+		...(singleRoot !== null ? { resolvedToRoot: singleRoot } : resolvedKeys.length > 1 ? { resolvedToRoot: resolvedMap } : {}),
+		...(resources !== undefined ? { resources } : {}),
+	});
 }
 
 function refuse(error: string): () => Promise<Result<string, string>> {
@@ -270,6 +462,10 @@ function parseResourcesSilent(resources: readonly string[]): readonly ResourceSp
 		if (parsed.ok) out.push(parsed.value);
 	}
 	return out;
+}
+
+function hasSharedEnvironmentResources(resources: readonly string[]): boolean {
+	return parseResourcesSilent(resources).length > 0;
 }
 
 function holdingResourceSpecs(resources: readonly string[], currentState: AgendaState): readonly ResourceSpec[] {
@@ -643,6 +839,8 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 	const configLaunch = options.configLaunch ?? EMPTY_LAUNCH;
 	const rateLimitBaseMs = options.rateLimitBaseBackoffMs ?? DEFAULT_RATE_LIMIT_BASE_MS;
 	const rateLimitMaxMs = options.rateLimitMaxBackoffMs ?? DEFAULT_RATE_LIMIT_MAX_MS;
+	const lowRateLimitThreshold = options.lowRateLimitThreshold ?? DEFAULT_LOW_RATE_LIMIT_THRESHOLD;
+	const queueAcquisitionSchedule = options.queueAcquisitionPollScheduleMs ?? DEFAULT_QUEUE_ACQUISITION_POLL_MS;
 
 	const lock = await acquireAgendaLock(options.dataDir, agendaId, rootKey);
 	if (!lock.ok) {
@@ -701,6 +899,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 	const landConflictDispatchedHead = new Map<string, string>();
 	const seatFiledIssue = new Set<string>();
 	const pendingUpstreamByTarget = new Map<string, readonly string[]>();
+	const resolvedUpstreamByRawKey = new Map<string, string>();
 	const filedUpstreamByKey = new Map<string, { readonly issueKey: string; readonly url: string; readonly title: string }>();
 	const inflight = new Map<string, ConductorEffect["kind"]>();
 	const seats = new Map<string, ActiveSeat>();
@@ -750,8 +949,23 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 	let rateLimitStreak = 0;
 	let rateLimitedSince: Millis | null = null;
 	let rateLimitBackoffMs = 0;
+	let pendingRateLimitedActionTarget: string | null = null;
+	let lowRateLimitWarned = false;
+	let lastWaitingCiKey: string | null = null;
+	let unchangedWaitingCiPolls = 0;
+	let queueAcquisitionStep: number | null = null;
 	let wokeFromExternalTimer = false;
 	let lastTickUnreadable = 0;
+
+	const currentRateLimitRemaining = (): number | null => {
+		if (options.rateLimitRemaining === undefined) return null;
+		try {
+			const val = options.rateLimitRemaining();
+			return typeof val === "number" && Number.isFinite(val) && val >= 0 ? val : null;
+		} catch {
+			return null;
+		}
+	};
 
 	const isExternalClosed = (key: string): boolean => externalDepState.get(key.toLowerCase()) === "CLOSED";
 
@@ -855,12 +1069,18 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 			const at = now();
 			if (rateLimitedSince === null) rateLimitedSince = at;
 			rateLimitStreak += 1;
-			const backoffMs = Math.min(rateLimitBaseMs * 2 ** (rateLimitStreak - 1), rateLimitMaxMs);
+			const hint = parseRateLimitHint(error, at);
+			const expBackoffMs = Math.min(rateLimitBaseMs * 2 ** (rateLimitStreak - 1), rateLimitMaxMs);
+			const backoffMs =
+				hint.retryAfterMs !== null && hint.retryAfterMs > 0
+					? Math.min(Math.max(expBackoffMs, hint.retryAfterMs), rateLimitMaxMs)
+					: expBackoffMs;
 			if (backoffMs > rateLimitBackoffMs) rateLimitBackoffMs = backoffMs;
 			await emit("rate_limited", message(error), target, {
 				streak: rateLimitStreak,
 				backoffSeconds: Math.round(backoffMs / 1000),
 				backoffMs,
+				...(hint.retryAfterMs !== null ? { retryAfterMs: hint.retryAfterMs } : {}),
 			});
 			return true;
 		}
@@ -1264,28 +1484,31 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 						};
 					}
 				}
+				const resolvedList: ResolvedUpstreamIssue[] = [];
 				const validated: { readonly depRef: Ref; readonly key: string; readonly issue: IssueData }[] = [];
+				const seenResolved = new Set<string>();
 				for (const depRef of input.issues) {
-					const key = refKey(depRef);
-					let issue: IssueData;
-					try {
-						issue = await contract.getIssue(depRef);
-					} catch (error) {
-						return { ok: false, error: `Failed to verify upstream issue ${key}: ${message(error)}` };
+					const resolved = await resolveUpstreamIssueToRoot(depRef, currentGraph, inTreeLower, contract.getIssue);
+					if (!resolved.ok) return resolved;
+					resolvedList.push(resolved.value);
+					const lower = resolved.value.resolvedKey.toLowerCase();
+					if (!seenResolved.has(lower)) {
+						seenResolved.add(lower);
+						validated.push({
+							depRef: resolved.value.resolvedRef,
+							key: resolved.value.resolvedKey,
+							issue: resolved.value.issue,
+						});
 					}
-					if (issue.parent !== null && sameRef(issue.parent, currentGraph.root)) {
-						return {
-							ok: false,
-							error: `Issue ${key} belongs to the current tree; use tally_file_issue or wait for in-tree items instead`,
-						};
+				}
+				for (const item of resolvedList) {
+					if (item.resolvedToRoot !== null) {
+						resolvedUpstreamByRawKey.set(item.requestedKey.toLowerCase(), item.resolvedToRoot);
+						await emit("upstream_resolved_to_root", `${item.requestedKey} -> ${item.resolvedToRoot}`, undefined, {
+							requested: item.requestedKey,
+							resolvedToRoot: item.resolvedToRoot,
+						});
 					}
-					if (issue.state !== "OPEN") {
-						return {
-							ok: false,
-							error: `Issue ${key} is already CLOSED on GitHub; pull/redeploy latest default branch and continue`,
-						};
-					}
-					validated.push({ depRef, key, issue });
 				}
 				let promotedAny = false;
 				for (const { depRef, key, issue } of validated) {
@@ -1921,6 +2144,9 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 			});
 			switch (effect.kind) {
 				case "replay_evidence": {
+					if (hasSharedEnvironmentResources(state.resources)) {
+						return done("共享环境资源任务跳过自动回放，交由持锁验收席执行");
+					}
 					const targetNode =
 						(g.integrationNode !== null && sameRef(effect.ref, g.integrationNode.ref)
 							? g.integrationNode
@@ -2071,16 +2297,38 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 			inflight.set(effect.targetKey, effect.kind);
 			if (effect.kind !== "launch_seat") {
 				await emit(`${effect.kind}_started`, effect.mark, effect.targetKey);
-				const result = await runAction(g, effect, activePolicy).catch(
-					(error): EffectResult => ({
+				let rateLimited = false;
+				const result = await runAction(g, effect, activePolicy).catch(async (error): Promise<EffectResult> => {
+					if (isGitHubRateLimitError(error)) {
+						rateLimited = true;
+						pendingRateLimitedActionTarget = effect.targetKey;
+						await recordGitHubError(error, "assess_error", effect.targetKey);
+						if (effect.targetKey === state.transit.key) dirtyTransit = true;
+						else dirtyItems.add(effect.targetKey);
+						return {
+							kind: "action_finished",
+							targetKey: effect.targetKey,
+							mark: effect.mark,
+							note: null,
+							action: effect.kind,
+						};
+					}
+					return {
 						kind: "action_finished",
 						targetKey: effect.targetKey,
 						mark: effect.mark,
 						note: `${effect.kind} 失败：${message(error)}`,
 						action: effect.kind,
-					}),
-				);
+					};
+				});
 				inflight.delete(effect.targetKey);
+				if (rateLimited) {
+					triggerWake();
+					return;
+				}
+				if (pendingRateLimitedActionTarget === effect.targetKey) {
+					pendingRateLimitedActionTarget = null;
+				}
 				await emit(
 					`${effect.kind}_done`,
 					result.kind === "action_finished" ? (result.note ?? "ok") : result.kind === "action_blocked" ? result.reason : result.kind,
@@ -2169,12 +2417,74 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 			}
 		};
 
+		const findActiveLocalMergeQueueHolder = async (
+			waitedPrs: readonly Ref[],
+		): Promise<{ readonly rootKey: string; readonly prKey: string } | null> => {
+			const waitedRepos = new Set<string>(waitedPrs.map((pr) => repoKey(pr.repo).toLowerCase()));
+			if (waitedRepos.size === 0) return null;
+			const poolLoaded = await loadPoolState(options.dataDir, now).catch(() => null);
+			if (poolLoaded === null || !poolLoaded.ok) return null;
+			for (const entry of poolLoaded.value.entries) {
+				if (entry.status !== "running") continue;
+				if (entry.rootKey.toLowerCase() === rootKey.toLowerCase()) continue;
+				const otherRef = parseRef(entry.rootKey);
+				if (otherRef === null) continue;
+				const otherAgendaId = agendaIdForRef(otherRef);
+				const lockHolder = await agendaLockHolder(options.dataDir, otherAgendaId).catch(() => null);
+				if (lockHolder === null) continue;
+				const otherStateLoaded = await loadAgendaState(options.dataDir, otherAgendaId).catch(() => null);
+				const otherState = otherStateLoaded?.ok ? otherStateLoaded.value : null;
+				if (otherState !== null && otherState.status !== "running") continue;
+				const candidatePrs: Ref[] = [];
+				const seenPrs = new Set<string>();
+				const addCandidate = (pr: Ref): void => {
+					if (!waitedRepos.has(repoKey(pr.repo).toLowerCase())) return;
+					const key = refKey(pr).toLowerCase();
+					if (seenPrs.has(key)) return;
+					seenPrs.add(key);
+					candidatePrs.push(pr);
+				};
+				if (otherState !== null) {
+					if (otherState.transit.stage.kind === "waiting_merge_queue") {
+						for (const entryText of otherState.transit.stage.prs) {
+							const pr = parseLeadingPrRef(entryText);
+							if (pr !== null) addCandidate(pr);
+						}
+					} else if (otherState.transit.stage.kind === "landing") {
+						for (const prText of otherState.transit.stage.treePrs) {
+							const pr = parseRef(prText);
+							if (pr !== null) addCandidate(pr);
+						}
+					}
+				}
+				try {
+					const otherGraph = await contract.loadGraph(otherRef);
+					if (otherGraph.repos.some((r) => waitedRepos.has(repoKey(r).toLowerCase()))) {
+						const held = await contract.openHeldTransitPrs(otherGraph);
+						for (const pr of held) addCandidate(pr);
+					}
+				} catch {}
+				for (const candidate of candidatePrs) {
+					try {
+						const watch =
+							contract.prQueueWatch !== undefined
+								? await contract.prQueueWatch(candidate)
+								: { open: true, labels: await contract.prLabels(candidate) };
+						if (watch.open && watch.labels.includes(MERGE_QUEUE_LABELS.processing)) {
+							return { rootKey: entry.rootKey, prKey: refKey(candidate) };
+						}
+					} catch {}
+				}
+			}
+			return null;
+		};
+
 		const handleStopOrPause = async (): Promise<Result<DaemonResult, string>> => {
 			const isPause = stopMode === "pause";
 			await options.seatHost.cancelAll(isPause ? "" : "daemon received stop signal");
 			state = applyPendingPrOpens(state);
 			for (const result of results.splice(0)) state = applyResult(state, result, now());
-			if (!isPause && graph !== null) {
+			if (graph !== null) {
 				await releaseHeldTransitLocks(state, graph);
 			}
 			state = isPause
@@ -2244,11 +2554,12 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 
 			const fromExternalTimer = wokeFromExternalTimer;
 			wokeFromExternalTimer = false;
-			let unreadable = 0;
-			let rateLimitHitThisTick = false;
+			const deferForRateLimit = rateLimitBackoffMs > 0;
+			let unreadable = deferForRateLimit ? 1 : 0;
+			let rateLimitHitThisTick = deferForRateLimit;
 			let tickCache: TickCache | undefined;
 
-			const shouldLoadGraph = graph === null || needInitialSync || needGraphReload;
+			const shouldLoadGraph = !rateLimitHitThisTick && (graph === null || needInitialSync || needGraphReload);
 			if (shouldLoadGraph) {
 				const isBootSync = needInitialSync;
 				tickCache = createTickCache();
@@ -2312,12 +2623,13 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 					const filedUpstream = result.kind === "seat_finished" ? (pendingUpstreamByTarget.get(result.targetKey) ?? []) : [];
 					if (result.kind === "seat_finished") {
 						pendingUpstreamByTarget.delete(result.targetKey);
-						if (filedUpstream.length > 0 && result.result.kind === "waiting_external_deps") {
+						if (result.result.kind === "waiting_external_deps") {
+							const normalizedWaiting = result.result.waitingOn.map((k) => resolvedUpstreamByRawKey.get(k.toLowerCase()) ?? k);
 							effectiveResult = {
 								...result,
 								result: {
 									...result.result,
-									waitingOn: mergeWaitingKeys(result.result.waitingOn, filedUpstream),
+									waitingOn: mergeWaitingKeys(normalizedWaiting, filedUpstream),
 								},
 							};
 						} else if (filedUpstream.length > 0 && result.result.kind === "handed_off") {
@@ -2422,6 +2734,9 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 							} else {
 								dirtyTransit = true;
 							}
+						} else if (result.action === "begin_queue_transaction") {
+							if (result.note === null) queueAcquisitionStep = 0;
+							dirtyTransit = true;
 						} else if (result.targetKey === s.transit.key) {
 							dirtyTransit = true;
 						}
@@ -2449,7 +2764,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 					return { ok: true, value: { state: s, exitCode: 0 } };
 				}
 
-				if (needGraphReload) {
+				if (needGraphReload && !rateLimitHitThisTick) {
 					tickCache = createTickCache();
 					try {
 						const loadedGraph = await contract.loadGraph(options.rootRef, tickCache);
@@ -2473,6 +2788,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 					const queueDeadlineReached = effectiveElapsedMs >= queueThresholdMs;
 
 					for (const item of Object.values(s.items)) {
+						if (rateLimitHitThisTick) break;
 						if (item.stage.kind !== "waiting_mergeable" || item.prRef === null || inflight.has(item.key)) continue;
 						try {
 							const mergeable = await contract.prMergeable(item.prRef);
@@ -2485,9 +2801,26 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 						}
 					}
 
-					if (s.transit.stage.kind === "waiting_ci" && !inflight.has(s.transit.key)) {
-						dirtyTransit = true;
-					} else if (s.transit.stage.kind === "waiting_merge_queue" && !inflight.has(s.transit.key)) {
+					if (!rateLimitHitThisTick && s.transit.stage.kind === "waiting_ci" && !inflight.has(s.transit.key)) {
+						const unknownPrs = extractMergeableUnknownPrs(s.transit.stage.reasons);
+						if (unknownPrs !== null && !itemDeadlineReached) {
+							for (const prRef of unknownPrs) {
+								try {
+									const mergeable = await contract.prMergeable(prRef);
+									if (mergeable !== "UNKNOWN") {
+										dirtyTransit = true;
+										break;
+									}
+								} catch (error) {
+									unreadable += 1;
+									if (await recordGitHubError(error, "assess_error", s.transit.key)) rateLimitHitThisTick = true;
+									break;
+								}
+							}
+						} else {
+							dirtyTransit = true;
+						}
+					} else if (!rateLimitHitThisTick && s.transit.stage.kind === "waiting_merge_queue" && !inflight.has(s.transit.key)) {
 						if (queueDeadlineReached) {
 							dirtyTransit = true;
 						} else if (
@@ -2560,11 +2893,12 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 					}
 				}
 
-				if (s.graphErrors.length === 0) {
+				if (s.graphErrors.length === 0 && !rateLimitHitThisTick) {
 					const toAssess = itemNodes(graph).filter((n) => dirtyItems.has(n.key) && items[n.key]?.stage.kind !== "waiting_external_deps");
 					if (toAssess.length > 0) {
 						tickCache ??= createTickCache();
 						for (const node of toAssess) {
+							if (rateLimitHitThisTick) break;
 							const item = items[node.key];
 							if (item === undefined) {
 								dirtyItems.delete(node.key);
@@ -2615,6 +2949,9 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 				if (unmerged.length > 0) {
 					s = { ...s, transit: reconcileTransit(s.transit, { kind: "waiting_items", unmerged }, activePolicy, now()) };
 					waitingQueuePrs = [];
+					queueAcquisitionStep = null;
+					lastWaitingCiKey = null;
+					unchangedWaitingCiPolls = 0;
 					dirtyTransit = false;
 				} else if (s.graphErrors.length === 0) {
 					const integrationExternal =
@@ -2669,7 +3006,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 						dirtyTransit = false;
 					} else {
 						if (s.transit.stage.kind === "waiting_items") dirtyTransit = true;
-						if (dirtyTransit) {
+						if (dirtyTransit && !rateLimitHitThisTick) {
 							try {
 								const assessment: TransitAssessment = await contract.assessTransit(graph, tickCache);
 								dirtyTransit = false;
@@ -2681,10 +3018,29 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 										? acceptanceCircuitBreakReason(s.transit, activePolicy, { isStandaloneBug })
 										: null;
 								const openHeld = breakReason !== null ? await contract.openHeldTransitPrs(graph).catch(() => []) : [];
-								const nextTransit = reconcileTransit(s.transit, assessment, activePolicy, now(), {
+								const transitPolicy =
+									activePolicy.autoReplayEvidence && hasSharedEnvironmentResources(s.resources)
+										? { ...activePolicy, autoReplayEvidence: false }
+										: activePolicy;
+								const nextTransit = reconcileTransit(s.transit, assessment, transitPolicy, now(), {
 									isStandaloneBug,
 									...(breakReason !== null ? { releaseQueuePrs: openHeld } : {}),
 								});
+								if (nextTransit.stage.kind === "waiting_ci") {
+									const ciKey = `${nextTransit.openPrHeads ?? "-"}|${nextTransit.stage.reasons.join("|")}`;
+									if (ciKey === lastWaitingCiKey) {
+										unchangedWaitingCiPolls += 1;
+									} else {
+										lastWaitingCiKey = ciKey;
+										unchangedWaitingCiPolls = 0;
+									}
+								} else {
+									lastWaitingCiKey = null;
+									unchangedWaitingCiPolls = 0;
+								}
+								if (nextTransit.stage.kind !== "waiting_merge_queue" && nextTransit.stage.kind !== "beginning_queue_transaction") {
+									queueAcquisitionStep = null;
+								}
 								s = { ...s, transit: nextTransit };
 								if (
 									breakReason !== null &&
@@ -2710,7 +3066,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 					}
 				}
 
-				if (!rateLimitHitThisTick && unreadable === 0 && rateLimitedSince !== null) {
+				if (!rateLimitHitThisTick && unreadable === 0 && rateLimitedSince !== null && pendingRateLimitedActionTarget === null) {
 					const pausedMs = Math.max(0, now() - rateLimitedSince);
 					s = shiftWaitTimestamps(s, pausedMs);
 					rateLimitedSince = null;
@@ -2766,25 +3122,56 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 				if (s.status === "running" && !unsettled && !options.once) {
 					const stall = detectWaitStall(s, graph, activePolicy, inflight, now());
 					if (stall !== null) {
-						s = escalateWaitStall(s, stall, now());
-						s = {
-							...s,
-							transit: s.transit.resourceHeldSince !== null ? { ...s.transit, resourceHeldSince: null } : s.transit,
-						};
-						currentlyHeldResourceNames.clear();
-						state = s;
-						await emit("wait_stalled", stall.reason, stall.targetKey, {
-							stage: stall.stage,
-							prs: stall.prs,
-							reasons: stall.reasons,
-							stalledSeconds: stall.stalledSeconds,
-							thresholdSeconds: stall.thresholdSeconds,
-							lastProgressAt: stall.lastProgressAt,
-						});
-						await releaseHeldTransitLocks(s, graph);
-						await persist(s);
-						await emit("daemon_blocked", `agenda ${rootKey} blocked after wait stall (${stall.stage})`);
-						return { ok: true, value: { state: s, exitCode: 1 } };
+						let deferredByActiveHolder = false;
+						if (stall.stage === "waiting_merge_queue") {
+							const waitedRefs: Ref[] =
+								waitingQueuePrs.length > 0
+									? waitingQueuePrs.map((p) => p.pr)
+									: stall.prs.flatMap((text) => {
+											const parsed = parseLeadingPrRef(text);
+											return parsed !== null ? [parsed] : [];
+										});
+							const activeHolder = await findActiveLocalMergeQueueHolder(waitedRefs);
+							if (activeHolder !== null) {
+								deferredByActiveHolder = true;
+								s = resumeWaitTimestamps(s, now());
+								state = s;
+								await emit(
+									"wait_stall_deferred",
+									`deferred wait_stalled for waiting_merge_queue: ${activeHolder.prKey} holds ${MERGE_QUEUE_LABELS.processing} for active local agenda ${activeHolder.rootKey}`,
+									stall.targetKey,
+									{
+										stage: stall.stage,
+										holderAgenda: activeHolder.rootKey,
+										holderPr: activeHolder.prKey,
+										stalledSeconds: stall.stalledSeconds,
+										thresholdSeconds: stall.thresholdSeconds,
+									},
+								);
+								await persist(s);
+							}
+						}
+						if (!deferredByActiveHolder) {
+							s = escalateWaitStall(s, stall, now());
+							s = {
+								...s,
+								transit: s.transit.resourceHeldSince !== null ? { ...s.transit, resourceHeldSince: null } : s.transit,
+							};
+							currentlyHeldResourceNames.clear();
+							state = s;
+							await emit("wait_stalled", stall.reason, stall.targetKey, {
+								stage: stall.stage,
+								prs: stall.prs,
+								reasons: stall.reasons,
+								stalledSeconds: stall.stalledSeconds,
+								thresholdSeconds: stall.thresholdSeconds,
+								lastProgressAt: stall.lastProgressAt,
+							});
+							await releaseHeldTransitLocks(s, graph);
+							await persist(s);
+							await emit("daemon_blocked", `agenda ${rootKey} blocked after wait stall (${stall.stage})`);
+							return { ok: true, value: { state: s, exitCode: 1 } };
+						}
 					}
 				}
 				state = s;
@@ -2834,7 +3221,9 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 					return { ok: true, value: { state: s, exitCode: 0 } };
 				}
 				const stale = new Set(results.map((r) => r.targetKey));
-				const plannedEffects = planEffects(s, graph, activePolicy, inflight).filter((e) => !stale.has(e.targetKey));
+				const plannedEffects = rateLimitHitThisTick
+					? []
+					: planEffects(s, graph, activePolicy, inflight).filter((e) => !stale.has(e.targetKey));
 				const neededSpecs: ResourceSpec[] = [];
 				const seenNeeded = new Set<string>();
 				const resourceGatedEffects = new Set<ConductorEffect>();
@@ -2973,7 +3362,51 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 					const elapsedMs = Math.max(0, now() - lastProgressAt(state));
 					const remainingWaitStallMs = Math.max(10, thresholdMs - elapsedMs);
 					const pollSeconds = Math.min(activePolicy.ciPollSeconds, activePolicy.recomputeIntervalSeconds);
-					const sleepMs = Math.min(pollSeconds * 1000, remainingWaitStallMs);
+					const rem = currentRateLimitRemaining();
+					const lowQuota = rem !== null && rem <= lowRateLimitThreshold;
+					let baseSleepMs = pollSeconds * 1000;
+					if (lowQuota) {
+						if (!lowRateLimitWarned) {
+							lowRateLimitWarned = true;
+							await emit(
+								"rate_limit_low",
+								`GitHub API remaining quota low (${rem} <= ${lowRateLimitThreshold}); throttling poll interval`,
+								undefined,
+								{ remaining: rem, threshold: lowRateLimitThreshold },
+							);
+						}
+						const throttleMs =
+							rem === 0
+								? rateLimitBaseMs
+								: Math.max(
+										activePolicy.recomputeIntervalSeconds * 1000,
+										Math.min(rateLimitBaseMs, activePolicy.recomputeIntervalSeconds * 2000),
+									);
+						baseSleepMs = Math.max(baseSleepMs, throttleMs);
+					} else {
+						lowRateLimitWarned = false;
+						if (
+							!hasWaitingMergeable &&
+							state.transit.stage.kind === "waiting_merge_queue" &&
+							queueAcquisitionStep !== null &&
+							rateLimitStreak === 0
+						) {
+							if (queueAcquisitionStep < queueAcquisitionSchedule.length) {
+								const fastMs = queueAcquisitionSchedule[queueAcquisitionStep]!;
+								queueAcquisitionStep += 1;
+								baseSleepMs = Math.min(baseSleepMs, fastMs);
+							} else {
+								queueAcquisitionStep = null;
+							}
+						} else if (!hasWaitingMergeable && state.transit.stage.kind === "waiting_ci" && unchangedWaitingCiPolls > 0) {
+							const scaledSeconds = Math.min(
+								pollSeconds * (1 + Math.min(unchangedWaitingCiPolls, 2)),
+								activePolicy.recomputeIntervalSeconds,
+							);
+							baseSleepMs = scaledSeconds * 1000;
+						}
+					}
+					const sleepMs = Math.min(baseSleepMs, remainingWaitStallMs);
 					const winner = await Promise.race([wakeup.promise.then(() => "wake" as const), Bun.sleep(sleepMs).then(() => "timer" as const)]);
 					wokeFromExternalTimer = winner === "timer";
 				} else if (needsHoldWarnWatch && state.transit.resourceHeldSince !== null) {

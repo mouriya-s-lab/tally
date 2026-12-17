@@ -729,6 +729,22 @@ function isAcceptanceScopedSpec(spec: ResourceSpec): boolean {
 	);
 }
 
+function isReadyForAcceptanceTransit(state: AgendaState | null): boolean {
+	if (state === null) return false;
+	const items = Object.values(state.items);
+	if (items.length === 0) return false;
+	if (!items.every((item) => item.stage.kind === "merged_to_transit" || item.stage.kind === "done")) return false;
+	return !isPostAcceptanceStage(state);
+}
+
+export function entryNeedsResourceNow(spec: ResourceSpec, entry: PoolEntry, state: AgendaState | null): boolean {
+	if (spec.mode === "whole") return true;
+	if (entry.status === "paused_for_resource" && entry.pausedForResource === spec.raw) return true;
+	if (state !== null && isHoldingResource(spec, state)) return true;
+	if (isAcceptanceScopedSpec(spec) && isReadyForAcceptanceTransit(state)) return true;
+	return false;
+}
+
 async function pruneReservations(
 	dataDir: string,
 	reservations: Readonly<Record<string, PoolReservation>> | undefined,
@@ -1331,7 +1347,7 @@ export async function resourceWaiters(
 			if (matchesPaused || matchesRes) waiters.push(entry.rootKey);
 			continue;
 		}
-		if (entry.status === "queued") {
+		if (entry.status === "queued" || entry.status === "waiting_external_deps") {
 			const matchesWhole = parseEntryResources(entry).some((s) => s.mode === "whole" && wanted.has(s.name));
 			const matchesReason =
 				entry.lastReason !== null && [...wanted].some((name) => entry.lastReason!.includes(`waiting on resource ${name}`));
@@ -1820,8 +1836,7 @@ export async function reconcilePool(options: PoolReconcileOptions): Promise<Resu
 				const specs = parseEntryResources(entry);
 				let blocker: { readonly spec: ResourceSpec; readonly holder: string } | null = null;
 				for (const spec of specs) {
-					const needsNow = spec.mode === "whole" || isHoldingResource(spec, agendaState) || entry.pausedForResource === spec.raw;
-					if (!needsNow) continue;
+					if (!entryNeedsResourceNow(spec, entry, agendaState)) continue;
 					const holder = effectiveHolder(spec.name);
 					if (holder !== undefined && holder.toLowerCase() !== entry.rootKey.toLowerCase()) {
 						blocker = { spec, holder };
@@ -1848,7 +1863,7 @@ export async function reconcilePool(options: PoolReconcileOptions): Promise<Resu
 					});
 					liveAgendaIds.add(agendaId);
 					for (const spec of specs) {
-						if (spec.mode === "whole" || isHoldingResource(spec, agendaState) || entry.pausedForResource === spec.raw) {
+						if (entryNeedsResourceNow(spec, entry, agendaState)) {
 							heldResources.set(spec.name, entry.rootKey);
 							if (spec.mode !== "whole") {
 								nextReservations[spec.name] = { rootKey: entry.rootKey, reservedAt: ts };
@@ -1926,8 +1941,7 @@ export async function reconcilePool(options: PoolReconcileOptions): Promise<Resu
 				const specs = parseEntryResources(entry);
 				let resourceBlocker: { readonly spec: ResourceSpec; readonly holder: string } | null = null;
 				for (const spec of specs) {
-					const needsNow = spec.mode === "whole" || (agendaState !== null && isHoldingResource(spec, agendaState));
-					if (!needsNow) continue;
+					if (!entryNeedsResourceNow(spec, entry, agendaState)) continue;
 					const holder = effectiveHolder(spec.name);
 					if (holder !== undefined && holder.toLowerCase() !== entry.rootKey.toLowerCase()) {
 						resourceBlocker = { spec, holder };
@@ -1965,8 +1979,11 @@ export async function reconcilePool(options: PoolReconcileOptions): Promise<Resu
 					});
 					liveAgendaIds.add(agendaId);
 					for (const spec of specs) {
-						if (spec.mode === "whole" || (agendaState !== null && isHoldingResource(spec, agendaState))) {
+						if (entryNeedsResourceNow(spec, entry, agendaState)) {
 							heldResources.set(spec.name, entry.rootKey);
+							if (spec.mode !== "whole") {
+								nextReservations[spec.name] = { rootKey: entry.rootKey, reservedAt: ts };
+							}
 						}
 					}
 					entries[idx] = updateEntry(

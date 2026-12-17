@@ -318,9 +318,10 @@ export async function haltAgenda(options: {
 			await worktrees.discardStale(worktreeAgendaDir(options.dataDir, agendaId));
 			const loaded = await loadAgendaState(options.dataDir, agendaId);
 			if (loaded.ok && loaded.value !== null) {
+				const releaseLocks = options.releaseLocks ?? true;
 				const shouldReleaseLocks =
 					loaded.value.transit.stage.kind !== "done" &&
-					(options.releaseLocks === true || (options.mode === "stop" && loaded.value.status !== targetStatus));
+					(options.releaseLocks === true || (releaseLocks && loaded.value.status !== targetStatus));
 				if (shouldReleaseLocks) {
 					try {
 						const contract = options.contract ?? createLiveTallyContractPort();

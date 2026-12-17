@@ -28,6 +28,9 @@ import {
 export type InflightEffects = ReadonlyMap<string, ConductorEffect["kind"]>;
 
 export function stageMark(stage: ItemStage | TransitStage, head: string | null): string {
+	if (stage.kind === "replaying_evidence") {
+		return `${head ?? "-"}|replaying_evidence:${stage.target}`;
+	}
 	return `${head ?? "-"}|${JSON.stringify(stage)}`;
 }
 

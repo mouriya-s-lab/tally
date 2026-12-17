@@ -51,7 +51,11 @@ export type SeatLaunchRequest = {
 		readonly body: string;
 		readonly design: string | null;
 	}) => Promise<Result<string, string>>;
-	readonly onRecordEvidence: (input: EvidenceInput, checkouts: readonly string[]) => Promise<Result<string, string>>;
+	readonly onRecordEvidence: (
+		input: EvidenceInput,
+		checkouts: readonly string[],
+		env?: Readonly<Record<string, string>>,
+	) => Promise<Result<string, string>>;
 	readonly onWaitUpstream?: (input: {
 		readonly issues: readonly Ref[];
 		readonly reason: string;
@@ -153,8 +157,8 @@ function formatMaxRuntimeReason(elapsedMs: number, limitMs: number): string {
 	return `Seat exceeded maximum wall-clock runtime (${elapsedSec}s >= ${limitSec}s)`;
 }
 
-function formatHeldResourcesEnv(resources: readonly string[] | undefined): string {
-	if (resources === undefined || resources.length === 0) return "";
+function normalizeHeldResourceNames(resources: readonly string[] | undefined): readonly string[] {
+	if (resources === undefined || resources.length === 0) return [];
 	const names: string[] = [];
 	const seen = new Set<string>();
 	for (const raw of resources) {
@@ -164,7 +168,11 @@ function formatHeldResourcesEnv(resources: readonly string[] | undefined): strin
 		seen.add(token);
 		names.push(token);
 	}
-	return names.join(",");
+	return names;
+}
+
+function formatHeldResourcesEnv(resources: readonly string[] | undefined): string {
+	return normalizeHeldResourceNames(resources).join(",");
 }
 
 type WatchedPromptOutcome =
@@ -502,7 +510,7 @@ export function createSeatHost(options: SeatHostOptions): SeatHost {
 				recordEvidence: (input) =>
 					resolvedCheckouts === null
 						? Promise.resolve({ ok: false, error: "Worktree has not been initialized" })
-						: req.onRecordEvidence(input, resolvedCheckouts),
+						: req.onRecordEvidence(input, resolvedCheckouts, seatEnv()),
 				async ask(input) {
 					return {
 						ok: true,
@@ -576,6 +584,7 @@ export function createSeatHost(options: SeatHostOptions): SeatHost {
 			resolvedCheckouts = [worktree.path, ...companions.map((c) => c.path)];
 
 			const seatStartedAt = now();
+			const initialHeldNames = normalizeHeldResourceNames(currentHeldResources);
 			const seat: ActiveSeat = {
 				seatId,
 				targetKey: req.targetKey,
@@ -586,6 +595,7 @@ export function createSeatHost(options: SeatHostOptions): SeatHost {
 				pid: session.pid(),
 				revision: req.revision,
 				startedAt: seatStartedAt,
+				...(initialHeldNames.length > 0 ? { heldResources: initialHeldNames } : {}),
 			};
 			const abort = new AbortController();
 			const entry = { abort, done: Promise.resolve() };

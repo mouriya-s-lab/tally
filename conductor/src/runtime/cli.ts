@@ -347,7 +347,7 @@ export async function haltAgenda(options: {
 					const next: AgendaState =
 						options.mode === "pause"
 							? pauseAgenda(loaded.value, now)
-							: { ...loaded.value, status: "stopped", activeSeats: {}, updatedAt: now };
+							: { ...loaded.value, status: "stopped", pausedForResource: null, activeSeats: {}, updatedAt: now };
 					await saveAgendaState(options.dataDir, next);
 					await appendAgendaEvent(options.dataDir, agendaId, {
 						kind: options.mode === "pause" ? "daemon_paused" : "daemon_stopped",

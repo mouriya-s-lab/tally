@@ -651,6 +651,9 @@ function parseEntryResources(entry: PoolEntry): readonly ResourceSpec[] {
 }
 
 export function isHoldingResource(spec: ResourceSpec, state: AgendaState | null): boolean {
+	if (state !== null && Object.values(state.activeSeats).some((seat) => seat.heldResources?.includes(spec.name))) {
+		return true;
+	}
 	if (spec.mode === "whole") return true;
 	if (state === null) return false;
 	const kind = state.transit.stage.kind;
@@ -676,7 +679,7 @@ function resourceEnteredAt(spec: ResourceSpec, entry: PoolEntry, state: AgendaSt
 			times.push(state.transit.updatedAt);
 		}
 		for (const seat of Object.values(state.activeSeats)) {
-			if (seat.role === "acceptance") times.push(seat.startedAt);
+			if (seat.role === "acceptance" || seat.heldResources?.includes(spec.name)) times.push(seat.startedAt);
 		}
 		return times.length > 0 ? Math.min(...times) : state.transit.updatedAt;
 	}
@@ -715,7 +718,7 @@ function poolChanged(prev: PoolState, next: PoolState): boolean {
 
 function isPostAcceptanceStage(state: AgendaState | null): boolean {
 	if (state === null) return false;
-	if (Object.values(state.activeSeats).some((seat) => seat.role === "acceptance")) return false;
+	if (Object.values(state.activeSeats).some((seat) => seat.role === "acceptance" || (seat.heldResources?.length ?? 0) > 0)) return false;
 	const kind = state.transit.stage.kind;
 	return kind === "publishing_evidence" || kind === "landing" || kind === "waiting_merge_queue" || kind === "done";
 }
@@ -733,6 +736,7 @@ async function pruneReservations(
 	agendaStates: ReadonlyMap<string, AgendaState> | null,
 	now: Millis,
 	ttlMs: number,
+	liveAgendaIds?: ReadonlySet<string> | null,
 ): Promise<Record<string, PoolReservation>> {
 	const out: Record<string, PoolReservation> = {};
 	if (reservations === undefined) return out;
@@ -744,6 +748,11 @@ async function pruneReservations(
 		const ref = parseRef(entry.rootKey);
 		if (ref === null) continue;
 		const agendaId = agendaIdForRef(ref);
+		const alive =
+			liveAgendaIds !== undefined && liveAgendaIds !== null
+				? liveAgendaIds.has(agendaId)
+				: (await agendaLockHolder(dataDir, agendaId).catch(() => null)) !== null;
+		if (!alive) continue;
 		let agendaState: AgendaState | null = null;
 		if (agendaStates !== null) {
 			agendaState = agendaStates.get(agendaId) ?? null;
@@ -751,7 +760,8 @@ async function pruneReservations(
 			const loaded = await loadAgendaState(dataDir, agendaId).catch(() => null);
 			agendaState = loaded?.ok ? loaded.value : null;
 		}
-		if (agendaState !== null && agendaState.status !== "running") continue;
+		if (agendaState !== null && agendaState.status !== "running" && agendaState.status !== "paused") continue;
+		if (agendaState !== null && agendaState.pausedForResource !== null && agendaState.updatedAt > res.reservedAt) continue;
 		const specsForName = parseEntryResources(entry).filter((s) => s.name === name);
 		if (specsForName.length > 0 && specsForName.every(isAcceptanceScopedSpec) && isPostAcceptanceStage(agendaState)) {
 			continue;
@@ -809,8 +819,138 @@ async function collectActiveHolders(dataDir: string, pool: PoolState, excludeRoo
 				}
 			}
 		}
+		if (info.state !== null) {
+			for (const seat of Object.values(info.state.activeSeats)) {
+				for (const name of seat.heldResources ?? []) {
+					if (!holders.has(name)) {
+						holders.set(name, info.rootKey);
+					}
+				}
+			}
+		}
 	}
 	return holders;
+}
+
+export async function activeReservedResourceSpecsForRoot(
+	dataDir: string,
+	rootKey: string,
+	agendaResources: readonly string[],
+	now: Millis = Date.now(),
+	ttlMs: number = DEFAULT_RESERVATION_TTL_MS,
+): Promise<Result<readonly ResourceSpec[], string>> {
+	const loaded = await loadPoolState(dataDir, () => now);
+	if (!loaded.ok) return loaded;
+	const reservations = loaded.value.reservations;
+	if (reservations === undefined) return { ok: true, value: [] };
+	const lower = rootKey.toLowerCase();
+	const entry = loaded.value.entries.find((e) => e.rootKey.toLowerCase() === lower);
+	const knownSpecs: ResourceSpec[] = [];
+	const seenKnown = new Set<string>();
+	for (const raw of [...agendaResources, ...(entry?.resources ?? [])]) {
+		const parsed = parseResourceSpec(raw);
+		if (parsed.ok && !seenKnown.has(parsed.value.raw)) {
+			seenKnown.add(parsed.value.raw);
+			knownSpecs.push(parsed.value);
+		}
+	}
+	const out: ResourceSpec[] = [];
+	const seenOut = new Set<string>();
+	for (const [name, res] of Object.entries(reservations)) {
+		if (res.rootKey.toLowerCase() !== lower) continue;
+		if (now - res.reservedAt >= ttlMs) continue;
+		const matched = knownSpecs.filter((sp) => sp.name === name);
+		if (matched.length > 0) {
+			for (const sp of matched) {
+				if (!seenOut.has(sp.raw)) {
+					seenOut.add(sp.raw);
+					out.push(sp);
+				}
+			}
+		} else {
+			const parsed = parseResourceSpec(name);
+			if (parsed.ok && !seenOut.has(parsed.value.raw)) {
+				seenOut.add(parsed.value.raw);
+				out.push(parsed.value);
+			}
+		}
+	}
+	return { ok: true, value: out };
+}
+
+export async function markPoolEntryPausedForResource(
+	dataDir: string,
+	rootKey: string,
+	resourceRaw: string,
+	holder: string | null,
+	resources: readonly string[],
+	launch: AgendaLaunch,
+	now: Millis = Date.now(),
+	opts?: { readonly priority?: boolean },
+): Promise<Result<void, string>> {
+	const ref = parseRef(rootKey);
+	if (ref === null) return { ok: false, error: `Invalid issue reference: ${rootKey}` };
+	const normalizedRootKey = refKey(ref);
+	const agendaId = agendaIdForRef(ref);
+	const parsedSpec = parseResourceSpec(resourceRaw);
+	if (!parsedSpec.ok) return parsedSpec;
+	const normalizedRes = normalizeResources([...resources, parsedSpec.value.raw]);
+	const effectiveResources = normalizedRes.ok ? normalizedRes.value : [parsedSpec.value.raw];
+
+	return withPoolLock(dataDir, async () => {
+		const liveHolder = await agendaLockHolder(dataDir, agendaId).catch(() => null);
+		if (liveHolder !== null) return { ok: true, value: undefined };
+		const loaded = await loadPoolState(dataDir, () => now);
+		if (!loaded.ok) return loaded;
+		const prevPool = loaded.value;
+		const existingIdx = prevPool.entries.findIndex((e) => e.rootKey.toLowerCase() === normalizedRootKey.toLowerCase());
+		const reason =
+			holder !== null ? `paused for resource ${parsedSpec.value.raw} (held by ${holder})` : `paused for resource ${parsedSpec.value.raw}`;
+		const entries = [...prevPool.entries];
+		if (existingIdx >= 0) {
+			const prev = entries[existingIdx]!;
+			const mergedRes = normalizeResources([...prev.resources, ...effectiveResources]);
+			entries[existingIdx] = updateEntry(
+				prev,
+				{
+					priority: prev.priority || Boolean(opts?.priority),
+					resources: mergedRes.ok ? mergedRes.value : prev.resources,
+					launch: mergeAgendaLaunch(prev.launch, launch),
+					status: "paused_for_resource",
+					pausedForResource: parsedSpec.value.raw,
+					pausedForResourceAt: prev.pausedForResourceAt ?? now,
+					lastReason: prev.status === "paused_for_resource" && prev.lastReason !== null ? prev.lastReason : reason,
+				},
+				now,
+			);
+		} else {
+			entries.push({
+				rootKey: normalizedRootKey,
+				priority: Boolean(opts?.priority),
+				after: [],
+				resources: effectiveResources,
+				launch,
+				enqueuedAt: now,
+				status: "paused_for_resource",
+				startedAt: now,
+				pausedForResource: parsedSpec.value.raw,
+				pausedForResourceAt: now,
+				lastReason: reason,
+				updatedAt: now,
+			});
+		}
+		const nextReservations = dropReservationsForRoot(prevPool.reservations, normalizedRootKey);
+		const candidatePool: PoolState = {
+			...prevPool,
+			entries,
+			reservations: nextReservations,
+			updatedAt: prevPool.updatedAt,
+		};
+		if (poolChanged(prevPool, candidatePool)) {
+			await savePoolState(dataDir, { ...candidatePool, updatedAt: now });
+		}
+		return { ok: true, value: undefined };
+	});
 }
 
 export type ResourceClaimOutcome =
@@ -1370,6 +1510,10 @@ export async function reconcilePool(options: PoolReconcileOptions): Promise<Resu
 		const surviving: PoolEntry[] = [];
 		for (const { entry, ref, agendaId, alive, agendaState } of kept) {
 			if (alive) {
+				if (entry.status === "paused_for_resource") {
+					surviving.push(entry);
+					continue;
+				}
 				surviving.push(
 					updateEntry(
 						entry,
@@ -1477,7 +1621,35 @@ export async function reconcilePool(options: PoolReconcileOptions): Promise<Resu
 						surviving.push(updateEntry(entry, { status: "blocked", lastReason: "agenda blocked" }, ts));
 					}
 				} else if (agendaState.status === "paused") {
-					surviving.push(updateEntry(entry, { status: "paused", lastReason: "agenda paused" }, ts));
+					if (agendaState.pausedForResource !== null) {
+						const parsedSpec = parseResourceSpec(agendaState.pausedForResource);
+						const pausedRes = parsedSpec.ok ? parsedSpec.value.raw : null;
+						surviving.push(
+							updateEntry(
+								entry,
+								{
+									status: "paused_for_resource",
+									pausedForResource: pausedRes ?? entry.pausedForResource,
+									pausedForResourceAt: entry.pausedForResourceAt ?? agendaState.pausedAt ?? ts,
+									lastReason: entry.lastReason ?? `paused for resource ${pausedRes ?? agendaState.pausedForResource}`,
+								},
+								ts,
+							),
+						);
+					} else {
+						surviving.push(
+							updateEntry(
+								entry,
+								{
+									status: "paused",
+									pausedForResource: null,
+									pausedForResourceAt: null,
+									lastReason: "agenda paused",
+								},
+								ts,
+							),
+						);
+					}
 				} else if (agendaState.status === "stopped") {
 					surviving.push(updateEntry(entry, { status: "stopped", lastReason: "agenda stopped" }, ts));
 				} else {
@@ -1491,7 +1663,15 @@ export async function reconcilePool(options: PoolReconcileOptions): Promise<Resu
 
 		const entries = [...surviving];
 		const reservationTtlMs = options.reservationTtlMs ?? DEFAULT_RESERVATION_TTL_MS;
-		let nextReservations = await pruneReservations(options.dataDir, prevPool.reservations, entries, agendaStates, ts, reservationTtlMs);
+		let nextReservations = await pruneReservations(
+			options.dataDir,
+			prevPool.reservations,
+			entries,
+			agendaStates,
+			ts,
+			reservationTtlMs,
+			liveAgendaIds,
+		);
 
 		const claimsByResource = new Map<
 			string,
@@ -1635,6 +1815,7 @@ export async function reconcilePool(options: PoolReconcileOptions): Promise<Resu
 				const ref = parseRef(entry.rootKey);
 				if (ref === null) continue;
 				const agendaId = agendaIdForRef(ref);
+				if (liveAgendaIds.has(agendaId)) continue;
 				const agendaState = agendaStates.get(agendaId) ?? null;
 				const specs = parseEntryResources(entry);
 				let blocker: { readonly spec: ResourceSpec; readonly holder: string } | null = null;

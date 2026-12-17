@@ -267,6 +267,7 @@ function seat(v: unknown, path: string): ActiveSeat {
 		pid: intOrNull(r.pid, `${path}.pid`),
 		revision: int(r.revision, `${path}.revision`),
 		startedAt: int(r.startedAt, `${path}.startedAt`),
+		...(r.heldResources === undefined ? {} : { heldResources: strings(r.heldResources, `${path}.heldResources`) }),
 	};
 }
 
@@ -311,6 +312,7 @@ export function parseAgendaState(raw: unknown): Result<AgendaState, string> {
 				launch: launch(r.launch, "state.launch"),
 				resources: r.resources === undefined ? [] : strings(r.resources, "state.resources"),
 				pausedAt: intOrNull(r.pausedAt, "state.pausedAt"),
+				pausedForResource: r.pausedForResource === undefined ? null : strOrNull(r.pausedForResource, "state.pausedForResource"),
 				graphErrors: strings(r.graphErrors, "state.graphErrors"),
 				waitingOn: r.waitingOn === undefined ? [] : strings(r.waitingOn, "state.waitingOn"),
 				items: keyed(r.items, "state.items", item),

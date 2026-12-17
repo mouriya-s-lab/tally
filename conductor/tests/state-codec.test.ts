@@ -108,6 +108,7 @@ describe("state.json through the store", () => {
 				...b,
 				status: stage.kind === "done" ? "completed" : stage.kind === "waiting_external_deps" ? "waiting_external_deps" : "paused",
 				pausedAt: stage.kind === "done" || stage.kind === "waiting_external_deps" ? null : 42,
+				pausedForResource: stage.kind === "collecting_evidence" ? "soroic:acceptance" : null,
 				resources: ["soroic:acceptance"],
 				waitingOn: stage.kind === "waiting_external_deps" ? ["acme/upstream#9", "acme/lib#4"] : [],
 				launch: {
@@ -202,11 +203,13 @@ describe("state.json through the store", () => {
 		delete withoutConflictFields.transit.resourceHeldSince;
 		delete withoutConflictFields.resources;
 		delete withoutConflictFields.waitingOn;
+		delete withoutConflictFields.pausedForResource;
 		const parsedCompat = parseAgendaState(withoutConflictFields);
 		expect(parsedCompat.ok).toBe(true);
 		if (parsedCompat.ok) {
 			expect(parsedCompat.value.resources).toEqual([]);
 			expect(parsedCompat.value.waitingOn).toEqual([]);
+			expect(parsedCompat.value.pausedForResource).toBeNull();
 			expect(parsedCompat.value.transit.conflictFixCycles).toBe(0);
 			expect(parsedCompat.value.transit.lastConflictHead).toBeNull();
 			expect(parsedCompat.value.transit.openPrHeads).toBeNull();
@@ -252,6 +255,37 @@ describe("state.json through the store", () => {
 		const parsedBadWaitStage = parseAgendaState(badWaitStage);
 		expect(parsedBadWaitStage.ok).toBe(false);
 		if (!parsedBadWaitStage.ok) expect(parsedBadWaitStage.error).toContain("state.transit.stage.reason");
+
+		const badPausedForResource = JSON.parse(JSON.stringify(b));
+		badPausedForResource.pausedForResource = 42;
+		const parsedBadPausedForResource = parseAgendaState(badPausedForResource);
+		expect(parsedBadPausedForResource.ok).toBe(false);
+		if (!parsedBadPausedForResource.ok) expect(parsedBadPausedForResource.error).toContain("state.pausedForResource");
+
+		const seatWithHeld = JSON.parse(JSON.stringify(b));
+		seatWithHeld.activeSeats = {
+			s1: {
+				seatId: "s1",
+				targetKey: "acme/app#2",
+				role: "deliver",
+				harness: { kind: "omp", profile: "tally" },
+				worktree: "/w",
+				sessionId: null,
+				pid: null,
+				revision: 1,
+				startedAt: 1,
+				heldResources: ["soroic"],
+			},
+		};
+		const parsedSeatHeld = parseAgendaState(seatWithHeld);
+		expect(parsedSeatHeld.ok).toBe(true);
+		if (parsedSeatHeld.ok) expect(parsedSeatHeld.value.activeSeats.s1?.heldResources).toEqual(["soroic"]);
+
+		const badSeatHeld = JSON.parse(JSON.stringify(seatWithHeld));
+		badSeatHeld.activeSeats.s1.heldResources = [123];
+		const parsedBadSeatHeld = parseAgendaState(badSeatHeld);
+		expect(parsedBadSeatHeld.ok).toBe(false);
+		if (!parsedBadSeatHeld.ok) expect(parsedBadSeatHeld.error).toContain("state.activeSeats.s1.heldResources[0]");
 	});
 	test("listAgendas surfaces resources and transit observability counters", async () => {
 		const dataDir = join(root, "summary-observability");

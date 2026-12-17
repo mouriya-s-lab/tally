@@ -34,7 +34,7 @@ import type { TallyContractPort } from "../src/ports/tally-contract.ts";
 import { createWorktreeManager, type WorktreeManager } from "../src/ports/worktrees.ts";
 import { haltAgenda, resumeAgendas, spawnDetachedConductor } from "../src/runtime/cli.ts";
 import { runAgendaDaemon } from "../src/runtime/daemon.ts";
-import { enqueuePoolEntry, loadPoolState } from "../src/runtime/pool.ts";
+import { enqueuePoolEntry, loadPoolState, savePoolState, tryClaimOrDeferResources } from "../src/runtime/pool.ts";
 import {
 	type AgendaEvent,
 	acquireAgendaLock,
@@ -2814,7 +2814,7 @@ describe("seat supervision", () => {
 			expect(noWtOpts).toEqual({
 				staleOnly: true,
 				timeoutSeconds: policy.seatToolTimeoutSeconds ?? policy.seatIdleTimeoutSeconds * 3,
-				env: {},
+				env: { TALLY_AGENDA_ROOT: "acme/app#1", TALLY_HELD_RESOURCES: "" },
 			});
 			expect("checkout" in (noWtOpts ?? {})).toBe(false);
 			expect("checkouts" in (noWtOpts ?? {})).toBe(false);
@@ -3218,7 +3218,12 @@ for await (const chunk of Bun.stdin.stream()) {
 		expect(res.value.state.status).toBe("completed");
 		expect(observed.opts?.staleOnly).toBe(true);
 		expect(observed.opts?.timeoutSeconds).toBe(900);
-		expect(observed.opts?.env).toEqual({ PEPGENT_DESIGN_DIR: "/design/path", EXTRA_FLAG: "1" });
+		expect(observed.opts?.env).toEqual({
+			PEPGENT_DESIGN_DIR: "/design/path",
+			EXTRA_FLAG: "1",
+			TALLY_AGENDA_ROOT: "acme/app#1",
+			TALLY_HELD_RESOURCES: "",
+		});
 		expect(observed.paths).toHaveLength(2);
 		expect(observed.opts?.checkout).toBe(observed.paths[0]);
 		expect(observed.heads).toEqual([appTransitSha, libTransitSha]);
@@ -4962,6 +4967,453 @@ for await (const chunk of Bun.stdin.stream()) {
 		expect(secondRun.value.state.status).toBe("completed");
 		expect(secondRun.value.state.transit.acceptanceCycles).toBe(0);
 		expect(secondRun.value.state.transit.dynamicFindings).toBe(0);
+	}, 60_000);
+
+	test("regression #3: deliver dynamic acquire exposes ActiveSeat.heldResources to competitors, reclaims own reservation, and recordEvidence/replay_evidence get live TALLY_HELD_RESOURCES", async () => {
+		const rDeliver = rig("reg3-deliver-dynamic", "submit");
+		rDeliver.pushBranch("tree/acme-app-81", "t.txt");
+		const dSpec = node(81, { key: "acme/app#81", targetBase: "tree/acme-app-81" });
+		const dGraph = standaloneGraph(dSpec);
+		const gateFile = join(rDeliver.dir, "release-deliver-seat.flag");
+		const dBin = join(rDeliver.dir, "omp-reg3-deliver");
+		writeFileSync(
+			dBin,
+			`#!/usr/bin/env bun
+import { existsSync, mkdirSync, realpathSync } from "node:fs";
+import { join } from "node:path";
+const write = (obj: unknown) => process.stdout.write(JSON.stringify(obj) + "\\n");
+const gateFile = ${JSON.stringify(gateFile)};
+let promptId = "";
+let buf = "";
+const dec = new TextDecoder();
+for await (const chunk of Bun.stdin.stream()) {
+	buf += dec.decode(chunk, { stream: true });
+	for (let idx = buf.indexOf("\\n"); idx !== -1; idx = buf.indexOf("\\n")) {
+		const line = buf.slice(0, idx).trim();
+		buf = buf.slice(idx + 1);
+		if (line === "") continue;
+		const msg = JSON.parse(line);
+		if (msg.type === "set_host_tools") {
+			write({ id: msg.id, type: "response", command: "set_host_tools", success: true });
+		} else if (msg.type === "get_state") {
+			write({ id: msg.id, type: "response", command: "get_state", success: true, data: { sessionId: "sess-d81", sessionFile: join(process.cwd(), "d81.jsonl") } });
+		} else if (msg.type === "prompt" && typeof msg.message === "string" && msg.message.startsWith("/wt ")) {
+			const br = msg.message.slice(4).trim();
+			const wtBase = process.env.OMP_WORKTREE_DIR ?? "/tmp";
+			mkdirSync(wtBase, { recursive: true });
+			const target = join(wtBase, "wt-d81-" + process.pid + "-" + Math.random().toString(36).slice(2, 6));
+			const res = Bun.spawnSync(["git", "-C", process.cwd(), "worktree", "add", "-b", br, "--quiet", target, "HEAD"]);
+			if (res.exitCode !== 0) throw new Error(res.stderr.toString());
+			const realWt = realpathSync(target);
+			process.chdir(realWt);
+			write({ type: "command_output", text: "Moved to worktree " + realWt + " on branch " + br + " (started)." });
+			write({ id: msg.id, type: "response", command: "prompt", success: true, data: { agentInvoked: false } });
+		} else if (msg.type === "prompt") {
+			promptId = msg.id;
+			write({ id: msg.id, type: "response", command: "prompt", success: true });
+			write({ type: "host_tool_call", id: "acq-1", toolCallId: "acq-1", toolName: "tally_acquire_resource", arguments: { resources: ["soroic:acceptance"], reason: "repro on soroic" } });
+		} else if (msg.type === "host_tool_result" && msg.id === "acq-1") {
+			while (!existsSync(gateFile)) await Bun.sleep(20);
+			write({ type: "host_tool_call", id: "sub-1", toolCallId: "sub-1", toolName: "tally_submit", arguments: { summary: "done" } });
+		} else if (msg.type === "host_tool_result" && msg.id === "sub-1") {
+			write({ type: "prompt_result", id: promptId, agentInvoked: true, status: "completed", sessionSettled: true });
+		} else if (msg.type === "abort") {
+			write({ id: msg.id, type: "response", command: "abort", success: true });
+			write({ type: "prompt_result", id: promptId, agentInvoked: true, status: "aborted", sessionSettled: true });
+		}
+	}
+}
+`,
+		);
+		chmodSync(dBin, 0o755);
+
+		let itemDone = false;
+		let acquiredVerified = false;
+		const acquiredSignal = Promise.withResolvers<void>();
+		const dPort = contract({
+			loadGraph: async () => dGraph,
+			assessItem: async () => (itemDone ? merged(rDeliver) : { kind: "needs_implementation", pr: null, reason: "implement" }),
+			assessTransit: async () => ({ kind: "closed" }),
+		});
+
+		const daemonPromise = runAgendaDaemon({
+			rootRef: dGraph.root,
+			dataDir: rDeliver.dataDir,
+			policy,
+			contract: dPort,
+			seatHost: rDeliver.seatHost(dBin),
+			log: () => {},
+			onEvent: (ev) => {
+				if (ev.kind === "resource_acquired") acquiredSignal.resolve();
+			},
+		});
+
+		await acquiredSignal.promise;
+		const persistedWhileRunning = await loadAgendaState(rDeliver.dataDir, agendaIdForRef(dGraph.root));
+		expect(persistedWhileRunning.ok && persistedWhileRunning.value !== null).toBe(true);
+		if (persistedWhileRunning.ok && persistedWhileRunning.value !== null) {
+			const activeList = Object.values(persistedWhileRunning.value.activeSeats);
+			expect(activeList.length).toBe(1);
+			expect(activeList[0]?.role).toBe("deliver");
+			expect(activeList[0]?.heldResources).toEqual(["soroic"]);
+		}
+
+		const competitorDuringDeliver = await tryClaimOrDeferResources(rDeliver.dataDir, "acme/app#99", ["soroic:acceptance"]);
+		expect(competitorDuringDeliver.ok).toBe(true);
+		if (competitorDuringDeliver.ok) {
+			expect(competitorDuringDeliver.value).toEqual({
+				kind: "deferred",
+				resourceName: "soroic",
+				resourceRaw: "soroic:acceptance",
+				holder: "acme/app#81",
+			});
+			acquiredVerified = true;
+		}
+
+		itemDone = true;
+		writeFileSync(gateFile, "go");
+		const dRes = await daemonPromise;
+		expect(acquiredVerified).toBe(true);
+		expect(dRes.ok && dRes.value.state.status === "completed").toBe(true);
+
+		const competitorAfterDeliver = await tryClaimOrDeferResources(rDeliver.dataDir, "acme/app#99", ["soroic:acceptance"]);
+		expect(competitorAfterDeliver).toEqual({ ok: true, value: { kind: "claimed", heldResourceNames: ["soroic"] } });
+
+		const rReserve = rig("reg3-deliver-reclaim-reservation", "submit");
+		rReserve.pushBranch("tree/acme-app-82", "t.txt");
+		const rSpec = node(82, { key: "acme/app#82", targetBase: "tree/acme-app-82" });
+		const rGraph = standaloneGraph(rSpec);
+		const enqRes = await enqueuePoolEntry({
+			dataDir: rReserve.dataDir,
+			reference: "acme/app#82",
+			resources: ["soroic:acceptance"],
+			now: () => 100,
+		});
+		expect(enqRes.ok).toBe(true);
+		const loadedPoolRes = await loadPoolState(rReserve.dataDir);
+		if (!loadedPoolRes.ok) throw new Error(loadedPoolRes.error);
+		await savePoolState(rReserve.dataDir, {
+			...loadedPoolRes.value,
+			entries: loadedPoolRes.value.entries.map((e) => ({ ...e, status: "running", startedAt: 100 })),
+			reservations: { soroic: { rootKey: "acme/app#82", reservedAt: Date.now() } },
+		});
+		const observedEnvPath = join(rReserve.dir, "res-env.json");
+		const rBin = join(rReserve.dir, "omp-reg3-reserve");
+		writeFileSync(
+			rBin,
+			`#!/usr/bin/env bun
+import { mkdirSync, realpathSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+const write = (obj: unknown) => process.stdout.write(JSON.stringify(obj) + "\\n");
+let promptId = "";
+let buf = "";
+const dec = new TextDecoder();
+for await (const chunk of Bun.stdin.stream()) {
+	buf += dec.decode(chunk, { stream: true });
+	for (let idx = buf.indexOf("\\n"); idx !== -1; idx = buf.indexOf("\\n")) {
+		const line = buf.slice(0, idx).trim();
+		buf = buf.slice(idx + 1);
+		if (line === "") continue;
+		const msg = JSON.parse(line);
+		if (msg.type === "set_host_tools") {
+			write({ id: msg.id, type: "response", command: "set_host_tools", success: true });
+		} else if (msg.type === "get_state") {
+			write({ id: msg.id, type: "response", command: "get_state", success: true, data: { sessionId: "sess-d82", sessionFile: join(process.cwd(), "d82.jsonl") } });
+		} else if (msg.type === "prompt" && typeof msg.message === "string" && msg.message.startsWith("/wt ")) {
+			const br = msg.message.slice(4).trim();
+			const wtBase = process.env.OMP_WORKTREE_DIR ?? "/tmp";
+			mkdirSync(wtBase, { recursive: true });
+			const target = join(wtBase, "wt-d82-" + process.pid + "-" + Math.random().toString(36).slice(2, 6));
+			const res = Bun.spawnSync(["git", "-C", process.cwd(), "worktree", "add", "-b", br, "--quiet", target, "HEAD"]);
+			if (res.exitCode !== 0) throw new Error(res.stderr.toString());
+			const realWt = realpathSync(target);
+			process.chdir(realWt);
+			write({ type: "command_output", text: "Moved to worktree " + realWt + " on branch " + br + " (started)." });
+			write({ id: msg.id, type: "response", command: "prompt", success: true, data: { agentInvoked: false } });
+		} else if (msg.type === "prompt") {
+			promptId = msg.id;
+			writeFileSync(${JSON.stringify(observedEnvPath)}, JSON.stringify({ held: process.env.TALLY_HELD_RESOURCES ?? "", root: process.env.TALLY_AGENDA_ROOT ?? "" }));
+			write({ id: msg.id, type: "response", command: "prompt", success: true });
+			write({ type: "host_tool_call", id: "sub-1", toolCallId: "sub-1", toolName: "tally_submit", arguments: { summary: "ok" } });
+		} else if (msg.type === "host_tool_result") {
+			write({ type: "prompt_result", id: promptId, agentInvoked: true, status: "completed", sessionSettled: true });
+		} else if (msg.type === "abort") {
+			write({ id: msg.id, type: "response", command: "abort", success: true });
+			write({ type: "prompt_result", id: promptId, agentInvoked: true, status: "aborted", sessionSettled: true });
+		}
+	}
+}
+`,
+		);
+		chmodSync(rBin, 0o755);
+
+		let rItemAssess = 0;
+		const rPort = contract({
+			loadGraph: async () => rGraph,
+			assessItem: async () => {
+				rItemAssess += 1;
+				return rItemAssess === 1 ? { kind: "needs_implementation", pr: null, reason: "implement" } : merged(rReserve);
+			},
+			assessTransit: async () => ({ kind: "closed" }),
+		});
+		const rRes = await runAgendaDaemon({
+			rootRef: rGraph.root,
+			dataDir: rReserve.dataDir,
+			policy,
+			contract: rPort,
+			seatHost: rReserve.seatHost(rBin),
+			log: () => {},
+		});
+		expect(rRes.ok && rRes.value.state.status === "completed").toBe(true);
+		const envSeen = JSON.parse(readFileSync(observedEnvPath, "utf8")) as { held: string; root: string };
+		expect(envSeen).toEqual({ held: "soroic", root: "acme/app#82" });
+		const poolAfterReclaim = await loadPoolState(rReserve.dataDir);
+		expect(poolAfterReclaim.ok && poolAfterReclaim.value.reservations?.soroic).toBeUndefined();
+
+		const rAcc = rig("reg3-record-and-replay-env", "submit");
+		rAcc.pushBranch("tree/acme-app-83", "t.txt");
+		const aSpec = node(83, { key: "acme/app#83", targetBase: "tree/acme-app-83" });
+		const aGraph = standaloneGraph(aSpec);
+		const aBin = join(rAcc.dir, "omp-reg3-acc");
+		writeFileSync(
+			aBin,
+			`#!/usr/bin/env bun
+import { mkdirSync, realpathSync } from "node:fs";
+import { join } from "node:path";
+const write = (obj: unknown) => process.stdout.write(JSON.stringify(obj) + "\\n");
+let promptId = "";
+let buf = "";
+const dec = new TextDecoder();
+for await (const chunk of Bun.stdin.stream()) {
+	buf += dec.decode(chunk, { stream: true });
+	for (let idx = buf.indexOf("\\n"); idx !== -1; idx = buf.indexOf("\\n")) {
+		const line = buf.slice(0, idx).trim();
+		buf = buf.slice(idx + 1);
+		if (line === "") continue;
+		const msg = JSON.parse(line);
+		if (msg.type === "set_host_tools") {
+			write({ id: msg.id, type: "response", command: "set_host_tools", success: true });
+		} else if (msg.type === "get_state") {
+			write({ id: msg.id, type: "response", command: "get_state", success: true, data: { sessionId: "sess-a83", sessionFile: join(process.cwd(), "a83.jsonl") } });
+		} else if (msg.type === "prompt" && typeof msg.message === "string" && msg.message.startsWith("/wt ")) {
+			const br = msg.message.slice(4).trim();
+			const wtBase = process.env.OMP_WORKTREE_DIR ?? "/tmp";
+			mkdirSync(wtBase, { recursive: true });
+			const target = join(wtBase, "wt-a83-" + process.pid + "-" + Math.random().toString(36).slice(2, 6));
+			const res = Bun.spawnSync(["git", "-C", process.cwd(), "worktree", "add", "-b", br, "--quiet", target, "HEAD"]);
+			if (res.exitCode !== 0) throw new Error(res.stderr.toString());
+			const realWt = realpathSync(target);
+			process.chdir(realWt);
+			write({ type: "command_output", text: "Moved to worktree " + realWt + " on branch " + br + " (started)." });
+			write({ id: msg.id, type: "response", command: "prompt", success: true, data: { agentInvoked: false } });
+		} else if (msg.type === "prompt") {
+			promptId = msg.id;
+			write({ id: msg.id, type: "response", command: "prompt", success: true });
+			write({ type: "host_tool_call", id: "acq-1", toolCallId: "acq-1", toolName: "tally_acquire_resource", arguments: { resources: ["soroic:acceptance"], reason: "live e2e" } });
+		} else if (msg.type === "host_tool_result" && msg.id === "acq-1") {
+			write({ type: "host_tool_call", id: "rec-1", toolCallId: "rec-1", toolName: "tally_record_evidence", arguments: { results: [1], shows: "verified live", quotes: ["ok"], command: "echo ok" } });
+		} else if (msg.type === "host_tool_result" && msg.id === "rec-1") {
+			write({ type: "host_tool_call", id: "sub-1", toolCallId: "sub-1", toolName: "tally_submit", arguments: { summary: "recorded" } });
+		} else if (msg.type === "host_tool_result" && msg.id === "sub-1") {
+			write({ type: "prompt_result", id: promptId, agentInvoked: true, status: "completed", sessionSettled: true });
+		} else if (msg.type === "abort") {
+			write({ id: msg.id, type: "response", command: "abort", success: true });
+			write({ type: "prompt_result", id: promptId, agentInvoked: true, status: "aborted", sessionSettled: true });
+		}
+	}
+}
+`,
+		);
+		chmodSync(aBin, 0o755);
+
+		let recordedEnv: Readonly<Record<string, string>> | undefined;
+		let aTransitCalls = 0;
+		const aPort = contract({
+			loadGraph: async () => aGraph,
+			assessItem: async () => merged(rAcc),
+			assessTransit: async (): Promise<TransitAssessment> => {
+				aTransitCalls += 1;
+				if (aTransitCalls === 1) {
+					return { kind: "needs_evidence", target: aSpec.ref, reasons: ["need"], nextActions: [], check: check(false) };
+				}
+				return { kind: "closed" };
+			},
+			recordRunEvidence: async (input) => {
+				recordedEnv = input.env;
+				return 0;
+			},
+		});
+		const aRes = await runAgendaDaemon({
+			rootRef: aGraph.root,
+			dataDir: rAcc.dataDir,
+			policy,
+			contract: aPort,
+			seatHost: rAcc.seatHost(aBin),
+			launch: { ...EMPTY_LAUNCH, env: { CUSTOM_KEY: "v1" } },
+			log: () => {},
+		});
+		expect(aRes.ok && aRes.value.state.status === "completed").toBe(true);
+		expect(recordedEnv?.CUSTOM_KEY).toBe("v1");
+		expect(recordedEnv?.TALLY_AGENDA_ROOT).toBe("acme/app#83");
+		expect(recordedEnv?.TALLY_HELD_RESOURCES).toBe("soroic");
+		expect(recordedEnv?.TALLY_SEAT_ID).toStartWith("seat-");
+
+		const rReplay = rig("reg3-replay-env", "submit");
+		rReplay.pushBranch("tree/acme-app-84", "t.txt");
+		const repSpec = node(84, { key: "acme/app#84", targetBase: "tree/acme-app-84" });
+		const repGraph = standaloneGraph(repSpec);
+		let replayedEnv: Readonly<Record<string, string>> | undefined;
+		let replayed = false;
+		const repPort = contract({
+			loadGraph: async () => repGraph,
+			assessItem: async () => merged(rReplay),
+			assessTransit: async (): Promise<TransitAssessment> =>
+				replayed
+					? { kind: "closed" }
+					: { kind: "evidence_replayable", target: repSpec.ref, runnableCount: 1, manualCount: 0, check: check(false) },
+			replayEvidence: async (target, opts) => {
+				replayedEnv = opts?.env;
+				replayed = true;
+				return {
+					targetRef: refKey(target),
+					issueRef: refKey(target),
+					replayed: [{ sourceRecordId: "r-1", ok: true, exitCode: 0, command: "bun test" }],
+					manual: [],
+					unpushed: [],
+					check: check(true),
+				};
+			},
+		});
+		const repRes = await runAgendaDaemon({
+			rootRef: repGraph.root,
+			dataDir: rReplay.dataDir,
+			policy,
+			contract: repPort,
+			seatHost: rReplay.seatHost(),
+			resources: ["soroic:acceptance"],
+			launch: { ...EMPTY_LAUNCH, env: { EXTRA: "yes" } },
+			log: () => {},
+		});
+		expect(repRes.ok && repRes.value.state.status === "completed").toBe(true);
+		expect(replayedEnv).toEqual({
+			EXTRA: "yes",
+			TALLY_AGENDA_ROOT: "acme/app#84",
+			TALLY_HELD_RESOURCES: "soroic",
+		});
+	}, 60_000);
+
+	test("regression #4 & #1: corrupted pool.json fails closed without launching acceptance seat and recovers once repaired, while sync defer persists pausedForResource", async () => {
+		const rFail = rig("reg4-fail-closed", "submit");
+		rFail.pushBranch("tree/acme-app-85", "t.txt");
+		const fSpec = node(85, { key: "acme/app#85", targetBase: "tree/acme-app-85" });
+		const fGraph = standaloneGraph(fSpec);
+		mkdirSync(rFail.dataDir, { recursive: true });
+		writeFileSync(join(rFail.dataDir, "pool.json"), "{corrupted-pool-json");
+
+		let seatLaunches = 0;
+		let claimErrorSeen = false;
+		let seatLaunchedBeforeRepair = false;
+		let transitStep = 0;
+		const events: AgendaEvent[] = [];
+		const baseSeatHost = rFail.seatHost();
+		const wrappedSeatHost: SeatHost = {
+			...baseSeatHost,
+			launch: async (req, onDone) => {
+				seatLaunches += 1;
+				if (!claimErrorSeen) seatLaunchedBeforeRepair = true;
+				return baseSeatHost.launch(req, onDone);
+			},
+		};
+		const fPort = contract({
+			loadGraph: async () => fGraph,
+			assessItem: async () => merged(rFail),
+			assessTransit: async (): Promise<TransitAssessment> => {
+				transitStep += 1;
+				if (seatLaunches === 0) {
+					return { kind: "needs_evidence", target: fSpec.ref, reasons: ["need"], nextActions: [], check: check(false) };
+				}
+				return { kind: "closed" };
+			},
+		});
+
+		const fRes = await runAgendaDaemon({
+			rootRef: fGraph.root,
+			dataDir: rFail.dataDir,
+			policy,
+			contract: fPort,
+			seatHost: wrappedSeatHost,
+			resources: ["soroic:acceptance"],
+			log: () => {},
+			onEvent: (ev) => {
+				events.push(ev);
+				if (ev.kind === "resource_claim_error" && !claimErrorSeen) {
+					claimErrorSeen = true;
+					expect(seatLaunches).toBe(0);
+					rmSync(join(rFail.dataDir, "pool.json"), { force: true });
+				}
+			},
+		});
+		expect(fRes.ok).toBe(true);
+		if (!fRes.ok) throw new Error(fRes.error);
+		expect(claimErrorSeen).toBe(true);
+		expect(seatLaunchedBeforeRepair).toBe(false);
+		expect(seatLaunches).toBe(1);
+		expect(transitStep).toBeGreaterThanOrEqual(2);
+		expect(fRes.value.state.status).toBe("completed");
+		expect(events.some((e) => e.kind === "resource_claim_error")).toBe(true);
+
+		const rDefer = rig("reg1-daemon-defer-persist", "submit");
+		rDefer.pushBranch("tree/acme-app-86", "t.txt");
+		const defSpec = node(86, { key: "acme/app#86", targetBase: "tree/acme-app-86" });
+		const defGraph = standaloneGraph(defSpec);
+		const holderId = agendaIdForRef(ref(87));
+		const holderLock = await acquireAgendaLock(rDefer.dataDir, holderId, "acme/app#87");
+		if (!holderLock.ok) throw new Error("failed to acquire holder lock");
+		try {
+			const holderBase = initPendingAgenda(holderId, "acme/app#87", 10, EMPTY_LAUNCH, ["soroic:acceptance"]);
+			await saveAgendaState(rDefer.dataDir, {
+				...holderBase,
+				transit: {
+					...holderBase.transit,
+					stage: { kind: "collecting_evidence", target: "acme/app#87", reasons: ["busy"], nextActions: [] },
+					updatedAt: 10,
+				},
+			});
+			const defPort = contract({
+				loadGraph: async () => defGraph,
+				assessItem: async () => merged(rDefer),
+				assessTransit: async (): Promise<TransitAssessment> => ({
+					kind: "needs_evidence",
+					target: defSpec.ref,
+					reasons: ["need"],
+					nextActions: [],
+					check: check(false),
+				}),
+				openHeldTransitPrs: async () => [],
+			});
+			const defRes = await runAgendaDaemon({
+				rootRef: defGraph.root,
+				dataDir: rDefer.dataDir,
+				policy,
+				contract: defPort,
+				seatHost: rDefer.seatHost(),
+				resources: ["soroic:acceptance"],
+				log: () => {},
+			});
+			expect(defRes.ok).toBe(true);
+			if (!defRes.ok) throw new Error(defRes.error);
+			expect(defRes.value.exitCode).toBe(0);
+			expect(defRes.value.state.status).toBe("paused");
+			expect(defRes.value.state.pausedForResource).toBe("soroic:acceptance");
+			const persisted = await loadAgendaState(rDefer.dataDir, agendaIdForRef(defGraph.root));
+			expect(persisted.ok && persisted.value?.pausedForResource).toBe("soroic:acceptance");
+			const poolAfter = await loadPoolState(rDefer.dataDir);
+			const poolEntry = poolAfter.ok ? poolAfter.value.entries.find((e) => e.rootKey === "acme/app#86") : undefined;
+			expect(poolEntry?.status).toBe("paused_for_resource");
+			expect(poolEntry?.pausedForResource).toBe("soroic:acceptance");
+		} finally {
+			await holderLock.value.release();
+		}
 	}, 60_000);
 });
 

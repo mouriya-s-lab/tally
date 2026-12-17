@@ -2195,7 +2195,20 @@ for (;;) {
 			},
 		};
 
-		const normalPause = await haltAgenda({
+		const optOutPause = await haltAgenda({
+			dataDir,
+			ref: r,
+			mode: "pause",
+			force: false,
+			graceMs: 1_000,
+			releaseLocks: false,
+			contract: fakeContract,
+		});
+		expect(optOutPause.kind).toBe("paused");
+		expect(released).toEqual([]);
+
+		await saveAgendaState(dataDir, stWithMetrics);
+		const defaultPause = await haltAgenda({
 			dataDir,
 			ref: r,
 			mode: "pause",
@@ -2203,10 +2216,10 @@ for (;;) {
 			graceMs: 1_000,
 			contract: fakeContract,
 		});
-		expect(normalPause.kind).toBe("paused");
-		expect(released).toEqual([]);
+		expect(defaultPause.kind).toBe("paused");
+		expect(released).toEqual(["acme/app#900"]);
 
-		const resourcePause = await haltAgenda({
+		const forcedResourcePause = await haltAgenda({
 			dataDir,
 			ref: r,
 			mode: "pause",
@@ -2215,8 +2228,8 @@ for (;;) {
 			releaseLocks: true,
 			contract: fakeContract,
 		});
-		expect(resourcePause.kind).toBe("paused");
-		expect(released).toEqual(["acme/app#900"]);
+		expect(forcedResourcePause.kind).toBe("paused");
+		expect(released).toEqual(["acme/app#900", "acme/app#900"]);
 	});
 
 	test("regression #1: reconcilePool preserves paused_for_resource while deferring daemon is alive and auto-resumes via state.pausedForResource after exit", async () => {

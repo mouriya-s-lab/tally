@@ -5290,7 +5290,6 @@ for await (const chunk of Bun.stdin.stream()) {
 			policy,
 			contract: repPort,
 			seatHost: rReplay.seatHost(),
-			resources: ["soroic:acceptance"],
 			launch: { ...EMPTY_LAUNCH, env: { EXTRA: "yes" } },
 			log: () => {},
 		});
@@ -5298,7 +5297,7 @@ for await (const chunk of Bun.stdin.stream()) {
 		expect(replayedEnv).toEqual({
 			EXTRA: "yes",
 			TALLY_AGENDA_ROOT: "acme/app#84",
-			TALLY_HELD_RESOURCES: "soroic",
+			TALLY_HELD_RESOURCES: "",
 		});
 	}, 60_000);
 

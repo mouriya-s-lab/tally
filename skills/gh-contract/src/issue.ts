@@ -274,6 +274,11 @@ export function roleOf(text: string): Role | null {
   return f !== null && isRole(f.value) ? f.value : null;
 }
 
+export function shapeOf(text: string): Shape | null {
+  const f = preambleField(parseDoc(text), "树形");
+  return f !== null && (SHAPES as readonly string[]).includes(f.value) ? (f.value as Shape) : null;
+}
+
 export function isRootText(text: string): boolean {
   return preambleField(parseDoc(text), "树形") !== null;
 }

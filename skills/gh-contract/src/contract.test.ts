@@ -16,7 +16,7 @@ import { type Comment, GHC_LABEL, hasGhcLabel, type IssueData, KEEPALIVE_MARKER,
 import { treeOf } from "./git.ts";
 import { codeRepo, type IssueBody, outcomesDigest, parseIssue, parseRoot, type TypedOutcome } from "./issue.ts";
 import { checkWaitDecision, type LandDeps, landOrder, landPipeline, landPipelineDetailed, landPrDetailed, landTreeDetailed, type Pipeline, readbackTree, type ReadbackDeps, rebaseOnto, type RebaseOutcome, waitMergeable } from "./land.ts";
-import { checkTree, lint, summarizeDraftDir, summarizeDraftFile, summarizeIssue, summarizePr, summarizeTree } from "./lint.ts";
+import { checkTree, isDynamicFindingChild, lint, summarizeDraftDir, summarizeDraftFile, summarizeIssue, summarizePr, summarizeTree } from "./lint.ts";
 import { checkPrMergeReady, packCoverage, prMergeReadyDetail, transitPackProblems, type TreeDeps, treeStatus } from "./merge.ts";
 import { err, FACES, templateOf } from "./model.ts";
 import { splitJsonFlag } from "./output.ts";
@@ -425,6 +425,71 @@ describe("tree check", () => {
       "#4 #3 不在总体验收任何一条结果的「经由」里：每个实现 child 都要由某项功能 e2e 覆盖",
     ]);
   });
+
+  test("isDynamicFindingChild distinguishes runtime dynamic findings from planned children and 发现成组", () => {
+    const finding = standard({ role: "发现" });
+    const owner = standard({ role: "owner" });
+    expect(isDynamicFindingChild("根因扩散", "standard", finding)).toBe(true);
+    expect(isDynamicFindingChild("新能力", "standard", finding)).toBe(true);
+    expect(isDynamicFindingChild("外部变更", "standard", finding)).toBe(true);
+    expect(isDynamicFindingChild("发现成组", "standard", finding)).toBe(false);
+    expect(isDynamicFindingChild("追溯", "standard", finding)).toBe(false);
+    expect(isDynamicFindingChild(null, "standard", finding)).toBe(false);
+    expect(isDynamicFindingChild("根因扩散", "standard", owner)).toBe(false);
+    expect(isDynamicFindingChild("根因扩散", "no-code", finding)).toBe(false);
+    expect(isDynamicFindingChild("根因扩散", "integration", finding)).toBe(false);
+  });
+
+  test("checkTree rejects out-of-plan or Repo-mismatched dynamic 发现 children while accepting in-plan dynamic findings and cross-repo 发现成组", () => {
+    const libRepo = { owner: "acme", name: "lib" };
+    const otherRepo = { owner: "acme", name: "other" };
+    const atRepo = (r: { owner: string; name: string }, n: number, text: string) => ({
+      ref: { repo: r, number: n },
+      repo: r,
+      label: `${r.owner}/${r.name}#${n}`,
+      text,
+    });
+    const ownerApp = atRepo(repo, 2, standard({ role: "owner", context: ["- **Repo**: acme/app", "- **Anchors**: a.ts"] }));
+    const followerLib = atRepo(
+      libRepo,
+      3,
+      standard({ role: "跟随", deps: ["- Depends on: acme/app#2"], context: ["- **Repo**: acme/lib", "- **Anchors**: b.ts"] }),
+    );
+    const integ = atRepo(repo, 4, integrationText(["acme/app#2", "acme/lib#3"], "acme/app#2 acme/lib#3", "acme/app#2, acme/lib#3"));
+    const inPlanFinding = atRepo(libRepo, 5, standard({ role: "发现", context: ["- **Repo**: acme/lib", "- **Anchors**: c.ts"] }));
+    const outOfPlanFinding = atRepo(otherRepo, 6, standard({ role: "发现", context: ["- **Repo**: acme/other", "- **Anchors**: d.ts"] }));
+    const mismatchFinding = atRepo(repo, 7, standard({ role: "发现", context: ["- **Repo**: acme/lib", "- **Anchors**: e.ts"] }));
+
+    const ok = checkTree(atRepo(repo, 1, rootText("根因扩散")), [ownerApp, followerLib, integ, inPlanFinding], (r) => `${r.repo.owner}/${r.repo.name}#${r.number}`);
+    expect(ok.diagnostics.filter((d) => d.severity === "error")).toEqual([]);
+
+    const outOfPlan = checkTree(
+      atRepo(repo, 1, rootText("根因扩散")),
+      [ownerApp, followerLib, integ, outOfPlanFinding],
+      (r) => `${r.repo.owner}/${r.repo.name}#${r.number}`,
+    );
+    expect(outOfPlan.diagnostics.filter((d) => d.severity === "error").map((d) => `${d.where} ${d.message}`)).toEqual([
+      "acme/other#6 运行时动态发现单禁止跨仓挂入未计划仓库 acme/other（本树计划仓库：acme/app、acme/lib）",
+    ]);
+
+    const mismatch = checkTree(
+      atRepo(repo, 1, rootText("根因扩散")),
+      [ownerApp, followerLib, integ, mismatchFinding],
+      (r) => `${r.repo.owner}/${r.repo.name}#${r.number}`,
+    );
+    expect(mismatch.diagnostics.filter((d) => d.severity === "error").map((d) => `${d.where} ${d.message}`)).toEqual([
+      "acme/app#7 运行时动态发现单的上下文 **Repo**（acme/lib）必须与所在仓（acme/app）一致",
+    ]);
+
+    const groupedOther = atRepo(otherRepo, 8, standard({ role: "发现", context: ["- **Repo**: acme/other", "- **Anchors**: f.ts"] }));
+    const groupedInteg = atRepo(repo, 9, integrationText(["acme/other#8"], "acme/other#8", "acme/other#8"));
+    const groupedOk = checkTree(
+      atRepo(repo, 1, rootText("发现成组")),
+      [groupedOther, groupedInteg],
+      (r) => `${r.repo.owner}/${r.repo.name}#${r.number}`,
+    );
+    expect(groupedOk.diagnostics.filter((d) => d.severity === "error")).toEqual([]);
+  });
 });
 
 describe("draft lint", () => {
@@ -482,6 +547,15 @@ describe("lint of a single issue root", () => {
     }
     const tree = summarizeIssue(issueData(rootText("根因扩散")));
     expect([tree.subkind, tree.diagnostics]).toEqual(["root", []]);
+  });
+
+  test("summarizeIssue reports an error when a single-issue root carries cross-repo sub-issues", () => {
+    const crossSub = { ref: { repo: { owner: "acme", name: "other" }, number: 19 }, state: "OPEN" as const, title: "upstream bug" };
+    const res = summarizeIssue(issueData(standard(), { subIssues: [sub(8), crossSub] }));
+    const errs = res.diagnostics.filter((d) => d.severity === "error");
+    expect(errs).toHaveLength(1);
+    expect(errs[0]?.where).toBe("acme/other#19");
+    expect(errs[0]?.message).toContain("禁止挂载跨仓 sub-issue");
   });
 
   test("a discovery child hanging under a single issue root lints as a child without looking at the parent's template", () => {
@@ -2268,6 +2342,46 @@ describe("transit status of a single issue root", () => {
     expect(messages((await treeStatus(broken.root.ref, broken.deps)).blocking)).toEqual(["正文不合契约：先 ghc lint 修复"]);
   });
 
+  test("treeStatus blocks cross-repo sub-issues on single-issue roots and out-of-plan dynamic findings on trees without expanding repos", async () => {
+    const other = { owner: "acme", name: "other" };
+    const crossSub = subIssue(8, {
+      ref: { repo: other, number: 8 },
+      body: standard({ role: "发现", form: "集成", context: ["- **Repo**: acme/other", "- **Anchors**: a.ts"] }),
+    });
+    const single = setup({ text: NO_CODE, subs: [crossSub], merged: [7, 8], pr: GREEN });
+    const singleStatus = await treeStatus(single.root.ref, single.deps);
+    expect(singleStatus.repos).toEqual([repo]);
+    expect(singleStatus.blocking.some((p) => p.where === "acme/other#8" && p.message.includes("禁止挂载跨仓 sub-issue"))).toBe(true);
+
+    const ownerSub = subIssue(10, {
+      body: standard({ role: "owner", form: "集成", context: ["- **Repo**: acme/app", "- **Anchors**: a.ts"] }),
+    });
+    const rogueFinding = subIssue(11, {
+      ref: { repo: other, number: 11 },
+      body: standard({ role: "发现", form: "集成", context: ["- **Repo**: acme/other", "- **Anchors**: b.ts"] }),
+    });
+    const mismatchFinding = subIssue(12, {
+      body: standard({ role: "发现", form: "集成", context: ["- **Repo**: acme/other", "- **Anchors**: c.ts"] }),
+    });
+    const integ = subIssue(9, {
+      body: integrationText(["acme/app#10"], "acme/app#10", "acme/app#10"),
+    });
+    const tree = setup({
+      text: rootText("根因扩散"),
+      subs: [ownerSub, integ, rogueFinding, mismatchFinding],
+      merged: [10, 11, 12],
+      pr: GREEN,
+    });
+    const treeRes = await treeStatus(
+      tree.root.ref,
+      { ...tree.deps, integrationMerges: async () => ({ problems: [] }) },
+      { deferEvidence: true },
+    );
+    expect(treeRes.repos).toEqual([repo]);
+    expect(treeRes.blocking.some((p) => p.where === "acme/other#11" && p.message.includes("未计划仓库"))).toBe(true);
+    expect(treeRes.blocking.some((p) => p.where === "acme/app#12" && p.message.includes("必须与所在仓"))).toBe(true);
+  });
+
   describe("land --tree", () => {
     type States = Record<number, readonly ("OPEN" | "CLOSED")[]>;
 
@@ -2658,8 +2772,38 @@ describe("transit status of a single issue root", () => {
     });
 
     test("landTreeDetailed executes pivot-first direct repos, renews near-expiry leases via keepalive, and burst-commits all label PRs in one enqueueOnly call", async () => {
-      const libSub = subIssue(8, { ref: { repo: lib, number: 8 }, body: NO_CODE });
-      const s = setup({ text: NO_CODE, subs: [libSub], merged: [7, 8], pr: GREEN });
+      const appSub = subIssue(10, {
+        body: standard({ role: "发现", form: "集成", context: ["- **Repo**: acme/app", "- **Anchors**: a.ts"] }),
+      });
+      const libSub = subIssue(8, {
+        ref: { repo: lib, number: 8 },
+        body: standard({ role: "发现", form: "集成", context: ["- **Repo**: acme/lib", "- **Anchors**: b.ts"] }),
+      });
+      const integBodyText = integrationText(["acme/app#10", "acme/lib#8"], "acme/app#10 acme/lib#8", "acme/app#10, acme/lib#8").replace(
+        "## 影响范围\n- gui",
+        "## 影响范围\n- agent-config",
+      );
+      const parsedInteg = parseIssue(integBodyText, { repo, hasParent: true }).value;
+      if (parsedInteg === null || parsedInteg.kind !== "integration") throw new Error("invalid integration fixture");
+      const integRecord: EvidenceRecord = {
+        ...sessionRecord(firstOutcome(parsedInteg), HEAD),
+        issue: "acme/app#9",
+        kind: "新",
+        checkouts: [
+          { repo: "acme/app", path: "/w/app", head: HEAD, patchId: P1, cleanBefore: true, cleanAfter: true },
+          { repo: "acme/lib", path: "/w/lib", head: HEAD, patchId: P1, cleanBefore: true, cleanAfter: true },
+        ],
+      };
+      const integCheck = await checkEvidence(
+        subIssue(9, { body: integBodyText }),
+        parsedInteg,
+        [integRecord],
+        { kind: "integration", merges: [] },
+        { patch: P1, base: null },
+      );
+      const integPackComment = comment(99, "2026-11-03T02:00:00Z", renderPack(toPack(integCheck, "2026-11-03T02:00:00Z"), [], integCheck));
+      const integSub = subIssue(9, { body: integBodyText, comments: [integPackComment] });
+      const s = setup({ text: rootText("发现成组"), subs: [appSub, libSub, integSub], merged: [8, 10], pr: GREEN });
       const appPrRef: Ref = { repo, number: 90 };
       const libPrRef: Ref = { repo: lib, number: 91 };
       const nowMs = Date.parse("2026-12-16T12:00:00Z");
@@ -2671,6 +2815,8 @@ describe("transit status of a single issue root", () => {
         libOver: Partial<PrData>,
       ): TreeDeps => ({
         ...s.deps,
+        branchHead: async () => HEAD,
+        integrationMerges: async () => ({ problems: [] }),
         prsFrom: async (r, _head, state) => {
           if (state !== "open") return [];
           return r.name === "lib" ? [libPrRef] : [appPrRef];
@@ -2689,15 +2835,15 @@ describe("transit status of a single issue root", () => {
           }
           return {
             ...base,
-            body: `Tree acme/app#7\n\n## 摘要\nx\n\n## 关闭\n\nCloses acme/app#7\n`,
-            closingIssues: [s.root.ref],
+            body: `Tree acme/app#7\n\n## 摘要\nx\n\n## 关闭\n\nCloses acme/app#7\nCloses acme/app#10\nCloses acme/app#9\n`,
+            closingIssues: [s.root.ref, appSub.ref, integSub.ref],
             ...appOver,
           };
         },
       });
 
       const burstOps: string[] = [];
-      const hBurst = landHarness({ 7: ["CLOSED"], 8: ["CLOSED"] });
+      const hBurst = landHarness({ 7: ["CLOSED"], 8: ["CLOSED"], 9: ["CLOSED"], 10: ["CLOSED"] });
       const burstOutcome = await landTreeDetailed(
         s.root.ref,
         { ...options, enqueueOnly: true },
@@ -2750,7 +2896,7 @@ describe("transit status of a single issue root", () => {
       ]);
 
       const pivotOps: string[] = [];
-      const hPivotFail = landHarness({ 7: ["CLOSED"], 8: ["CLOSED"] });
+      const hPivotFail = landHarness({ 7: ["CLOSED"], 8: ["CLOSED"], 9: ["CLOSED"], 10: ["CLOSED"] });
       const pivotBlocked = await landTreeDetailed(
         s.root.ref,
         { ...options, enqueueOnly: true },

@@ -3,13 +3,13 @@
 import { readdir } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
 import { getIssue, getPr, hasGhcLabel, type IssueData, objectKind, type PrData } from "./github.ts";
-import { type IssueBody, isRootText, issueKindOf, parseIssue, parseRoot, roleOf } from "./issue.ts";
+import { codeRepo, type IssueBody, type IssueKind, isRootText, issueKindOf, parseIssue, parseRoot, roleOf } from "./issue.ts";
 import { parseDoc } from "./markdown.ts";
-import { type Diagnostic, err, rolesFor } from "./model.ts";
+import { type Diagnostic, err, rolesFor, type Shape } from "./model.ts";
 import { type CommandStatus, type JsonEnvelope, writeJson } from "./output.ts";
 import { checkBody, checkIdentity, checkNoCode, checkPlacement, checkTreePr } from "./pr.ts";
 import { run, UsageError } from "./proc.ts";
-import { type Ref, type Repo, refKey, repoFromRemote, sameRef } from "./ref.ts";
+import { type Ref, type Repo, refKey, repoFromRemote, repoKey, sameRef, sameRepo } from "./ref.ts";
 
 export type LintSummary = {
   readonly kind: "issue" | "pr" | "tree";
@@ -56,6 +56,25 @@ function summarizeText(node: Node, hasParent: boolean, isRoot: boolean): LintSum
   return { kind: "issue", ref: node.label, subkind: kind, checked, diagnostics: [...parsed.diagnostics] };
 }
 
+export function isDynamicFindingChild(shape: Shape | null, kind: IssueKind, text: string): boolean {
+  return shape !== null && shape !== "追溯" && shape !== "发现成组" && kind === "standard" && roleOf(text) === "发现";
+}
+
+export function plannedReposOfTree(
+  rootRepo: Repo,
+  shape: Shape | null,
+  children: readonly { readonly repo: Repo; readonly text: string; readonly kind?: IssueKind }[],
+): Repo[] {
+  const repos: Repo[] = [rootRepo];
+  for (const child of children) {
+    const kind = child.kind ?? issueKindOf(parseDoc(child.text)).kind;
+    if (isDynamicFindingChild(shape, kind, child.text)) continue;
+    const target = codeRepo(child.text, child.repo);
+    if (!repos.some((r) => sameRepo(r, target))) repos.push(target);
+  }
+  return repos;
+}
+
 export function summarizeIssue(issue: IssueData): LintSummary {
   if (!hasGhcLabel(issue.labels)) {
     return {
@@ -67,7 +86,23 @@ export function summarizeIssue(issue: IssueData): LintSummary {
       skipped: "unlabeled",
     };
   }
-  return summarizeText({ ref: issue.ref, repo: issue.ref.repo, label: refKey(issue.ref), text: issue.body }, issue.parent !== null, isRootText(issue.body));
+  const isRoot = isRootText(issue.body);
+  const summary = summarizeText({ ref: issue.ref, repo: issue.ref.repo, label: refKey(issue.ref), text: issue.body }, issue.parent !== null, isRoot);
+  if (isRoot || issue.subIssues.length === 0) return summary;
+  const expectedRepo = codeRepo(issue.body, issue.ref.repo);
+  const crossRepoDiags = issue.subIssues
+    .filter((s) => !sameRepo(s.ref.repo, expectedRepo))
+    .map((s) =>
+      err(
+        refKey(s.ref),
+        `单 issue 根（${refKey(issue.ref)}，代码仓 ${repoKey(expectedRepo)}）禁止挂载跨仓 sub-issue ${refKey(s.ref)}；请在目标仓创建独立顶层 issue 并通过 Depends on 等待`,
+      ),
+    );
+  if (crossRepoDiags.length === 0) return summary;
+  return {
+    ...summary,
+    diagnostics: [...summary.diagnostics, ...crossRepoDiags],
+  };
 }
 
 export type PrLintDeps = {
@@ -156,12 +191,39 @@ export function checkTree(root: Node, nodes: readonly Node[], name: (r: Ref) => 
   checked.push(`${children.length} 个 child 正文`);
   const allowed = rolesFor(shape);
   const owners = children.filter((c) => roleOf(c.node.text) === "owner");
+  const kindOf = (c: Child): IssueKind => c.body?.kind ?? issueKindOf(parseDoc(c.node.text)).kind;
+  const isDynamicFinding = (c: Child): boolean => isDynamicFindingChild(shape, kindOf(c), c.node.text);
+  const plannedRepos = plannedReposOfTree(
+    root.repo,
+    shape,
+    children.map((c) => ({ repo: c.node.repo, text: c.node.text, kind: kindOf(c) })),
+  );
   for (const c of children) {
     const role = roleOf(c.node.text);
     if (c.body?.kind !== "standard" || role === null) continue;
     if (!allowed.includes(role) && role !== "发现") d.push(err(c.node.label, `树形 ${shape} 的 child 角色只能是 ${allowed.join("、")}（当前 ${role}）`));
     if (role === "跟随" && !c.body.deps.dependsOn.some((r) => owners.some((o) => sameRef(o.node.ref, r)))) {
       d.push(err(c.node.label, "跟随的 child 要 Depends on 本树的一个 owner child"));
+    }
+  }
+  for (const c of children) {
+    if (!isDynamicFinding(c)) continue;
+    const cRepo = codeRepo(c.node.text, c.node.repo);
+    if (!sameRepo(c.node.repo, cRepo)) {
+      d.push(
+        err(
+          c.node.label,
+          `运行时动态发现单的上下文 **Repo**（${repoKey(cRepo)}）必须与所在仓（${repoKey(c.node.repo)}）一致`,
+        ),
+      );
+    }
+    if (!plannedRepos.some((r) => sameRepo(r, cRepo))) {
+      d.push(
+        err(
+          c.node.label,
+          `运行时动态发现单禁止跨仓挂入未计划仓库 ${repoKey(cRepo)}（本树计划仓库：${plannedRepos.map(repoKey).join("、")}）`,
+        ),
+      );
     }
   }
   if ((shape === "根因扩散" || shape === "新能力") && owners.length === 0) d.push(err(root.label, `树形 ${shape} 至少要有一个角色为 owner 的 child`));
@@ -174,7 +236,6 @@ export function checkTree(root: Node, nodes: readonly Node[], name: (r: Ref) => 
   const integ = integrations[0];
   const ib = integ?.body;
   if (integ === undefined || ib === null || ib === undefined || ib.kind !== "integration") return { checked, diagnostics: d };
-  const isDynamicFinding = (c: Child): boolean => shape !== "发现成组" && c.body?.kind === "standard" && roleOf(c.node.text) === "发现";
   const others = children.filter((c) => c !== integ);
   const il = integ.node.label;
   for (const c of others) {

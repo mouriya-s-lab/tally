@@ -1660,4 +1660,267 @@ for (;;) {
 			await rig.cleanup();
 		}
 	});
+
+	test("priority entries parse backward-compatibly, upgrade monotonically, auto-detect bug label in preflight, and show in CLI queue ls", async () => {
+		const dataDir = dir("priority-codec-cli");
+		const legacyParsed = parsePoolState({
+			version: POOL_STATE_VERSION,
+			maxParallel: 2,
+			updatedAt: 100,
+			entries: [
+				{
+					rootKey: "acme/app#1",
+					after: [],
+					resources: [],
+					launch: EMPTY_LAUNCH,
+					enqueuedAt: 100,
+					status: "queued",
+					startedAt: null,
+					pausedForResource: null,
+					pausedForResourceAt: null,
+					lastReason: null,
+					updatedAt: 100,
+				},
+			],
+		});
+		expect(legacyParsed.ok).toBe(true);
+		if (!legacyParsed.ok) throw new Error(legacyParsed.error);
+		expect(legacyParsed.value.entries[0]?.priority).toBe(false);
+
+		const badPriority = parsePoolState({
+			version: POOL_STATE_VERSION,
+			maxParallel: 2,
+			updatedAt: 100,
+			entries: [
+				{
+					rootKey: "acme/app#1",
+					priority: "yes",
+					after: [],
+					resources: [],
+					launch: EMPTY_LAUNCH,
+					enqueuedAt: 100,
+					status: "queued",
+					startedAt: null,
+					pausedForResource: null,
+					pausedForResourceAt: null,
+					lastReason: null,
+					updatedAt: 100,
+				},
+			],
+		});
+		expect(badPriority.ok).toBe(false);
+
+		const first = await enqueuePoolEntry({ dataDir, reference: "acme/app#10", now: () => 100 });
+		expect(first.ok && first.value.entry.priority).toBe(false);
+		const upgraded = await enqueuePoolEntry({ dataDir, reference: "acme/app#10", priority: true, now: () => 200 });
+		expect(upgraded.ok && upgraded.value.entry.priority).toBe(true);
+		const kept = await enqueuePoolEntry({ dataDir, reference: "acme/app#10", now: () => 300 });
+		expect(kept.ok && kept.value.entry.priority).toBe(true);
+
+		const bugGraph: TallyGraph = {
+			root: makeRef(20),
+			rootKey: "acme/app#20",
+			rootTitle: "Urgent bug",
+			rootState: "OPEN",
+			rootLabels: ["ghc", "BUG"],
+			rootBody: "",
+			rootDependsOn: [],
+			isTree: false,
+			transitBranch: "tree/acme-app-20",
+			repos: [{ owner: "acme", name: "app" }],
+			plannedRepos: [{ owner: "acme", name: "app" }],
+			nodes: [],
+			integrationNode: null,
+			lintErrors: [],
+		};
+		const preflightBug = await preflightQueueAdd({
+			dataDir,
+			reference: "acme/app#20",
+			cliLaunch: EMPTY_LAUNCH,
+			deps: { loadGraph: async () => bugGraph },
+		});
+		expect(preflightBug.ok).toBe(true);
+		if (!preflightBug.ok) throw new Error(preflightBug.error);
+		expect(preflightBug.value.priority).toBe(true);
+
+		const preflightFlag = await preflightQueueAdd({
+			dataDir,
+			reference: "acme/app#21",
+			cliPriority: true,
+			cliLaunch: EMPTY_LAUNCH,
+			skipPreflight: true,
+		});
+		expect(preflightFlag.ok).toBe(true);
+		if (!preflightFlag.ok) throw new Error(preflightFlag.error);
+		expect(preflightFlag.value.priority).toBe(true);
+
+		const configPath = join(dataDir, "conductor.yml");
+		writeFileSync(configPath, `dataDir: ${JSON.stringify(dataDir)}\nlauncher:\n  linkPort: 1\n`);
+		const cliAdd = await runCli(["queue", "add", "acme/app#30", "--priority", "--config", configPath, "--json"]);
+		expect(cliAdd.code).toBe(0);
+		expect(JSON.parse(cliAdd.stdout).entry.priority).toBe(true);
+
+		const cliLs = await runCli(["queue", "ls", "--config", configPath]);
+		expect(cliLs.code).toBe(0);
+		expect(cliLs.stdout).toContain("acme/app#30\tstatus=queued\tpriority=true");
+	});
+
+	test("priority bug entry uses express slot headroom while maxParallel is full of waiting_merge_queue tasks, wakes discoverer, and wins resource contention over non-priority entries", async () => {
+		const dataDir = dir("priority-headroom-and-resource");
+		const rig = createFakeDaemonRig(dataDir);
+		const closedIssues = new Set<string>();
+		const isIssueClosed = async (r: Ref): Promise<boolean> => closedIssues.has(refKey(r));
+		const completeRef = async (r: Ref): Promise<void> => {
+			const key = refKey(r);
+			const id = agendaIdForRef(r);
+			const running = rig.active.get(key);
+			if (running !== undefined) {
+				await running.lock.release();
+				rig.active.delete(key);
+			}
+			await purgeAgenda(dataDir, id);
+			closedIssues.add(key);
+		};
+
+		try {
+			await setPoolMaxParallel({ dataDir, maxParallel: 2, now: () => 10 });
+
+			const reg1Ref = makeRef(1);
+			const reg2Ref = makeRef(2);
+			const discovererRef = makeRef(3);
+			const regQueuedRef = makeRef(4);
+			const bugRef = makeRef(99, "acme", "other");
+
+			await enqueuePoolEntry({ dataDir, reference: refKey(reg1Ref), now: () => 20 });
+			await enqueuePoolEntry({ dataDir, reference: refKey(reg2Ref), now: () => 30 });
+
+			const boot = await reconcilePool({
+				dataDir,
+				spawn: rig.spawn,
+				pause: rig.pause,
+				isIssueClosed,
+				now: () => 40,
+			});
+			expect(boot.ok).toBe(true);
+			expect(rig.spawned).toEqual(["acme/app#1", "acme/app#2"]);
+
+			for (const r of [reg1Ref, reg2Ref]) {
+				const st = makeState(r.number);
+				await saveAgendaState(dataDir, {
+					...st,
+					transit: {
+						...st.transit,
+						stage: { kind: "waiting_merge_queue", prs: [`acme/app#${r.number + 100} (label:queued_for_turn)`] },
+						updatedAt: 45,
+					},
+				});
+			}
+
+			const discId = agendaIdForRef(discovererRef);
+			const discState = parkAgendaForExternalDeps(makeState(3), [refKey(bugRef)], "waiting on bug fix", 50);
+			await saveAgendaState(dataDir, discState);
+			await enqueuePoolEntry({ dataDir, reference: refKey(discovererRef), after: [refKey(bugRef)], now: () => 50 });
+			await enqueuePoolEntry({ dataDir, reference: refKey(regQueuedRef), now: () => 55 });
+			await enqueuePoolEntry({ dataDir, reference: refKey(bugRef), priority: true, now: () => 60 });
+
+			const expressTick = await reconcilePool({
+				dataDir,
+				spawn: rig.spawn,
+				pause: rig.pause,
+				isIssueClosed,
+				now: () => 70,
+			});
+			expect(expressTick.ok).toBe(true);
+			if (!expressTick.ok) throw new Error(expressTick.error);
+			expect(expressTick.value.activeCount).toBe(3);
+			expect(rig.spawned).toEqual(["acme/app#1", "acme/app#2", "acme/other#99"]);
+			expect(expressTick.value.state.entries.find((e) => e.rootKey === "acme/other#99")?.status).toBe("running");
+			expect(expressTick.value.state.entries.find((e) => e.rootKey === "acme/app#4")?.status).toBe("queued");
+			expect(expressTick.value.state.entries.find((e) => e.rootKey === "acme/app#4")?.lastReason).toContain("waiting for slot");
+			expect(expressTick.value.state.entries.find((e) => e.rootKey === "acme/app#3")?.status).toBe("waiting_external_deps");
+
+			await completeRef(bugRef);
+			await completeRef(reg2Ref);
+
+			const wakeTick = await reconcilePool({
+				dataDir,
+				spawn: rig.spawn,
+				pause: rig.pause,
+				isIssueClosed,
+				now: () => 100,
+			});
+			expect(wakeTick.ok).toBe(true);
+			if (!wakeTick.ok) throw new Error(wakeTick.error);
+			expect(wakeTick.value.actions.some((a) => a.kind === "removed" && a.rootKey === "acme/other#99")).toBe(true);
+			expect(wakeTick.value.actions.some((a) => a.kind === "started" && a.rootKey === "acme/app#3")).toBe(true);
+			expect(wakeTick.value.state.entries.find((e) => e.rootKey === "acme/app#3")?.status).toBe("running");
+			const wokenDisc = await loadAgendaState(dataDir, discId);
+			expect(wokenDisc.ok && wokenDisc.value?.status).toBe("running");
+			expect(wokenDisc.ok && wokenDisc.value?.waitingOn).toEqual([]);
+
+			const resDir = dir("priority-resource-contention");
+			const resRig = createFakeDaemonRig(resDir);
+			try {
+				await setPoolMaxParallel({ dataDir: resDir, maxParallel: 2, now: () => 10 });
+				expect((await enqueuePoolEntry({ dataDir: resDir, reference: "acme/app#50", resources: ["soroic"], now: () => 20 })).ok).toBe(true);
+				expect((await enqueuePoolEntry({ dataDir: resDir, reference: "acme/app#51", resources: ["soroic"], now: () => 30 })).ok).toBe(true);
+				const holderTick = await reconcilePool({
+					dataDir: resDir,
+					spawn: resRig.spawn,
+					pause: resRig.pause,
+					isIssueClosed: async () => false,
+					now: () => 40,
+				});
+				expect(holderTick.ok).toBe(true);
+				expect(resRig.spawned).toEqual(["acme/app#50"]);
+
+				expect(
+					(
+						await enqueuePoolEntry({
+							dataDir: resDir,
+							reference: "acme/other#52",
+							resources: ["soroic"],
+							priority: true,
+							now: () => 50,
+						})
+					).ok,
+				).toBe(true);
+
+				const blockedWhileHeld = await reconcilePool({
+					dataDir: resDir,
+					spawn: resRig.spawn,
+					pause: resRig.pause,
+					isIssueClosed: async () => false,
+					now: () => 60,
+				});
+				expect(blockedWhileHeld.ok).toBe(true);
+				if (!blockedWhileHeld.ok) throw new Error(blockedWhileHeld.error);
+				expect(resRig.spawned).toEqual(["acme/app#50"]);
+				expect(blockedWhileHeld.value.state.entries.find((e) => e.rootKey === "acme/other#52")?.lastReason).toContain(
+					"waiting on resource soroic (held by acme/app#50)",
+				);
+
+				await resRig.completeAndPurge(50);
+				const raceTick = await reconcilePool({
+					dataDir: resDir,
+					spawn: resRig.spawn,
+					pause: resRig.pause,
+					isIssueClosed: async () => false,
+					now: () => 80,
+				});
+				expect(raceTick.ok).toBe(true);
+				if (!raceTick.ok) throw new Error(raceTick.error);
+				expect(resRig.spawned).toEqual(["acme/app#50", "acme/other#52"]);
+				expect(raceTick.value.state.entries.find((e) => e.rootKey === "acme/other#52")?.status).toBe("running");
+				expect(raceTick.value.state.entries.find((e) => e.rootKey === "acme/app#51")?.status).toBe("queued");
+				expect(raceTick.value.state.entries.find((e) => e.rootKey === "acme/app#51")?.lastReason).toContain(
+					"waiting on resource soroic (held by acme/other#52)",
+				);
+			} finally {
+				await resRig.cleanup();
+			}
+		} finally {
+			await rig.cleanup();
+		}
+	});
 });

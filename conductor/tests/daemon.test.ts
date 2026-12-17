@@ -33,7 +33,7 @@ import type { TallyContractPort } from "../src/ports/tally-contract.ts";
 import { createWorktreeManager, type WorktreeManager } from "../src/ports/worktrees.ts";
 import { haltAgenda, resumeAgendas, spawnDetachedConductor } from "../src/runtime/cli.ts";
 import { runAgendaDaemon } from "../src/runtime/daemon.ts";
-import { loadPoolState } from "../src/runtime/pool.ts";
+import { enqueuePoolEntry, loadPoolState } from "../src/runtime/pool.ts";
 import {
 	type AgendaEvent,
 	agendaDir,
@@ -3371,6 +3371,7 @@ for await (const chunk of Bun.stdin.stream()) {
 		const standaloneCalls: {
 			readonly repo: Repo;
 			readonly title: string;
+			readonly bug?: boolean;
 			readonly forbidDependsOn?: ReadonlySet<string>;
 		}[] = [];
 		const deliverPort = contract({
@@ -3381,7 +3382,7 @@ for await (const chunk of Bun.stdin.stream()) {
 				throw new Error("createChildIssue must not be called for cross-repo attempts");
 			},
 			createStandaloneIssue: async (input) => {
-				standaloneCalls.push({ repo: input.repo, title: input.title, forbidDependsOn: input.forbidDependsOn });
+				standaloneCalls.push({ repo: input.repo, title: input.title, bug: input.bug, forbidDependsOn: input.forbidDependsOn });
 				if (repoKey(input.repo) === "third/readonly") {
 					throw new Error("gh: HTTP 403 Resource not accessible by integration (ensureLabel)");
 				}
@@ -3425,6 +3426,8 @@ for await (const chunk of Bun.stdin.stream()) {
 		expect(childCalls).toBe(0);
 		expect(deliverGraph.repos).toEqual([repo]);
 		expect(standaloneCalls).toHaveLength(2);
+		expect(standaloneCalls[0]?.bug).toBe(true);
+		expect(standaloneCalls[1]?.bug).toBe(true);
 		expect(standaloneCalls[1]?.forbidDependsOn?.has("acme/app#7")).toBe(true);
 		expect(deliverEvents.filter((e) => e.kind === "upstream_issue_filed")).toHaveLength(1);
 		expect(deliverEvents.find((e) => e.kind === "upstream_issue_filed")?.detail).toBe("acme/other#22");
@@ -3455,6 +3458,7 @@ for await (const chunk of Bun.stdin.stream()) {
 		const upEntry = deliverPool.value.entries.find((e) => e.rootKey === "acme/other#22");
 		const discEntry = deliverPool.value.entries.find((e) => e.rootKey === "acme/app#7");
 		expect(upEntry).toBeDefined();
+		expect(upEntry?.priority).toBe(true);
 		expect(upEntry?.resources).toEqual([]);
 		expect(upEntry?.launch.workspace).toBe("/tmp/ws");
 		expect(upEntry?.launch.env).toEqual({ BASE_ENV: "yes", UPSTREAM_ONLY: "1" });
@@ -3529,7 +3533,7 @@ for await (const chunk of Bun.stdin.stream()) {
 		const accPool = await loadPoolState(rAcc.dataDir);
 		expect(accPool.ok).toBe(true);
 		if (!accPool.ok) throw new Error(accPool.error);
-		expect(accPool.value.entries.find((e) => e.rootKey === "acme/other#99")).toBeDefined();
+		expect(accPool.value.entries.find((e) => e.rootKey === "acme/other#99")?.priority).toBe(true);
 		expect(accPool.value.entries.find((e) => e.rootKey === "acme/app#7")?.after).toEqual(["acme/other#99"]);
 	}, 60_000);
 
@@ -3912,6 +3916,199 @@ for await (const chunk of Bun.stdin.stream()) {
 		expect(itemRes.state.status).toBe("completed");
 		expect(itemQueried).toEqual(["acme/other#30"]);
 		expect(itemRes.state.waitingOn).toEqual([]);
+	}, 60_000);
+
+	test("tally_wait_upstream auto-promotes eligible open standalone managed issues to bug and enqueues with priority without inheriting discoverer resources", async () => {
+		const r = rig("wait-upstream-promote-bug", "submit");
+		const discovererSpec = node(7, {
+			body: "<!-- tally-conductor\nresources:\n  - soroic:acceptance\n-->\n",
+		});
+		const discovererGraph: TallyGraph = {
+			...standaloneGraph(discovererSpec),
+			rootBody: discovererSpec.body,
+		};
+
+		await enqueuePoolEntry({
+			dataDir: r.dataDir,
+			reference: "acme/other#89",
+			after: ["acme/pre#1"],
+			priority: false,
+		});
+
+		const tracePath = join(r.dir, "promote-trace.json");
+		const bin = join(r.dir, "omp-promote-upstream");
+		writeFileSync(
+			bin,
+			`#!/usr/bin/env bun
+import { mkdirSync, realpathSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+const write = (obj: unknown) => process.stdout.write(JSON.stringify(obj) + "\\n");
+const tracePath = ${JSON.stringify(tracePath)};
+const trace: Array<Record<string, unknown>> = [];
+let promptId = "";
+let buf = "";
+const dec = new TextDecoder();
+for await (const chunk of Bun.stdin.stream()) {
+	buf += dec.decode(chunk, { stream: true });
+	for (let idx = buf.indexOf("\\n"); idx !== -1; idx = buf.indexOf("\\n")) {
+		const line = buf.slice(0, idx).trim();
+		buf = buf.slice(idx + 1);
+		if (line === "") continue;
+		const msg = JSON.parse(line);
+		if (msg.type === "set_host_tools") {
+			write({ id: msg.id, type: "response", command: "set_host_tools", success: true });
+		} else if (msg.type === "get_state") {
+			write({ id: msg.id, type: "response", command: "get_state", success: true, data: { sessionId: "sess-prom", sessionFile: join(process.cwd(), "prom.jsonl") } });
+		} else if (msg.type === "prompt" && typeof msg.message === "string" && msg.message.startsWith("/wt ")) {
+			const br = msg.message.slice(4).trim();
+			const wtBase = process.env.OMP_WORKTREE_DIR ?? "/tmp";
+			mkdirSync(wtBase, { recursive: true });
+			const target = join(wtBase, "wt-pr-" + process.pid + "-" + Math.random().toString(36).slice(2, 6));
+			const res = Bun.spawnSync(["git", "-C", process.cwd(), "worktree", "add", "-b", br, "--quiet", target, "HEAD"]);
+			if (res.exitCode !== 0) throw new Error(res.stderr.toString());
+			const realWt = realpathSync(target);
+			process.chdir(realWt);
+			write({ type: "command_output", text: "Moved to worktree " + realWt + " on branch " + br + " (started)." });
+			write({ id: msg.id, type: "response", command: "prompt", success: true, data: { agentInvoked: false } });
+		} else if (msg.type === "prompt") {
+			promptId = msg.id;
+			write({ id: msg.id, type: "response", command: "prompt", success: true });
+			write({
+				type: "host_tool_call",
+				id: "tc-wait",
+				toolCallId: "tc-wait",
+				toolName: "tally_wait_upstream",
+				arguments: {
+					issues: ["acme/other#88", "acme/other#89", "acme/tree#90", "acme/unmanaged#91"],
+					reason: "waiting on existing open upstream issues",
+				},
+			});
+		} else if (msg.type === "host_tool_result") {
+			trace.push({ id: msg.id, isError: Boolean(msg.isError), text: msg.result?.content?.[0]?.text ?? "" });
+			writeFileSync(tracePath, JSON.stringify(trace));
+		} else if (msg.type === "abort") {
+			write({ id: msg.id, type: "response", command: "abort", success: true });
+			write({ type: "prompt_result", id: promptId, agentInvoked: true, status: "aborted", sessionSettled: true });
+		}
+	}
+}
+`,
+		);
+		chmodSync(bin, 0o755);
+
+		const promotedRefs: string[] = [];
+		const standalone88Body = [
+			"场景：工具行为",
+			"Session：omp sess-88",
+			"",
+			"## 原始意图",
+			"",
+			"修复上游接口。",
+			"",
+			"## 现场",
+			"",
+			"1. 入口：`cli`",
+			"   - 观察：返回 500",
+			"   - 预期：返回 200",
+			"",
+			"## 目标与原因",
+			"",
+			"修复空指针。",
+			"",
+			"## 预期结果",
+			"",
+			"- 结果 1 [改] 返回 200",
+			"",
+			"## 上下文",
+			"",
+			"- **Repo**: acme/other",
+			"",
+			"## 影响范围",
+			"",
+			"- 证明面：cli",
+			"",
+			"## 测试形态",
+			"",
+			"- e2e",
+			"",
+			"## 依赖关系",
+			"",
+			"- Depends on: acme/core#12",
+			"",
+			"<!-- tally-conductor",
+			"resources:",
+			"  - other:acceptance",
+			"env:",
+			'  DEP_ONLY: "yes"',
+			"-->",
+		].join("\n");
+
+		const standalone89Body = ["场景：工具行为", "Session：omp sess-89", "", "## 原始意图", "", "修复已有排队单。"].join("\n");
+
+		const tree90Body = ["树形：跨仓特性", "Session：omp sess-90", "", "## 原始意图", "", "多仓树根。"].join("\n");
+
+		const port = contract({
+			loadGraph: async () => discovererGraph,
+			assessItem: async () => ({ kind: "needs_implementation", pr: null, reason: "还没有 PR" }),
+			getIssue: async (target) => {
+				const k = refKey(target);
+				if (k === "acme/other#88") {
+					return issueData(target, { state: "OPEN", parent: null, labels: ["ghc"], body: standalone88Body });
+				}
+				if (k === "acme/other#89") {
+					return issueData(target, { state: "OPEN", parent: null, labels: ["ghc"], body: standalone89Body });
+				}
+				if (k === "acme/tree#90") {
+					return issueData(target, { state: "OPEN", parent: null, labels: ["ghc"], body: tree90Body });
+				}
+				if (k === "acme/unmanaged#91") {
+					return issueData(target, { state: "OPEN", parent: null, labels: [], body: "plain issue" });
+				}
+				throw new Error(`unexpected getIssue ${k}`);
+			},
+			promoteStandaloneBug: async (target) => {
+				promotedRefs.push(refKey(target));
+				return true;
+			},
+		});
+
+		const events: AgendaEvent[] = [];
+		const res = await runAgendaDaemon({
+			rootRef: discovererGraph.root,
+			dataDir: r.dataDir,
+			policy,
+			contract: port,
+			seatHost: r.seatHost(bin),
+			launch: { ...EMPTY_LAUNCH, workspace: "/tmp/ws", env: { BASE_ENV: "yes" } },
+			log: () => {},
+			onEvent: (ev) => events.push(ev),
+		});
+		expect(res.ok).toBe(true);
+		if (!res.ok) throw new Error(res.error);
+		expect(res.value.exitCode).toBe(0);
+		expect(res.value.state.status).toBe("waiting_external_deps");
+		expect(promotedRefs).toEqual(["acme/other#88", "acme/other#89"]);
+		expect(events.filter((e) => e.kind === "upstream_issue_promoted").map((e) => e.detail)).toEqual(["acme/other#88", "acme/other#89"]);
+
+		const poolLoaded = await loadPoolState(r.dataDir);
+		expect(poolLoaded.ok).toBe(true);
+		if (!poolLoaded.ok) throw new Error(poolLoaded.error);
+		const entry88 = poolLoaded.value.entries.find((e) => e.rootKey === "acme/other#88");
+		const entry89 = poolLoaded.value.entries.find((e) => e.rootKey === "acme/other#89");
+		const entry90 = poolLoaded.value.entries.find((e) => e.rootKey === "acme/tree#90");
+		const entry91 = poolLoaded.value.entries.find((e) => e.rootKey === "acme/unmanaged#91");
+		expect(entry88).toBeDefined();
+		expect(entry88?.priority).toBe(true);
+		expect(entry88?.after).toEqual(["acme/core#12"]);
+		expect(entry88?.resources).toEqual(["other:acceptance"]);
+		expect(entry88?.launch.workspace).toBe("/tmp/ws");
+		expect(entry88?.launch.env).toEqual({ BASE_ENV: "yes", DEP_ONLY: "yes" });
+		expect(entry89).toBeDefined();
+		expect(entry89?.priority).toBe(true);
+		expect(entry89?.after).toEqual(["acme/pre#1"]);
+		expect(entry89?.resources).toEqual([]);
+		expect(entry90).toBeUndefined();
+		expect(entry91).toBeUndefined();
 	}, 60_000);
 });
 

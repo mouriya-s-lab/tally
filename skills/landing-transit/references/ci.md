@@ -1,6 +1,6 @@
 # 中转分支 CI 转绿
 
-判据：中转 PR 在中转分支当前 HEAD 上的非 `evidence/` 检查全部 success。在标签驱动合并队列仓库，本步在拿到 `merge-queue: processing` 事务锁且自动 rebase 到最新默认分支后执行；持有 `merge-queue: processing` + `merge-queue: preparing` 期间，CI 失败或经修复交付 PR 推进分支（`synchronize`）均不释放锁、不退队。等检查用阻塞式 `gh pr checks <中转 PR> --watch`，不写 `sleep` 轮询。若中转 PR 在提交落盘后因最终步 rebase 检查失败退队，此时 `tree/*` 已在最新默认分支之上，标签队列仓库重新拿到事务锁后直接按本节修绿；修绿后仅当补丁 `u0` 因修复发生变化时，才回到 [evidence.md](evidence.md) 补采/回放过期证据。
+判据：中转 PR 在中转分支当前 HEAD 上的非 `evidence/` 检查全部 success。在标签驱动合并队列仓库，常规单在拿到 `merge-queue: processing` 事务锁且自动 rebase 到最新默认分支后执行（持有 `merge-queue: processing` + `merge-queue: preparing` 期间，CI 失败或经修复交付 PR 推进分支均不释放锁、不退队）；单仓独立 `bug` 根跳过 `preparing` 取锁，直接无锁修绿。等检查用阻塞式 `gh pr checks <中转 PR> --watch`，不写 `sleep` 轮询。若中转 PR 在提交落盘后因最终步 rebase 检查失败退队，此时 `tree/*` 已在最新默认分支之上，常规单重新拿到事务锁后（单仓 `bug` 根直接无锁）按本节修绿；修绿后仅当补丁 `u0` 因修复发生变化时，才回到 [evidence.md](evidence.md) 补采/回放过期证据。
 
 ## 1. 读失败并在本地复现
 
@@ -18,8 +18,8 @@
 3. **其他仓库（单 issue 根的非本仓，或计划树计划仓库集合之外的仓库）的新 bug（红线）**：
    - **严禁跨仓挂为当前中转根的 sub-issue**（`sub-issue` 是共享同一中转分支与 2PL 队列锁的事务成员边，跨仓挂单会扩张事务仓库集合并引发跨仓锁耦合与死锁）。
    - 先执行 `gh issue list -R <owner/repo> --state open` 核对目标仓是否已有 open issue；已有则直接等待该上游。
-   - 确无 open issue 且目标仓可交付时，按 `../../writing-issue/SKILL.md` 在目标仓创建 **`parent = null` 的独立顶层受管 issue**（独立单模板 + `--label ghc`，仅在 `原始意图`/`现场` 散文注明发现源，严禁在 `依赖关系` 反向依赖当前中转根或树内节点）。
-   - 释放当前任务持有的全部未提交队列锁（移除带 `merge-queue: preparing` 的 PR 锁），通过 `Depends on` / `tally-conductor queue add --after`（或在 conductor 席位经 `tally_file_upstream_issue` 自动入池 + `tally_wait_upstream` 放锁挂起）等待该上游独立单合入默认分支后，再重新按全序取锁并继续推进；若目标仓为无写权限的第三方外仓，按第 3 节外部阻塞上报。
+   - 确无 open issue 且目标仓可交付时，按 `../../writing-issue/SKILL.md` 在目标仓用 `ghc issue create --bug` 创建 **`parent = null` 的独立顶层受管 bug issue**（独立单模板 + `ghc` / `bug` 标签，仅在 `原始意图`/`现场` 散文注明发现源，严禁在 `依赖关系` 反向依赖当前中转根或树内节点）。
+   - 释放当前任务持有的全部未提交队列锁（移除带 `merge-queue: preparing` 的 PR 锁），通过 `Depends on` / `tally-conductor queue add --after`（或在 conductor 席位经 `tally_file_upstream_issue` 自动带 `bug` 优先入池 + `tally_wait_upstream` 提权并放锁挂起）等待该上游独立单合入默认分支后，再重新按全序取锁并继续推进；若目标仓为无写权限的第三方外仓，按第 3 节外部阻塞上报。
 
 ## 3. 止损
 

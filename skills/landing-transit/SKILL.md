@@ -9,7 +9,7 @@ description: 中转分支收口路由：中转根（单个 issue 或 Issue 树�
 
 | 步骤 | 完成判据 | 细则 |
 |---|---|---|
-| 1. 开中转 PR 并按全序取锁对齐 | 每个涉及的 repo 有一个带 `ghc` 的 open 中转 PR，`ghc lint <中转 PR>` 退出 0；全部标签队列仓库已按规范小写名升序依次拿到 `merge-queue: processing` + `merge-queue: preparing` 事务锁、完成自动 rebase 或锁内解冲突，且 `behind_by == 0`、可合并缓存已稳定 | 下节模板与队列事务 |
+| 1. 开中转 PR 并按全序取锁对齐 | 每个涉及的 repo 有一个带 `ghc` 的 open 中转 PR，`ghc lint <中转 PR>` 退出 0；常规标签队列仓库已按规范小写名升序依次拿到 `merge-queue: processing` + `merge-queue: preparing` 事务锁、完成自动 rebase 或锁内解冲突，且 `behind_by == 0`、可合并缓存已稳定；单仓独立 `bug` 根跳过 `preparing` 取锁，直接无锁进入步骤 2 | 下节模板与队列事务 |
 | 2. 锁内 CI 转绿 | 全部中转 PR 在当前 HEAD 上的非 `evidence/` 检查全部 success | [ci.md](references/ci.md) |
 | 3. 锁内采证 | 验收目标 `ghc ev check` 退出 0 且已 `ghc ev publish`（无需证据包的情形见细则） | [evidence.md](references/evidence.md) |
 | 4. 续期并突发提交落盘 | `ghc land <中转根> --tree` 先落盘 `direct` 仓、续期临近过期租约、突发提交全部标签仓事务（或入原生队列）并读回中转根与全部 sub-issue `CLOSED` | 末节 |
@@ -18,8 +18,9 @@ description: 中转分支收口路由：中转根（单个 issue 或 Issue 树�
 
 交付 PR 合入中转分支后（首个交付 PR 合入前中转分支与默认分支相同，开不了 PR），在每个涉及的 repo 开一个带 `--label ghc` 的中转 PR（head = 中转分支，base = 默认分支；不写实现说明与证据，不单审）：
 
-- **创建与取锁解耦**：`openTreePrs` 按仓库规范小写名升序创建中转 PR 且**仅打 `ghc` 标签**，不批量打 `merge-queue: preparing` + `merge-queue: ready`；随后由 `beginTransitTransaction` 按同一全序逐仓开启事务，避免跨树环路死锁。
-- **GitHub 原生 Merge Queue 或未配置队列的仓库**：创建时仅带 `--label ghc`，入队或最终步 rebase 在步骤 4（`ghc land <中转根> --tree`）执行。
+- **创建与取锁解耦**：`openTreePrs` 按仓库规范小写名升序创建中转 PR，常规单仅打 `ghc` 标签、不批量打 `merge-queue: preparing` + `merge-queue: ready`，随后由 `beginTransitTransaction` 按同一全序逐仓开启事务，避免跨树环路死锁；单仓独立 `bug` 根（带 `ghc` + `bug` 标签）创建中转 PR 时同步打上 `ghc` + `bug` 标签并走无锁快速通道（多仓树不自动同步 `bug` 标签，维持严格 2PL）。
+- **单仓 `bug` 根快速通道（免 `preparing` 锁 + Tier-0 抢占合入）**：单仓受管 `bug` 根在标签队列仓库**跳过 `merge-queue: preparing` 事务锁**，不阻塞于在途常规事务锁，直接无锁修绿 CI、解冲突（无需持有 `processing` + `preparing`）并采证发布；若在排队或持锁中途在线补打 `bug` 标签，`assessTransit` 自动释放旧的未提交 `merge-queue: preparing` 锁后直通验证。落盘时 `ghc land <中转根> --tree` 确保 PR 带 `bug` 后打 `merge-queue: ready`（不打 `preparing`），经 `mouriya-devops/merge-queue` Tier-0 抢占通道优先合入默认分支（抢占仍带 `preparing` 的未提交常规 PR，后者自动跟进 rebase 且不丢锁）。
+- **GitHub 原生 Merge Queue 或未配置队列的仓库**：创建时仅带 `--label ghc`（单仓 `bug` 根带 `ghc` + `bug`），入队或最终步 rebase 在步骤 4（`ghc land <中转根> --tree`）执行。
 
 ```markdown
 Tree <owner>/<repo>#<中转根>
@@ -47,9 +48,9 @@ Closes <owner>/<repo>#<中转根>
 
 - **中转分支的红灯归中转负责人**：中转 PR 上的任何失败检查都是这条中转分支的缺陷，由交付该中转根的会话修到绿，不区分它来自本次改动、默认分支既有失败还是 CI 与本机环境差异；不以「base 本来就红」「不是本 PR 引起」为由停下、请求裁决或等别人修。
 - **中转分支只经交付 PR 前进**：修复按 `../delivering-issues/references/pr.md` 走 issue → 交付 PR → diff 审查 → 合入中转分支，不直接向中转分支推提交；例外只有合并队列 / `ghc land` 的自动 rebase 与持锁 rebase 冲突处理。
-- **中转事务仓库集合不可运行时扩张（跨仓新 bug 红线）**：中转根的事务仓库集合在立项/建树期已固定（单 issue 根为本仓，计划树为建树期规划的计划仓库集合）。中转修 CI 或采证期间发现**其他仓库**（该集合之外的仓库）的新 bug 时，**严禁跨仓挂为当前中转根的 sub-issue**（避免跨仓锁耦合与死锁）：先查目标仓是否已有 open issue，确无 open issue 且属可交付仓库时在目标仓按 `../writing-issue/SKILL.md` 创建 `parent = null` 的独立顶层受管 issue（独立单模板 `--label ghc`，仅在 `原始意图`/`现场` 散文注明发现源，严禁在 `依赖关系` 反向依赖当前任务），随后释放当前未提交的 2PL 队列锁（移除带 `merge-queue: preparing` 的 PR 锁），经 `Depends on` / `tally-conductor queue add --after`（或 conductor 席位 `tally_file_upstream_issue` + `tally_wait_upstream`）等待该上游独立单合入默认分支后再重取锁继续。**同仓（或计划树中转阶段的树内已计划仓）** 的新发现 bug 仍走 `角色：发现` child 挂入当前根，合入同一中转分支。
-- **全仓取锁对齐、先绿后采，提交不重复采证**：标签队列仓库在全部仓按全序拿到 `merge-queue: processing` + `merge-queue: preparing` 并对齐最新默认分支前不修 CI、不采证；CI 转绿之前不采证；验收完成后提交事务时，持有锁期间默认分支未变动或最终步 rebase 保持零上下文补丁 `u0` 不变且检查通过即直接落盘，不重复采证；仅当补丁实质变化（`u0` 改变）时补采 `ghc ev check` 标出的过期项。
-- **落盘只经 `ghc land <中转根> --tree`**；落盘后暴露的缺陷另开新 issue，走新的中转分支。未打 `ghc` 标签的普通 PR 不走中转分支、不带 `merge-queue: preparing`、跳过全部契约检查，直接运行 `ghc land <PR>`（无需 `--issue`）由 `ghc` 按仓库队列配置走自动提交落盘。
+- **中转事务仓库集合不可运行时扩张（跨仓新 bug 红线）**：中转根的事务仓库集合在立项/建树期已固定（单 issue 根为本仓，计划树为建树期规划的计划仓库集合）。中转修 CI 或采证期间发现**其他仓库**（该集合之外的仓库）的新 bug 时，**严禁跨仓挂为当前中转根的 sub-issue**（避免跨仓锁耦合与死锁）：先查目标仓是否已有 open issue，确无 open issue 且属可交付仓库时在目标仓按 `../writing-issue/SKILL.md` 用 `ghc issue create --bug` 创建 `parent = null` 的独立顶层受管 bug issue（打 `ghc` + `bug` 标签，仅在 `原始意图`/`现场` 散文注明发现源，严禁在 `依赖关系` 反向依赖当前任务），随后释放当前未提交的 2PL 队列锁（移除带 `merge-queue: preparing` 的 PR 锁），经 `Depends on` / `tally-conductor queue add --after`（或 conductor 席位 `tally_file_upstream_issue` 自动带 `bug` 优先入池 + `tally_wait_upstream` 提权并放锁挂起）等待该上游独立单合入默认分支后再重取锁继续。**同仓（或计划树中转阶段的树内已计划仓）** 的新发现 bug 仍走 `角色：发现` child 挂入当前根，合入同一中转分支。
+- **全仓取锁对齐、先绿后采，提交不重复采证**：常规标签队列仓库在全部仓按全序拿到 `merge-queue: processing` + `merge-queue: preparing` 并对齐最新默认分支前不修 CI、不采证（单仓 `bug` 根免 `preparing` 锁直接进入先绿后采）；CI 转绿之前不采证；验收完成后提交事务时，持有锁期间默认分支未变动或最终步 rebase 保持零上下文补丁 `u0` 不变且检查通过即直接落盘，不重复采证；仅当补丁实质变化（`u0` 改变）时补采 `ghc ev check` 标出的过期项。
+- **落盘只经 `ghc land <中转根> --tree`**；落盘后暴露的缺陷另开新 issue，走新的中转分支。未打 `ghc` 标签的普通 PR 不走中转分支、不带 `merge-queue: preparing`、跳过全部契约检查，直接运行 `ghc land <PR>`（无需 `--issue`）由 `ghc` 按仓库队列配置走自动提交落盘；普通紧急热修 PR 打上 `bug` 标签后跑 `ghc land <PR>` 同享 `merge-queue` Tier-0 抢占通道。
 
 ## 提交事务并落盘
 
@@ -57,7 +58,7 @@ Closes <owner>/<repo>#<中转根>
 2. `ghc merge-ready <中转根> --tree` 退出 0 后运行 `ghc land <中转根> --tree`：先核对 `ghc merge-ready <中转根> --tree`，再按如下顺序提交落盘，最后读回中转根与全部 sub-issue `CLOSED`：
    - **Pivot-First（`direct` 仓优先）**：先执行无合并队列的 `direct` 仓（同组内先外仓后根仓）；若任一 `direct` 仓落盘失败，立即返回阻塞且不触碰任何标签队列仓。
    - **提交前租约续期**：在移除任何标签仓 `merge-queue: preparing` 之前，检查每个持有 `preparing + processing` 的标签仓最近活动时间（`max(headCommittedAt, 最新 <!-- merge-queue:keepalive --> 评论时间)`）；若已满 75 分钟，先发表 `<!-- merge-queue:keepalive -->` 评论续期，确保突发提交窗口内不被 watchdog 回收。
-   - **突发提交（标签驱动合并队列）**：同一次调用内按外仓优先、根仓在后的顺序，连续移除全部标签仓的 `merge-queue: preparing`（保留 `ready`/`processing`，清除残留 `action-required`），交由队列完成校验、squash 落盘并推进下一个排队 PR。
+   - **突发提交（标签驱动合并队列）**：常规事务在同一次调用内按外仓优先、根仓在后的顺序，连续移除全部标签仓的 `merge-queue: preparing`（保留 `ready`/`processing`，清除残留 `action-required`），交由队列完成校验、squash 落盘并推进下一个排队 PR；单仓 `bug` 根不带 `merge-queue: preparing`，确保 PR 已打 `bug` 标签后直接打 `merge-queue: ready`（清除残留 `action-required`）经 Tier-0 抢占合入。
    - **GitHub 原生 Merge Queue**：仓库已启用原生合并队列时，在此时入队等待队列落盘。
 3. 遇到冲突、退队或 `ghc land` 退出 1 时按原因分流：
    - **持锁自动 rebase 冲突（`preparing + processing` 仍在且 `behind_by > 0`）**：保持事务锁不释放，由 `conflict_fix` 席位（或中转负责人）在原中转分支 rebase 解冲突、本地验证、推送前复核 `processing + preparing` 仍在后 `git push --force-with-lease`，随后按步骤 2 修绿 CI、按 `ghc ev check` 补采/回放过期证据并重发，再进入步骤 4。

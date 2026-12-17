@@ -170,6 +170,7 @@ export function contract(over: Partial<TallyContractPort>): TallyContractPort {
 		assessTransit: unexpected("assessTransit"),
 		createChildIssue: unexpected("createChildIssue"),
 		createStandaloneIssue: unexpected("createStandaloneIssue"),
+		promoteStandaloneBug: async () => false,
 		openDeliveryPr: unexpected("openDeliveryPr"),
 		prLabels: async () => [],
 		prMergeable: async () => "MERGEABLE",

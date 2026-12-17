@@ -46,7 +46,7 @@ export {
   repoHasLabelMergeQueue,
   repoMergeQueueMode,
 } from "../github.ts";
-export { codeRepo } from "../issue.ts";
+export { codeRepo, isRootText, parseIssue } from "../issue.ts";
 export type { LandOutcome, TreeLandOutcome } from "../land.ts";
 export { isDynamicFindingChild, plannedReposOfTree } from "../lint.ts";
 export {

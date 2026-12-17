@@ -4,6 +4,7 @@ import { dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
 	collectExternalDependencies,
+	hasBugLabel,
 	issueState,
 	loadTallyGraph,
 	parseRef,
@@ -57,7 +58,7 @@ Usage:
   tally-conductor stop [<owner/repo#N>] [--all] [--force] [--grace-ms N] [--config PATH] [--json]
   tally-conductor logs <owner/repo#N> [--tail N] [--config PATH]
   tally-conductor config [--config PATH] [--json]
-  tally-conductor queue add <owner/repo#N> [--after <owner/repo#M>]... [--resource <tag>]... [--harness ...] [--prompts-dir DIR] [--workspace DIR] [--env K=V]... [--config PATH] [--json]
+  tally-conductor queue add <owner/repo#N> [--after <owner/repo#M>]... [--resource <tag>]... [--priority] [--harness ...] [--prompts-dir DIR] [--workspace DIR] [--env K=V]... [--config PATH] [--json]
   tally-conductor queue ls [--config PATH] [--json]
   tally-conductor queue rm <owner/repo#N> [--config PATH] [--json]
   tally-conductor queue parallel <N> [--config PATH] [--json]
@@ -82,7 +83,7 @@ type ParsedArgs = {
 function parseArgs(argv: readonly string[]): ParsedArgs {
 	const valued = new Set(["--config", "--harness", "--prompts-dir", "--workspace", "--tail", "--grace-ms", "--max-parallel"]);
 	const repeatable = new Set(["--after", "--resource"]);
-	const bools = new Set(["--once", "--json", "--all", "--force", "--help", "-h"]);
+	const bools = new Set(["--once", "--json", "--all", "--force", "--priority", "--help", "-h"]);
 	const out: ParsedArgs = { positional: [], values: new Map(), multi: new Map(), env: {}, bools: new Set() };
 	for (let i = 0; i < argv.length; i += 1) {
 		const arg = argv[i]!;
@@ -433,6 +434,7 @@ export type QueueAddPreflightDeps = {
 export type QueueAddPreflightInput = {
 	readonly dataDir: string;
 	readonly reference: string;
+	readonly cliPriority?: boolean;
 	readonly cliAfter?: readonly string[];
 	readonly cliResources?: readonly string[];
 	readonly cliLaunch: AgendaLaunch;
@@ -441,6 +443,7 @@ export type QueueAddPreflightInput = {
 };
 
 export type QueueAddPreflightOutput = {
+	readonly priority: boolean;
 	readonly after?: readonly string[];
 	readonly resources?: readonly string[];
 	readonly launch: AgendaLaunch;
@@ -455,6 +458,7 @@ export async function preflightQueueAdd(input: QueueAddPreflightInput): Promise<
 		return {
 			ok: true,
 			value: {
+				priority: Boolean(input.cliPriority),
 				...(input.cliAfter !== undefined ? { after: input.cliAfter } : {}),
 				...(input.cliResources !== undefined ? { resources: input.cliResources } : {}),
 				launch: input.cliLaunch,
@@ -529,9 +533,12 @@ export async function preflightQueueAdd(input: QueueAddPreflightInput): Promise<
 		}
 	}
 
+	const priority = Boolean(input.cliPriority) || hasBugLabel(graph.rootLabels);
+
 	return {
 		ok: true,
 		value: {
+			priority,
 			...(after !== undefined ? { after } : {}),
 			...(resources !== undefined ? { resources } : {}),
 			launch,
@@ -878,6 +885,7 @@ async function main(): Promise<number> {
 					const preflight = await preflightQueueAdd({
 						dataDir: config.dataDir,
 						reference: refArg,
+						cliPriority: args.bools.has("--priority"),
 						...(args.multi.has("--after") ? { cliAfter: args.multi.get("--after")! } : {}),
 						...(args.multi.has("--resource") ? { cliResources: args.multi.get("--resource")! } : {}),
 						cliLaunch,
@@ -890,6 +898,7 @@ async function main(): Promise<number> {
 					const added = await enqueuePoolEntry({
 						dataDir: config.dataDir,
 						reference: refArg,
+						priority: preflight.value.priority,
 						...(preflight.value.after !== undefined ? { after: preflight.value.after } : {}),
 						...(preflight.value.resources !== undefined ? { resources: preflight.value.resources } : {}),
 						launch: preflight.value.launch,
@@ -911,6 +920,7 @@ async function main(): Promise<number> {
 						process.stderr.write(`${warning}\n`);
 					}
 					const extra = [
+						finalEntry.priority ? "priority=true" : "",
 						finalEntry.after.length > 0 ? `after=${finalEntry.after.join(",")}` : "",
 						finalEntry.resources.length > 0 ? `resources=${finalEntry.resources.join(",")}` : "",
 					]
@@ -941,6 +951,7 @@ async function main(): Promise<number> {
 						const parts = [
 							e.rootKey,
 							`status=${e.status}`,
+							...(e.priority ? ["priority=true"] : []),
 							...(e.after.length > 0 ? [`after=${e.after.join(",")}`] : []),
 							...(e.resources.length > 0 ? [`resources=${e.resources.join(",")}`] : []),
 							...(e.pausedForResource !== null ? [`pausedFor=${e.pausedForResource}`] : []),

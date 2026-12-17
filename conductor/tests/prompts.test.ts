@@ -122,6 +122,18 @@ describe("built-in seat prompt contracts", () => {
 		}
 	});
 
+	test("conflict_fix prompt documents lock-free express bug fast path exemption", async () => {
+		const template = await loadPromptTemplate("conflict_fix", null);
+		const rendered = renderTemplate(template, SAMPLE_VARS.conflict_fix);
+
+		expect(rendered).toContain("Express `bug` fast path (lock-free)");
+		expect(rendered).toContain("If the PR carries the `bug` label");
+		expect(rendered).toContain("do NOT require");
+		expect(rendered).toContain("NEVER abort");
+		expect(rendered).toContain("merge-queue: action-required");
+		expect(rendered).toContain("git push --force-with-lease");
+	});
+
 	test("review seat prompt renders cleanly and never mentions tally_wait_upstream", async () => {
 		const template = await loadPromptTemplate("review", null);
 		const rendered = renderTemplate(template, SAMPLE_VARS.review);

@@ -108,6 +108,7 @@ describe("state.json through the store", () => {
 				...b,
 				status: stage.kind === "done" ? "completed" : stage.kind === "waiting_external_deps" ? "waiting_external_deps" : "paused",
 				pausedAt: stage.kind === "done" || stage.kind === "waiting_external_deps" ? null : 42,
+				resources: ["soroic:acceptance"],
 				waitingOn: stage.kind === "waiting_external_deps" ? ["acme/upstream#9", "acme/lib#4"] : [],
 				launch: {
 					configPath: "/tmp/conductor.yml",
@@ -127,6 +128,11 @@ describe("state.json through the store", () => {
 					conflictFixCycles: 1,
 					lastConflictHead: "acme/app#30@abc",
 					openPrHeads: "acme/app@abc",
+					acceptanceCycles: 2,
+					dynamicFindings: 3,
+					dynamicFindingsByRepo: { "acme/app": 2, "acme/lib": 1 },
+					upstreamIssuesFiled: 1,
+					resourceHeldSince: stage.kind === "collecting_evidence" ? 1700000000000 : null,
 					runs: { mark: "m", count: 2 },
 					lastError: "e",
 					lastSessionId: "sess",
@@ -189,15 +195,51 @@ describe("state.json through the store", () => {
 		delete withoutConflictFields.transit.conflictFixCycles;
 		delete withoutConflictFields.transit.lastConflictHead;
 		delete withoutConflictFields.transit.openPrHeads;
+		delete withoutConflictFields.transit.acceptanceCycles;
+		delete withoutConflictFields.transit.dynamicFindings;
+		delete withoutConflictFields.transit.dynamicFindingsByRepo;
+		delete withoutConflictFields.transit.upstreamIssuesFiled;
+		delete withoutConflictFields.transit.resourceHeldSince;
+		delete withoutConflictFields.resources;
 		delete withoutConflictFields.waitingOn;
 		const parsedCompat = parseAgendaState(withoutConflictFields);
 		expect(parsedCompat.ok).toBe(true);
 		if (parsedCompat.ok) {
+			expect(parsedCompat.value.resources).toEqual([]);
 			expect(parsedCompat.value.waitingOn).toEqual([]);
 			expect(parsedCompat.value.transit.conflictFixCycles).toBe(0);
 			expect(parsedCompat.value.transit.lastConflictHead).toBeNull();
 			expect(parsedCompat.value.transit.openPrHeads).toBeNull();
+			expect(parsedCompat.value.transit.acceptanceCycles).toBe(0);
+			expect(parsedCompat.value.transit.dynamicFindings).toBe(0);
+			expect(parsedCompat.value.transit.dynamicFindingsByRepo).toEqual({});
+			expect(parsedCompat.value.transit.upstreamIssuesFiled).toBe(0);
+			expect(parsedCompat.value.transit.resourceHeldSince).toBeNull();
 		}
+
+		const badResources = JSON.parse(JSON.stringify(b));
+		badResources.resources = [42];
+		const parsedBadResources = parseAgendaState(badResources);
+		expect(parsedBadResources.ok).toBe(false);
+		if (!parsedBadResources.ok) expect(parsedBadResources.error).toContain("state.resources[0]");
+
+		const badAcceptanceCycles = JSON.parse(JSON.stringify(b));
+		badAcceptanceCycles.transit.acceptanceCycles = -1;
+		const parsedBadAcceptanceCycles = parseAgendaState(badAcceptanceCycles);
+		expect(parsedBadAcceptanceCycles.ok).toBe(false);
+		if (!parsedBadAcceptanceCycles.ok) expect(parsedBadAcceptanceCycles.error).toContain("state.transit.acceptanceCycles");
+
+		const badFindingsByRepo = JSON.parse(JSON.stringify(b));
+		badFindingsByRepo.transit.dynamicFindingsByRepo = { "acme/app": -2 };
+		const parsedBadFindingsByRepo = parseAgendaState(badFindingsByRepo);
+		expect(parsedBadFindingsByRepo.ok).toBe(false);
+		if (!parsedBadFindingsByRepo.ok) expect(parsedBadFindingsByRepo.error).toContain("state.transit.dynamicFindingsByRepo.acme/app");
+
+		const badResourceHeldSince = JSON.parse(JSON.stringify(b));
+		badResourceHeldSince.transit.resourceHeldSince = "now";
+		const parsedBadResourceHeldSince = parseAgendaState(badResourceHeldSince);
+		expect(parsedBadResourceHeldSince.ok).toBe(false);
+		if (!parsedBadResourceHeldSince.ok) expect(parsedBadResourceHeldSince.error).toContain("state.transit.resourceHeldSince");
 
 		const badWaitingOn = JSON.parse(JSON.stringify(b));
 		badWaitingOn.waitingOn = [123];
@@ -210,6 +252,30 @@ describe("state.json through the store", () => {
 		const parsedBadWaitStage = parseAgendaState(badWaitStage);
 		expect(parsedBadWaitStage.ok).toBe(false);
 		if (!parsedBadWaitStage.ok) expect(parsedBadWaitStage.error).toContain("state.transit.stage.reason");
+	});
+	test("listAgendas surfaces resources and transit observability counters", async () => {
+		const dataDir = join(root, "summary-observability");
+		const b = base();
+		const state: AgendaState = {
+			...b,
+			resources: ["soroic:acceptance"],
+			transit: {
+				...b.transit,
+				acceptanceCycles: 2,
+				dynamicFindings: 3,
+				dynamicFindingsByRepo: { "acme/app": 2, "acme/lib": 1 },
+				upstreamIssuesFiled: 1,
+				resourceHeldSince: 123456,
+			},
+		};
+		await saveAgendaState(dataDir, state);
+		const [summary] = await listAgendas(dataDir);
+		expect(summary?.resources).toEqual(["soroic:acceptance"]);
+		expect(summary?.acceptanceCycles).toBe(2);
+		expect(summary?.dynamicFindings).toBe(3);
+		expect(summary?.dynamicFindingsByRepo).toEqual({ "acme/app": 2, "acme/lib": 1 });
+		expect(summary?.upstreamIssuesFiled).toBe(1);
+		expect(summary?.resourceHeldSince).toBe(123456);
 	});
 });
 

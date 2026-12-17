@@ -61,6 +61,50 @@ export function parseResourceSpec(raw: string): Result<ResourceSpec, string> {
 	};
 }
 
+export function normalizeResources(resources: readonly string[]): Result<readonly string[], string> {
+	const out: string[] = [];
+	const seen = new Set<string>();
+	for (const raw of resources) {
+		const parsed = parseResourceSpec(raw);
+		if (!parsed.ok) return parsed;
+		if (!seen.has(parsed.value.raw)) {
+			seen.add(parsed.value.raw);
+			out.push(parsed.value.raw);
+		}
+	}
+	return { ok: true, value: out };
+}
+
+function isAcceptanceScoped(spec: ResourceSpec): boolean {
+	return (
+		spec.mode === "acceptance" || (spec.mode === "stage" && (spec.stage === "collecting_evidence" || spec.stage === "replaying_evidence"))
+	);
+}
+
+function isBroadScoped(spec: ResourceSpec): boolean {
+	return spec.mode === "transit" || spec.mode === "whole";
+}
+
+export function validateResourceScopesAcrossPool(allResources: readonly string[]): Result<void, string> {
+	const scopesByName = new Map<string, { acceptanceRaw: string | null; broadRaw: string | null }>();
+	for (const raw of allResources) {
+		const parsed = parseResourceSpec(raw);
+		if (!parsed.ok) return parsed;
+		const spec = parsed.value;
+		const entry = scopesByName.get(spec.name) ?? { acceptanceRaw: null, broadRaw: null };
+		if (isAcceptanceScoped(spec) && entry.acceptanceRaw === null) entry.acceptanceRaw = spec.raw;
+		if (isBroadScoped(spec) && entry.broadRaw === null) entry.broadRaw = spec.raw;
+		scopesByName.set(spec.name, entry);
+		if (entry.acceptanceRaw !== null && entry.broadRaw !== null) {
+			return {
+				ok: false,
+				error: `conflicting resource scopes for "${spec.name}": "${entry.acceptanceRaw}" cannot be mixed with "${entry.broadRaw}" (mixing :acceptance with :transit or whole-agenda scope inverts 2PL < Resource lock order and risks deadlock)`,
+			};
+		}
+	}
+	return { ok: true, value: undefined };
+}
+
 export const DEFAULT_POLICY: ConductorPolicy = {
 	maxConcurrentSeats: 3,
 	recomputeIntervalSeconds: 60,
@@ -76,6 +120,10 @@ export const DEFAULT_POLICY: ConductorPolicy = {
 	maxCiFixCycles: 3,
 	maxConflictFixCycles: 3,
 	maxRunsWithoutProgress: 3,
+	warnResourceHoldSeconds: 3600,
+	maxAcceptanceCycles: 4,
+	maxBugAcceptanceCycles: 3,
+	maxDynamicFindingsPerRepo: 3,
 	autoReplayEvidence: true,
 	autoPublishEvidence: true,
 	autoLand: true,
@@ -257,6 +305,18 @@ export function parsePolicyObject(raw: unknown, base: ConductorPolicy = DEFAULT_
 	if (!maxConflictFixCycles.ok) return maxConflictFixCycles;
 	const maxRunsWithoutProgress = positiveInt(rec.value.maxRunsWithoutProgress, "maxRunsWithoutProgress", base.maxRunsWithoutProgress);
 	if (!maxRunsWithoutProgress.ok) return maxRunsWithoutProgress;
+	const warnResourceHoldSeconds = positiveInt(rec.value.warnResourceHoldSeconds, "warnResourceHoldSeconds", base.warnResourceHoldSeconds);
+	if (!warnResourceHoldSeconds.ok) return warnResourceHoldSeconds;
+	const maxAcceptanceCycles = positiveInt(rec.value.maxAcceptanceCycles, "maxAcceptanceCycles", base.maxAcceptanceCycles);
+	if (!maxAcceptanceCycles.ok) return maxAcceptanceCycles;
+	const maxBugAcceptanceCycles = positiveInt(rec.value.maxBugAcceptanceCycles, "maxBugAcceptanceCycles", base.maxBugAcceptanceCycles);
+	if (!maxBugAcceptanceCycles.ok) return maxBugAcceptanceCycles;
+	const maxDynamicFindingsPerRepo = positiveInt(
+		rec.value.maxDynamicFindingsPerRepo,
+		"maxDynamicFindingsPerRepo",
+		base.maxDynamicFindingsPerRepo,
+	);
+	if (!maxDynamicFindingsPerRepo.ok) return maxDynamicFindingsPerRepo;
 	const autoReplayEvidence = boolField(rec.value.autoReplayEvidence, "autoReplayEvidence", base.autoReplayEvidence);
 	if (!autoReplayEvidence.ok) return autoReplayEvidence;
 	const autoPublishEvidence = boolField(rec.value.autoPublishEvidence, "autoPublishEvidence", base.autoPublishEvidence);
@@ -283,6 +343,10 @@ export function parsePolicyObject(raw: unknown, base: ConductorPolicy = DEFAULT_
 			maxCiFixCycles: maxCiFixCycles.value,
 			maxConflictFixCycles: maxConflictFixCycles.value,
 			maxRunsWithoutProgress: maxRunsWithoutProgress.value,
+			warnResourceHoldSeconds: warnResourceHoldSeconds.value,
+			maxAcceptanceCycles: maxAcceptanceCycles.value,
+			maxBugAcceptanceCycles: maxBugAcceptanceCycles.value,
+			maxDynamicFindingsPerRepo: maxDynamicFindingsPerRepo.value,
 			autoReplayEvidence: autoReplayEvidence.value,
 			autoPublishEvidence: autoPublishEvidence.value,
 			autoLand: autoLand.value,

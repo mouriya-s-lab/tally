@@ -47,6 +47,7 @@ Closes <owner>/<repo>#<中转根>
 
 - **中转分支的红灯归中转负责人**：中转 PR 上的任何失败检查都是这条中转分支的缺陷，由交付该中转根的会话修到绿，不区分它来自本次改动、默认分支既有失败还是 CI 与本机环境差异；不以「base 本来就红」「不是本 PR 引起」为由停下、请求裁决或等别人修。
 - **中转分支只经交付 PR 前进**：修复按 `../delivering-issues/references/pr.md` 走 issue → 交付 PR → diff 审查 → 合入中转分支，不直接向中转分支推提交；例外只有合并队列 / `ghc land` 的自动 rebase 与持锁 rebase 冲突处理。
+- **中转事务仓库集合不可运行时扩张（跨仓新 bug 红线）**：中转根的事务仓库集合在立项/建树期已固定（单 issue 根为本仓，计划树为建树期规划的计划仓库集合）。中转修 CI 或采证期间发现**其他仓库**（该集合之外的仓库）的新 bug 时，**严禁跨仓挂为当前中转根的 sub-issue**（避免跨仓锁耦合与死锁）：先查目标仓是否已有 open issue，确无 open issue 且属可交付仓库时在目标仓按 `../writing-issue/SKILL.md` 创建 `parent = null` 的独立顶层受管 issue（独立单模板 `--label ghc`，仅在 `原始意图`/`现场` 散文注明发现源，严禁在 `依赖关系` 反向依赖当前任务），随后释放当前未提交的 2PL 队列锁（移除带 `merge-queue: preparing` 的 PR 锁），经 `Depends on` / `tally-conductor queue add --after`（或 conductor 席位 `tally_file_upstream_issue` + `tally_wait_upstream`）等待该上游独立单合入默认分支后再重取锁继续。**同仓（或计划树中转阶段的树内已计划仓）** 的新发现 bug 仍走 `角色：发现` child 挂入当前根，合入同一中转分支。
 - **全仓取锁对齐、先绿后采，提交不重复采证**：标签队列仓库在全部仓按全序拿到 `merge-queue: processing` + `merge-queue: preparing` 并对齐最新默认分支前不修 CI、不采证；CI 转绿之前不采证；验收完成后提交事务时，持有锁期间默认分支未变动或最终步 rebase 保持零上下文补丁 `u0` 不变且检查通过即直接落盘，不重复采证；仅当补丁实质变化（`u0` 改变）时补采 `ghc ev check` 标出的过期项。
 - **落盘只经 `ghc land <中转根> --tree`**；落盘后暴露的缺陷另开新 issue，走新的中转分支。未打 `ghc` 标签的普通 PR 不走中转分支、不带 `merge-queue: preparing`、跳过全部契约检查，直接运行 `ghc land <PR>`（无需 `--issue`）由 `ghc` 按仓库队列配置走自动提交落盘。
 

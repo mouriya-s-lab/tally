@@ -10,14 +10,18 @@
 
 ## 2. 每个独立原因一个修复 issue
 
-1. 按失败原因分组：同一个原因导致的多条失败合成一个 issue，不同原因分开。
-2. 用 `ghc template --role <角色> --scene <场景>` 起草（现场写中转 PR、失败检查名、HEAD `owner/repo@<sha>` 与日志原行；原因写到责任单元，不写「CI 环境不同」）：
-   - 单个 issue 的中转根：角色 `发现`，`ghc lint --file <草稿> --repo <owner/repo>` 退出 0 后带 `--label ghc` 创建，按 `../../writing-issue/references/amend.md` 挂为中转根的 sub-issue，`ghc lint <修复 issue>` 退出 0。
-   - 树根：按 `../../delivering-issues/references/triage.md`「中途拆分」挂树（角色取树形允许的角色，补进总体验收的 `Depends on`、组合对象与相关结果的「经由」），`ghc lint <树根> --tree` 退出 0。
-3. 把 `Closes <修复 issue>` 补进中转 PR 正文，`ghc lint <中转 PR>`。
-4. 修复 issue 按 `../../delivering-issues/references/pr.md` 走交付 PR → diff 审查 → `ghc land` 合入中转分支；合入后回到第 1 节读新 HEAD 的检查。
+1. 按失败原因分组：同一个原因导致的多条失败合成一个 issue，不同原因分开，并先判清责任仓库是否属于当前事务仓库集合（单 issue 根为本仓；计划树为建树期规划的计划仓库集合）。
+2. **同仓（单 issue 根）或计划树内已计划仓的缺陷**：用 `ghc template --role 发现 --scene <场景>` 起草（现场写中转 PR、失败检查名、HEAD `owner/repo@<sha>` 与日志原行；原因写到责任单元，不写「CI 环境不同」；正文 `## 上下文` 的 `**Repo**` 必须与目标仓一致）：
+   - 单个 issue 的中转根：`ghc lint --file <草稿> --repo <owner/repo>` 退出 0 后带 `--label ghc` 创建，按 `../../writing-issue/references/amend.md` 挂为中转根的 sub-issue，`ghc lint <修复 issue>` 退出 0。
+   - 计划树根：同样以 `角色：发现` 挂入树根（若属既有角色补拆则按 `../../delivering-issues/references/triage.md`「中途拆分」挂树并同步总体验收），`ghc lint <树根> --tree` 退出 0。
+   - 把 `Closes <修复 issue>` 补进对应仓库的中转 PR 正文并 `ghc lint <中转 PR>`；修复 issue 按 `../../delivering-issues/references/pr.md` 走交付 PR → diff 审查 → `ghc land` 合入同一中转分支，合入后回到第 1 节读新 HEAD 的检查。
+3. **其他仓库（单 issue 根的非本仓，或计划树计划仓库集合之外的仓库）的新 bug（红线）**：
+   - **严禁跨仓挂为当前中转根的 sub-issue**（`sub-issue` 是共享同一中转分支与 2PL 队列锁的事务成员边，跨仓挂单会扩张事务仓库集合并引发跨仓锁耦合与死锁）。
+   - 先执行 `gh issue list -R <owner/repo> --state open` 核对目标仓是否已有 open issue；已有则直接等待该上游。
+   - 确无 open issue 且目标仓可交付时，按 `../../writing-issue/SKILL.md` 在目标仓创建 **`parent = null` 的独立顶层受管 issue**（独立单模板 + `--label ghc`，仅在 `原始意图`/`现场` 散文注明发现源，严禁在 `依赖关系` 反向依赖当前中转根或树内节点）。
+   - 释放当前任务持有的全部未提交队列锁（移除带 `merge-queue: preparing` 的 PR 锁），通过 `Depends on` / `tally-conductor queue add --after`（或在 conductor 席位经 `tally_file_upstream_issue` 自动入池 + `tally_wait_upstream` 放锁挂起）等待该上游独立单合入默认分支后，再重新按全序取锁并继续推进；若目标仓为无写权限的第三方外仓，按第 3 节外部阻塞上报。
 
 ## 3. 止损
 
 - 同一条中转分支在 3 个不同 HEAD 上检查仍失败时停止循环，向操作员报告：失败检查与日志原行、已合入的修复 PR、每个剩余原因的复现结果与下一步方案。
-- 只有外部 owner 的故障可以在此之前报告为阻塞：runner 不可用、权限或认证失败、网络或第三方服务故障。报告写明故障边界与证据，并完成其余可做的部分；代码、测试、门禁与配置的失败都不属于此类。
+- 只有外部 owner 的故障可以在此之前报告为阻塞：无写权限的第三方外部仓库缺陷、runner 不可用、权限或认证失败、网络或第三方服务故障。报告写明故障边界与证据，并完成其余可做的部分；本仓及可交付仓库的代码、测试、门禁与配置失败都不属于此类（可交付其他仓库的新 bug 按第 2 节第 3 步独立立单并放锁等待）。

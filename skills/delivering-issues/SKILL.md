@@ -21,4 +21,8 @@ description: 实现与交付 issue 的场景路由：先 ghc fetch 核对实时�
 - **权威状态在 GitHub 与 git**：本地计划只作索引，压缩或换会话后重新按实时状态校准；接手旧分支前确认原会话已结束，推送被拒不强推。
 - **标签准入**：本流程面向带 `ghc` 标签的受管 issue 与交付 PR（交付 PR 创建时必须带 `--label ghc`）；未打 `ghc` 标签的普通 PR 跳过全部 `ghc` 契约检查、无证据要求，直接走 `../writing-pr/references/plain.md` 并经 `ghc land <PR>` 托管合并。
 - **两段分工**：交付 PR 阶段只管实现与 diff 审查，不采证据、不等 CI、不发证据包；CI 转绿与采证只在中转分支上做一次。落盘只经 `ghc land`；`PASS` 后暴露的任何新缺陷一律另开新 issue 和 PR。
+- **运行时跨仓新 bug 严禁挂 sub-issue**：`sub-issue` 是共享同一中转分支与有序 2PL 合并队列锁的事务成员边，仅在建树期由 `../writing-complex-issues/SKILL.md` 规划多仓拓扑（`owner`/`跟随`/`迁移`/`总体验收`/`发现成组`）；交付期间发现**其他仓库**（单 issue 根的非本仓，或计划树的计划仓库集合之外的仓库）的新 bug 时，**严禁跨仓挂为当前 issue/树的 sub-issue**。
+  - 先查目标仓是否已有 open issue（`gh issue list -R <owner/repo> --state open`）；已有则直接等待上游（`Depends on` / `tally-conductor queue add --after`，或在 conductor 席位调 `tally_wait_upstream`）。
+  - 确无 open issue 且属可交付仓库时，在目标仓按 `../writing-issue/SKILL.md` 创建 `parent = null` 的独立顶层受管 issue（独立单模板 `--label ghc`，仅在 `原始意图`/`现场` 散文注明发现源，严禁在 `依赖关系` 反向依赖当前任务），再由当前任务通过 `Depends on` / `tally-conductor queue add --after`（或在 conductor 席位经 `tally_file_upstream_issue` 自动入池 + `tally_wait_upstream` 释放未提交队列锁挂起）等待其合入默认分支后继续；若目标仓为无写权限的第三方外部仓库，按外部阻塞上报。
+  - **同仓**（单 issue 根或单仓交付席位本仓）的运行时新发现 bug 仍走 `角色：发现` child 挂入当前根，合入同一中转分支；多仓计划树内涉及另一已计划仓的缺口走树内依赖或 [contract-gap.md](references/contract-gap.md)，不由单仓交付席位跨仓挂 child。
 - **不为可查的事停下**：能查的自查，设计缺口按 [contract-gap.md](references/contract-gap.md) 裁定记录；仅当缺操作员独有业务/授权事实且无保底不扩权方案，或遇外部 owner/认证/权限/网络/所有权冲突阻塞时停下报告。

@@ -930,3 +930,503 @@ export async function createOrUpdatePrOnGitHub(
   if (args.labels.length > 0) await applyLabels(prRef, args.labels);
   return { ref: prRef, url };
 }
+
+export const DEFAULT_RATE_LIMIT_LOW_THRESHOLD = 400;
+
+export type RateLimitStatus = {
+  readonly limit: number | null;
+  readonly remaining: number;
+  readonly used: number | null;
+  readonly resetEpochSeconds: number;
+  readonly resetAtMs: number;
+  readonly resource: string;
+  readonly observedAt: number;
+};
+
+export type RateLimitState =
+  | { readonly kind: "unknown" }
+  | { readonly kind: "ok"; readonly status: RateLimitStatus }
+  | { readonly kind: "low"; readonly status: RateLimitStatus; readonly threshold: number }
+  | { readonly kind: "exhausted"; readonly status: RateLimitStatus; readonly retryAfterMs: number };
+
+export type RawHttpResponse = {
+  readonly status: number;
+  readonly headers: ReadonlyMap<string, string>;
+  readonly body: string;
+};
+
+export type RestResponse<T = unknown> =
+  | {
+      readonly kind: "not_modified";
+      readonly status: 304;
+      readonly etag: string | null;
+      readonly rateLimit: RateLimitStatus | null;
+    }
+  | {
+      readonly kind: "ok";
+      readonly status: number;
+      readonly etag: string | null;
+      readonly rateLimit: RateLimitStatus | null;
+      readonly data: T;
+    };
+
+export type PrProbeEtags = {
+  readonly pr?: string | null;
+  readonly checks?: string | null;
+  readonly checksHeadSha?: string | null;
+};
+
+export type PrLightCheckSummary = "success" | "pending" | "failure" | "none";
+
+export type PrLightChecks = {
+  readonly headSha: string;
+  readonly checks: readonly Check[];
+  readonly totalCount: number;
+  readonly summary: PrLightCheckSummary;
+  readonly pendingChecks: readonly string[];
+  readonly failedChecks: readonly string[];
+  readonly hasTestCheck: boolean;
+};
+
+export type PrLightSnapshot = {
+  readonly ref: Ref;
+  readonly state: PrData["state"];
+  readonly isDraft: boolean;
+  readonly headSha: string;
+  readonly headRefName: string;
+  readonly baseRefName: string;
+  readonly baseSha: string;
+  readonly labels: readonly string[];
+  readonly mergeable: PrData["mergeable"];
+  readonly mergeableState: string | null;
+  readonly checks: PrLightChecks | null;
+};
+
+export type PrLightProbeResult =
+  | {
+      readonly kind: "not_modified";
+      readonly etags: PrProbeEtags;
+      readonly rateLimit: RateLimitStatus | null;
+      readonly rateLimitState: RateLimitState;
+    }
+  | {
+      readonly kind: "snapshot";
+      readonly snapshot: PrLightSnapshot;
+      readonly etags: PrProbeEtags;
+      readonly prNotModified: boolean;
+      readonly checksNotModified: boolean;
+      readonly rateLimit: RateLimitStatus | null;
+      readonly rateLimitState: RateLimitState;
+    };
+
+export type PrLightProbeOptions = {
+  readonly etags?: PrProbeEtags;
+  readonly previous?: PrLightSnapshot;
+  readonly includeChecks?: boolean;
+  readonly lowThreshold?: number;
+};
+
+export type PrLightProbeDeps = {
+  readonly restConditional?: typeof ghRestConditional;
+  readonly run?: typeof run;
+  readonly now?: () => number;
+};
+
+const rateLimitStore = new Map<string, RateLimitStatus>();
+
+function recordRateLimit(status: RateLimitStatus): void {
+  const prev = rateLimitStore.get(status.resource);
+  if (prev === undefined || status.observedAt >= prev.observedAt) {
+    rateLimitStore.set(status.resource, status);
+  }
+}
+
+export function latestRateLimit(resource = "core"): RateLimitStatus | null {
+  return rateLimitStore.get(resource) ?? null;
+}
+
+export function resetRateLimitState(): void {
+  rateLimitStore.clear();
+}
+
+function parseHeaderInt(raw: string | undefined): number | null {
+  if (raw === undefined) return null;
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) return null;
+  const value = Number(trimmed);
+  return Number.isSafeInteger(value) ? value : null;
+}
+
+export function parseHttpResponse(raw: string): RawHttpResponse {
+  let cursor = raw;
+  while (true) {
+    const sep = /\r?\n\r?\n/.exec(cursor);
+    const headerBlock = sep === null ? cursor : cursor.slice(0, sep.index);
+    const body = sep === null ? "" : cursor.slice(sep.index + sep[0].length);
+    const lines = headerBlock.split(/\r?\n/);
+    const statusLine = lines[0] ?? "";
+    const statusMatch = /^HTTP\/\d(?:\.\d)?\s+(\d{3})\b/.exec(statusLine);
+    if (statusMatch === null) {
+      throw new EnvError(`invalid HTTP response status line: ${statusLine.slice(0, 120)}`);
+    }
+    const status = Number(statusMatch[1]);
+    if (status >= 300 && status < 400 && status !== 304 && /^HTTP\/\d(?:\.\d)?\s+\d{3}\b/.test(body)) {
+      cursor = body;
+      continue;
+    }
+    const headers = new Map<string, string>();
+    for (const line of lines.slice(1)) {
+      const idx = line.indexOf(":");
+      if (idx <= 0) continue;
+      const key = line.slice(0, idx).trim().toLowerCase();
+      const val = line.slice(idx + 1).trim();
+      headers.set(key, val);
+    }
+    return { status, headers, body };
+  }
+}
+
+export function parseRateLimitHeaders(
+  headers: ReadonlyMap<string, string>,
+  observedAt = Date.now(),
+): RateLimitStatus | null {
+  const remaining = parseHeaderInt(headers.get("x-ratelimit-remaining"));
+  const resetEpochSeconds = parseHeaderInt(headers.get("x-ratelimit-reset"));
+  if (remaining === null || resetEpochSeconds === null) return null;
+  const limit = parseHeaderInt(headers.get("x-ratelimit-limit"));
+  const used = parseHeaderInt(headers.get("x-ratelimit-used"));
+  const rawResource = headers.get("x-ratelimit-resource")?.trim();
+  const resource = rawResource !== undefined && rawResource !== "" ? rawResource : "core";
+  return {
+    limit,
+    remaining,
+    used,
+    resetEpochSeconds,
+    resetAtMs: resetEpochSeconds * 1000,
+    resource,
+    observedAt,
+  };
+}
+
+export function classifyRateLimit(
+  status: RateLimitStatus | null,
+  opts?: { readonly lowThreshold?: number; readonly nowMs?: number },
+): RateLimitState {
+  if (status === null) return { kind: "unknown" };
+  const threshold = opts?.lowThreshold ?? DEFAULT_RATE_LIMIT_LOW_THRESHOLD;
+  const nowMs = opts?.nowMs ?? Date.now();
+  if (status.remaining <= 0) {
+    return { kind: "exhausted", status, retryAfterMs: Math.max(0, status.resetAtMs - nowMs) };
+  }
+  if (status.remaining < threshold) {
+    return { kind: "low", status, threshold };
+  }
+  return { kind: "ok", status };
+}
+
+export function latestRateLimitState(opts?: {
+  readonly resource?: string;
+  readonly lowThreshold?: number;
+  readonly nowMs?: number;
+}): RateLimitState {
+  return classifyRateLimit(latestRateLimit(opts?.resource ?? "core"), opts);
+}
+
+export function recommendedPollIntervalMs(
+  baseIntervalMs: number,
+  state: RateLimitState,
+  opts?: { readonly lowMultiplier?: number; readonly maxIntervalMs?: number },
+): number {
+  const clamp = (ms: number): number => (opts?.maxIntervalMs === undefined ? ms : Math.min(opts.maxIntervalMs, ms));
+  switch (state.kind) {
+    case "unknown":
+    case "ok":
+      return baseIntervalMs;
+    case "low": {
+      const multiplier = opts?.lowMultiplier ?? 3;
+      return clamp(Math.max(baseIntervalMs, Math.round(baseIntervalMs * multiplier)));
+    }
+    case "exhausted":
+      return clamp(Math.max(baseIntervalMs, state.retryAfterMs));
+  }
+}
+
+export async function ghRestConditional(
+  path: string,
+  opts?: { readonly etag?: string | null; readonly run?: typeof run; readonly now?: () => number },
+): Promise<RestResponse<unknown>> {
+  const exec = opts?.run ?? run;
+  const now = opts?.now ?? Date.now;
+  const args = [
+    "gh",
+    "api",
+    "-i",
+    ...(opts?.etag !== undefined && opts.etag !== null && opts.etag !== "" ? ["-H", `If-None-Match: ${opts.etag}`] : []),
+    path,
+  ];
+  const r = await exec(args);
+  if (/^HTTP\/\d(?:\.\d)?\s+\d{3}\b/.test(r.stdout)) {
+    const parsed = parseHttpResponse(r.stdout);
+    const rateLimit = parseRateLimitHeaders(parsed.headers, now());
+    if (rateLimit !== null) recordRateLimit(rateLimit);
+    const etag = parsed.headers.get("etag") ?? opts?.etag ?? null;
+    if (parsed.status === 304) {
+      return { kind: "not_modified", status: 304, etag, rateLimit };
+    }
+    if (r.code === 0 && parsed.status >= 200 && parsed.status < 300) {
+      const trimmed = parsed.body.trim();
+      if (trimmed === "") {
+        throw new EnvError(`gh api ${path} returned empty body for HTTP ${parsed.status}`);
+      }
+      try {
+        const data = JSON.parse(trimmed) as unknown;
+        return { kind: "ok", status: parsed.status, etag, rateLimit, data };
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e);
+        throw new EnvError(`gh api ${path} returned invalid JSON (${msg}): ${trimmed.slice(0, 120)}`);
+      }
+    }
+    const detail = r.stderr.trim() || parsed.body.trim() || `HTTP ${parsed.status}`;
+    throw new EnvError(`gh api ${path} failed (HTTP ${parsed.status}, exit ${r.code}): ${detail}`);
+  }
+  if (r.code !== 0 && /HTTP 304/.test(r.stderr)) {
+    return { kind: "not_modified", status: 304, etag: opts?.etag ?? null, rateLimit: null };
+  }
+  const detail = r.stderr.trim() || r.stdout.trim() || `(exit ${r.code}，无输出)`;
+  throw new EnvError(`gh api ${path} failed (exit ${r.code}): ${detail}`);
+}
+
+type RestCheckEntry = {
+  readonly key: string;
+  readonly check: Check;
+  readonly id: number | null;
+  readonly timestamp: string | null;
+};
+
+function restCheckState(status: string, conclusion: string | null): CheckState {
+  const upperStatus = status.toUpperCase();
+  if (upperStatus !== "COMPLETED") return "pending";
+  const upperConclusion = conclusion?.toUpperCase() ?? null;
+  return upperConclusion === "SUCCESS" || upperConclusion === "NEUTRAL" || upperConclusion === "SKIPPED"
+    ? "success"
+    : "failure";
+}
+
+function restCheckSupersedes(prev: RestCheckEntry, next: RestCheckEntry): boolean {
+  if (prev.id !== null && next.id !== null) return next.id >= prev.id;
+  if (prev.timestamp !== null && next.timestamp !== null) return next.timestamp >= prev.timestamp;
+  return true;
+}
+
+export function parseRestCheckRuns(raw: unknown): { readonly totalCount: number; readonly checks: readonly Check[] } {
+  const root = obj(raw, "check_runs");
+  const totalRaw = field(root, "total_count");
+  const rows = arr(field(root, "check_runs"), "check_runs.check_runs");
+  const totalCount = totalRaw === undefined ? rows.length : num(totalRaw, "check_runs.total_count");
+  const latest = new Map<string, RestCheckEntry>();
+  for (const item of rows) {
+    const o = obj(item, "check_run");
+    const name = str(field(o, "name"), "check_run.name");
+    const status = str(field(o, "status"), "check_run.status");
+    const conclusion = strOrNull(field(o, "conclusion"), "check_run.conclusion");
+    const app = objOrNull(field(o, "app"), "check_run.app");
+    const appSlug = app === null ? null : strOrNull(field(app, "slug"), "check_run.app.slug");
+    const startedAt = strOrNull(field(o, "started_at"), "check_run.started_at");
+    const completedAt = strOrNull(field(o, "completed_at"), "check_run.completed_at");
+    const entry: RestCheckEntry = {
+      key: `${appSlug ?? ""}\0${name}`,
+      check: { name, state: restCheckState(status, conclusion) },
+      id: numOrNull(field(o, "id"), "check_run.id"),
+      timestamp: startedAt ?? completedAt,
+    };
+    const prev = latest.get(entry.key);
+    if (prev === undefined || restCheckSupersedes(prev, entry)) latest.set(entry.key, entry);
+  }
+  return { totalCount, checks: [...latest.values()].map((e) => e.check) };
+}
+
+function buildPrLightChecks(headSha: string, totalCount: number, checks: readonly Check[]): PrLightChecks {
+  const active = checks.filter((c) => !c.name.startsWith("evidence/"));
+  const failedChecks = active.filter((c) => c.state === "failure").map((c) => c.name);
+  const pendingChecks = active.filter((c) => c.state === "pending").map((c) => c.name);
+  const hasTestCheck = active.some((c) => c.name === "test");
+  const summary: PrLightCheckSummary =
+    active.length === 0
+      ? "none"
+      : failedChecks.length > 0
+        ? "failure"
+        : pendingChecks.length > 0
+          ? "pending"
+          : "success";
+  return { headSha, checks, totalCount, summary, pendingChecks, failedChecks, hasTestCheck };
+}
+
+function parsePullLight(ref: Ref, raw: unknown): PrLightSnapshot {
+  const data = obj(raw, "pull");
+  const rawState = str(field(data, "state"), "pull.state").toLowerCase();
+  const mergedFlag = field(data, "merged");
+  const mergedAt = strOrNull(field(data, "merged_at"), "pull.merged_at");
+  let state: PrData["state"];
+  if (rawState === "open") {
+    state = "OPEN";
+  } else if (rawState === "closed") {
+    state = mergedFlag === true || (mergedAt !== null && mergedAt !== "") ? "MERGED" : "CLOSED";
+  } else {
+    throw new EnvError(`pull.state: unexpected value ${rawState}`);
+  }
+  const rawDraft = field(data, "draft");
+  const isDraft = rawDraft === undefined ? false : bool(rawDraft, "pull.draft");
+  const head = obj(field(data, "head"), "pull.head");
+  const base = obj(field(data, "base"), "pull.base");
+  const headSha = str(field(head, "sha"), "pull.head.sha");
+  const headRefName = str(field(head, "ref"), "pull.head.ref");
+  const baseSha = str(field(base, "sha"), "pull.base.sha");
+  const baseRefName = str(field(base, "ref"), "pull.base.ref");
+  const rawLabels = field(data, "labels");
+  const labels =
+    rawLabels === undefined
+      ? []
+      : arr(rawLabels, "pull.labels").map((row) => str(field(obj(row, "pull.label"), "name"), "pull.label.name"));
+  const rawMergeable = field(data, "mergeable");
+  let mergeable: PrData["mergeable"];
+  if (rawMergeable === true) mergeable = "MERGEABLE";
+  else if (rawMergeable === false) mergeable = "CONFLICTING";
+  else if (rawMergeable === null || rawMergeable === undefined) mergeable = "UNKNOWN";
+  else throw new EnvError(`pull.mergeable: unexpected value ${String(rawMergeable)}`);
+  const mergeableState = strOrNull(field(data, "mergeable_state"), "pull.mergeable_state");
+  return {
+    ref,
+    state,
+    isDraft,
+    headSha,
+    headRefName,
+    baseRefName,
+    baseSha,
+    labels,
+    mergeable,
+    mergeableState,
+    checks: null,
+  };
+}
+
+export async function prLightProbeRest(
+  ref: Ref,
+  opts?: PrLightProbeOptions,
+  deps?: PrLightProbeDeps,
+): Promise<PrLightProbeResult> {
+  const now = deps?.now ?? Date.now;
+  const fetchRest: typeof ghRestConditional =
+    deps?.restConditional ??
+    ((path, callOpts) => ghRestConditional(path, { ...callOpts, run: deps?.run, now }));
+  const includeChecks = opts?.includeChecks ?? true;
+  const lowThreshold = opts?.lowThreshold;
+  const prPath = `/repos/${repoKey(ref.repo)}/pulls/${ref.number}`;
+  const prRes = await fetchRest(prPath, { etag: opts?.etags?.pr ?? null });
+  let rateLimit = prRes.rateLimit;
+  const prEtag = prRes.etag ?? opts?.etags?.pr ?? null;
+
+  if (prRes.kind === "not_modified") {
+    const knownHeadSha = opts?.etags?.checksHeadSha ?? opts?.previous?.headSha ?? null;
+    if (!includeChecks || knownHeadSha === null || (opts?.previous !== undefined && opts.previous.state !== "OPEN")) {
+      return {
+        kind: "not_modified",
+        etags: { pr: prEtag, checks: opts?.etags?.checks ?? null, checksHeadSha: knownHeadSha },
+        rateLimit,
+        rateLimitState: classifyRateLimit(rateLimit, { lowThreshold, nowMs: now() }),
+      };
+    }
+    const checksPath = `/repos/${repoKey(ref.repo)}/commits/${encodeURIComponent(knownHeadSha)}/check-runs?per_page=100`;
+    const checksRes = await fetchRest(checksPath, { etag: opts?.etags?.checks ?? null });
+    if (checksRes.rateLimit !== null) rateLimit = checksRes.rateLimit;
+    const checksEtag = checksRes.etag ?? opts?.etags?.checks ?? null;
+    if (checksRes.kind === "not_modified") {
+      return {
+        kind: "not_modified",
+        etags: { pr: prEtag, checks: checksEtag, checksHeadSha: knownHeadSha },
+        rateLimit,
+        rateLimitState: classifyRateLimit(rateLimit, { lowThreshold, nowMs: now() }),
+      };
+    }
+    const parsedChecks = parseRestCheckRuns(checksRes.data);
+    const checks = buildPrLightChecks(knownHeadSha, parsedChecks.totalCount, parsedChecks.checks);
+    if (opts?.previous !== undefined) {
+      return {
+        kind: "snapshot",
+        snapshot: { ...opts.previous, checks },
+        etags: { pr: prEtag, checks: checksEtag, checksHeadSha: knownHeadSha },
+        prNotModified: true,
+        checksNotModified: false,
+        rateLimit,
+        rateLimitState: classifyRateLimit(rateLimit, { lowThreshold, nowMs: now() }),
+      };
+    }
+    const fullPrRes = await fetchRest(prPath, { etag: null });
+    if (fullPrRes.rateLimit !== null) rateLimit = fullPrRes.rateLimit;
+    if (fullPrRes.kind !== "ok") {
+      throw new EnvError(`gh api ${prPath} returned unexpected HTTP ${fullPrRes.status} without If-None-Match`);
+    }
+    const baseSnapshot = parsePullLight(ref, fullPrRes.data);
+    return {
+      kind: "snapshot",
+      snapshot: { ...baseSnapshot, checks },
+      etags: { pr: fullPrRes.etag ?? prEtag, checks: checksEtag, checksHeadSha: baseSnapshot.headSha },
+      prNotModified: false,
+      checksNotModified: false,
+      rateLimit,
+      rateLimitState: classifyRateLimit(rateLimit, { lowThreshold, nowMs: now() }),
+    };
+  }
+
+  const baseSnapshot = parsePullLight(ref, prRes.data);
+  if (!includeChecks || baseSnapshot.state !== "OPEN") {
+    return {
+      kind: "snapshot",
+      snapshot: baseSnapshot,
+      etags: { pr: prEtag, checks: null, checksHeadSha: null },
+      prNotModified: false,
+      checksNotModified: false,
+      rateLimit,
+      rateLimitState: classifyRateLimit(rateLimit, { lowThreshold, nowMs: now() }),
+    };
+  }
+
+  const canReuseChecksEtag =
+    opts?.etags?.checksHeadSha === baseSnapshot.headSha &&
+    opts?.previous?.checks !== null &&
+    opts?.previous?.checks !== undefined &&
+    opts.previous.checks.headSha === baseSnapshot.headSha;
+  const checksPath = `/repos/${repoKey(ref.repo)}/commits/${encodeURIComponent(baseSnapshot.headSha)}/check-runs?per_page=100`;
+  const checksRes = await fetchRest(checksPath, { etag: canReuseChecksEtag ? (opts?.etags?.checks ?? null) : null });
+  if (checksRes.rateLimit !== null) rateLimit = checksRes.rateLimit;
+  const checksEtag = checksRes.etag ?? (canReuseChecksEtag ? (opts?.etags?.checks ?? null) : null);
+
+  if (checksRes.kind === "not_modified" && canReuseChecksEtag && opts?.previous?.checks != null) {
+    return {
+      kind: "snapshot",
+      snapshot: { ...baseSnapshot, checks: opts.previous.checks },
+      etags: { pr: prEtag, checks: checksEtag, checksHeadSha: baseSnapshot.headSha },
+      prNotModified: false,
+      checksNotModified: true,
+      rateLimit,
+      rateLimitState: classifyRateLimit(rateLimit, { lowThreshold, nowMs: now() }),
+    };
+  }
+
+  const resolvedChecksRes =
+    checksRes.kind === "ok" ? checksRes : await fetchRest(checksPath, { etag: null });
+  if (resolvedChecksRes.rateLimit !== null) rateLimit = resolvedChecksRes.rateLimit;
+  if (resolvedChecksRes.kind !== "ok") {
+    throw new EnvError(`gh api ${checksPath} returned unexpected HTTP ${resolvedChecksRes.status} without If-None-Match`);
+  }
+  const parsedChecks = parseRestCheckRuns(resolvedChecksRes.data);
+  const checks = buildPrLightChecks(baseSnapshot.headSha, parsedChecks.totalCount, parsedChecks.checks);
+  return {
+    kind: "snapshot",
+    snapshot: { ...baseSnapshot, checks },
+    etags: { pr: prEtag, checks: resolvedChecksRes.etag ?? checksEtag, checksHeadSha: baseSnapshot.headSha },
+    prNotModified: false,
+    checksNotModified: false,
+    rateLimit,
+    rateLimitState: classifyRateLimit(rateLimit, { lowThreshold, nowMs: now() }),
+  };
+}

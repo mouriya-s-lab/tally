@@ -25,8 +25,14 @@ import {
   type MergeQueueMode,
   type MergedPr,
   type PrData,
+  type PrLightChecks,
+  type PrLightSnapshot,
+  type PrProbeEtags,
   type PrQueueSnapshot,
+  type RateLimitState,
+  type RateLimitStatus,
   postComment,
+  prLightProbeRest,
   prQueueSnapshot,
   prsFrom,
   removeLabel,
@@ -1807,4 +1813,122 @@ export async function openDeliveryPr(
     labels: [GHC_LABEL],
     existingPr: input.existingPr ?? null,
   });
+}
+
+export type PrLightProbeCacheEntry = {
+  readonly etags: PrProbeEtags;
+  readonly snapshot: PrLightSnapshot;
+};
+
+export type PrLightProbeCache = Map<string, PrLightProbeCacheEntry>;
+
+export function createPrLightProbeCache(): PrLightProbeCache {
+  return new Map();
+}
+
+export type PrLightProbeDelta =
+  | {
+      readonly kind: "unchanged";
+      readonly snapshot: PrLightSnapshot | null;
+      readonly rateLimit: RateLimitStatus | null;
+      readonly rateLimitState: RateLimitState;
+    }
+  | {
+      readonly kind: "changed";
+      readonly snapshot: PrLightSnapshot;
+      readonly previous: PrLightSnapshot | null;
+      readonly rateLimit: RateLimitStatus | null;
+      readonly rateLimitState: RateLimitState;
+    };
+
+function sameSortedStrings(a: readonly string[], b: readonly string[]): boolean {
+  if (a.length !== b.length) return false;
+  const sa = [...a].sort();
+  const sb = [...b].sort();
+  return sa.every((v, i) => v === sb[i]);
+}
+
+function sameLightChecks(a: PrLightChecks | null, b: PrLightChecks | null): boolean {
+  if (a === null || b === null) return a === b;
+  if (
+    a.headSha !== b.headSha ||
+    a.totalCount !== b.totalCount ||
+    a.summary !== b.summary ||
+    a.hasTestCheck !== b.hasTestCheck
+  ) {
+    return false;
+  }
+  if (!sameSortedStrings(a.failedChecks, b.failedChecks) || !sameSortedStrings(a.pendingChecks, b.pendingChecks)) {
+    return false;
+  }
+  return sameSortedStrings(
+    a.checks.map((c) => `${c.name}\0${c.state}`),
+    b.checks.map((c) => `${c.name}\0${c.state}`),
+  );
+}
+
+export function samePrLightSnapshot(a: PrLightSnapshot, b: PrLightSnapshot): boolean {
+  return (
+    a.state === b.state &&
+    a.isDraft === b.isDraft &&
+    a.headSha === b.headSha &&
+    a.headRefName === b.headRefName &&
+    a.baseRefName === b.baseRefName &&
+    a.baseSha === b.baseSha &&
+    a.mergeable === b.mergeable &&
+    a.mergeableState === b.mergeableState &&
+    sameSortedStrings(a.labels, b.labels) &&
+    sameLightChecks(a.checks, b.checks)
+  );
+}
+
+export async function probePrLight(
+  ref: Ref,
+  opts?: {
+    readonly cache?: PrLightProbeCache;
+    readonly includeChecks?: boolean;
+    readonly lowThreshold?: number;
+  },
+  deps?: { readonly prLightProbeRest?: typeof prLightProbeRest },
+): Promise<PrLightProbeDelta> {
+  const key = refKey(ref);
+  const cached = opts?.cache?.get(key);
+  const probe = deps?.prLightProbeRest ?? prLightProbeRest;
+  const res = await probe(ref, {
+    etags: cached?.etags,
+    previous: cached?.snapshot,
+    includeChecks: opts?.includeChecks,
+    lowThreshold: opts?.lowThreshold,
+  });
+  switch (res.kind) {
+    case "not_modified":
+      if (opts?.cache !== undefined && cached !== undefined) {
+        opts.cache.set(key, { etags: res.etags, snapshot: cached.snapshot });
+      }
+      return {
+        kind: "unchanged",
+        snapshot: cached?.snapshot ?? null,
+        rateLimit: res.rateLimit,
+        rateLimitState: res.rateLimitState,
+      };
+    case "snapshot": {
+      const previous = cached?.snapshot ?? null;
+      opts?.cache?.set(key, { etags: res.etags, snapshot: res.snapshot });
+      if (previous !== null && samePrLightSnapshot(previous, res.snapshot)) {
+        return {
+          kind: "unchanged",
+          snapshot: res.snapshot,
+          rateLimit: res.rateLimit,
+          rateLimitState: res.rateLimitState,
+        };
+      }
+      return {
+        kind: "changed",
+        snapshot: res.snapshot,
+        previous,
+        rateLimit: res.rateLimit,
+        rateLimitState: res.rateLimitState,
+      };
+    }
+  }
 }

@@ -4,19 +4,30 @@ import { join } from "node:path";
 import {
   attachSubIssueOnGitHub,
   BUG_LABEL,
+  classifyRateLimit,
   createManagedIssueOnGitHub,
   createOrUpdatePrOnGitHub,
+  DEFAULT_RATE_LIMIT_LOW_THRESHOLD,
   GHC_LABEL,
   getIssue,
   getPr,
+  ghRestConditional,
   hasBugLabel,
   issueState,
   KEEPALIVE_MARKER,
+  latestRateLimit,
+  latestRateLimitState,
+  parseHttpResponse,
+  parseRateLimitHeaders,
+  parseRestCheckRuns,
   postQueueKeepalive,
   prBehindBy,
   prLabelsRest,
+  prLightProbeRest,
   prMergeableRest,
   prQueueWatchRest,
+  recommendedPollIntervalMs,
+  resetRateLimitState,
 } from "./github.ts";
 
 const repo = { owner: "acme", name: "app" };
@@ -729,5 +740,326 @@ describe("github lean GraphQL reads, REST helpers, and mutations", () => {
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }
+  });
+
+  test("parseHttpResponse, parseRateLimitHeaders, classifyRateLimit, and recommendedPollIntervalMs handle redirects, thresholds, and exhaustion", () => {
+    const raw = [
+      "HTTP/1.1 301 Moved Permanently",
+      "Location: https://api.github.com/repos/acme/app/pulls/12",
+      "",
+      "HTTP/2.0 200 OK",
+      "Etag: W/\"abc123\"",
+      "X-RateLimit-Limit: 5000",
+      "X-RateLimit-Remaining: 350",
+      "X-RateLimit-Used: 4650",
+      "X-RateLimit-Reset: 1800000100",
+      "X-RateLimit-Resource: core",
+      "",
+      '{"state":"open"}',
+    ].join("\r\n");
+
+    const parsed = parseHttpResponse(raw);
+    expect(parsed.status).toBe(200);
+    expect(parsed.headers.get("etag")).toBe('W/"abc123"');
+    expect(parsed.body).toBe('{"state":"open"}');
+
+    const rl = parseRateLimitHeaders(parsed.headers, 1_800_000_000_000);
+    expect(rl).toEqual({
+      limit: 5000,
+      remaining: 350,
+      used: 4650,
+      resetEpochSeconds: 1800000100,
+      resetAtMs: 1_800_000_100_000,
+      resource: "core",
+      observedAt: 1_800_000_000_000,
+    });
+
+    const lowState = classifyRateLimit(rl, { nowMs: 1_800_000_000_000 });
+    expect(lowState).toEqual({ kind: "low", status: rl!, threshold: DEFAULT_RATE_LIMIT_LOW_THRESHOLD });
+    expect(recommendedPollIntervalMs(20_000, lowState)).toBe(60_000);
+    expect(recommendedPollIntervalMs(20_000, lowState, { lowMultiplier: 4, maxIntervalMs: 70_000 })).toBe(70_000);
+
+    const okState = classifyRateLimit({ ...rl!, remaining: 1200 }, { nowMs: 1_800_000_000_000 });
+    expect(okState.kind).toBe("ok");
+    expect(recommendedPollIntervalMs(20_000, okState)).toBe(20_000);
+
+    const exhaustedState = classifyRateLimit({ ...rl!, remaining: 0 }, { nowMs: 1_800_000_000_000 });
+    expect(exhaustedState).toEqual({
+      kind: "exhausted",
+      status: { ...rl!, remaining: 0 },
+      retryAfterMs: 100_000,
+    });
+    expect(recommendedPollIntervalMs(20_000, exhaustedState)).toBe(100_000);
+    expect(recommendedPollIntervalMs(20_000, exhaustedState, { maxIntervalMs: 60_000 })).toBe(60_000);
+
+    const unknownState = classifyRateLimit(null);
+    expect(unknownState).toEqual({ kind: "unknown" });
+    expect(recommendedPollIntervalMs(20_000, unknownState)).toBe(20_000);
+  });
+
+  test("ghRestConditional handles HTTP 200 and HTTP 304 (with gh exit code 1) while recording rate-limit state", async () => {
+    resetRateLimitState();
+    const seenArgs: (readonly string[])[] = [];
+    const okRes = await ghRestConditional("/repos/acme/app/pulls/12", {
+      now: () => 1_800_000_000_000,
+      run: async (argv) => {
+        seenArgs.push(argv);
+        return {
+          code: 0,
+          stdout: [
+            "HTTP/2.0 200 OK",
+            'Etag: W/"pr-etag-1"',
+            "X-Ratelimit-Limit: 5000",
+            "X-Ratelimit-Remaining: 4999",
+            "X-Ratelimit-Used: 1",
+            "X-Ratelimit-Reset: 1800003600",
+            "X-Ratelimit-Resource: core",
+            "",
+            '{"number":12}',
+          ].join("\r\n"),
+          stderr: "",
+        };
+      },
+    });
+    expect(okRes).toMatchObject({
+      kind: "ok",
+      status: 200,
+      etag: 'W/"pr-etag-1"',
+      data: { number: 12 },
+      rateLimit: { remaining: 4999, resetEpochSeconds: 1800003600, resource: "core" },
+    });
+    expect(latestRateLimit("core")?.remaining).toBe(4999);
+    expect(latestRateLimitState({ nowMs: 1_800_000_000_000 }).kind).toBe("ok");
+
+    const notModRes = await ghRestConditional("/repos/acme/app/pulls/12", {
+      etag: 'W/"pr-etag-1"',
+      now: () => 1_800_000_020_000,
+      run: async (argv) => {
+        seenArgs.push(argv);
+        return {
+          code: 1,
+          stdout: [
+            "HTTP/2.0 304 Not Modified",
+            'Etag: "pr-etag-1"',
+            "X-Ratelimit-Limit: 5000",
+            "X-Ratelimit-Remaining: 4999",
+            "X-Ratelimit-Used: 1",
+            "X-Ratelimit-Reset: 1800003600",
+            "X-Ratelimit-Resource: core",
+            "",
+            "",
+          ].join("\r\n"),
+          stderr: "gh: HTTP 304\n",
+        };
+      },
+    });
+    expect(notModRes).toMatchObject({
+      kind: "not_modified",
+      status: 304,
+      etag: '"pr-etag-1"',
+      rateLimit: { remaining: 4999 },
+    });
+    expect(seenArgs).toEqual([
+      ["gh", "api", "-i", "/repos/acme/app/pulls/12"],
+      ["gh", "api", "-i", "-H", 'If-None-Match: W/"pr-etag-1"', "/repos/acme/app/pulls/12"],
+    ]);
+    resetRateLimitState();
+  });
+
+  test("prLightProbeRest parses PR state, labels, head.sha, mergeable_state, deduplicated check-runs, and handles 304 zero-cost polls", async () => {
+    const sha1 = "a".repeat(40);
+    const sha2 = "b".repeat(40);
+    const baseSha = "c".repeat(40);
+    const calls: { path: string; etag: string | null | undefined }[] = [];
+
+    const http200 = (etag: string, remaining: number, body: unknown) => ({
+      code: 0,
+      stdout: [
+        "HTTP/2.0 200 OK",
+        `Etag: ${etag}`,
+        "X-Ratelimit-Limit: 5000",
+        `X-Ratelimit-Remaining: ${remaining}`,
+        "X-Ratelimit-Reset: 1800003600",
+        "X-Ratelimit-Resource: core",
+        "",
+        JSON.stringify(body),
+      ].join("\r\n"),
+      stderr: "",
+    });
+    const http304 = (etag: string, remaining: number) => ({
+      code: 1,
+      stdout: [
+        "HTTP/2.0 304 Not Modified",
+        `Etag: ${etag}`,
+        "X-Ratelimit-Limit: 5000",
+        `X-Ratelimit-Remaining: ${remaining}`,
+        "X-Ratelimit-Reset: 1800003600",
+        "X-Ratelimit-Resource: core",
+        "",
+        "",
+      ].join("\r\n"),
+      stderr: "gh: HTTP 304\n",
+    });
+
+    const pullJson = (sha: string, labels: string[], mergeable: boolean | null, mergeableState: string, state = "open", merged = false) => ({
+      state,
+      merged,
+      draft: false,
+      head: { sha, ref: "tree/acme-app-7" },
+      base: { sha: baseSha, ref: "main" },
+      labels: labels.map((name) => ({ name })),
+      mergeable,
+      mergeable_state: mergeableState,
+    });
+
+    const checksJson = (runs: readonly Record<string, unknown>[]) => ({
+      total_count: runs.length,
+      check_runs: runs,
+    });
+
+    const first = await prLightProbeRest(
+      prRef,
+      {},
+      {
+        now: () => 1_800_000_000_000,
+        run: async (argv) => {
+          const path = argv.at(-1) ?? "";
+          const etagIdx = argv.indexOf("-H");
+          calls.push({ path, etag: etagIdx >= 0 ? argv[etagIdx + 1] : null });
+          if (path.endsWith("/pulls/12")) {
+            return http200('"pr-1"', 390, pullJson(sha1, [GHC_LABEL, "merge-queue: preparing"], true, "clean"));
+          }
+          return http200(
+            '"chk-1"',
+            389,
+            checksJson([
+              { id: 10, name: "test", status: "completed", conclusion: "failure", app: { slug: "github-actions" }, started_at: "2026-12-17T00:00:00Z", completed_at: "2026-12-17T00:01:00Z" },
+              { id: 20, name: "test", status: "in_progress", conclusion: null, app: { slug: "github-actions" }, started_at: "2026-12-17T00:02:00Z", completed_at: null },
+              { id: 30, name: "evidence/check", status: "completed", conclusion: "failure", app: { slug: "ghc" }, started_at: "2026-12-17T00:01:00Z", completed_at: "2026-12-17T00:01:01Z" },
+            ]),
+          );
+        },
+      },
+    );
+    expect(first.kind).toBe("snapshot");
+    if (first.kind !== "snapshot") throw new Error("expected snapshot");
+    expect(first.snapshot).toEqual({
+      ref: prRef,
+      state: "OPEN",
+      isDraft: false,
+      headSha: sha1,
+      headRefName: "tree/acme-app-7",
+      baseRefName: "main",
+      baseSha,
+      labels: [GHC_LABEL, "merge-queue: preparing"],
+      mergeable: "MERGEABLE",
+      mergeableState: "clean",
+      checks: {
+        headSha: sha1,
+        checks: [
+          { name: "test", state: "pending" },
+          { name: "evidence/check", state: "failure" },
+        ],
+        totalCount: 3,
+        summary: "pending",
+        pendingChecks: ["test"],
+        failedChecks: [],
+        hasTestCheck: true,
+      },
+    });
+    expect(first.rateLimitState.kind).toBe("low");
+    expect(first.etags).toEqual({ pr: '"pr-1"', checks: '"chk-1"', checksHeadSha: sha1 });
+
+    const second = await prLightProbeRest(
+      prRef,
+      { etags: first.etags, previous: first.snapshot },
+      {
+        now: () => 1_800_000_020_000,
+        run: async (argv) => {
+          const path = argv.at(-1) ?? "";
+          if (path.endsWith("/pulls/12")) return http304('"pr-1"', 389);
+          return http304('"chk-1"', 389);
+        },
+      },
+    );
+    expect(second.kind).toBe("not_modified");
+    expect(second.rateLimit?.remaining).toBe(389);
+
+    const third = await prLightProbeRest(
+      prRef,
+      { etags: first.etags, previous: first.snapshot },
+      {
+        now: () => 1_800_000_040_000,
+        run: async (argv) => {
+          const path = argv.at(-1) ?? "";
+          if (path.endsWith("/pulls/12")) return http304('"pr-1"', 389);
+          return http200(
+            '"chk-2"',
+            388,
+            checksJson([
+              { id: 20, name: "test", status: "completed", conclusion: "success", app: { slug: "github-actions" }, started_at: "2026-12-17T00:02:00Z", completed_at: "2026-12-17T00:03:00Z" },
+            ]),
+          );
+        },
+      },
+    );
+    expect(third.kind).toBe("snapshot");
+    if (third.kind !== "snapshot") throw new Error("expected snapshot");
+    expect(third.prNotModified).toBe(true);
+    expect(third.checksNotModified).toBe(false);
+    expect(third.snapshot.checks?.summary).toBe("success");
+    expect(third.etags.checks).toBe('"chk-2"');
+
+    const fourthHeaders: (string | null)[] = [];
+    const fourth = await prLightProbeRest(
+      prRef,
+      { etags: third.etags, previous: third.snapshot },
+      {
+        now: () => 1_800_000_060_000,
+        run: async (argv) => {
+          const path = argv.at(-1) ?? "";
+          const hIdx = argv.indexOf("-H");
+          fourthHeaders.push(hIdx >= 0 ? (argv[hIdx + 1] ?? null) : null);
+          if (path.endsWith("/pulls/12")) {
+            return http200('"pr-2"', 387, pullJson(sha2, [GHC_LABEL], false, "dirty"));
+          }
+          return http200('"chk-sha2"', 386, checksJson([]));
+        },
+      },
+    );
+    expect(fourth.kind).toBe("snapshot");
+    if (fourth.kind !== "snapshot") throw new Error("expected snapshot");
+    expect(fourth.snapshot.headSha).toBe(sha2);
+    expect(fourth.snapshot.mergeable).toBe("CONFLICTING");
+    expect(fourth.snapshot.mergeableState).toBe("dirty");
+    expect(fourthHeaders).toEqual(['If-None-Match: "pr-1"', null]);
+
+    const mergedCalls: string[] = [];
+    const merged = await prLightProbeRest(
+      prRef,
+      {},
+      {
+        now: () => 1_800_000_080_000,
+        run: async (argv) => {
+          mergedCalls.push(argv.at(-1) ?? "");
+          return http200('"pr-merged"', 385, pullJson(sha2, [GHC_LABEL], null, "unknown", "closed", true));
+        },
+      },
+    );
+    expect(merged.kind).toBe("snapshot");
+    if (merged.kind !== "snapshot") throw new Error("expected snapshot");
+    expect(merged.snapshot.state).toBe("MERGED");
+    expect(merged.snapshot.checks).toBeNull();
+    expect(mergedCalls).toEqual(["/repos/acme/app/pulls/12"]);
+
+    const deduped = parseRestCheckRuns({
+      total_count: 2,
+      check_runs: [
+        { id: 1, name: "ci", status: "completed", conclusion: "failure", app: { slug: "gha" }, started_at: "t1", completed_at: "t2" },
+        { id: 2, name: "ci", status: "completed", conclusion: "skipped", app: { slug: "gha" }, started_at: "t3", completed_at: "t4" },
+      ],
+    });
+    expect(deduped).toEqual({ totalCount: 2, checks: [{ name: "ci", state: "success" }] });
+    resetRateLimitState();
   });
 });

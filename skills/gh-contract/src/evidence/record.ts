@@ -1,6 +1,6 @@
 // Evidence records: what `ghc ev run/attach` observed. ghc is their source; the store is a directory per issue.
 
-import { mkdir, readdir, stat } from "node:fs/promises";
+import { mkdir, readdir, rename, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { arr, bool, field, num, type Obj, obj, str, strOrNull } from "../json.ts";
@@ -62,6 +62,19 @@ export type EvidenceRecord = {
 export function storeDir(issue: Ref): string {
   const base = process.env.XDG_STATE_HOME ?? join(homedir(), ".local", "state");
   return join(base, "ghc", issue.repo.owner, issue.repo.name, String(issue.number));
+}
+
+export function failedStoreDir(issue: Ref): string {
+  const base = process.env.XDG_STATE_HOME ?? join(homedir(), ".local", "state");
+  return join(base, "ghc", "failed", issue.repo.owner, issue.repo.name, String(issue.number));
+}
+
+export async function moveToFailedDir(issue: Ref, id: string, dir: string): Promise<string> {
+  const parent = failedStoreDir(issue);
+  await mkdir(parent, { recursive: true });
+  const target = join(parent, `failed-${id}`);
+  await rename(dir, target);
+  return target;
 }
 
 export async function newRecordDir(issue: Ref): Promise<{ id: string; dir: string }> {

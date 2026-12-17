@@ -3326,6 +3326,165 @@ describe("ghc cli", () => {
     expect(timeoutRun.exitCode).toBe(124);
     expect(timeoutRun.stderr.toString()).toContain("未通过原因：");
     expect(timeoutRun.stderr.toString()).toContain("下一步：");
+    expect(readdirSync(storeDir).length).toBe(before);
+    const failedRoot = join(state, "ghc", "failed", "acme", "app", "7");
+    expect(existsSync(failedRoot)).toBe(true);
+    expect(readdirSync(failedRoot).some((name) => name.startsWith("failed-"))).toBe(true);
+  });
+
+  test("ghc ev run preserves failed-<id> logs and tail summary on non-zero exit without reporting missing quote, and includes actual output excerpt on zero-exit missing quote", async () => {
+    const { dir } = newRepo();
+    const fakeBin = join(root, "fake-bin-p01c");
+    const state = join(root, "ev-run-p01c-state");
+    mkdirSync(fakeBin, { recursive: true });
+    mkdirSync(state, { recursive: true });
+    const issueBody = standard({ faces: ["cli"], outcomes: ["- 结果 1 [新]：输出 ok"] });
+    const payload = JSON.stringify({
+      data: {
+        repository: {
+          issue: {
+            id: "I_p01c",
+            title: "t",
+            state: "OPEN",
+            stateReason: null,
+            body: issueBody,
+            createdAt: "2026-11-01T00:00:00Z",
+            lastEditedAt: "2026-11-02T00:00:00Z",
+            url: "https://github.com/acme/app/issues/17",
+            labels: { nodes: [{ name: "ghc" }] },
+            parent: null,
+            comments: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+            subIssues: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+          },
+        },
+      },
+    });
+    writeFileSync(join(fakeBin, "gh"), `#!/bin/sh\ncat <<'EOF'\n${payload}\nEOF\n`);
+    chmodSync(join(fakeBin, "gh"), 0o755);
+    const env = { ...process.env, PATH: `${fakeBin}:${process.env.PATH}`, XDG_STATE_HOME: state };
+
+    const nonzeroJson = Bun.spawnSync(
+      [
+        process.execPath,
+        join(import.meta.dir, "main.ts"),
+        "ev",
+        "run",
+        "acme/app#17",
+        "--result",
+        "1",
+        "--shows",
+        "运行失败诊断",
+        "--quote",
+        "NEVER_PRINTED",
+        "--json",
+        "--",
+        "sh",
+        "-c",
+        'i=1; while [ "$i" -le 100 ]; do echo "out-line-$i"; echo "err-line-$i" >&2; i=$((i+1)); done; exit 7',
+      ],
+      { cwd: dir, env },
+    );
+    expect(nonzeroJson.exitCode).toBe(7);
+    const nonzeroParsed = JSON.parse(nonzeroJson.stdout.toString()) as {
+      ok: boolean;
+      status: string;
+      summary: string;
+      reasons: readonly string[];
+      data: {
+        recordId: string | null;
+        saved: boolean;
+        recordValid: boolean;
+        exitCode: number;
+        failedDir: string;
+        stdoutTail: string;
+        stderrTail: string;
+      };
+    };
+    expect(nonzeroParsed.ok).toBe(false);
+    expect(nonzeroParsed.status).toBe("fail");
+    expect(nonzeroParsed.summary).not.toContain("引文不在命令输出里");
+    expect(nonzeroParsed.reasons.join("\n")).not.toContain("引文不在命令输出里");
+    expect(nonzeroParsed.reasons.join("\n")).toContain("退出码为 7");
+    expect(nonzeroParsed.data.recordId).toBeNull();
+    expect(nonzeroParsed.data.saved).toBe(false);
+    expect(nonzeroParsed.data.recordValid).toBe(false);
+    expect(nonzeroParsed.data.exitCode).toBe(7);
+    expect(nonzeroParsed.data.failedDir).toContain("/failed/acme/app/17/failed-");
+    expect(existsSync(join(nonzeroParsed.data.failedDir, "stdout.txt"))).toBe(true);
+    expect(existsSync(join(nonzeroParsed.data.failedDir, "stderr.txt"))).toBe(true);
+    expect(nonzeroParsed.data.stdoutTail).toContain("out-line-100");
+    expect(nonzeroParsed.data.stderrTail).toContain("err-line-100");
+    const totalTailLines =
+      nonzeroParsed.data.stdoutTail.split("\n").length + nonzeroParsed.data.stderrTail.split("\n").length;
+    expect(totalTailLines).toBeLessThanOrEqual(80);
+
+    const nonzeroHuman = Bun.spawnSync(
+      [
+        process.execPath,
+        join(import.meta.dir, "main.ts"),
+        "ev",
+        "run",
+        "acme/app#17",
+        "--result",
+        "1",
+        "--shows",
+        "非零文本模式",
+        "--quote",
+        "EXPECTED_SUCCESS",
+        "--",
+        "sh",
+        "-c",
+        'echo "actual-out"; echo "boom-stderr" >&2; exit 3',
+      ],
+      { cwd: dir, env },
+    );
+    expect(nonzeroHuman.exitCode).toBe(3);
+    const humanStderr = nonzeroHuman.stderr.toString();
+    expect(humanStderr).not.toContain("引文不在命令输出里");
+    expect(humanStderr).toContain("退出码为 3");
+    expect(humanStderr).toContain("failed-");
+    expect(humanStderr).toContain("boom-stderr");
+    expect(humanStderr).toContain("actual-out");
+
+    const zeroMissingQuote = Bun.spawnSync(
+      [
+        process.execPath,
+        join(import.meta.dir, "main.ts"),
+        "ev",
+        "run",
+        "acme/app#17",
+        "--result",
+        "1",
+        "--shows",
+        "缺引文带摘录",
+        "--quote",
+        "expected-missing-token",
+        "--",
+        "sh",
+        "-c",
+        'echo "real-stdout-line"; echo "real-stderr-line" >&2',
+      ],
+      { cwd: dir, env },
+    );
+    expect(zeroMissingQuote.exitCode).toBe(2);
+    const quoteStderr = zeroMissingQuote.stderr.toString();
+    expect(quoteStderr).toContain("引文不在命令输出里，没有保存这条记录");
+    expect(quoteStderr).toContain("找不到：expected-missing-token");
+    expect(quoteStderr).toContain("诊断日志已保留：");
+    expect(quoteStderr).toContain("failed-");
+    expect(quoteStderr).toContain("real-stdout-line");
+    expect(quoteStderr).toContain("real-stderr-line");
+
+    const savedXdg = process.env.XDG_STATE_HOME;
+    process.env.XDG_STATE_HOME = state;
+    try {
+      const loaded = await loadRecordsDetailed({ repo, number: 17 });
+      expect(loaded.records).toEqual([]);
+      expect(loaded.warnings).toEqual([]);
+    } finally {
+      if (savedXdg === undefined) delete process.env.XDG_STATE_HOME;
+      else process.env.XDG_STATE_HOME = savedXdg;
+    }
   });
 
   test("subcommands accept --help, -h, and help forms without hijacking --help after --", () => {

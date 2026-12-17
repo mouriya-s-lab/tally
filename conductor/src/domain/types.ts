@@ -31,6 +31,10 @@ export type ConductorPolicy = {
 	readonly maxCiFixCycles: number;
 	readonly maxConflictFixCycles: number;
 	readonly maxRunsWithoutProgress: number;
+	readonly warnResourceHoldSeconds: number;
+	readonly maxAcceptanceCycles: number;
+	readonly maxBugAcceptanceCycles: number;
+	readonly maxDynamicFindingsPerRepo: number;
 	readonly autoReplayEvidence: boolean;
 	readonly autoPublishEvidence: boolean;
 	readonly autoLand: boolean;
@@ -117,6 +121,11 @@ export type TransitRecord = {
 	readonly conflictFixCycles?: number;
 	readonly lastConflictHead?: string | null;
 	readonly openPrHeads?: string | null;
+	readonly acceptanceCycles: number;
+	readonly dynamicFindings: number;
+	readonly dynamicFindingsByRepo: Readonly<Record<string, number>>;
+	readonly upstreamIssuesFiled: number;
+	readonly resourceHeldSince: Millis | null;
 	readonly runs: RunMark | null;
 	readonly lastError: string | null;
 	readonly lastSessionId: string | null;
@@ -155,6 +164,14 @@ export type ActiveSeat = {
 	readonly startedAt: Millis;
 };
 
+export type AgendaEventKind =
+	| "dynamic_findings_warning"
+	| "repeated_repo_rework_warning"
+	| "resource_hold_warning"
+	| "resource_acquired"
+	| "resource_deferred"
+	| "acceptance_circuit_broken";
+
 export type AgendaStatus = "running" | "paused" | "completed" | "blocked" | "stopped" | "waiting_external_deps";
 
 export type AgendaState = {
@@ -163,6 +180,7 @@ export type AgendaState = {
 	readonly rootKey: string;
 	readonly status: AgendaStatus;
 	readonly launch: AgendaLaunch;
+	readonly resources: readonly string[];
 	readonly pausedAt: Millis | null;
 	readonly graphErrors: readonly string[];
 	readonly waitingOn: readonly string[];

@@ -2,7 +2,7 @@ import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { parseRepo, repoKey } from "../../../skills/gh-contract/src/contract/index.ts";
-import { DEFAULT_POLICY, parsePolicyObject } from "../domain/dsl.ts";
+import { DEFAULT_POLICY, parsePolicyObject, parseResourceSpec, validateResourceScopesAcrossPool } from "../domain/dsl.ts";
 import { type AgendaLaunch, type ConductorPolicy, EMPTY_LAUNCH, type Result } from "../domain/types.ts";
 
 export type LauncherConfig = {
@@ -20,6 +20,7 @@ export type ConductorConfig = {
 	readonly policy: ConductorPolicy;
 	readonly launcher: LauncherConfig;
 	readonly launchDefaults: AgendaLaunch;
+	readonly repoResources?: Readonly<Record<string, readonly string[]>>;
 };
 
 export const DEFAULT_CONFIG_PATH = join(homedir(), ".config", "tally", "conductor.yml");
@@ -141,6 +142,42 @@ function parseLaunchDefaults(rec: Readonly<Record<string, unknown>>, configPath:
 	};
 }
 
+function parseRepoResources(raw: unknown): Result<Readonly<Record<string, readonly string[]>>, string> {
+	if (raw === undefined || raw === null) return { ok: true, value: {} };
+	if (typeof raw !== "object" || Array.isArray(raw)) {
+		return { ok: false, error: "repoResources must be a mapping of owner/repo to resource tags" };
+	}
+	const out: Record<string, string[]> = {};
+	const allResources: string[] = [];
+	for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+		const parsedRepo = parseRepo(k);
+		if (parsedRepo === null) return { ok: false, error: `repoResources.${k}: expected owner/repo` };
+		if (!Array.isArray(v)) return { ok: false, error: `repoResources.${k} must be an array of resource tags` };
+		const key = repoKey(parsedRepo).toLowerCase();
+		const bucket = out[key] ?? [];
+		for (let i = 0; i < v.length; i += 1) {
+			const entry = v[i];
+			if (typeof entry !== "string") return { ok: false, error: `repoResources.${k}[${i}] must be a string` };
+			const parsedRes = parseResourceSpec(entry);
+			if (!parsedRes.ok) return { ok: false, error: `repoResources.${k}[${i}]: ${parsedRes.error}` };
+			if (!bucket.includes(parsedRes.value.raw)) bucket.push(parsedRes.value.raw);
+			allResources.push(parsedRes.value.raw);
+		}
+		out[key] = bucket;
+	}
+	const scopeCheck = validateResourceScopesAcrossPool(allResources);
+	if (!scopeCheck.ok) return { ok: false, error: `repoResources: ${scopeCheck.error}` };
+	return { ok: true, value: out };
+}
+
+export function defaultResourcesForRepo(
+	repoResources: Readonly<Record<string, readonly string[]>> | undefined,
+	repo: string,
+): readonly string[] {
+	if (repoResources === undefined) return [];
+	return repoResources[repo.trim().toLowerCase()] ?? [];
+}
+
 export async function loadConductorConfig(overridePath?: string | null): Promise<Result<ConductorConfig, string>> {
 	const configPath = overridePath
 		? expandPath(overridePath)
@@ -174,6 +211,8 @@ export async function loadConductorConfig(overridePath?: string | null): Promise
 	if (!launcher.ok) return { ok: false, error: `${configPath}: ${launcher.error}` };
 	const launchDefaults = parseLaunchDefaults(rec, configPath);
 	if (!launchDefaults.ok) return { ok: false, error: `${configPath}: ${launchDefaults.error}` };
+	const repoResources = parseRepoResources(rec.repoResources);
+	if (!repoResources.ok) return { ok: false, error: `${configPath}: ${repoResources.error}` };
 	return {
 		ok: true,
 		value: {
@@ -182,6 +221,7 @@ export async function loadConductorConfig(overridePath?: string | null): Promise
 			policy: { ...policy.value, routing: { ...policy.value.routing, promptsDir: resolvedPromptsDir } },
 			launcher: launcher.value,
 			launchDefaults: launchDefaults.value,
+			repoResources: repoResources.value,
 		},
 	};
 }

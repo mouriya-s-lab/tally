@@ -1,6 +1,7 @@
 import {
 	type ItemAssessment,
 	parseRef,
+	type Ref,
 	refKey,
 	type TallyGraph,
 	type TallyNodeSpec,
@@ -74,6 +75,11 @@ export function newTransit(rootKey: string, now: Millis): TransitRecord {
 		conflictFixCycles: 0,
 		lastConflictHead: null,
 		openPrHeads: null,
+		acceptanceCycles: 0,
+		dynamicFindings: 0,
+		dynamicFindingsByRepo: {},
+		upstreamIssuesFiled: 0,
+		resourceHeldSince: null,
 		runs: null,
 		lastError: null,
 		lastSessionId: null,
@@ -85,13 +91,20 @@ export function itemNodes(graph: TallyGraph): readonly TallyNodeSpec[] {
 	return graph.nodes.filter((n) => n.kind !== "integration");
 }
 
-export function initPendingAgenda(agendaId: string, rootKey: string, now: Millis, launch: AgendaLaunch = EMPTY_LAUNCH): AgendaState {
+export function initPendingAgenda(
+	agendaId: string,
+	rootKey: string,
+	now: Millis,
+	launch: AgendaLaunch = EMPTY_LAUNCH,
+	resources: readonly string[] = [],
+): AgendaState {
 	return {
 		version: AGENDA_STATE_VERSION,
 		agendaId,
 		rootKey,
 		status: "running",
 		launch,
+		resources,
 		pausedAt: null,
 		graphErrors: [],
 		waitingOn: [],
@@ -103,8 +116,14 @@ export function initPendingAgenda(agendaId: string, rootKey: string, now: Millis
 	};
 }
 
-export function initAgenda(agendaId: string, graph: TallyGraph, now: Millis, launch: AgendaLaunch = EMPTY_LAUNCH): AgendaState {
-	return syncGraph(initPendingAgenda(agendaId, graph.rootKey, now, launch), graph, now);
+export function initAgenda(
+	agendaId: string,
+	graph: TallyGraph,
+	now: Millis,
+	launch: AgendaLaunch = EMPTY_LAUNCH,
+	resources: readonly string[] = [],
+): AgendaState {
+	return syncGraph(initPendingAgenda(agendaId, graph.rootKey, now, launch, resources), graph, now);
 }
 
 export function pauseAgenda(state: AgendaState, now: Millis): AgendaState {
@@ -112,7 +131,57 @@ export function pauseAgenda(state: AgendaState, now: Millis): AgendaState {
 		...state,
 		status: "paused",
 		pausedAt: state.pausedAt ?? now,
+		transit: state.transit.resourceHeldSince !== null ? { ...state.transit, resourceHeldSince: null } : state.transit,
 		activeSeats: {},
+		updatedAt: now,
+	};
+}
+
+export type DynamicFindingRecordResult = {
+	readonly state: AgendaState;
+	readonly repoCount: number;
+	readonly acceptanceCycles: number;
+	readonly isRepeatedRepoRework: boolean;
+};
+
+export function recordDynamicFinding(
+	state: AgendaState,
+	repo: string,
+	fromAcceptance: boolean,
+	now: Millis = state.updatedAt,
+): DynamicFindingRecordResult {
+	const normalizedRepo = repo.trim().toLowerCase();
+	const repoCount = (state.transit.dynamicFindingsByRepo[normalizedRepo] ?? 0) + 1;
+	const dynamicFindings = state.transit.dynamicFindings + 1;
+	const acceptanceCycles = fromAcceptance ? state.transit.acceptanceCycles + 1 : state.transit.acceptanceCycles;
+	const nextState: AgendaState = {
+		...state,
+		transit: {
+			...state.transit,
+			acceptanceCycles,
+			dynamicFindings,
+			dynamicFindingsByRepo: {
+				...state.transit.dynamicFindingsByRepo,
+				[normalizedRepo]: repoCount,
+			},
+		},
+		updatedAt: now,
+	};
+	return {
+		state: nextState,
+		repoCount,
+		acceptanceCycles,
+		isRepeatedRepoRework: repoCount >= 2,
+	};
+}
+
+export function recordUpstreamFiled(state: AgendaState, now: Millis = state.updatedAt): AgendaState {
+	return {
+		...state,
+		transit: {
+			...state.transit,
+			upstreamIssuesFiled: state.transit.upstreamIssuesFiled + 1,
+		},
 		updatedAt: now,
 	};
 }
@@ -341,7 +410,40 @@ function transitHeadFingerprint(assessment: TransitAssessment, prev: string | nu
 	return prev;
 }
 
-export function reconcileTransit(rec: TransitRecord, assessment: TransitAssessment, policy: ConductorPolicy, now: Millis): TransitRecord {
+export type ReconcileTransitOptions = {
+	readonly isStandaloneBug?: boolean;
+	readonly releaseQueuePrs?: readonly Ref[];
+};
+
+export function acceptanceCircuitBreakReason(
+	rec: TransitRecord,
+	policy: ConductorPolicy,
+	options?: Pick<ReconcileTransitOptions, "isStandaloneBug">,
+): string | null {
+	const limit = options?.isStandaloneBug === true ? policy.maxBugAcceptanceCycles : policy.maxAcceptanceCycles;
+	const reasons: string[] = [];
+	if (rec.acceptanceCycles >= limit) {
+		const kindLabel = options?.isStandaloneBug === true ? "独立 bug 根" : "计划树";
+		reasons.push(`验收返工已达 ${rec.acceptanceCycles} 轮（${kindLabel}上限 ${limit}）`);
+	}
+	const exceededRepos = Object.entries(rec.dynamicFindingsByRepo)
+		.filter(([, count]) => count >= policy.maxDynamicFindingsPerRepo)
+		.sort(([a], [b]) => a.localeCompare(b));
+	if (exceededRepos.length > 0) {
+		const detail = exceededRepos.map(([r, c]) => `${r}=${c}`).join(", ");
+		reasons.push(`同仓动态发现返工达到上限 ${policy.maxDynamicFindingsPerRepo}（${detail}）`);
+	}
+	if (reasons.length === 0) return null;
+	return `${reasons.join("；")}，触发熔断等待人工审视（可用 tally-conductor retry 清零续跑）`;
+}
+
+export function reconcileTransit(
+	rec: TransitRecord,
+	assessment: TransitAssessment,
+	policy: ConductorPolicy,
+	now: Millis,
+	options?: ReconcileTransitOptions,
+): TransitRecord {
 	if (assessment.kind === "closed") return withTransitStage(rec, { kind: "done" }, now);
 	if (rec.stage.kind === "blocked" || rec.stage.kind === "waiting_external_deps") return rec;
 
@@ -424,6 +526,14 @@ export function reconcileTransit(rec: TransitRecord, assessment: TransitAssessme
 						};
 			break;
 		case "evidence_replayable": {
+			const breakReason = rec.stage.kind === "done" ? null : acceptanceCircuitBreakReason(rec, policy, options);
+			if (breakReason !== null) {
+				next =
+					options?.releaseQueuePrs !== undefined && options.releaseQueuePrs.length > 0
+						? { kind: "releasing_queue_transaction", prs: options.releaseQueuePrs, reason: breakReason }
+						: { kind: "awaiting_human", reason: breakReason };
+				break;
+			}
 			const target = refKey(assessment.target);
 			const replay: TransitStage = { kind: "replaying_evidence", target, runnableCount: assessment.runnableCount };
 			next =
@@ -432,7 +542,15 @@ export function reconcileTransit(rec: TransitRecord, assessment: TransitAssessme
 					: { kind: "collecting_evidence", target, reasons: assessment.check.reasons, nextActions: assessment.check.nextActions };
 			break;
 		}
-		case "needs_evidence":
+		case "needs_evidence": {
+			const breakReason = rec.stage.kind === "done" ? null : acceptanceCircuitBreakReason(rec, policy, options);
+			if (breakReason !== null) {
+				next =
+					options?.releaseQueuePrs !== undefined && options.releaseQueuePrs.length > 0
+						? { kind: "releasing_queue_transaction", prs: options.releaseQueuePrs, reason: breakReason }
+						: { kind: "awaiting_human", reason: breakReason };
+				break;
+			}
 			next = {
 				kind: "collecting_evidence",
 				target: refKey(assessment.target),
@@ -440,6 +558,7 @@ export function reconcileTransit(rec: TransitRecord, assessment: TransitAssessme
 				nextActions: assessment.nextActions,
 			};
 			break;
+		}
 		case "needs_evidence_publish": {
 			const target = refKey(assessment.target);
 			next = policy.autoPublishEvidence
@@ -780,6 +899,11 @@ export function retryAgenda(state: AgendaState, now: Millis): AgendaState {
 		conflictFixCycles: 0,
 		lastConflictHead: null,
 		openPrHeads: null,
+		acceptanceCycles: 0,
+		dynamicFindings: 0,
+		dynamicFindingsByRepo: {},
+		upstreamIssuesFiled: 0,
+		resourceHeldSince: null,
 		runs: null,
 		lastError: null,
 		updatedAt: now,

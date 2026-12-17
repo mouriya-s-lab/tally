@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import type { ItemAssessment, TransitAssessment } from "../../skills/gh-contract/src/contract/index.ts";
 import { DEFAULT_POLICY } from "../src/domain/dsl.ts";
 import {
+	acceptanceCircuitBreakReason,
 	applyResult,
 	clearAgendaExternalWait,
 	deriveAgendaStatus,
@@ -18,6 +19,8 @@ import {
 	planEffects,
 	reconcileItem,
 	reconcileTransit,
+	recordDynamicFinding,
+	recordUpstreamFiled,
 	resumeWaitTimestamps,
 	retryAgenda,
 	stageMark,
@@ -1251,5 +1254,153 @@ describe("fail-closed dependency partitioning and waiting_external_deps transiti
 		expect(healed.items[c2.key]?.stage).toEqual({ kind: "pending_deps", waitingOn: [] });
 		expect(healed.items[c3.key]?.stage).toEqual({ kind: "pending_deps", waitingOn: [] });
 		expect(healed.transit.stage).toEqual({ kind: "waiting_items", unmerged: [c2.key, c3.key] });
+	});
+});
+
+describe("dynamic findings observability and acceptance circuit breaker", () => {
+	const c2 = child(2);
+	const acceptance = child(4, { kind: "integration", composed: [ref(2)] });
+	const tree = treeGraph([c2], acceptance);
+	const treeKey = "transit:acme/app#1";
+	const needsEvidence: TransitAssessment = {
+		kind: "needs_evidence",
+		target: ref(4),
+		reasons: ["结果 1 缺证据"],
+		nextActions: ["ghc ev run acme/app#4"],
+		check: check(false),
+	};
+	const replayable: TransitAssessment = {
+		kind: "evidence_replayable",
+		target: ref(4),
+		runnableCount: 1,
+		manualCount: 0,
+		check: check(false),
+	};
+
+	test("recordDynamicFinding normalizes repo keys, tracks per-repo rework, and recordUpstreamFiled tracks upstream count", () => {
+		let state = initAgenda("t", tree, 10, undefined, ["soroic:acceptance"]);
+		expect(state.resources).toEqual(["soroic:acceptance"]);
+		expect(state.transit.acceptanceCycles).toBe(0);
+		expect(state.transit.dynamicFindings).toBe(0);
+		expect(state.transit.dynamicFindingsByRepo).toEqual({});
+		expect(state.transit.upstreamIssuesFiled).toBe(0);
+		expect(state.transit.resourceHeldSince).toBeNull();
+
+		const first = recordDynamicFinding(state, "Pepgent/Pepgent", true, 20);
+		expect(first.repoCount).toBe(1);
+		expect(first.acceptanceCycles).toBe(1);
+		expect(first.isRepeatedRepoRework).toBe(false);
+		expect(first.state.transit.dynamicFindings).toBe(1);
+		expect(first.state.transit.dynamicFindingsByRepo).toEqual({ "pepgent/pepgent": 1 });
+
+		const otherRepo = recordDynamicFinding(first.state, "Pepgent/omp-pepgent", false, 30);
+		expect(otherRepo.repoCount).toBe(1);
+		expect(otherRepo.acceptanceCycles).toBe(1);
+		expect(otherRepo.isRepeatedRepoRework).toBe(false);
+		expect(otherRepo.state.transit.dynamicFindings).toBe(2);
+
+		const repeat = recordDynamicFinding(otherRepo.state, "pepgent/pepgent", true, 40);
+		expect(repeat.repoCount).toBe(2);
+		expect(repeat.acceptanceCycles).toBe(2);
+		expect(repeat.isRepeatedRepoRework).toBe(true);
+		expect(repeat.state.transit.dynamicFindings).toBe(3);
+		expect(repeat.state.transit.dynamicFindingsByRepo).toEqual({
+			"pepgent/pepgent": 2,
+			"pepgent/omp-pepgent": 1,
+		});
+
+		state = recordUpstreamFiled(repeat.state, 50);
+		expect(state.transit.upstreamIssuesFiled).toBe(1);
+	});
+
+	test("reconcileTransit enforces maxBugAcceptanceCycles vs maxAcceptanceCycles, maxDynamicFindingsPerRepo, releases held locks first, never blocks landing, and retryAgenda clears budgets", () => {
+		const policy: ConductorPolicy = {
+			...DEFAULT_POLICY,
+			maxAcceptanceCycles: 4,
+			maxBugAcceptanceCycles: 3,
+			maxDynamicFindingsPerRepo: 3,
+		};
+
+		let state = settleItems(initAgenda("t", tree, 0));
+		state = recordDynamicFinding(state, "acme/a", true, 1).state;
+		state = recordDynamicFinding(state, "acme/b", true, 2).state;
+		expect(acceptanceCircuitBreakReason(state.transit, policy, { isStandaloneBug: true })).toBeNull();
+		expect(reconcileTransit(state.transit, needsEvidence, policy, 3, { isStandaloneBug: true }).stage.kind).toBe("collecting_evidence");
+
+		state = recordDynamicFinding(state, "acme/c", true, 4).state;
+		expect(state.transit.acceptanceCycles).toBe(3);
+		const treeStillAllowed = reconcileTransit(state.transit, needsEvidence, policy, 5, { isStandaloneBug: false });
+		expect(treeStillAllowed.stage.kind).toBe("collecting_evidence");
+
+		const bugBrokenWithLocks = reconcileTransit(state.transit, needsEvidence, policy, 6, {
+			isStandaloneBug: true,
+			releaseQueuePrs: [ref(30)],
+		});
+		expect(bugBrokenWithLocks.stage.kind).toBe("releasing_queue_transaction");
+		if (bugBrokenWithLocks.stage.kind === "releasing_queue_transaction") {
+			expect(bugBrokenWithLocks.stage.prs).toEqual([ref(30)]);
+			expect(bugBrokenWithLocks.stage.reason).toContain("3");
+		}
+		const releaseEffects = planEffects({ ...state, transit: bugBrokenWithLocks }, tree, policy, none);
+		expect(releaseEffects).toEqual([
+			{
+				kind: "release_queue_transaction",
+				targetKey: treeKey,
+				prs: [ref(30)],
+				mark: stageMark(bugBrokenWithLocks.stage, null),
+			},
+		]);
+
+		const bugAwaitingHuman = reconcileTransit(bugBrokenWithLocks, replayable, policy, 7, {
+			isStandaloneBug: true,
+			releaseQueuePrs: [],
+		});
+		expect(bugAwaitingHuman.stage.kind).toBe("awaiting_human");
+		expect(deriveAgendaStatus({ ...state, transit: bugAwaitingHuman }, tree, policy, none)).toBe("blocked");
+
+		state = recordDynamicFinding(state, "acme/d", true, 8).state;
+		expect(state.transit.acceptanceCycles).toBe(4);
+		const treeBroken = reconcileTransit(state.transit, needsEvidence, policy, 9);
+		expect(treeBroken.stage.kind).toBe("awaiting_human");
+
+		const readyToLand: TransitAssessment = { kind: "ready_to_land", treePrs: [{ repo, pr: ref(30) }], repos: [repo] };
+		expect(reconcileTransit(treeBroken, readyToLand, policy, 10, { isStandaloneBug: true }).stage.kind).toBe("landing");
+		expect(
+			reconcileTransit(treeBroken, { kind: "waiting_merge_queue", prs: [{ pr: ref(30), mode: "label", state: "ready" }] }, policy, 11, {
+				isStandaloneBug: true,
+			}).stage.kind,
+		).toBe("waiting_merge_queue");
+		expect(
+			reconcileTransit(treeBroken, { kind: "needs_evidence_publish", target: ref(4), reason: "齐全" }, policy, 12, {
+				isStandaloneBug: true,
+			}).stage.kind,
+		).toBe("publishing_evidence");
+		expect(reconcileTransit(treeBroken, { kind: "closed" }, policy, 13, { isStandaloneBug: true }).stage.kind).toBe("done");
+
+		let repoState = settleItems(initAgenda("t2", tree, 0));
+		repoState = recordDynamicFinding(repoState, "acme/app", false, 1).state;
+		repoState = recordDynamicFinding(repoState, "acme/app", false, 2).state;
+		expect(acceptanceCircuitBreakReason(repoState.transit, policy)).toBeNull();
+		repoState = recordDynamicFinding(repoState, "ACME/APP", false, 3).state;
+		expect(repoState.transit.acceptanceCycles).toBe(0);
+		expect(repoState.transit.dynamicFindingsByRepo).toEqual({ "acme/app": 3 });
+		const repoBroken = reconcileTransit(repoState.transit, needsEvidence, policy, 4);
+		expect(repoBroken.stage.kind).toBe("awaiting_human");
+		if (repoBroken.stage.kind === "awaiting_human") {
+			expect(repoBroken.stage.reason).toContain("acme/app=3");
+		}
+
+		const heldBrokenState: AgendaState = {
+			...repoState,
+			transit: { ...repoBroken, upstreamIssuesFiled: 2, resourceHeldSince: 999 },
+		};
+		const retried = retryAgenda(heldBrokenState, 20);
+		expect(retried.transit.stage).toEqual({ kind: "waiting_items", unmerged: [] });
+		expect(retried.transit.acceptanceCycles).toBe(0);
+		expect(retried.transit.dynamicFindings).toBe(0);
+		expect(retried.transit.dynamicFindingsByRepo).toEqual({});
+		expect(retried.transit.upstreamIssuesFiled).toBe(0);
+		expect(retried.transit.resourceHeldSince).toBeNull();
+		expect(reconcileTransit(retried.transit, needsEvidence, policy, 21, { isStandaloneBug: true }).stage.kind).toBe("collecting_evidence");
 	});
 });

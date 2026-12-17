@@ -39,6 +39,11 @@ function int(v: unknown, path: string): number {
 	return typeof v === "number" && Number.isInteger(v) ? v : fail(path, "integer");
 }
 
+function nonNegInt(v: unknown, path: string): number {
+	const n = int(v, path);
+	return n >= 0 ? n : fail(path, "non-negative integer");
+}
+
 function intOrNull(v: unknown, path: string): number | null {
 	return v === null ? null : int(v, path);
 }
@@ -225,6 +230,12 @@ function transit(v: unknown, path: string): TransitRecord {
 		conflictFixCycles: r.conflictFixCycles === undefined ? 0 : int(r.conflictFixCycles, `${path}.conflictFixCycles`),
 		lastConflictHead: r.lastConflictHead === undefined ? null : strOrNull(r.lastConflictHead, `${path}.lastConflictHead`),
 		openPrHeads: r.openPrHeads === undefined ? null : strOrNull(r.openPrHeads, `${path}.openPrHeads`),
+		acceptanceCycles: r.acceptanceCycles === undefined ? 0 : nonNegInt(r.acceptanceCycles, `${path}.acceptanceCycles`),
+		dynamicFindings: r.dynamicFindings === undefined ? 0 : nonNegInt(r.dynamicFindings, `${path}.dynamicFindings`),
+		dynamicFindingsByRepo:
+			r.dynamicFindingsByRepo === undefined ? {} : keyed(r.dynamicFindingsByRepo, `${path}.dynamicFindingsByRepo`, nonNegInt),
+		upstreamIssuesFiled: r.upstreamIssuesFiled === undefined ? 0 : nonNegInt(r.upstreamIssuesFiled, `${path}.upstreamIssuesFiled`),
+		resourceHeldSince: r.resourceHeldSince === undefined ? null : intOrNull(r.resourceHeldSince, `${path}.resourceHeldSince`),
 		runs: runs(r.runs, `${path}.runs`),
 		lastError: strOrNull(r.lastError, `${path}.lastError`),
 		lastSessionId: strOrNull(r.lastSessionId, `${path}.lastSessionId`),
@@ -298,6 +309,7 @@ export function parseAgendaState(raw: unknown): Result<AgendaState, string> {
 					"waiting_external_deps",
 				]),
 				launch: launch(r.launch, "state.launch"),
+				resources: r.resources === undefined ? [] : strings(r.resources, "state.resources"),
 				pausedAt: intOrNull(r.pausedAt, "state.pausedAt"),
 				graphErrors: strings(r.graphErrors, "state.graphErrors"),
 				waitingOn: r.waitingOn === undefined ? [] : strings(r.waitingOn, "state.waitingOn"),

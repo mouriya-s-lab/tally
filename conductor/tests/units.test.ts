@@ -1,7 +1,9 @@
-import { describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { utcInstantFromDate } from "@botiverse/oar";
 import { refKey } from "../../skills/gh-contract/src/contract/index.ts";
-import { DEFAULT_POLICY } from "../src/domain/dsl.ts";
+import { DEFAULT_POLICY, normalizeResources, parsePolicyYaml, validateResourceScopesAcrossPool } from "../src/domain/dsl.ts";
 import { applyMetaToLaunch, mergeAgendaLaunch, parseIssueConductorMeta } from "../src/domain/issue-meta.ts";
 import { applyResult, initAgenda, lastProgressAt, reconcileItem } from "../src/domain/machine.ts";
 import { DEFAULT_RECOVERY, planRecovery, ZERO_COUNTS } from "../src/domain/recovery.ts";
@@ -10,9 +12,13 @@ import { decideIssuesEvent } from "../src/launcher/trigger.ts";
 import { mapOarFailure } from "../src/ports/oar-host.ts";
 import { classifyRpcError } from "../src/ports/omp-rpc-host.ts";
 import { dispatchSeatTool, type SeatToolHandlers, seatToolDefinitions } from "../src/ports/seat-tools.ts";
+import { defaultResourcesForRepo, loadConductorConfig } from "../src/runtime/config.ts";
 import { isGitHubRateLimitError } from "../src/runtime/daemon.ts";
 import { parseAgendaState } from "../src/runtime/state-codec.ts";
 import { child, node, prSnap, repo, treeGraph } from "./fixtures.ts";
+
+const configTmpRoot = mkdtempSync("/tmp/tally-conductor-units-");
+afterAll(() => rmSync(configTmpRoot, { recursive: true, force: true }));
 
 describe("seat recovery plan", () => {
 	test("reminds twice, then escalates a seat that keeps ending without a handoff", () => {
@@ -571,5 +577,98 @@ describe("hidden issue conductor metadata", () => {
 		expect(parseIssueConductorMeta("<!-- tally-conductor\nunknown: 1\n-->").ok).toBe(false);
 		expect(parseIssueConductorMeta("<!-- tally-conductor\nrepos:\n  badrepo: /x\n-->").ok).toBe(false);
 		expect(parseIssueConductorMeta("<!-- tally-conductor\nenv:\n  9BAD: x\n-->").ok).toBe(false);
+	});
+});
+
+describe("resource scope validation and conductor config defaults", () => {
+	test("validateResourceScopesAcrossPool allows consistent scopes and rejects mixing :acceptance with :transit or whole scope", () => {
+		expect(validateResourceScopesAcrossPool([])).toEqual({ ok: true, value: undefined });
+		expect(validateResourceScopesAcrossPool(["soroic:acceptance", "soroic:acceptance", "gpu:transit", "build-cache"])).toEqual({
+			ok: true,
+			value: undefined,
+		});
+		expect(normalizeResources([" soroic:acceptance ", "soroic:acceptance", "gpu:transit"])).toEqual({
+			ok: true,
+			value: ["soroic:acceptance", "gpu:transit"],
+		});
+		expect(normalizeResources(["soroic:bad"]).ok).toBe(false);
+
+		const mixTransit = validateResourceScopesAcrossPool(["soroic:acceptance", "soroic:transit"]);
+		expect(mixTransit.ok).toBe(false);
+		if (!mixTransit.ok) {
+			expect(mixTransit.error).toContain("soroic");
+			expect(mixTransit.error).toContain("soroic:acceptance");
+			expect(mixTransit.error).toContain("soroic:transit");
+		}
+
+		const mixWhole = validateResourceScopesAcrossPool(["soroic", "soroic:acceptance"]);
+		expect(mixWhole.ok).toBe(false);
+		if (!mixWhole.ok) {
+			expect(mixWhole.error).toContain("soroic");
+			expect(mixWhole.error).toContain("soroic:acceptance");
+		}
+
+		const mixStage = validateResourceScopesAcrossPool(["soroic:collecting_evidence", "soroic:transit"]);
+		expect(mixStage.ok).toBe(false);
+
+		expect(validateResourceScopesAcrossPool(["bad tag"]).ok).toBe(false);
+	});
+
+	test("loadConductorConfig parses repoResources (lowercased and validated) and circuit-breaker policy overrides", async () => {
+		expect(DEFAULT_POLICY.warnResourceHoldSeconds).toBe(3600);
+		expect(DEFAULT_POLICY.maxAcceptanceCycles).toBe(4);
+		expect(DEFAULT_POLICY.maxBugAcceptanceCycles).toBe(3);
+		expect(DEFAULT_POLICY.maxDynamicFindingsPerRepo).toBe(3);
+
+		const cfgPath = join(configTmpRoot, "conductor-res.yml");
+		writeFileSync(
+			cfgPath,
+			`
+policy:
+  warnResourceHoldSeconds: 1800
+  maxAcceptanceCycles: 5
+  maxBugAcceptanceCycles: 2
+  maxDynamicFindingsPerRepo: 4
+repoResources:
+  Pepgent/e2e:
+    - " soroic:acceptance "
+    - soroic:acceptance
+  Pepgent/Deploy:
+    - soroic:acceptance
+    - gpu:transit
+`,
+		);
+		const loaded = await loadConductorConfig(cfgPath);
+		expect(loaded.ok).toBe(true);
+		if (!loaded.ok) return;
+		expect(loaded.value.policy.warnResourceHoldSeconds).toBe(1800);
+		expect(loaded.value.policy.maxAcceptanceCycles).toBe(5);
+		expect(loaded.value.policy.maxBugAcceptanceCycles).toBe(2);
+		expect(loaded.value.policy.maxDynamicFindingsPerRepo).toBe(4);
+		expect(loaded.value.repoResources).toEqual({
+			"pepgent/e2e": ["soroic:acceptance"],
+			"pepgent/deploy": ["soroic:acceptance", "gpu:transit"],
+		});
+		expect(defaultResourcesForRepo(loaded.value.repoResources, "Pepgent/E2E")).toEqual(["soroic:acceptance"]);
+		expect(defaultResourcesForRepo(loaded.value.repoResources, "Pepgent/unknown")).toEqual([]);
+
+		const invalidRepo = join(configTmpRoot, "bad-repo.yml");
+		writeFileSync(invalidRepo, "repoResources:\n  not-a-repo: [soroic:acceptance]\n");
+		expect((await loadConductorConfig(invalidRepo)).ok).toBe(false);
+
+		const invalidSpec = join(configTmpRoot, "bad-spec.yml");
+		writeFileSync(invalidSpec, "repoResources:\n  Pepgent/e2e: [soroic:invalid]\n");
+		expect((await loadConductorConfig(invalidSpec)).ok).toBe(false);
+
+		const conflictingScope = join(configTmpRoot, "conflict-scope.yml");
+		writeFileSync(conflictingScope, "repoResources:\n  Pepgent/e2e: [soroic:acceptance]\n  Pepgent/deploy: [soroic:transit]\n");
+		const conflictRes = await loadConductorConfig(conflictingScope);
+		expect(conflictRes.ok).toBe(false);
+		if (!conflictRes.ok) expect(conflictRes.error).toContain("soroic");
+
+		expect(parsePolicyYaml("warnResourceHoldSeconds: 0").ok).toBe(false);
+		expect(parsePolicyYaml("maxAcceptanceCycles: 0").ok).toBe(false);
+		expect(parsePolicyYaml("maxBugAcceptanceCycles: -1").ok).toBe(false);
+		expect(parsePolicyYaml("maxDynamicFindingsPerRepo: 1.5").ok).toBe(false);
 	});
 });

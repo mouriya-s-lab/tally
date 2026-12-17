@@ -35,6 +35,12 @@ export function hasGhcLabel(labels: readonly string[] | undefined): boolean {
   return labels?.some((l) => l.toLowerCase() === GHC_LABEL) === true;
 }
 
+export const BUG_LABEL = "bug";
+
+export function hasBugLabel(labels: readonly string[] | undefined): boolean {
+  return labels?.some((l) => l.toLowerCase() === BUG_LABEL) === true;
+}
+
 export async function ensureLabel(
   repo: Repo,
   name: string,

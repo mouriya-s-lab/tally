@@ -12,7 +12,7 @@ import { packComplete, parsePack, renderPack, toPack } from "./evidence/render.t
 import { scanSecrets } from "./evidence/secrets.ts";
 import { clauseText } from "./fetch.ts";
 import { type GateHeader, gateEntries, headerFor, latestValid, parseHeader, renderHeader } from "./gate.ts";
-import { type Comment, GHC_LABEL, hasGhcLabel, type IssueData, KEEPALIVE_MARKER, MERGE_QUEUE_LABELS, type MergedPr, parseRollupChecks, type PrData, type PrQueueSnapshot, type PrState, repoHasLabelMergeQueue, repoMergeQueueMode, resetMergeQueueModeCache } from "./github.ts";
+import { BUG_LABEL, type Comment, GHC_LABEL, hasGhcLabel, type IssueData, KEEPALIVE_MARKER, MERGE_QUEUE_LABELS, type MergedPr, parseRollupChecks, type PrData, type PrQueueSnapshot, type PrState, repoHasLabelMergeQueue, repoMergeQueueMode, resetMergeQueueModeCache } from "./github.ts";
 import { treeOf } from "./git.ts";
 import { codeRepo, type IssueBody, outcomesDigest, parseIssue, parseRoot, type TypedOutcome } from "./issue.ts";
 import { checkWaitDecision, type LandDeps, landOrder, landPipeline, landPipelineDetailed, landPrDetailed, landTreeDetailed, type Pipeline, readbackTree, type ReadbackDeps, rebaseOnto, type RebaseOutcome, waitMergeable } from "./land.ts";
@@ -2769,6 +2769,95 @@ describe("transit status of a single issue root", () => {
         `+${MERGE_QUEUE_LABELS.ready}`,
         `-${MERGE_QUEUE_LABELS.preparing}`,
       ]);
+    });
+
+    test("landTreeDetailed applies bug label before ready on single-repo bug roots without adding preparing", async () => {
+      const sBug = setup({
+        text: CLI,
+        merged: [7],
+        rootOver: { labels: [GHC_LABEL, BUG_LABEL] },
+        pr: {
+          labels: [GHC_LABEL, MERGE_QUEUE_LABELS.actionRequired],
+          checks: [{ name: "test", state: "success" }],
+        },
+      });
+      const ops: string[] = [];
+      const h = landHarness({ 7: ["CLOSED"] });
+      const outcome = await landTreeDetailed(
+        sBug.root.ref,
+        { ...options, enqueueOnly: true },
+        {
+          ...h.deps,
+          queueMode: async () => "label",
+          ensureLabel: async (_r, name, color) => {
+            ops.push(`ensure:${name}:${color ?? ""}`);
+          },
+          removeLabel: async (_ref, label) => {
+            ops.push(`-${label}`);
+          },
+          addLabel: async (_ref, label) => {
+            ops.push(`+${label}`);
+          },
+        },
+        sBug.deps,
+      );
+      expect(outcome).toEqual({
+        kind: "queued",
+        queuedPrs: [{ pr: { repo, number: 90 }, mode: "label" }],
+        landedPrs: [],
+      });
+      expect(ops).toEqual([
+        `-${MERGE_QUEUE_LABELS.actionRequired}`,
+        `ensure:${BUG_LABEL}:d73a4a`,
+        `+${BUG_LABEL}`,
+        `+${MERGE_QUEUE_LABELS.ready}`,
+      ]);
+    });
+
+    test("landTreeDetailed refuses to remove preparing when prState detects headRefOid drift from concurrent rebase", async () => {
+      const sDrifted = setup({
+        text: CLI,
+        merged: [7],
+        pr: {
+          labels: [GHC_LABEL, MERGE_QUEUE_LABELS.preparing, MERGE_QUEUE_LABELS.processing],
+          checks: [{ name: "test", state: "success" }],
+        },
+      });
+      const ops: string[] = [];
+      const driftedHead = "f".repeat(40);
+      const h = landHarness({ 7: ["OPEN"] });
+      const outcome = await landTreeDetailed(
+        sDrifted.root.ref,
+        { ...options, enqueueOnly: true },
+        {
+          ...h.deps,
+          queueMode: async () => "label",
+          prState: async () => ({
+            state: "OPEN",
+            headRefOid: driftedHead,
+            baseRefName: "main",
+            defaultBranch: "main",
+          }),
+          removeLabel: async (_ref, label) => {
+            ops.push(`-${label}`);
+          },
+          addLabel: async (_ref, label) => {
+            ops.push(`+${label}`);
+          },
+        },
+        sDrifted.deps,
+      );
+      expect(ops).toEqual([]);
+      expect(outcome.kind).toBe("pr_blocked");
+      if (outcome.kind === "pr_blocked") {
+        expect(outcome.pr).toEqual({ repo, number: 90 });
+        expect(outcome.outcome.kind).toBe("merge_refused");
+        if (outcome.outcome.kind === "merge_refused") {
+          expect(outcome.outcome.detail).toContain(HEAD.slice(0, 7));
+          expect(outcome.outcome.detail).toContain(driftedHead.slice(0, 7));
+          expect(outcome.outcome.detail).toContain("u0");
+        }
+      }
     });
 
     test("landTreeDetailed executes pivot-first direct repos, renews near-expiry leases via keepalive, and burst-commits all label PRs in one enqueueOnly call", async () => {

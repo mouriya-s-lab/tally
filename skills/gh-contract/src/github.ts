@@ -769,6 +769,26 @@ export async function prMergeable(ref: Ref): Promise<PrData["mergeable"]> {
   return mergeable;
 }
 
+export type PrQueueWatch = {
+  readonly open: boolean;
+  readonly labels: readonly string[];
+};
+
+export async function prQueueWatchRest(
+  ref: Ref,
+  deps?: { readonly ghJson?: typeof ghJson },
+): Promise<PrQueueWatch> {
+  const fetchJson = deps?.ghJson ?? ghJson;
+  const data = obj(await fetchJson(["api", `/repos/${repoKey(ref.repo)}/issues/${ref.number}`]), "issue");
+  const rawState = str(field(data, "state"), "issue.state").toLowerCase();
+  if (rawState !== "open" && rawState !== "closed") {
+    throw new EnvError(`issue.state: unexpected value ${rawState}`);
+  }
+  const rows = arr(field(data, "labels"), "issue.labels");
+  const labels = rows.map((row) => str(field(obj(row, "label"), "name"), "label.name"));
+  return { open: rawState === "open", labels };
+}
+
 export async function prLabelsRest(
   ref: Ref,
   deps?: { readonly ghJson?: typeof ghJson },

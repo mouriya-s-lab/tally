@@ -41,6 +41,8 @@ export {
   prLabelsRest,
   prMergeableRest,
   type PrQueueSnapshot,
+  type PrQueueWatch,
+  prQueueWatchRest,
   removeLabel,
   repoDefaultBranch,
   repoHasLabelMergeQueue,

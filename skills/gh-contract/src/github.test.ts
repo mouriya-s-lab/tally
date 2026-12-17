@@ -16,6 +16,7 @@ import {
   prBehindBy,
   prLabelsRest,
   prMergeableRest,
+  prQueueWatchRest,
 } from "./github.ts";
 
 const repo = { owner: "acme", name: "app" };
@@ -301,6 +302,17 @@ describe("github lean GraphQL reads, REST helpers, and mutations", () => {
         return [{ name: GHC_LABEL }, { name: "merge-queue: ready" }];
       },
     });
+    const openWatch = await prQueueWatchRest(prRef, {
+      ghJson: async (args) => {
+        calls.push(args);
+        return { state: "open", labels: [{ name: GHC_LABEL }, { name: "merge-queue: ready" }] };
+      },
+    });
+    const closedWatch = await prQueueWatchRest(prRef, {
+      ghJson: async () => ({ state: "closed", labels: [{ name: "bug" }, { name: "merge-queue: ready" }] }),
+    });
+    expect(openWatch).toEqual({ open: true, labels: [GHC_LABEL, "merge-queue: ready"] });
+    expect(closedWatch).toEqual({ open: false, labels: ["bug", "merge-queue: ready"] });
     const mergeableTrue = await prMergeableRest(prRef, {
       ghJson: async (args) => {
         calls.push(args);
@@ -321,6 +333,7 @@ describe("github lean GraphQL reads, REST helpers, and mutations", () => {
       ["api", "/repos/acme/app/issues/7"],
       ["api", "/repos/acme/app/issues/7"],
       ["api", "/repos/acme/app/issues/12/labels?per_page=100"],
+      ["api", "/repos/acme/app/issues/12"],
       ["api", "/repos/acme/app/pulls/12"],
     ]);
 

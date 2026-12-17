@@ -30,3 +30,4 @@ description: 复杂立项与 Issue 树路由：先区分多独立专题规划、
    3. 按上游到下游依次以 `gh issue create --label ghc` 创建 children，每建一个把其余草稿的 `{名字}` 替换为真实 `owner/repo#N`；
    4. 以 `gh issue create --label ghc` 创建总体验收 issue；
    5. 按 `../writing-issue/references/amend.md` 挂接全部 sub-issue，跑 `ghc lint <树根> --tree` 退出 0 即完成并回报结果（后续实质修订走 `amend.md`）。
+6. **建树期多仓拓扑与运行时边界**：建树期按本流程规划的多仓树（`owner`/`跟随`/`迁移`/`总体验收` 与 `发现成组`）在发布时即确定该树的计划仓库集合；后续交付或中转修 CI/采证期间若发现**计划仓库集合之外**的其他仓库新 bug，**严禁跨仓挂入本树作为 sub-issue**，须在目标仓按 `../writing-issue/SKILL.md` 创建 `parent = null` 的独立顶层受管 issue 并等待其合入默认分支（仅树内已计划仓在中转阶段的新发现 bug 仍以 `角色：发现` child 挂入树根，详见 `../writing-issue/references/amend.md`）。

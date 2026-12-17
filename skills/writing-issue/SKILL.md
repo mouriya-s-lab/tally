@@ -24,4 +24,5 @@ description: 起草或修订单个 GitHub issue 的场景路由：按 5 种可�
 3. **现场**：亲自取证写经过不写评价（入口写基准提交 `owner/repo@<sha>` 与环境），后续每段都能指回观察，指不回去的删掉；复现不出来的 bug 不立 issue，操作员说法与观察不符时按观察写并在会话告知。
 4. **目标与原因**：目标写现场哪件事不再发生或变成什么；原因写到责任单元的状态、规则、不变量或缺失能力（不写改法），外部 owner 状态写依赖或请求 owner、不在消费侧另立副本。
 5. **预期结果**：标 `[改|新|删|保持]` 写能被证伪的表现（不写验证步骤）；仅作用于部分路径时补 `[保持]`；裁决了状态空间或错误分类时逐个写 variant；承接上游结果注明「承接 `owner/repo#K` 结果 N」。
-6. **校验发布**：`ghc lint --file <草稿> --repo <owner/repo>` 退出 0 → `gh issue create --repo <owner/repo> --label ghc --title "<中文标题>" --body-file <草稿>` → `ghc lint <issue>` 退出 0 即收尾（跨 repo 必须拆分；issue 开在声明被改对象的 repo；受管 issue 必须打 `--label ghc`，未打 `ghc` 标签的 issue 会被 `ghc` 跳过所有契约检查）。
+6. **校验发布**：`ghc lint --file <草稿> --repo <owner/repo>` 退出 0 → `gh issue create --repo <owner/repo> --label ghc --title "<中文标题>" --body-file <草稿>` → `ghc lint <issue>` 退出 0 即收尾（跨 repo 必须拆分；issue 开在声明被改对象的 repo 且与 `## 上下文` 的 `**Repo**` 一致；受管 issue 必须打 `--label ghc`，未打 `ghc` 标签的 issue 会被 `ghc` 跳过所有契约检查）。
+7. **运行时发现的其他仓新 bug**：在其他 issue/树的交付或中转期间发现**其他仓库**（单 issue 根的非本仓，或计划树的计划仓库集合之外的仓库）的新 bug 时，先查目标仓是否已有 open issue；确无 open issue 且属可交付仓库时，按本流程在目标仓创建 **`parent = null` 的独立顶层受管 issue**（独立单模板 `--label ghc`，仅在 `原始意图`/`现场` 散文注明发现源，**严禁挂为原任务的 sub-issue**，也**严禁在 `依赖关系` 反向依赖原任务**），由原任务通过 `Depends on` / `tally-conductor queue add --after`（或在 conductor 席位经 `tally_file_upstream_issue` + `tally_wait_upstream` 放锁挂起）等待本单合入默认分支。

@@ -9,6 +9,11 @@
 
 ## sub-issue 挂接与 re-parent
 
+**事务边界红线（区分「建树期多仓拓扑」与「运行时发现其他仓新 bug」）**：`sub-issue` 是共享同一中转分支与有序 2PL 合并队列锁的事务成员边，不是「由谁发现」的溯源标签。
+- **建树期多仓拓扑保持不变**：按 `../../writing-complex-issues/SKILL.md` 建树时规划的多仓 child（`owner`/`跟随`/`迁移`/`总体验收` 与 `发现成组`）照常挂接，锁定该树的计划仓库集合。
+- **运行时发现其他仓新 bug 严禁挂 sub-issue**：交付或中转验收/修 CI 期间发现**其他仓库**（单 issue 根的非本仓，或计划树的计划仓库集合之外的仓库）的新 bug 时，**严禁调用 `addSubIssue` 跨仓挂为当前 issue/树的 sub-issue**（跨仓挂单会引入外仓锁耦合与死锁）。须先查目标仓是否已有 open issue；已有则直接等待上游；确无 open issue 且属可交付仓库时，按 `../SKILL.md` 在目标仓创建 **`parent = null` 的独立顶层受管 issue**（独立单模板 `--label ghc`，在 `原始意图`/`现场` 散文注明发现源，严禁在 `依赖关系` 反向依赖当前任务），当前任务通过 `Depends on` / `tally-conductor queue add --after`（或在 conductor 席位经 `tally_file_upstream_issue` 自动入池 + `tally_wait_upstream` 释放未提交队列锁挂起）等待其合入默认分支后继续。
+- **同仓（或计划树中转阶段的树内已计划仓）** 的运行时新发现 bug 仍以 `角色：发现` child 挂入当前根，合入同一中转分支；每个受管 issue 的托管仓必须与其 `## 上下文` 的 `**Repo**` 一致。
+
 一个 issue 只有一个 parent（按问题性质定，另一条线用散文引用）。操作前先 `ghc fetch` 抓取 parent、child 及旧 parent，从本地 payload 取真实 GraphQL node ID（`PARENT_ID`、`CHILD_ID`、`OLD_PARENT_ID`），不凭编号合成 ID。
 
 ```bash

@@ -89,6 +89,10 @@ describe("built-in seat prompt contracts", () => {
 			expect(rendered).not.toMatch(/\{\{[A-Za-z0-9_]+\}\}/);
 			expect(protocolPrefix).toContain("tally_wait_upstream");
 			expect(protocolPrefix).toContain("tally_file_upstream_issue");
+			expect(rendered).toContain("**Tool hygiene**");
+			expect(rendered).toContain("`cat`, `head`, `tail`, `grep`, `rg`, `sed`, or `echo >`");
+			expect(rendered).toContain("**Context hygiene**");
+			expect(rendered).toContain("compactions");
 			expect(blockerSection).toContain("## Blocker & Escalation Rules");
 			expect(blockerSection).toContain("tally_wait_upstream");
 			expect(blockerSection).toContain('{ issues: ["owner/repo#N", ...], reason }');
@@ -107,6 +111,9 @@ describe("built-in seat prompt contracts", () => {
 			expect(blockerSection).toContain("## 依赖关系");
 			expect(blockerSection).toContain("tally_file_upstream_issue");
 			expect(blockerSection).toContain("{ repo, title, body, resources }");
+			expect(blockerSection).toContain("Match the upstream bug's acceptance boundary to `repo` itself");
+			expect(blockerSection).toContain("deterministic real integration/concurrency tests inside `repo` and pass `resources: []`");
+			expect(blockerSection).toContain("NEVER duplicate the discovering task's full-cluster 22-scenario `Pepgent/e2e` regression");
 			expect(blockerSection).toContain('["soroic:acceptance"]');
 			expect(blockerSection).toContain("$TALLY_HELD_RESOURCES");
 			expect(blockerSection).toContain("tally_acquire_resource");
@@ -142,11 +149,29 @@ describe("built-in seat prompt contracts", () => {
 		expect(rendered).toContain("git push --force-with-lease");
 	});
 
-	test("review seat prompt renders cleanly and never mentions tally_wait_upstream", async () => {
+	test("deliver prompt forbids lockless soroic-ci access and acceptance prompt requires minimal deploy builds", async () => {
+		const deliverRendered = renderTemplate(await loadPromptTemplate("deliver", null), SAMPLE_VARS.deliver);
+		expect(deliverRendered).toContain("soroic-ci");
+		expect(deliverRendered).toContain("pepgent-e2e");
+		expect(deliverRendered).toContain('tally_acquire_resource(["soroic:acceptance"])');
+		expect(deliverRendered).toContain("--dry-run");
+
+		const acceptanceRendered = renderTemplate(await loadPromptTemplate("acceptance", null), SAMPLE_VARS.acceptance);
+		expect(acceptanceRendered).toContain("Pepgent/deploy");
+		expect(acceptanceRendered).toContain("ONLY the image targets whose source actually changed in `builds`");
+		expect(acceptanceRendered).toContain("omp-agent");
+		expect(acceptanceRendered).toContain("biomni");
+		expect(acceptanceRendered).toContain("omp-pepgent");
+		expect(acceptanceRendered).toContain("lab-web");
+	});
+
+	test("review seat prompt renders cleanly, enforces tool/context hygiene, and never mentions tally_wait_upstream", async () => {
 		const template = await loadPromptTemplate("review", null);
 		const rendered = renderTemplate(template, SAMPLE_VARS.review);
 
 		expect(rendered).not.toMatch(/\{\{[A-Za-z0-9_]+\}\}/);
+		expect(rendered).toContain("**Tool hygiene**");
+		expect(rendered).toContain("**Context hygiene**");
 		expect(rendered).toContain("tally_verdict");
 		expect(rendered).not.toContain("tally_wait_upstream");
 		expect(rendered).not.toContain("tally_file_upstream_issue");

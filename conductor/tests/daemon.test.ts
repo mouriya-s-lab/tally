@@ -244,10 +244,15 @@ describe("agenda daemon with real git, store, seat host and an omp rpc peer", ()
 		expect([deliver?.role, review?.role]).toEqual(["deliver", "review"]);
 		expect(deliver?.head).toBe(r.mainSha);
 		expect(deliver?.brief).toContain(transitBranch);
-		expect(deliver?.wtCommands).toEqual([branch]);
+		expect(deliver?.wtCommands).toEqual([]);
 		expect(review?.head).toBe(r.branchSha(branch) ?? "");
-		expect(review?.wtCommands).toHaveLength(1);
-		expect(review?.wtCommands[0]).toMatch(/^tally-wt\/seat-/);
+		expect(review?.wtCommands).toEqual([]);
+		const wtAdds = r.wtAdds();
+		expect(wtAdds).toHaveLength(2);
+		expect(wtAdds[0]?.branchName).toBe(branch);
+		expect(wtAdds[0]?.wtPath).toBe(deliver?.cwd);
+		expect(wtAdds[1]?.detach).toBe(true);
+		expect(wtAdds[1]?.wtPath).toBe(review?.cwd);
 		expect(r.branchSha(transitBranch)).toBe(r.mainSha);
 		for (const entry of r.entries()) {
 			expect(entry.brief).toContain(`\`${entry.cwd}\``);
@@ -920,8 +925,8 @@ describe("agenda daemon with real git, store, seat host and an omp rpc peer", ()
 		const [seat] = r.entries();
 		expect(seat?.role).toBe("acceptance");
 		expect(seat?.head).toBe(transitSha);
-		expect(seat?.wtCommands).toHaveLength(1);
-		expect(seat?.wtCommands[0]).toMatch(/^tally-wt\/seat-/);
+		expect(seat?.wtCommands).toEqual([]);
+		expect(r.wtAdds().some((entry) => entry.detach === true && entry.wtPath === seat?.cwd)).toBe(true);
 		expect(seat?.brief).toContain("acme/app#4");
 		expect(recorded).toEqual([{ issue: "acme/app#4", cwd: seat?.cwd ?? "", checkouts: [seat?.cwd ?? ""] }]);
 	}, 60_000);
@@ -966,8 +971,8 @@ describe("agenda daemon with real git, store, seat host and an omp rpc peer", ()
 		const [seat] = r.entries();
 		expect(seat?.role).toBe("ci_fix");
 		expect(seat?.head).toBe(transitSha);
-		expect(seat?.wtCommands).toHaveLength(1);
-		expect(seat?.wtCommands[0]).toMatch(/^tally-wt\/seat-/);
+		expect(seat?.wtCommands).toEqual([]);
+		expect(r.wtAdds().some((entry) => entry.detach === true && entry.wtPath === seat?.cwd)).toBe(true);
 		for (const fragment of [head, "check", "lint", "acme/app#30", transitBranch]) expect(seat?.brief).toContain(fragment);
 	}, 60_000);
 
@@ -1914,7 +1919,9 @@ describe("seat supervision", () => {
 		const [stalled, resumed] = r.entries();
 		expect(stalled?.plan).toBe("stall");
 		expect(stalled?.argv).not.toContain("--resume");
-		expect(stalled?.wtCommands).toEqual([branch]);
+		expect(stalled?.wtCommands).toEqual([]);
+		expect(r.wtAdds()).toHaveLength(1);
+		expect(r.wtAdds()[0]?.branchName).toBe(branch);
 		const sessionDir = join(r.dataDir, "sessions", "acme__app__7");
 		expect(resumed?.argv.slice(resumed.argv.indexOf("--resume"))).toEqual(["--resume", join(sessionDir, `fake-${stalled?.pid}.jsonl`)]);
 		expect(resumed?.wtCommands).toEqual([]);

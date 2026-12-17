@@ -62,28 +62,33 @@ const withDeadline = async (turn: Promise<OmpTurnOutcome>): Promise<OmpTurnOutco
 	Promise.race([turn, Bun.sleep(turnTimeoutMs).then(() => "timeout" as const)]);
 
 async function main(): Promise<boolean> {
+	const wtPath = join(worktreeDir, "e2e-wt");
+	mkdirSync(worktreeDir, { recursive: true });
+	git(repo, "worktree", "add", "-B", "tally/e2e-wt", "--quiet", wtPath, "HEAD");
 	const opened = await openOmpRpcSession({
 		harness,
 		role: "deliver",
-		cwd: repo,
+		cwd: wtPath,
 		sessionDir,
+		seatId: "seat-e2e",
+		worktreeDir,
 		handlers,
-		worktree: { kind: "enter_wt", branch: "tally/e2e-wt", worktreeDir },
 		startupTimeoutMs: 120_000,
 	});
-	if (!opened.ok) return record("open", false, opened.error);
+	if (!opened.ok) {
+		Bun.spawnSync(["git", "-C", repo, "worktree", "remove", "--force", wtPath]);
+		return record("open", false, opened.error);
+	}
 	const first: OmpRpcSession = opened.value;
-	const wt = first.worktree();
 	try {
 		const sessionId = first.sessionId();
 		const sessionFile = first.sessionFile();
 		if (
 			!record(
 				"open",
-				sessionId !== null && sessionFile !== null && wt !== null && wt.path !== repo,
-				`sessionId=${sessionId} sessionFile=${sessionFile} worktree=${wt?.path ?? "none"}`,
-			) ||
-			wt === null
+				sessionId !== null && sessionFile !== null && sessionFile.startsWith(sessionDir),
+				`sessionId=${sessionId} sessionFile=${sessionFile} worktree=${wtPath}`,
+			)
 		) {
 			return false;
 		}
@@ -96,10 +101,12 @@ async function main(): Promise<boolean> {
 		const resumed = await openOmpRpcSession({
 			harness,
 			role: "deliver",
-			cwd: wt.path,
+			cwd: wtPath,
 			sessionDir,
+			seatId: "seat-e2e",
+			worktreeDir,
+			resume: sessionFile !== null && existsSync(sessionFile) ? sessionFile : null,
 			handlers,
-			worktree: { kind: "resumed", worktreeDir, resume: sessionFile !== null && existsSync(sessionFile) ? sessionFile : null },
 			startupTimeoutMs: 120_000,
 		});
 		if (!resumed.ok) return record("resume", false, resumed.error);
@@ -110,9 +117,7 @@ async function main(): Promise<boolean> {
 		}
 	} finally {
 		await first.dispose();
-		if (wt !== null) {
-			Bun.spawnSync(["git", "-C", repo, "worktree", "remove", "--force", wt.path]);
-		}
+		Bun.spawnSync(["git", "-C", repo, "worktree", "remove", "--force", wtPath]);
 	}
 }
 

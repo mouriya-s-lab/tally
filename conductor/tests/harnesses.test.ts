@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { refKey } from "../../skills/gh-contract/src/contract/index.ts";
 import { startConductorMcpServer } from "../src/ports/mcp-server.ts";
 import { buildOarSessionOptions } from "../src/ports/oar-host.ts";
-import { buildOmpRpcArgv, openOmpRpcSession, parseOmpWorktreeOutput } from "../src/ports/omp-rpc-host.ts";
+import { buildOmpRpcArgv, openOmpRpcSession } from "../src/ports/omp-rpc-host.ts";
 import { createSeatHost, type SeatOutcome } from "../src/ports/seat-host.ts";
 import type { SeatToolHandlers } from "../src/ports/seat-tools.ts";
 import type { WorktreeManager } from "../src/ports/worktrees.ts";
@@ -128,37 +128,6 @@ describe("dual harness adapters (omp-rpc & oar:antigravity)", () => {
 		}
 	});
 
-	test("parseOmpWorktreeOutput parses both linked git worktrees and ovnfs checkouts, including paths with spaces", () => {
-		expect(
-			parseOmpWorktreeOutput(
-				[
-					"Warning: hook note",
-					"Moved to worktree /tmp/my worktrees/tally-acme-7-a1b2c3d on branch tally/acme-app-7 (cloned via apfs, started from clean HEAD).",
-				],
-				"tally/acme-app-7",
-			),
-		).toEqual({
-			path: "/tmp/my worktrees/tally-acme-7-a1b2c3d",
-			branch: "tally/acme-app-7",
-			backend: { kind: "git" },
-		});
-
-		expect(
-			parseOmpWorktreeOutput(
-				[
-					"Moved to ovnfs checkout tally-wt-seat-1-a1b2c3d at /tmp/ovnfs mounts/seat 1 on branch tally-wt/seat-1 (started from clean HEAD; `ovnfs land tally-wt-seat-1-a1b2c3d` lands its commits).",
-				],
-				"tally-wt/seat-1",
-			),
-		).toEqual({
-			path: "/tmp/ovnfs mounts/seat 1",
-			branch: "tally-wt/seat-1",
-			backend: { kind: "ovnfs", checkout: "tally-wt-seat-1-a1b2c3d" },
-		});
-
-		expect(parseOmpWorktreeOutput(["Worktree creation failed: Branch already exists"], "tally/acme-app-7")).toBeNull();
-	});
-
 	test("buildOarSessionOptions passes only cwd and credential-free loopback MCP URL", () => {
 		const opts = buildOarSessionOptions("/tmp/worktree", { id: "abc", name: "tally", url: "http://127.0.0.1:41234/mcp/abc" }, null);
 		expect(opts).toEqual({
@@ -170,15 +139,20 @@ describe("dual harness adapters (omp-rpc & oar:antigravity)", () => {
 		expect("systemPrompt" in opts).toBe(false);
 	});
 
-	test("openOmpRpcSession enters built-in /wt before get_state, executes host_tool_call, and skips /wt on resumed sessions", async () => {
+	test("openOmpRpcSession runs in pre-prepared cwd without /wt, honors --session-dir, executes host_tool_call, and appends stderr to <seatId>.stderr.log", async () => {
 		const fakeOmp = join(tempRoot, "fake-omp");
 		writeFileSync(
 			fakeOmp,
 			`#!/usr/bin/env bun
+import { join } from "node:path";
 const write = (obj: unknown) => process.stdout.write(JSON.stringify(obj) + "\\n");
+const argv = process.argv.slice(2);
+const sessionDir = argv[argv.indexOf("--session-dir") + 1] ?? "/tmp";
+const isResume = argv.includes("--resume");
+const sessionFile = join(sessionDir, isResume ? "resumed.jsonl" : "initial.jsonl");
+process.stderr.write((isResume ? "stderr-second-run" : "stderr-first-run") + "\\n");
 let buf = "";
 let wtSeen = 0;
-let sessionFile = "/tmp/initial.jsonl";
 const dec = new TextDecoder();
 for await (const chunk of Bun.stdin.stream()) {
 	buf += dec.decode(chunk, { stream: true });
@@ -195,20 +169,12 @@ for await (const chunk of Bun.stdin.stream()) {
 			write({ id: msg.id, type: "response", command: "get_state", success: true, data: { sessionId: "sess-1", sessionFile } });
 		} else if (msg.type === "prompt" && typeof msg.message === "string" && msg.message.startsWith("/wt ")) {
 			wtSeen += 1;
-			const branch = msg.message.slice(4).trim();
-			if (branch === "fail-branch") {
-				write({ type: "command_output", text: "Worktree creation failed: simulated refusal" });
-			} else {
-				const wtPath = (process.env.OMP_WORKTREE_DIR ?? "/tmp") + "/" + branch.replace(/[^A-Za-z0-9._-]+/g, "-");
-				sessionFile = "/tmp/relocated-" + wtSeen + ".jsonl";
-				write({ type: "command_output", text: "Moved to worktree " + wtPath + " on branch " + branch + " (cloned via apfs, started from clean HEAD)." });
-			}
-			write({ id: msg.id, type: "response", command: "prompt", success: true, data: { agentInvoked: false } });
+			write({ id: msg.id, type: "response", command: "prompt", success: false, error: "unexpected /wt" });
 		} else if (msg.type === "prompt") {
 			write({ id: msg.id, type: "response", command: "prompt", success: true });
 			write({ type: "extension_ui_request", id: "ui-1", method: "confirm", title: "Confirm", message: "?" });
 			write({ type: "host_tool_call", id: "tc-1", toolCallId: "c1", toolName: "tally_seat", arguments: {} });
-			write({ type: "host_tool_call", id: "tc-2", toolCallId: "c2", toolName: "tally_submit", arguments: { summary: "done:" + wtSeen } });
+			write({ type: "host_tool_call", id: "tc-2", toolCallId: "c2", toolName: "tally_submit", arguments: { summary: "done:" + wtSeen + ":" + process.cwd() } });
 			globalThis.__promptId = msg.id;
 		} else if (msg.type === "host_tool_result" && msg.id === "tc-2") {
 			write({ type: "prompt_result", id: globalThis.__promptId, agentInvoked: true, status: "completed", sessionSettled: true });
@@ -220,59 +186,84 @@ for await (const chunk of Bun.stdin.stream()) {
 		chmodSync(fakeOmp, 0o755);
 
 		const wtDir = join(tempRoot, "wt-dir");
+		const preparedCwd = join(wtDir, "app");
+		const sessionsDir = join(tempRoot, "sessions-rpc");
+		mkdirSync(preparedCwd, { recursive: true });
 		const calls: string[] = [];
 		const opened = await openOmpRpcSession({
 			harness: { kind: "omp", profile: "tally" },
 			role: "deliver",
-			cwd: tempRoot,
-			sessionDir: join(tempRoot, "sessions"),
+			cwd: preparedCwd,
+			sessionDir: sessionsDir,
+			seatId: "seat-abc123",
+			worktreeDir: wtDir,
 			handlers: makeHandlers(calls),
-			worktree: { kind: "enter_wt", branch: "tally/acme-app-7", worktreeDir: wtDir },
 			ompBin: fakeOmp,
 		});
 		expect(opened.ok).toBe(true);
 		if (!opened.ok) return;
 		expect(opened.value.sessionId()).toBe("sess-1");
-		expect(opened.value.sessionFile()).toBe("/tmp/relocated-1.jsonl");
-		expect(opened.value.worktree()).toEqual({
-			path: `${wtDir}/tally-acme-app-7`,
-			branch: "tally/acme-app-7",
-			backend: { kind: "git" },
-		});
+		expect(opened.value.sessionFile()).toBe(join(sessionsDir, "initial.jsonl"));
 		const outcome = await opened.value.prompt("Implement issue");
 		expect(outcome).toEqual({ kind: "completed" });
-		expect(calls).toEqual(["seat", "submit:done:1"]);
+		expect(calls[0]).toBe("seat");
+		expect(calls[1]).toContain("submit:done:0:");
+		expect(calls[1]?.endsWith("/wt-dir/app")).toBe(true);
 		await opened.value.dispose();
 
-		const failed = await openOmpRpcSession({
-			harness: { kind: "omp", profile: "tally" },
-			role: "review",
-			cwd: tempRoot,
-			sessionDir: join(tempRoot, "sessions"),
-			handlers: makeHandlers([]),
-			worktree: { kind: "enter_wt", branch: "fail-branch", worktreeDir: wtDir },
-			ompBin: fakeOmp,
-		});
-		expect(failed.ok).toBe(false);
-		if (!failed.ok) expect(failed.error).toContain("simulated refusal");
+		const stderrLogPath = join(sessionsDir, "seat-abc123.stderr.log");
+		expect(readFileSync(stderrLogPath, "utf8")).toContain("stderr-first-run");
 
 		const resumedCalls: string[] = [];
 		const resumed = await openOmpRpcSession({
 			harness: { kind: "omp", profile: "tally" },
 			role: "deliver",
-			cwd: tempRoot,
-			sessionDir: join(tempRoot, "sessions"),
+			cwd: preparedCwd,
+			sessionDir: sessionsDir,
+			seatId: "seat-abc123",
+			worktreeDir: wtDir,
+			resume: join(sessionsDir, "initial.jsonl"),
 			handlers: makeHandlers(resumedCalls),
-			worktree: { kind: "resumed", worktreeDir: wtDir, resume: "/tmp/relocated-1.jsonl" },
 			ompBin: fakeOmp,
 		});
 		expect(resumed.ok).toBe(true);
 		if (!resumed.ok) return;
-		expect(resumed.value.worktree()).toBeNull();
+		expect(resumed.value.sessionFile()).toBe(join(sessionsDir, "resumed.jsonl"));
 		const resumedOutcome = await resumed.value.prompt("Continue");
 		expect(resumedOutcome).toEqual({ kind: "completed" });
-		expect(resumedCalls).toEqual(["seat", "submit:done:0"]);
+		expect(resumedCalls[0]).toBe("seat");
+		expect(resumedCalls[1]).toContain("submit:done:0:");
 		await resumed.value.dispose();
+
+		const combinedStderr = readFileSync(stderrLogPath, "utf8");
+		expect(combinedStderr).toContain("stderr-first-run");
+		expect(combinedStderr).toContain("stderr-second-run");
+	});
+
+	test("openOmpRpcSession retains in-memory stderrTail in startup failure error and persists crash stderr to disk", async () => {
+		const crashingOmp = join(tempRoot, "fake-omp-crash");
+		writeFileSync(
+			crashingOmp,
+			`#!/usr/bin/env bun
+process.stderr.write("fatal-rpc-boot-boom\\n");
+process.exit(2);
+`,
+		);
+		chmodSync(crashingOmp, 0o755);
+
+		const sessionsDir = join(tempRoot, "sessions-crash");
+		const opened = await openOmpRpcSession({
+			harness: { kind: "omp", profile: "tally" },
+			role: "deliver",
+			cwd: tempRoot,
+			sessionDir: sessionsDir,
+			seatId: "seat-crash9",
+			handlers: makeHandlers([]),
+			ompBin: crashingOmp,
+		});
+		expect(opened.ok).toBe(false);
+		if (!opened.ok) expect(opened.error).toContain("fatal-rpc-boot-boom");
+		expect(readFileSync(join(sessionsDir, "seat-crash9.stderr.log"), "utf8")).toContain("fatal-rpc-boot-boom");
 	});
 
 	test("loopback MCP server serves tools/list and executes tally_verdict for review seat", async () => {
@@ -430,8 +421,10 @@ for await (const chunk of Bun.stdin.stream()) {
 			role: "deliver",
 			cwd: tempRoot,
 			sessionDir: join(tempRoot, "sessions-gc"),
+			seatId: "seat-gc",
+			worktreeDir: join(tempRoot, "wt-gc"),
+			resume: null,
 			handlers: makeHandlers([]),
-			worktree: { kind: "resumed", worktreeDir: join(tempRoot, "wt-gc"), resume: null },
 			ompBin: fakeOmp,
 		});
 		expect(opened.ok).toBe(true);
@@ -1168,6 +1161,91 @@ for await (const chunk of Bun.stdin.stream()) {
 				expect(envObj.root).toBe("agenda-ar-absent");
 				expect(envObj.held).toBe("");
 			}
+		} finally {
+			await host.dispose();
+		}
+	});
+
+	test("seat host prepares seat worktree before spawning omp without /wt and writes seat stderr log under sessions/<agendaId>", async () => {
+		const fakeOmp = join(tempRoot, "fake-omp-seat-stderr");
+		writeFileSync(
+			fakeOmp,
+			`#!/usr/bin/env bun
+process.stderr.write("seat-diagnostic-stderr-line\\n");
+const write = (obj: unknown) => process.stdout.write(JSON.stringify(obj) + "\\n");
+let buf = "";
+let promptId = "";
+let wtSeen = 0;
+const dec = new TextDecoder();
+for await (const chunk of Bun.stdin.stream()) {
+	buf += dec.decode(chunk, { stream: true });
+	for (;;) {
+		const idx = buf.indexOf("\\n");
+		if (idx === -1) break;
+		const line = buf.slice(0, idx).trim();
+		buf = buf.slice(idx + 1);
+		if (!line) continue;
+		const msg = JSON.parse(line);
+		if (msg.type === "set_host_tools") {
+			write({ id: msg.id, type: "response", command: "set_host_tools", success: true });
+		} else if (msg.type === "get_state") {
+			write({ id: msg.id, type: "response", command: "get_state", success: true, data: { sessionId: "sess-stderr", sessionFile: "/tmp/stderr.jsonl" } });
+		} else if (msg.type === "prompt" && typeof msg.message === "string" && msg.message.startsWith("/wt ")) {
+			wtSeen += 1;
+			write({ id: msg.id, type: "response", command: "prompt", success: false, error: "unexpected /wt" });
+		} else if (msg.type === "prompt") {
+			promptId = msg.id;
+			write({ id: msg.id, type: "response", command: "prompt", success: true });
+			write({
+				type: "host_tool_call",
+				id: "tc-1",
+				toolCallId: "c1",
+				toolName: "tally_submit",
+				arguments: { summary: "wt:" + wtSeen + "|cwd:" + process.cwd() },
+			});
+		} else if (msg.type === "host_tool_result" && msg.id === "tc-1") {
+			write({ type: "prompt_result", id: promptId, agentInvoked: true, status: "completed", sessionSettled: true });
+		}
+	}
+}
+`,
+		);
+		chmodSync(fakeOmp, 0o755);
+
+		const dataDir = join(tempRoot, "seat-host-stderr");
+		const host = createSeatHost({
+			dataDir,
+			worktrees: makeStubWorktrees(join(dataDir, "repo")),
+			idleTimeoutMs: 5_000,
+			ompBin: fakeOmp,
+			abortGraceMs: 500,
+		});
+		const done = Promise.withResolvers<{ readonly seatId: string; readonly worktree: string; readonly outcome: SeatOutcome }>();
+		try {
+			const launched = await host.launch(
+				{
+					agendaId: "agenda-stderr",
+					targetKey: "acme/app#9",
+					role: "deliver",
+					revision: 1,
+					harness: { kind: "omp", profile: "tally" },
+					worktreeSpec: { kind: "branch", repo: { owner: "acme", name: "app" }, targetBase: "main", branchName: "tally/stderr" },
+					brief: () => "deliver",
+					seatContext: async () => "{}",
+					onVerdict: async () => ({ ok: false, error: "unused" }),
+					onRecordEvidence: async () => ({ ok: false, error: "unused" }),
+				},
+				(seat, outcome) => done.resolve({ seatId: seat.seatId, worktree: seat.worktree, outcome }),
+			);
+			expect(launched.ok).toBe(true);
+			const finished = await done.promise;
+			expect(finished.outcome.kind).toBe("handed_off");
+			if (finished.outcome.kind === "handed_off" && finished.outcome.handoff.kind === "submit") {
+				expect(finished.outcome.handoff.summary).toContain("wt:0|cwd:");
+				expect(finished.outcome.handoff.summary).toEndWith(finished.worktree);
+			}
+			const stderrLog = join(dataDir, "sessions", "agenda-stderr", `${finished.seatId}.stderr.log`);
+			expect(readFileSync(stderrLog, "utf8")).toContain("seat-diagnostic-stderr-line");
 		} finally {
 			await host.dispose();
 		}

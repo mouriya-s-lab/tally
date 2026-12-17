@@ -214,7 +214,7 @@ if (args[0] === "new") {
 	});
 
 	if (Bun.which("omp") !== null) {
-		test("live omp integration: agy prepare uses real omp worktree add (APFS clone) and omp RPC enters real built-in /wt", async () => {
+		test("live omp integration: host prepare uses real omp worktree add (APFS clone) and omp RPC keeps --session-dir without /wt", async () => {
 			const { remote, head } = makeOrigin("real-omp-wt");
 			const dir = join(tempRoot, "real-omp-wt");
 			const manager = createWorktreeManager(join(dir, "repos"));
@@ -267,58 +267,47 @@ if (args[0] === "new") {
 			await manager.linkWorkspaceSiblings(seatDir, {
 				currentRepo: { owner: "acme", name: "app" },
 				workspace: wsDir,
+				skipNames: new Set(["app"]),
 			});
-			const ompOpened = await manager.withPrimaryCheckout(
+			const preparedOmp = await manager.prepare(
+				join(seatDir, "app"),
 				{ kind: "base_readonly", repo: { owner: "acme", name: "app" }, targetBase: "main", remoteUrl: remote },
-				"tally-wt/live-rpc-ro",
-				async (primary) => {
-					const session = await openOmpRpcSession({
-						harness: { kind: "omp", profile: "tally" },
-						role: "review",
-						cwd: primary.repoRoot,
-						sessionDir: join(dir, "sessions"),
-						handlers,
-						worktree: { kind: "enter_wt", branch: primary.branch, worktreeDir: seatDir },
-						env: { PEPGENT_DESIGN_DIR: wsDesign },
-					});
-					if (!session.ok) return session;
-					return { ok: true, value: { session: session.value, primary } };
-				},
+				{ worktreeDir: seatDir },
 			);
+			expect(preparedOmp.ok).toBe(true);
+			if (!preparedOmp.ok) return;
+			const sessionsDir = join(dir, "sessions");
+			const ompOpened = await openOmpRpcSession({
+				harness: { kind: "omp", profile: "tally" },
+				role: "review",
+				cwd: preparedOmp.value.path,
+				sessionDir: sessionsDir,
+				seatId: "seat-live-rpc",
+				worktreeDir: seatDir,
+				handlers,
+				env: { PEPGENT_DESIGN_DIR: wsDesign },
+			});
 			expect(ompOpened.ok).toBe(true);
 			if (!ompOpened.ok) return;
-			const { session, primary } = ompOpened.value;
+			const session = ompOpened.value;
 			expect(session.pid()).toBeGreaterThan(0);
-			const relocated = session.worktree();
-			expect(relocated).not.toBeNull();
-			if (relocated === null) return;
-			expect(relocated.path).not.toBe(primary.repoRoot);
-			expect(relocated.path.startsWith(seatDir)).toBe(true);
-			expect(relocated.branch).toBe("tally-wt/live-rpc-ro");
-			expect(gitSync(relocated.path, "symbolic-ref", "--short", "HEAD")).toBe("tally-wt/live-rpc-ro");
-			expect(gitSync(relocated.path, "rev-parse", "HEAD")).toBe(head);
-			expect(lstatSync(join(dirname(relocated.path), "AGENTS.md")).isSymbolicLink()).toBe(true);
-			expect(existsSync(join(relocated.path, "..", "pepgent-design", "traces", "manifest.json"))).toBe(true);
+			const realSessionsDir = realpathSync(sessionsDir);
+			const sessionFile = session.sessionFile();
+			expect(sessionFile).not.toBeNull();
+			if (sessionFile !== null) {
+				expect(sessionFile.startsWith(realSessionsDir)).toBe(true);
+			}
+			expect(preparedOmp.value.path).not.toBe(preparedOmp.value.repoRoot);
+			expect(preparedOmp.value.path.startsWith(seatDir)).toBe(true);
+			expect(gitSync(preparedOmp.value.path, "rev-parse", "HEAD")).toBe(head);
+			expect(lstatSync(join(dirname(preparedOmp.value.path), "AGENTS.md")).isSymbolicLink()).toBe(true);
+			expect(existsSync(join(preparedOmp.value.path, "..", "pepgent-design", "traces", "manifest.json"))).toBe(true);
 			await session.dispose();
 
-			const released = await manager.release({
-				repoRoot: primary.repoRoot,
-				path: relocated.path,
-				head: primary.head,
-				baseRef: primary.baseRef,
-				localBranch: relocated.backend.kind === "git" ? relocated.branch : null,
-				isolation:
-					relocated.backend.kind === "ovnfs"
-						? {
-								kind: "ovnfs",
-								checkout: relocated.backend.checkout,
-								command: await manager.resolveOvnfsCommand(seatDir, relocated.backend.checkout),
-							}
-						: { kind: "omp_git" },
-			});
+			const released = await manager.release(preparedOmp.value);
 			expect(released.ok).toBe(true);
 			await manager.discardStale(seatDir);
-			expect(existsSync(relocated.path)).toBe(false);
+			expect(existsSync(preparedOmp.value.path)).toBe(false);
 			expect(existsSync(seatDir)).toBe(false);
 			expect(existsSync(join(wsDir, "AGENTS.md"))).toBe(true);
 			expect(existsSync(join(wsDesign, "traces", "manifest.json"))).toBe(true);

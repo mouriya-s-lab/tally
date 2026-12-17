@@ -78,9 +78,11 @@ import type { TallyContractPort } from "../ports/tally-contract.ts";
 import type { PreparedWorktree, WorktreeManager, WorktreeSpec } from "../ports/worktrees.ts";
 import { defaultResourcesForRepo, expandPath } from "./config.ts";
 import {
+	activeReservedResourceSpecsForRoot,
 	enqueuePoolEntry,
 	isHoldingResource,
 	loadPoolState,
+	markPoolEntryPausedForResource,
 	notifyLauncherPoolTick,
 	resourceWaiters,
 	tryAcquireDynamicResources,
@@ -245,6 +247,22 @@ function mergeNormalizedResources(...lists: readonly (readonly string[] | undefi
 	return out;
 }
 
+function mergeResourceNames(...lists: readonly (readonly string[] | undefined)[]): readonly string[] {
+	const out: string[] = [];
+	const seen = new Set<string>();
+	for (const list of lists) {
+		if (list === undefined) continue;
+		for (const raw of list) {
+			const parsed = parseResourceSpec(raw);
+			const name = parsed.ok ? parsed.value.name : raw.trim();
+			if (name === "" || seen.has(name)) continue;
+			seen.add(name);
+			out.push(name);
+		}
+	}
+	return out;
+}
+
 function parseResourcesSilent(resources: readonly string[]): readonly ResourceSpec[] {
 	const out: ResourceSpec[] = [];
 	for (const raw of resources) {
@@ -290,11 +308,11 @@ function matchingResourceSpecsForEffect(
 
 const META_FENCE_RE = /^\s*(```|~~~)/;
 
-function formatYamlScalar(value: string): string {
-	return /^[A-Za-z0-9._/:@+-]+$/.test(value) ? value : JSON.stringify(value);
+export function formatYamlScalar(value: string): string {
+	return JSON.stringify(value);
 }
 
-function formatConductorMetaYaml(rec: Readonly<Record<string, unknown>>): string {
+export function formatConductorMetaYaml(rec: Readonly<Record<string, unknown>>): string {
 	const lines: string[] = [];
 	for (const [k, v] of Object.entries(rec)) {
 		if (v === undefined || v === null) continue;
@@ -316,7 +334,7 @@ function formatConductorMetaYaml(rec: Readonly<Record<string, unknown>>): string
 			} else {
 				lines.push(`${k}:`);
 				for (const [subK, subV] of entries) {
-					const keyOut = /^[A-Za-z0-9._/@-]+$/.test(subK) ? subK : JSON.stringify(subK);
+					const keyOut = JSON.stringify(subK);
 					lines.push(`  ${keyOut}: ${JSON.stringify(subV)}`);
 				}
 			}
@@ -687,16 +705,29 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 	const inflight = new Map<string, ConductorEffect["kind"]>();
 	const seats = new Map<string, ActiveSeat>();
 	const currentlyHeldResourceNames = new Set<string>();
+	const dynamicHeldByTarget = new Map<string, readonly string[]>();
+	const deferredResourceByTarget = new Map<string, { readonly resourceRaw: string; readonly holder: string }>();
 	let pendingUpstreamFiledCount = 0;
 	let resourceHoldWarnedAt: Millis | null = null;
 	let circuitBreakEmittedForKey: string | null = null;
 	let deferredResourceWait: {
+		readonly targetKey: string;
 		readonly resources: readonly string[];
 		readonly reason: string;
 		readonly sessionId: string | null;
 	} | null = null;
 	let exitedWaitingExternalDeps = false;
-	let exitedForResource = false;
+	let exitedForResource: {
+		readonly resourceRaw: string;
+		readonly holder: string | null;
+		readonly resources: readonly string[];
+		readonly priority: boolean;
+	} | null = null;
+	const takeDeferredResourceWait = (): typeof deferredResourceWait => {
+		const current = deferredResourceWait;
+		deferredResourceWait = null;
+		return current;
+	};
 	const report = (result: EffectResult): void => {
 		results.push(result);
 		triggerWake();
@@ -957,6 +988,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 				...baseState,
 				status: "running",
 				pausedAt: null,
+				pausedForResource: null,
 				launch: rootEffectiveLaunch,
 				resources: mergedResources,
 				activeSeats: {},
@@ -971,8 +1003,20 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 		await emit("daemon_started", `root=${rootKey} pid=${process.pid}`);
 
 		const recordEvidenceOn =
-			(issue: Ref, env: Readonly<Record<string, string>>) =>
-			async (input: EvidenceInput, checkouts: readonly string[]): Promise<Result<string, string>> => {
+			(issue: Ref, baseEnv: Readonly<Record<string, string>>) =>
+			async (
+				input: EvidenceInput,
+				checkouts: readonly string[],
+				liveEnv?: Readonly<Record<string, string>>,
+			): Promise<Result<string, string>> => {
+				const env: Readonly<Record<string, string>> =
+					liveEnv !== undefined
+						? { ...baseEnv, ...liveEnv }
+						: {
+								...baseEnv,
+								TALLY_AGENDA_ROOT: rootKey,
+								TALLY_HELD_RESOURCES: [...currentlyHeldResourceNames].join(","),
+							};
 				try {
 					const code = await contract.recordRunEvidence({
 						issue,
@@ -1313,13 +1357,25 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 			}): Promise<Result<AcquireResourceOutcome, string>> => {
 				const at = now();
 				const currentGraph = graph ?? g;
+				const requestedNames = mergeResourceNames(input.resources);
 				const acquired = await tryAcquireDynamicResources(options.dataDir, rootKey, input.resources, rootEffectiveLaunch, at, {
 					existingResources: state.resources,
 					priority: hasBugLabel(currentGraph.rootLabels),
 					onGranted: async (effectiveResources) => {
+						for (const name of requestedNames) currentlyHeldResourceNames.add(name);
+						const mergedTargetHeld = mergeResourceNames(dynamicHeldByTarget.get(seatTargetKey), requestedNames);
+						dynamicHeldByTarget.set(seatTargetKey, mergedTargetHeld);
+						for (const [sid, active] of seats) {
+							if (active.targetKey !== seatTargetKey) continue;
+							seats.set(sid, {
+								...active,
+								heldResources: mergeResourceNames(active.heldResources, requestedNames),
+							});
+						}
 						state = {
 							...state,
 							resources: effectiveResources,
+							activeSeats: Object.fromEntries(seats),
 							transit: {
 								...state.transit,
 								resourceHeldSince: state.transit.resourceHeldSince ?? at,
@@ -1348,6 +1404,10 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 						},
 					};
 				}
+				deferredResourceByTarget.set(seatTargetKey, {
+					resourceRaw: acquired.value.resourceRaw,
+					holder: acquired.value.holder,
+				});
 				state = {
 					...state,
 					resources: acquired.value.effectiveResources,
@@ -1434,6 +1494,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 			role: SeatRole,
 			revision: number,
 			reason: string,
+			extraHeldNames: readonly string[] = [],
 		): readonly string[] => {
 			if (role === "review") return [];
 			const matched = matchingResourceSpecsForEffect(s.resources, s, {
@@ -1452,6 +1513,12 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 					names.push(spec.name);
 				}
 			}
+			for (const name of extraHeldNames) {
+				if (currentlyHeldResourceNames.has(name) && !seen.has(name)) {
+					seen.add(name);
+					names.push(name);
+				}
+			}
 			return names;
 		};
 
@@ -1461,9 +1528,10 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 			role: SeatRole,
 			revision: number,
 			reason: string,
+			extraHeldNames: readonly string[] = [],
 		): Promise<Result<SeatLaunchRequest, string>> => {
 			const s = state;
-			const seatHeldResources = heldResourcesForSeat(s, targetKey, role, revision, reason);
+			const seatHeldResources = heldResourcesForSeat(s, targetKey, role, revision, reason, extraHeldNames);
 			if (role === "ci_fix" || role === "conflict_fix" || role === "acceptance") {
 				const transit = s.transit;
 				if (targetKey !== transit.key) return { ok: false, error: `Unknown transit target ${targetKey}` };
@@ -1864,7 +1932,11 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 						const replayOpts: ReplayOptions = {
 							staleOnly: true,
 							timeoutSeconds,
-							env: seatLaunch.env,
+							env: {
+								...seatLaunch.env,
+								TALLY_AGENDA_ROOT: rootKey,
+								TALLY_HELD_RESOURCES: [...currentlyHeldResourceNames].join(","),
+							},
 							...(checkouts !== undefined && checkouts.length > 0 ? { checkout: checkouts[0], checkouts } : {}),
 						};
 						const report = await contract.replayEvidence(effect.ref, replayOpts);
@@ -1989,7 +2061,12 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 			}
 		};
 
-		const dispatch = async (g: TallyGraph, effect: ConductorEffect, activePolicy: ConductorPolicy): Promise<void> => {
+		const dispatch = async (
+			g: TallyGraph,
+			effect: ConductorEffect,
+			activePolicy: ConductorPolicy,
+			extraHeldNames: readonly string[] = [],
+		): Promise<void> => {
 			if (stopMode !== "none") return;
 			inflight.set(effect.targetKey, effect.kind);
 			if (effect.kind !== "launch_seat") {
@@ -2014,9 +2091,10 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 			}
 			const failed = (error: string): void => {
 				inflight.delete(effect.targetKey);
+				dynamicHeldByTarget.delete(effect.targetKey);
 				report({ kind: "launch_failed", targetKey: effect.targetKey, mark: effect.mark, error });
 			};
-			const built = await buildLaunchRequest(g, effect.targetKey, effect.role, effect.revision, effect.reason).catch(
+			const built = await buildLaunchRequest(g, effect.targetKey, effect.role, effect.revision, effect.reason, extraHeldNames).catch(
 				(error): Result<SeatLaunchRequest, string> => ({ ok: false, error: message(error) }),
 			);
 			if (!built.ok) {
@@ -2027,9 +2105,11 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 			const launched = await options.seatHost
 				.launch(built.value, (seat, outcome) => {
 					seats.delete(seat.seatId);
+					dynamicHeldByTarget.delete(effect.targetKey);
 					inflight.delete(effect.targetKey);
 					if (outcome.kind === "handed_off" && outcome.handoff.kind === "acquire_resource_wait") {
 						deferredResourceWait = {
+							targetKey: effect.targetKey,
 							resources: outcome.handoff.resources,
 							reason: outcome.handoff.reason,
 							sessionId: outcome.sessionId,
@@ -2054,7 +2134,13 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 				failed(launched.error);
 				return;
 			}
-			seats.set(launched.value.seatId, launched.value);
+			const initialHeld = mergeResourceNames(
+				launched.value.heldResources,
+				built.value.heldResources,
+				dynamicHeldByTarget.get(effect.targetKey),
+			);
+			const trackedSeat: ActiveSeat = initialHeld.length > 0 ? { ...launched.value, heldResources: initialHeld } : launched.value;
+			seats.set(trackedSeat.seatId, trackedSeat);
 			if (stopMode === "none") {
 				state = {
 					...state,
@@ -2063,11 +2149,11 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 				};
 				await persist(state);
 			}
-			const h = launched.value.harness;
+			const h = trackedSeat.harness;
 			await emit("seat_launched", `${effect.role} via ${h.kind === "omp" ? `omp:${h.profile}` : `oar:${h.runtime}`}`, effect.targetKey, {
-				seatId: launched.value.seatId,
-				pid: launched.value.pid,
-				worktree: launched.value.worktree,
+				seatId: trackedSeat.seatId,
+				pid: trackedSeat.pid,
+				worktree: trackedSeat.worktree,
 			});
 		};
 
@@ -2096,11 +2182,13 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 				: {
 						...state,
 						status: "stopped",
+						pausedForResource: null,
 						transit: state.transit.resourceHeldSince !== null ? { ...state.transit, resourceHeldSince: null } : state.transit,
 						activeSeats: {},
 						updatedAt: now(),
 					};
 			currentlyHeldResourceNames.clear();
+			dynamicHeldByTarget.clear();
 			await persist(state);
 			await emit(isPause ? "daemon_paused" : "daemon_stopped", isPause ? "received pause signal" : "received signal");
 			return { ok: true, value: { state, exitCode: 0 } };
@@ -2340,15 +2428,24 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 					}
 				}
 
-				if (deferredResourceWait !== null) {
-					deferredResourceWait = null;
+				const pendingDeferredWait = takeDeferredResourceWait();
+				if (pendingDeferredWait !== null) {
+					const deferredInfo = deferredResourceByTarget.get(pendingDeferredWait.targetKey) ?? null;
+					deferredResourceByTarget.delete(pendingDeferredWait.targetKey);
+					const pausedForResourceSpec = deferredInfo?.resourceRaw ?? pendingDeferredWait.resources[0] ?? null;
 					await options.seatHost.cancelAll("paused for resource");
 					await releaseHeldTransitLocks(s, graph);
 					currentlyHeldResourceNames.clear();
-					s = pauseAgenda(s, now());
+					dynamicHeldByTarget.clear();
+					s = pauseAgenda(s, now(), pausedForResourceSpec);
 					state = s;
 					await persist(s);
-					exitedForResource = true;
+					exitedForResource = {
+						resourceRaw: pausedForResourceSpec ?? "resource",
+						holder: deferredInfo?.holder ?? null,
+						resources: s.resources,
+						priority: hasBugLabel(graph.rootLabels),
+					};
 					return { ok: true, value: { state: s, exitCode: 0 } };
 				}
 
@@ -2622,6 +2719,16 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 
 				lastTickUnreadable = unreadable;
 				s = { ...s, activeSeats: Object.fromEntries(seats), updatedAt: now() };
+				if (inflight.size === seats.size) {
+					const stillHeld = new Set<string>();
+					for (const sp of holdingResourceSpecs(s.resources, s)) stillHeld.add(sp.name);
+					for (const seat of seats.values()) {
+						for (const name of seat.heldResources ?? []) stillHeld.add(name);
+					}
+					for (const name of [...currentlyHeldResourceNames]) {
+						if (!stillHeld.has(name)) currentlyHeldResourceNames.delete(name);
+					}
+				}
 				if (seats.size === 0 && inflight.size === 0 && holdingResourceSpecs(s.resources, s).length === 0) {
 					currentlyHeldResourceNames.clear();
 					if (s.transit.resourceHeldSince !== null) {
@@ -2730,15 +2837,43 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 				const plannedEffects = planEffects(s, graph, activePolicy, inflight).filter((e) => !stale.has(e.targetKey));
 				const neededSpecs: ResourceSpec[] = [];
 				const seenNeeded = new Set<string>();
+				const resourceGatedEffects = new Set<ConductorEffect>();
 				for (const effect of plannedEffects) {
-					for (const spec of matchingResourceSpecsForEffect(s.resources, s, effect)) {
+					const matchedSpecs = matchingResourceSpecsForEffect(s.resources, s, effect);
+					if (matchedSpecs.length > 0) resourceGatedEffects.add(effect);
+					for (const spec of matchedSpecs) {
 						if (!seenNeeded.has(spec.raw)) {
 							seenNeeded.add(spec.raw);
 							neededSpecs.push(spec);
 						}
 					}
 				}
-				if (neededSpecs.length > 0) {
+				const nonReviewSeatEffects = plannedEffects.filter((e) => e.kind === "launch_seat" && e.role !== "review");
+				const reservedNamesForNonReview: string[] = [];
+				let claimFailed = false;
+				if (nonReviewSeatEffects.length > 0) {
+					const reservedRes = await activeReservedResourceSpecsForRoot(options.dataDir, rootKey, s.resources, now());
+					if (!reservedRes.ok) {
+						claimFailed = true;
+						for (const eff of nonReviewSeatEffects) resourceGatedEffects.add(eff);
+						await emit("resource_claim_error", reservedRes.error, s.transit.key, {
+							resources: s.resources,
+						});
+						lastTickUnreadable += 1;
+					} else if (reservedRes.value.length > 0) {
+						for (const eff of nonReviewSeatEffects) resourceGatedEffects.add(eff);
+						for (const spec of reservedRes.value) {
+							if (!seenNeeded.has(spec.raw)) {
+								seenNeeded.add(spec.raw);
+								neededSpecs.push(spec);
+							}
+							if (!reservedNamesForNonReview.includes(spec.name)) {
+								reservedNamesForNonReview.push(spec.name);
+							}
+						}
+					}
+				}
+				if (!claimFailed && neededSpecs.length > 0) {
 					const claimAt = now();
 					const claim = await tryClaimOrDeferResources(
 						options.dataDir,
@@ -2765,7 +2900,8 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 						if (seats.size > 0) await options.seatHost.cancelAll("paused for resource");
 						await releaseHeldTransitLocks(s, graph);
 						currentlyHeldResourceNames.clear();
-						s = pauseAgenda(s, now());
+						dynamicHeldByTarget.clear();
+						s = pauseAgenda(s, now(), claim.value.resourceRaw);
 						state = s;
 						await persist(s);
 						await emit(
@@ -2778,19 +2914,31 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 								holder: claim.value.holder,
 							},
 						);
-						exitedForResource = true;
+						exitedForResource = {
+							resourceRaw: claim.value.resourceRaw,
+							holder: claim.value.holder,
+							resources: s.resources,
+							priority: hasBugLabel(graph.rootLabels),
+						};
 						return { ok: true, value: { state: s, exitCode: 0 } };
 					}
 					if (claim.ok && claim.value.kind === "claimed") {
 						for (const name of claim.value.heldResourceNames) currentlyHeldResourceNames.add(name);
-					} else {
+					} else if (!claim.ok) {
+						claimFailed = true;
+						await emit("resource_claim_error", claim.error, s.transit.key, {
+							resources: neededSpecs.map((sp) => sp.raw),
+						});
+						lastTickUnreadable += 1;
 						await persist(s);
 					}
 				} else {
 					await persist(s);
 				}
 				for (const effect of plannedEffects) {
-					void dispatch(graph, effect, activePolicy);
+					if (claimFailed && resourceGatedEffects.has(effect)) continue;
+					const extraHeld = effect.kind === "launch_seat" && effect.role !== "review" ? reservedNamesForNonReview : [];
+					void dispatch(graph, effect, activePolicy, extraHeld);
 				}
 			} else {
 				lastTickUnreadable = unreadable;
@@ -2854,7 +3002,19 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 			await purgeAgenda(options.dataDir, agendaId).catch(() => {});
 		}
 		await lock.value.release().catch(() => {});
-		if (exitedWaitingExternalDeps || exitedForResource) {
+		if (exitedForResource !== null) {
+			await markPoolEntryPausedForResource(
+				options.dataDir,
+				rootKey,
+				exitedForResource.resourceRaw,
+				exitedForResource.holder,
+				exitedForResource.resources,
+				rootEffectiveLaunch,
+				now(),
+				{ priority: exitedForResource.priority },
+			).catch(() => {});
+		}
+		if (exitedWaitingExternalDeps || exitedForResource !== null) {
 			await triggerLauncherPoolTick();
 		}
 	}

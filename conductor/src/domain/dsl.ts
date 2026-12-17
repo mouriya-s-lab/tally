@@ -82,7 +82,11 @@ function isAcceptanceScoped(spec: ResourceSpec): boolean {
 }
 
 function isBroadScoped(spec: ResourceSpec): boolean {
-	return spec.mode === "transit" || spec.mode === "whole";
+	return (
+		spec.mode === "transit" ||
+		spec.mode === "whole" ||
+		(spec.mode === "stage" && spec.stage !== "collecting_evidence" && spec.stage !== "replaying_evidence")
+	);
 }
 
 export function validateResourceScopesAcrossPool(allResources: readonly string[]): Result<void, string> {
@@ -98,7 +102,7 @@ export function validateResourceScopesAcrossPool(allResources: readonly string[]
 		if (entry.acceptanceRaw !== null && entry.broadRaw !== null) {
 			return {
 				ok: false,
-				error: `conflicting resource scopes for "${spec.name}": "${entry.acceptanceRaw}" cannot be mixed with "${entry.broadRaw}" (mixing :acceptance with :transit or whole-agenda scope inverts 2PL < Resource lock order and risks deadlock)`,
+				error: `conflicting resource scopes for "${spec.name}": "${entry.acceptanceRaw}" cannot be mixed with "${entry.broadRaw}" (mixing :acceptance with :transit, non-acceptance :stage, or whole-agenda scope inverts 2PL < Resource lock order and risks deadlock)`,
 			};
 		}
 	}

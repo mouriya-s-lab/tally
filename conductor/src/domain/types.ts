@@ -162,6 +162,7 @@ export type ActiveSeat = {
 	readonly pid: number | null;
 	readonly revision: number;
 	readonly startedAt: Millis;
+	readonly heldResources?: readonly string[];
 };
 
 export type AgendaEventKind =
@@ -182,6 +183,7 @@ export type AgendaState = {
 	readonly launch: AgendaLaunch;
 	readonly resources: readonly string[];
 	readonly pausedAt: Millis | null;
+	readonly pausedForResource: string | null;
 	readonly graphErrors: readonly string[];
 	readonly waitingOn: readonly string[];
 	readonly items: Readonly<Record<string, ItemRecord>>;

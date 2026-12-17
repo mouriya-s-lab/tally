@@ -13,7 +13,7 @@ import { mapOarFailure } from "../src/ports/oar-host.ts";
 import { classifyRpcError } from "../src/ports/omp-rpc-host.ts";
 import { dispatchSeatTool, type SeatToolHandlers, seatToolDefinitions } from "../src/ports/seat-tools.ts";
 import { defaultResourcesForRepo, loadConductorConfig } from "../src/runtime/config.ts";
-import { isGitHubRateLimitError } from "../src/runtime/daemon.ts";
+import { formatConductorMetaYaml, formatYamlScalar, isGitHubRateLimitError } from "../src/runtime/daemon.ts";
 import { parseAgendaState } from "../src/runtime/state-codec.ts";
 import { child, node, prSnap, repo, treeGraph } from "./fixtures.ts";
 
@@ -611,7 +611,53 @@ describe("resource scope validation and conductor config defaults", () => {
 		const mixStage = validateResourceScopesAcrossPool(["soroic:collecting_evidence", "soroic:transit"]);
 		expect(mixStage.ok).toBe(false);
 
+		const mixWaitingCi = validateResourceScopesAcrossPool(["soroic:waiting_ci", "soroic:acceptance"]);
+		expect(mixWaitingCi.ok).toBe(false);
+		if (!mixWaitingCi.ok) {
+			expect(mixWaitingCi.error).toContain("soroic:waiting_ci");
+			expect(mixWaitingCi.error).toContain("soroic:acceptance");
+		}
+
+		const mixBeginQueue = validateResourceScopesAcrossPool(["soroic:beginning_queue_transaction", "soroic:collecting_evidence"]);
+		expect(mixBeginQueue.ok).toBe(false);
+
+		expect(validateResourceScopesAcrossPool(["soroic:collecting_evidence", "soroic:replaying_evidence", "soroic:acceptance"])).toEqual({
+			ok: true,
+			value: undefined,
+		});
+
 		expect(validateResourceScopesAcrossPool(["bad tag"]).ok).toBe(false);
+	});
+
+	test("formatYamlScalar and formatConductorMetaYaml round-trip reserved YAML scalars and @-prefixed strings safely", () => {
+		for (const sample of ["@foo", "true", "false", "null", "123", "soroic:acceptance", "a: b # c"]) {
+			const scalar = formatYamlScalar(sample);
+			expect(scalar.startsWith('"') && scalar.endsWith('"')).toBe(true);
+			expect(Bun.YAML.parse(scalar)).toBe(sample);
+		}
+		const yaml = formatConductorMetaYaml({
+			workspace: "@ws",
+			env: {
+				BOOL_TRUE: "true",
+				BOOL_FALSE: "false",
+				NULL_STR: "null",
+				NUM_STR: "123",
+				AT_VAL: "@foo",
+			},
+			resources: ["soroic:acceptance"],
+		});
+		const parsed = parseIssueConductorMeta(`<!-- tally-conductor\n${yaml}\n-->`);
+		expect(parsed.ok).toBe(true);
+		if (!parsed.ok || parsed.value === null) throw new Error(parsed.ok ? "missing meta" : parsed.error);
+		expect(parsed.value.workspace).toBe("@ws");
+		expect(parsed.value.env).toEqual({
+			BOOL_TRUE: "true",
+			BOOL_FALSE: "false",
+			NULL_STR: "null",
+			NUM_STR: "123",
+			AT_VAL: "@foo",
+		});
+		expect(parsed.value.resources).toEqual(["soroic:acceptance"]);
 	});
 
 	test("loadConductorConfig parses repoResources (lowercased and validated) and circuit-breaker policy overrides", async () => {

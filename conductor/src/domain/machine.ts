@@ -106,6 +106,7 @@ export function initPendingAgenda(
 		launch,
 		resources,
 		pausedAt: null,
+		pausedForResource: null,
 		graphErrors: [],
 		waitingOn: [],
 		items: {},
@@ -126,11 +127,12 @@ export function initAgenda(
 	return syncGraph(initPendingAgenda(agendaId, graph.rootKey, now, launch, resources), graph, now);
 }
 
-export function pauseAgenda(state: AgendaState, now: Millis): AgendaState {
+export function pauseAgenda(state: AgendaState, now: Millis, pausedForResource: string | null = null): AgendaState {
 	return {
 		...state,
 		status: "paused",
 		pausedAt: state.pausedAt ?? now,
+		pausedForResource,
 		transit: state.transit.resourceHeldSince !== null ? { ...state.transit, resourceHeldSince: null } : state.transit,
 		activeSeats: {},
 		updatedAt: now,
@@ -745,6 +747,7 @@ export function parkAgendaForExternalDeps(state: AgendaState, waitingOn: readonl
 		...state,
 		status: "waiting_external_deps",
 		pausedAt: null,
+		pausedForResource: null,
 		waitingOn: merged,
 		items,
 		transit,
@@ -866,6 +869,7 @@ export function clearAgendaExternalWait(state: AgendaState, now: Millis): Agenda
 		...state,
 		status: "running",
 		pausedAt: null,
+		pausedForResource: null,
 		waitingOn: [],
 		items,
 		transit,
@@ -908,7 +912,7 @@ export function retryAgenda(state: AgendaState, now: Millis): AgendaState {
 		lastError: null,
 		updatedAt: now,
 	};
-	return { ...state, status: "running", pausedAt: null, waitingOn: [], items, transit, updatedAt: now };
+	return { ...state, status: "running", pausedAt: null, pausedForResource: null, waitingOn: [], items, transit, updatedAt: now };
 }
 
 export function planEffects(

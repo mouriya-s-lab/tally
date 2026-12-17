@@ -128,7 +128,7 @@ function createFakeDaemonRig(dataDir: string): FakeDaemonRig {
 		const loaded = await loadAgendaState(dataDir, id);
 		const state: AgendaState =
 			loaded.ok && loaded.value !== null
-				? { ...loaded.value, status: "running", pausedAt: null, updatedAt: Date.now() }
+				? { ...loaded.value, status: "running", pausedAt: null, pausedForResource: null, updatedAt: Date.now() }
 				: initPendingAgenda(id, opts.reference, Date.now());
 		await saveAgendaState(dataDir, state);
 		active.set(opts.reference, { lock: lock.value, spawnOpts: opts });
@@ -2217,5 +2217,245 @@ for (;;) {
 		});
 		expect(resourcePause.kind).toBe("paused");
 		expect(released).toEqual(["acme/app#900"]);
+	});
+
+	test("regression #1: reconcilePool preserves paused_for_resource while deferring daemon is alive and auto-resumes via state.pausedForResource after exit", async () => {
+		const dataDir = dir("reg1-defer-race");
+		const rig = createFakeDaemonRig(dataDir);
+		try {
+			await setPoolMaxParallel({ dataDir, maxParallel: 4, now: () => 10 });
+			await enqueuePoolEntry({ dataDir, reference: "acme/app#1", resources: ["soroic:acceptance"], now: () => 20 });
+			await enqueuePoolEntry({ dataDir, reference: "acme/app#2", resources: ["soroic:acceptance"], now: () => 30 });
+			await enqueuePoolEntry({ dataDir, reference: "acme/app#3", resources: ["soroic:acceptance"], now: () => 35 });
+
+			const boot = await reconcilePool({
+				dataDir,
+				spawn: rig.spawn,
+				pause: rig.pause,
+				isIssueClosed: async () => false,
+				now: () => 40,
+			});
+			expect(boot.ok).toBe(true);
+			expect(rig.spawned).toEqual(["acme/app#1", "acme/app#2", "acme/app#3"]);
+
+			await saveAgendaState(
+				dataDir,
+				withTransit(makeState(1), { kind: "collecting_evidence", target: "acme/app#1", reasons: ["need"], nextActions: [] }, 50),
+			);
+			await saveAgendaState(dataDir, withTransit(makeState(2), { kind: "waiting_ci", reasons: ["ci"] }, 55));
+			await saveAgendaState(dataDir, withTransit(makeState(3), { kind: "waiting_ci", reasons: ["ci"] }, 56));
+
+			const defer2 = await tryClaimOrDeferResources(dataDir, "acme/app#2", ["soroic:acceptance"], 60);
+			expect(defer2.ok && defer2.value.kind === "deferred").toBe(true);
+
+			const tickWhileAlive = await reconcilePool({
+				dataDir,
+				spawn: rig.spawn,
+				pause: rig.pause,
+				isIssueClosed: async () => false,
+				now: () => 70,
+			});
+			expect(tickWhileAlive.ok).toBe(true);
+			if (!tickWhileAlive.ok) throw new Error(tickWhileAlive.error);
+			const entry2Alive = tickWhileAlive.value.state.entries.find((e) => e.rootKey === "acme/app#2");
+			expect(entry2Alive?.status).toBe("paused_for_resource");
+			expect(entry2Alive?.pausedForResource).toBe("soroic:acceptance");
+
+			await saveAgendaState(dataDir, withTransit(makeState(1), { kind: "publishing_evidence", target: "acme/app#1", reason: "ok" }, 75));
+			const tickFreeWhileStillExiting = await reconcilePool({
+				dataDir,
+				spawn: rig.spawn,
+				pause: rig.pause,
+				isIssueClosed: async () => false,
+				now: () => 80,
+			});
+			expect(tickFreeWhileStillExiting.ok).toBe(true);
+			if (!tickFreeWhileStillExiting.ok) throw new Error(tickFreeWhileStillExiting.error);
+			expect(tickFreeWhileStillExiting.value.actions.some((a) => a.kind === "resumed_from_resource")).toBe(false);
+			expect(rig.spawned).toEqual(["acme/app#1", "acme/app#2", "acme/app#3"]);
+
+			const bLock = rig.active.get("acme/app#2");
+			if (bLock !== undefined) {
+				await bLock.lock.release();
+				rig.active.delete("acme/app#2");
+			}
+			await saveAgendaState(dataDir, pauseAgenda(makeState(2), 85, "soroic:acceptance"));
+
+			await saveAgendaState(
+				dataDir,
+				withTransit(makeState(1), { kind: "collecting_evidence", target: "acme/app#1", reasons: ["still"], nextActions: [] }, 86),
+			);
+			const poolStale = await loadPoolState(dataDir);
+			if (!poolStale.ok) throw new Error(poolStale.error);
+			await savePoolState(dataDir, {
+				...poolStale.value,
+				entries: poolStale.value.entries.map((e) =>
+					e.rootKey === "acme/app#2" ? { ...e, status: "running", pausedForResource: null, pausedForResourceAt: null } : e,
+				),
+			});
+
+			const manualLock = rig.active.get("acme/app#3");
+			if (manualLock !== undefined) {
+				await manualLock.lock.release();
+				rig.active.delete("acme/app#3");
+			}
+			await saveAgendaState(dataDir, pauseAgenda(makeState(3), 87));
+
+			const reconcileAfterExit = await reconcilePool({
+				dataDir,
+				spawn: rig.spawn,
+				pause: rig.pause,
+				isIssueClosed: async () => false,
+				now: () => 90,
+			});
+			expect(reconcileAfterExit.ok).toBe(true);
+			if (!reconcileAfterExit.ok) throw new Error(reconcileAfterExit.error);
+			const entry2Recovered = reconcileAfterExit.value.state.entries.find((e) => e.rootKey === "acme/app#2");
+			expect(entry2Recovered?.status).toBe("paused_for_resource");
+			expect(entry2Recovered?.pausedForResource).toBe("soroic:acceptance");
+			const entry3Manual = reconcileAfterExit.value.state.entries.find((e) => e.rootKey === "acme/app#3");
+			expect(entry3Manual?.status).toBe("paused");
+
+			await saveAgendaState(dataDir, withTransit(makeState(1), { kind: "publishing_evidence", target: "acme/app#1", reason: "ok" }, 100));
+			const wakeTick = await reconcilePool({
+				dataDir,
+				spawn: rig.spawn,
+				pause: rig.pause,
+				isIssueClosed: async () => false,
+				now: () => 110,
+			});
+			expect(wakeTick.ok).toBe(true);
+			if (!wakeTick.ok) throw new Error(wakeTick.error);
+			expect(wakeTick.value.actions.some((a) => a.kind === "resumed_from_resource" && a.rootKey === "acme/app#2")).toBe(true);
+			expect(wakeTick.value.state.entries.find((e) => e.rootKey === "acme/app#3")?.status).toBe("paused");
+		} finally {
+			await rig.cleanup();
+		}
+	});
+
+	test("regression #2: pruneReservations preserves soft reservation during paused-to-running startup window while agenda.lock is held and drops it on death", async () => {
+		const dataDir = dir("reg2-startup-window");
+		const rig = createFakeDaemonRig(dataDir);
+		try {
+			await setPoolMaxParallel({ dataDir, maxParallel: 4, now: () => 10 });
+			await enqueuePoolEntry({ dataDir, reference: "acme/app#1", resources: ["soroic:acceptance"], now: () => 20 });
+			await enqueuePoolEntry({ dataDir, reference: "acme/app#2", resources: ["soroic:acceptance"], now: () => 30 });
+			await enqueuePoolEntry({ dataDir, reference: "acme/app#3", resources: ["soroic:acceptance"], now: () => 40 });
+
+			const boot = await reconcilePool({
+				dataDir,
+				spawn: rig.spawn,
+				pause: rig.pause,
+				isIssueClosed: async () => false,
+				now: () => 50,
+			});
+			expect(boot.ok).toBe(true);
+
+			await saveAgendaState(
+				dataDir,
+				withTransit(makeState(1), { kind: "collecting_evidence", target: "acme/app#1", reasons: ["need"], nextActions: [] }, 60),
+			);
+			await saveAgendaState(
+				dataDir,
+				withTransit(makeState(2), { kind: "collecting_evidence", target: "acme/app#2", reasons: ["need"], nextActions: [] }, 70),
+			);
+			await saveAgendaState(dataDir, withTransit(makeState(3), { kind: "waiting_ci", reasons: ["ci"] }, 75));
+
+			const contend = await reconcilePool({
+				dataDir,
+				spawn: rig.spawn,
+				pause: rig.pause,
+				isIssueClosed: async () => false,
+				now: () => 80,
+			});
+			expect(contend.ok).toBe(true);
+			await saveAgendaState(dataDir, pauseAgenda(makeState(2), 90, "soroic:acceptance"));
+			await saveAgendaState(dataDir, withTransit(makeState(1), { kind: "publishing_evidence", target: "acme/app#1", reason: "ok" }, 100));
+
+			const spawnKeepingPausedState: PoolReconcileOptions["spawn"] = async (opts) => {
+				if (opts.reference !== "acme/app#2") return rig.spawn(opts);
+				const r2 = makeRef(2);
+				const id2 = agendaIdForRef(r2);
+				const lock = await acquireAgendaLock(dataDir, id2, opts.reference);
+				if (!lock.ok) throw new Error("failed to acquire lock for #2");
+				rig.active.set(opts.reference, { lock: lock.value, spawnOpts: opts });
+				rig.spawned.push(opts.reference);
+				return { kind: "started", pid: process.pid, logPath: lock.value.info.logPath };
+			};
+
+			const wake = await reconcilePool({
+				dataDir,
+				spawn: spawnKeepingPausedState,
+				pause: rig.pause,
+				isIssueClosed: async () => false,
+				now: () => 110,
+			});
+			expect(wake.ok).toBe(true);
+			if (!wake.ok) throw new Error(wake.error);
+			expect(wake.value.state.reservations?.soroic).toEqual({ rootKey: "acme/app#2", reservedAt: 110 });
+
+			const state2BeforeRewrite = await loadAgendaState(dataDir, agendaIdForRef(makeRef(2)));
+			expect(state2BeforeRewrite.ok && state2BeforeRewrite.value?.status).toBe("paused");
+			expect(state2BeforeRewrite.ok && state2BeforeRewrite.value?.pausedForResource).toBe("soroic:acceptance");
+
+			const tickDuringBootWindow = await reconcilePool({
+				dataDir,
+				spawn: spawnKeepingPausedState,
+				pause: rig.pause,
+				isIssueClosed: async () => false,
+				now: () => 120,
+			});
+			expect(tickDuringBootWindow.ok).toBe(true);
+			if (!tickDuringBootWindow.ok) throw new Error(tickDuringBootWindow.error);
+			expect(tickDuringBootWindow.value.state.reservations?.soroic).toEqual({ rootKey: "acme/app#2", reservedAt: 110 });
+
+			const hijack = await tryClaimOrDeferResources(dataDir, "acme/app#3", ["soroic:acceptance"], 125);
+			expect(hijack.ok).toBe(true);
+			if (!hijack.ok) throw new Error(hijack.error);
+			expect(hijack.value).toEqual({
+				kind: "deferred",
+				resourceName: "soroic",
+				resourceRaw: "soroic:acceptance",
+				holder: "acme/app#2",
+			});
+
+			const bLock = rig.active.get("acme/app#2");
+			if (bLock !== undefined) {
+				await bLock.lock.release();
+				rig.active.delete("acme/app#2");
+			}
+			const claimAfterDeath = await tryClaimOrDeferResources(dataDir, "acme/app#3", ["soroic:acceptance"], 130);
+			expect(claimAfterDeath.ok).toBe(true);
+			if (!claimAfterDeath.ok) throw new Error(claimAfterDeath.error);
+			expect(claimAfterDeath.value).toEqual({ kind: "claimed", heldResourceNames: ["soroic"] });
+		} finally {
+			await rig.cleanup();
+		}
+	});
+
+	test("regression #3: isHoldingResource recognizes ActiveSeat.heldResources on non-acceptance seats", () => {
+		const spec = parseResourceSpec("soroic:acceptance");
+		expect(spec.ok).toBe(true);
+		if (!spec.ok) return;
+		const deliverState: AgendaState = {
+			...makeState(1),
+			activeSeats: {
+				s1: {
+					seatId: "s1",
+					targetKey: "acme/app#1",
+					role: "deliver",
+					harness: { kind: "omp", profile: "tally" },
+					worktree: "/tmp/wt",
+					sessionId: null,
+					pid: 123,
+					revision: 1,
+					startedAt: 50,
+					heldResources: ["soroic"],
+				},
+			},
+		};
+		expect(isHoldingResource(spec.value, deliverState)).toBe(true);
+		const releasedState: AgendaState = { ...deliverState, activeSeats: {} };
+		expect(isHoldingResource(spec.value, releasedState)).toBe(false);
 	});
 });

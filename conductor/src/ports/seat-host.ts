@@ -10,7 +10,7 @@ import { type ConductorMcpServer, startConductorMcpServer } from "./mcp-server.t
 import { type OarSeatSession, openOarSeatSession } from "./oar-host.ts";
 import { type OmpRpcSession, openOmpRpcSession } from "./omp-rpc-host.ts";
 import type { SeatHandoff, SeatToolHandlers } from "./seat-tools.ts";
-import type { PreparedWorktree, WorktreeIsolation, WorktreeManager, WorktreeSpec } from "./worktrees.ts";
+import type { PreparedWorktree, WorktreeManager, WorktreeSpec } from "./worktrees.ts";
 
 export type EvidenceInput = Parameters<SeatToolHandlers["recordEvidence"]>[0];
 
@@ -222,62 +222,48 @@ export function createSeatHost(options: SeatHostOptions): SeatHost {
 			companionPaths[key] = preparedComp.value.path;
 		}
 
+		const worktreeName = basename(req.worktreeSpec.repo.name) || "checkout";
 		await options.worktrees
 			.linkWorkspaceSiblings(seatWorktreeBase, {
 				currentRepo: req.worktreeSpec.repo,
 				workspace: req.workspace ?? null,
 				explicitRepos: req.repos,
 				companions: companionPaths,
+				skipNames: new Set([worktreeName]),
 			})
 			.catch(() => {});
 
+		const worktreePath = join(seatWorktreeBase, worktreeName);
+		const prepared = await options.worktrees.prepare(worktreePath, req.worktreeSpec, { worktreeDir: seatWorktreeBase });
+		if (!prepared.ok) {
+			await cleanupCompanions();
+			await options.worktrees.discardStale(seatWorktreeBase).catch(() => {});
+			return prepared;
+		}
+		const worktree = prepared.value;
+
 		if (req.harness.kind === "omp") {
 			const harness = req.harness;
-			const wtBranch = req.worktreeSpec.kind === "branch" ? req.worktreeSpec.branchName : `tally-wt/${seatId}`;
-			const started = await options.worktrees.withPrimaryCheckout(req.worktreeSpec, wtBranch, async (primary) => {
-				const first = await openOmpRpcSession({
-					harness,
-					role: req.role,
-					cwd: primary.repoRoot,
-					sessionDir,
-					handlers,
-					worktree: { kind: "enter_wt", branch: primary.branch, worktreeDir: seatWorktreeBase },
-					env: seatEnv(),
-					...(options.ompBin !== undefined ? { ompBin: options.ompBin } : {}),
-					now,
-				});
-				if (!first.ok) return first;
-				const relocated = first.value.worktree();
-				if (relocated === null) {
-					await first.value.dispose();
-					return { ok: false, error: "omp session did not relocate into a built-in /wt worktree" };
-				}
-				const isolation: WorktreeIsolation =
-					relocated.backend.kind === "ovnfs"
-						? {
-								kind: "ovnfs",
-								checkout: relocated.backend.checkout,
-								command: await options.worktrees.resolveOvnfsCommand(seatWorktreeBase, relocated.backend.checkout),
-							}
-						: { kind: "omp_git" };
-				const worktree: PreparedWorktree = {
-					repoRoot: primary.repoRoot,
-					path: relocated.path,
-					head: primary.head,
-					baseRef: primary.baseRef,
-					localBranch: relocated.backend.kind === "git" ? relocated.branch : null,
-					isolation,
-				};
-				return { ok: true, value: { first: first.value, worktree } };
+			const first = await openOmpRpcSession({
+				harness,
+				role: req.role,
+				cwd: worktree.path,
+				sessionDir,
+				seatId,
+				worktreeDir: seatWorktreeBase,
+				handlers,
+				env: seatEnv(),
+				...(options.ompBin !== undefined ? { ompBin: options.ompBin } : {}),
+				now,
 			});
-			if (!started.ok) {
+			if (!first.ok) {
+				await options.worktrees.release(worktree).catch(() => {});
 				await cleanupCompanions();
 				await options.worktrees.discardStale(seatWorktreeBase).catch(() => {});
-				return started;
+				return first;
 			}
 
-			let current: OmpRpcSession | null = started.value.first;
-			const worktree = started.value.worktree;
+			let current: OmpRpcSession | null = first.value;
 			const session: UnifiedSession = {
 				pid: () => current?.pid() ?? null,
 				sessionId: () => current?.sessionId() ?? null,
@@ -301,8 +287,10 @@ export function createSeatHost(options: SeatHostOptions): SeatHost {
 						role: req.role,
 						cwd: worktree.path,
 						sessionDir,
+						seatId,
+						worktreeDir: seatWorktreeBase,
+						resume,
 						handlers,
-						worktree: { kind: "resumed", worktreeDir: seatWorktreeBase, resume },
 						env: seatEnv(),
 						...(options.ompBin !== undefined ? { ompBin: options.ompBin } : {}),
 						now,
@@ -321,15 +309,6 @@ export function createSeatHost(options: SeatHostOptions): SeatHost {
 				value: { worktree, companions, companionPaths, seatWorktreeBase, companionBase, session, cleanupMcp: async () => {} },
 			};
 		}
-
-		const worktreePath = join(seatWorktreeBase, basename(req.worktreeSpec.repo.name) || "checkout");
-		const prepared = await options.worktrees.prepare(worktreePath, req.worktreeSpec, { worktreeDir: seatWorktreeBase });
-		if (!prepared.ok) {
-			await cleanupCompanions();
-			await options.worktrees.discardStale(seatWorktreeBase).catch(() => {});
-			return prepared;
-		}
-		const worktree = prepared.value;
 
 		mcpPromise ??= startConductorMcpServer();
 		const mcp = await mcpPromise;

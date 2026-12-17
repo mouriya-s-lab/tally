@@ -110,7 +110,7 @@ const ALL_DEFINITIONS: Readonly<Record<SeatToolName, SeatToolDefinition>> = {
 	tally_file_upstream_issue: {
 		name: "tally_file_upstream_issue",
 		description:
-			'Validate and create a standalone top-level (parent = null) managed bug issue with `--label ghc` in another deliverable repository and auto-enqueue it for independent pool scheduling. You MUST pass `resources` explicitly: pass the discovering seat\'s shared resource(s) (for example ["soroic:acceptance"]) whenever accepting the upstream issue requires deploying a branch to or touching a shared testbed (PEPGENT_*_REF, Komodo, soroic E2E, live gui or iac face); pass [] ONLY when all expected outcomes can be verified in an isolated worktree or local temporary process. NEVER poll or sleep in the shell waiting for the newly filed upstream issue to close — follow up with tally_wait_upstream to release held locks and park until it lands.',
+			"Validate and create a standalone top-level (parent = null) managed bug issue with `--label ghc` in another deliverable repository and auto-enqueue it for independent pool scheduling. Match the upstream issue's `## 预期结果` and `resources` to the upstream repository's own contract boundary: when the root cause lies inside a single repository/service's internal logic, locking, or protocol handling (for example `soroi-store` or `omp-pepgent` local defects), require deterministic real integration/concurrency tests inside that repository and pass `resources: []` — NEVER duplicate the discovering task's full-cluster 22-scenario `Pepgent/e2e` regression into the upstream bug (full-cluster E2E runs in full on `soroic` once the parked discovering agenda resumes). Pass `resources: [\"soroic:acceptance\"]` ONLY when the upstream fix itself cannot be verified without deploying to the multi-node `soroic` environment (PEPGENT_*_REF, Komodo, live gui or iac face). NEVER poll or sleep in the shell waiting for the newly filed upstream issue to close — follow up with tally_wait_upstream to release held locks and park until it lands.",
 		parameters: {
 			type: "object",
 			properties: {
@@ -123,13 +123,13 @@ const ALL_DEFINITIONS: Readonly<Record<SeatToolName, SeatToolDefinition>> = {
 				body: {
 					type: "string",
 					description:
-						"Standalone top-level managed issue markdown body drafted with `ghc template --scene <场景>` (no `角色：` line, `测试形态：e2e`, `## 上下文` `**Repo**` equal to `repo`, and `## 依赖关系` must not reverse-depend on the current task or tree).",
+						"Standalone top-level managed issue markdown body drafted with `ghc template --scene <场景>` (no `角色：` line, `测试形态：e2e`, `## 上下文` `**Repo**` equal to `repo`, and `## 依赖关系` must not reverse-depend on the current task or tree). Scope `## 预期结果` to `repo`'s own contract boundary: require deterministic real integration/concurrency tests in `repo` for single-repo/service defects, and NEVER copy the discovering task's full-cluster 22-scenario `Pepgent/e2e` regression into the upstream bug.",
 				},
 				resources: {
 					type: "array",
 					items: { type: "string" },
 					description:
-						'Required shared resource specs needed for acceptance of this upstream issue (for example ["soroic:acceptance"] when deploying to a shared testbed such as soroic/Komodo/PEPGENT_*_REF/live gui or iac; pass [] ONLY when all outcomes verify purely locally in an isolated worktree/process).',
+						'Required shared resource specs matching `repo`\'s own verification boundary: pass `[]` for single-repo/service defects verified by deterministic real integration/concurrency tests inside `repo`; pass `["soroic:acceptance"]` ONLY when verifying the upstream fix itself requires deploying to the multi-node `soroic` environment (PEPGENT_*_REF, Komodo, live gui or iac face).',
 				},
 			},
 			required: ["repo", "title", "body", "resources"],

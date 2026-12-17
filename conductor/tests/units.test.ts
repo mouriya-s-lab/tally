@@ -165,7 +165,13 @@ describe("seat tool dispatch", () => {
 			const upstreamDef = defs.find((t) => t.name === "tally_file_upstream_issue");
 			expect(upstreamDef?.parameters.required).toEqual(["repo", "title", "body", "resources"]);
 			expect(upstreamDef?.description).toContain("soroic:acceptance");
+			expect(upstreamDef?.description).toContain("resources: []");
+			expect(upstreamDef?.description).toContain("Pepgent/e2e");
 			expect(upstreamDef?.description).toContain("NEVER poll");
+			const upstreamProps = upstreamDef?.parameters.properties as Record<string, { readonly description?: string }> | undefined;
+			expect(upstreamProps?.body?.description).toContain("deterministic real integration/concurrency tests");
+			expect(upstreamProps?.resources?.description).toContain("`[]`");
+			expect(upstreamProps?.resources?.description).toContain('["soroic:acceptance"]');
 			const waitDef = defs.find((t) => t.name === "tally_wait_upstream");
 			expect(waitDef?.parameters.required).toEqual(["issues", "reason"]);
 			expect((waitDef?.parameters.properties as Record<string, unknown> | undefined)?.resources).toBeDefined();

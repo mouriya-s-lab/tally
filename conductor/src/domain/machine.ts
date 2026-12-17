@@ -539,11 +539,16 @@ function applySeatResult(state: AgendaState, result: Extract<EffectResult, { rea
 	const base: AgendaState = { ...state, updatedAt: now };
 	const seat = result.result;
 	switch (seat.kind) {
-		case "handed_off":
-			return updateTarget(recordRun(base, result.targetKey, result.mark, null, now), result.targetKey, {
+		case "handed_off": {
+			const nextBase: AgendaState =
+				seat.filedUpstream !== undefined && seat.filedUpstream.length > 0
+					? { ...base, waitingOn: mergeWaitingOn(base.waitingOn, seat.filedUpstream) }
+					: base;
+			return updateTarget(recordRun(nextBase, result.targetKey, result.mark, null, now), result.targetKey, {
 				item: (i) => ({ ...i, prRef: seat.submittedPr ?? i.prRef, lastSessionId: seat.sessionId ?? i.lastSessionId }),
 				transit: (t) => ({ ...t, lastSessionId: seat.sessionId ?? t.lastSessionId }),
 			});
+		}
 		case "waiting_external_deps": {
 			const waitingOn = mergeWaitingOn([], seat.waitingOn);
 			const stage = { kind: "waiting_external_deps" as const, waitingOn, reason: seat.reason };
@@ -625,6 +630,82 @@ export function parkAgendaForExternalDeps(state: AgendaState, waitingOn: readonl
 		items,
 		transit,
 		activeSeats: {},
+		updatedAt: now,
+	};
+}
+
+export function healResolvedExternalWaits(state: AgendaState, closedExternalKeys: ReadonlySet<string>, now: Millis): AgendaState {
+	if (closedExternalKeys.size === 0) return state;
+	const closedLower = new Set<string>([...closedExternalKeys].map((k) => k.toLowerCase()));
+	const isOpen = (key: string): boolean => !closedLower.has(key.toLowerCase());
+	let changed = false;
+
+	const nextWaitingOn = state.waitingOn.filter(isOpen);
+	if (nextWaitingOn.length !== state.waitingOn.length) changed = true;
+
+	const items: Record<string, ItemRecord> = {};
+	for (const item of Object.values(state.items)) {
+		if (item.stage.kind !== "waiting_external_deps") {
+			items[item.key] = item;
+			continue;
+		}
+		const remaining = item.stage.waitingOn.filter(isOpen);
+		if (remaining.length === 0) {
+			changed = true;
+			items[item.key] = {
+				...item,
+				stage: { kind: "pending_deps", waitingOn: [] },
+				runs: null,
+				lastError: null,
+				revision: item.revision + 1,
+				updatedAt: now,
+			};
+		} else if (remaining.length !== item.stage.waitingOn.length) {
+			changed = true;
+			items[item.key] = {
+				...item,
+				stage: { ...item.stage, waitingOn: remaining },
+				revision: item.revision + 1,
+				updatedAt: now,
+			};
+		} else {
+			items[item.key] = item;
+		}
+	}
+
+	let transit = state.transit;
+	if (transit.stage.kind === "waiting_external_deps") {
+		const remaining = transit.stage.waitingOn.filter(isOpen);
+		if (remaining.length === 0) {
+			changed = true;
+			const unmerged = Object.values(items)
+				.filter((i) => !isSettled(i))
+				.map((i) => i.key);
+			transit = {
+				...transit,
+				stage: { kind: "waiting_items", unmerged },
+				runs: null,
+				lastError: null,
+				revision: transit.revision + 1,
+				updatedAt: now,
+			};
+		} else if (remaining.length !== transit.stage.waitingOn.length) {
+			changed = true;
+			transit = {
+				...transit,
+				stage: { ...transit.stage, waitingOn: remaining },
+				revision: transit.revision + 1,
+				updatedAt: now,
+			};
+		}
+	}
+
+	if (!changed) return state;
+	return {
+		...state,
+		waitingOn: nextWaitingOn,
+		items,
+		transit,
 		updatedAt: now,
 	};
 }

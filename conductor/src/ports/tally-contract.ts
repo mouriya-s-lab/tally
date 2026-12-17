@@ -4,6 +4,7 @@ import {
 	beginTransitTransaction,
 	type CreateChildIssueInput,
 	createChildIssue,
+	createManagedIssue,
 	evAttach,
 	evRun,
 	getIssue,
@@ -52,6 +53,12 @@ export type TallyContractPort = {
 	assessItem(node: TallyNodeSpec, knownPr?: Ref | null, cache?: TickCache): Promise<ItemAssessment>;
 	assessTransit(graph: TallyGraph, cache?: TickCache): Promise<TransitAssessment>;
 	createChildIssue(input: CreateChildIssueInput): Promise<{ readonly issue: IssueData; readonly node: TallyNodeSpec }>;
+	createStandaloneIssue(input: {
+		readonly repo: Repo;
+		readonly title: string;
+		readonly body: string;
+		readonly forbidDependsOn?: ReadonlySet<string>;
+	}): Promise<{ readonly issue: IssueData; readonly node: TallyNodeSpec | null }>;
 	openDeliveryPr(input: OpenDeliveryPrInput): Promise<{ readonly ref: Ref; readonly url: string }>;
 	prLabels(ref: Ref): Promise<readonly string[]>;
 	prMergeable(ref: Ref): Promise<PrData["mergeable"]>;
@@ -85,6 +92,7 @@ export function createLiveTallyContractPort(): TallyContractPort {
 		assessItem: (node, knownPr, cache) => assessItem(node, knownPr, undefined, cache),
 		assessTransit: (graph, cache) => assessTransit(graph, undefined, cache),
 		createChildIssue: (input) => createChildIssue(input),
+		createStandaloneIssue: (input) => createManagedIssue({ ...input, parent: null }),
 		openDeliveryPr: (input) => openDeliveryPr(input),
 		prLabels: (ref) => prLabelsRest(ref),
 		prMergeable: (ref) => prMergeableRest(ref),

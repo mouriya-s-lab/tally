@@ -33,6 +33,7 @@ export type TallyGraph = {
   readonly rootKey: string;
   readonly rootTitle: string;
   readonly rootState: "OPEN" | "CLOSED";
+  readonly rootLabels?: readonly string[];
   readonly rootBody?: string;
   readonly rootComments?: readonly Comment[];
   readonly rootDependsOn?: readonly Ref[];

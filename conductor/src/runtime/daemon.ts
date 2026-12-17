@@ -4,11 +4,14 @@ import {
 	codeRepo,
 	collectExternalDependencies,
 	createTickCache,
+	hasGhcLabel,
 	type IssueData,
+	isRootText,
 	type LandOutcome,
 	type MaterializedIssueContext,
 	type MaterializeIssueSlice,
 	MERGE_QUEUE_LABELS,
+	parseIssue,
 	parseRef,
 	type Ref,
 	type ReplayOptions,
@@ -841,6 +844,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 						title: input.title,
 						body: input.body,
 						forbidDependsOn: inTreeKeysLower,
+						bug: true,
 					});
 				} catch (error) {
 					const detail = message(error);
@@ -863,6 +867,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 				const enqueuedRes = await enqueuePoolEntry({
 					dataDir: options.dataDir,
 					reference: newKey,
+					priority: true,
 					...(newAfter.length > 0 ? { after: newAfter } : {}),
 					...(upstreamResources.length > 0 ? { resources: upstreamResources } : {}),
 					launch: upstreamLaunch,
@@ -916,6 +921,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 						};
 					}
 				}
+				const validated: { readonly depRef: Ref; readonly key: string; readonly issue: IssueData }[] = [];
 				for (const depRef of input.issues) {
 					const key = refKey(depRef);
 					let issue: IssueData;
@@ -936,6 +942,61 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 							error: `Issue ${key} is already CLOSED on GitHub; pull/redeploy latest default branch and continue`,
 						};
 					}
+					validated.push({ depRef, key, issue });
+				}
+				let promotedAny = false;
+				for (const { depRef, key, issue } of validated) {
+					if (!hasGhcLabel(issue.labels) || issue.parent !== null || isRootText(issue.body)) continue;
+					let promoted = false;
+					try {
+						promoted = await contract.promoteStandaloneBug(depRef);
+					} catch (error) {
+						await emit("upstream_promote_error", message(error), key);
+					}
+					const parsedDepIssue = parseIssue(issue.body, { repo: issue.ref.repo, hasParent: false });
+					const depAfter = (parsedDepIssue.value?.deps.dependsOn ?? []).map(refKey).filter((k) => k.toLowerCase() !== key.toLowerCase());
+					const parsedDepMeta = parseIssueConductorMeta(issue.body);
+					const depMeta = parsedDepMeta.ok ? parsedDepMeta.value : null;
+					const depLaunch = expandLaunchPaths(applyMetaToLaunch(rootEffectiveLaunch, depMeta));
+					const depResources = depMeta !== null && depMeta.resources.length > 0 ? depMeta.resources : [];
+					const poolLoaded = await loadPoolState(options.dataDir, now).catch(() => null);
+					const existingEntry = poolLoaded?.ok
+						? poolLoaded.value.entries.find((e) => e.rootKey.toLowerCase() === key.toLowerCase())
+						: undefined;
+					const mergedAfter =
+						existingEntry !== undefined
+							? depAfter.length > 0
+								? mergeWaitingKeys(existingEntry.after, depAfter)
+								: undefined
+							: depAfter.length > 0
+								? depAfter
+								: undefined;
+					const mergedResources =
+						existingEntry !== undefined
+							? depResources.length > 0
+								? [...new Set([...existingEntry.resources, ...depResources])]
+								: undefined
+							: depResources.length > 0
+								? depResources
+								: undefined;
+					const effectiveDepLaunch = existingEntry !== undefined ? mergeAgendaLaunch(depLaunch, existingEntry.launch) : depLaunch;
+					const enqueuedRes = await enqueuePoolEntry({
+						dataDir: options.dataDir,
+						reference: key,
+						priority: true,
+						...(mergedAfter !== undefined ? { after: mergedAfter } : {}),
+						...(mergedResources !== undefined ? { resources: mergedResources } : {}),
+						launch: effectiveDepLaunch,
+						now,
+					});
+					promotedAny = true;
+					await emit("upstream_issue_promoted", key, undefined, {
+						promoted,
+						enqueued: enqueuedRes.ok,
+					});
+				}
+				if (promotedAny) {
+					await triggerLauncherPoolTick();
 				}
 				return { ok: true, value: undefined };
 			};

@@ -14,6 +14,11 @@ import type { PreparedWorktree, WorktreeManager, WorktreeSpec } from "./worktree
 
 export type EvidenceInput = Parameters<SeatToolHandlers["recordEvidence"]>[0];
 
+export type WaitUpstreamCallbackResult = {
+	readonly responseJson: string;
+	readonly resolvedIssues: readonly Ref[];
+};
+
 export type AcquireResourceOutcome =
 	| { readonly kind: "granted"; readonly message: string; readonly heldResources?: readonly string[] }
 	| { readonly kind: "paused_for_resource"; readonly message: string };
@@ -60,7 +65,7 @@ export type SeatLaunchRequest = {
 		readonly issues: readonly Ref[];
 		readonly reason: string;
 		readonly resources?: readonly string[];
-	}) => Promise<Result<string | undefined, string>>;
+	}) => Promise<Result<string | WaitUpstreamCallbackResult | undefined, string>>;
 	readonly onAcquireResource?: (input: {
 		readonly resources: readonly string[];
 		readonly reason: string;
@@ -503,23 +508,28 @@ export function createSeatHost(options: SeatHostOptions): SeatHost {
 					}
 					const verified = await req.onWaitUpstream(input);
 					if (!verified.ok) return verified;
+					const resolvedIssues =
+						verified.value !== undefined && typeof verified.value !== "string" ? verified.value.resolvedIssues : input.issues;
+					const responseJson =
+						verified.value === undefined
+							? JSON.stringify({
+									ok: true,
+									accepted: "wait_upstream",
+									issues: resolvedIssues.map(refKey),
+									...(input.resources !== undefined ? { resources: input.resources } : {}),
+								})
+							: typeof verified.value === "string"
+								? verified.value
+								: verified.value.responseJson;
 					markHandoff({
 						kind: "wait_upstream",
-						issues: input.issues,
+						issues: resolvedIssues,
 						reason: input.reason,
 						...(input.resources !== undefined ? { resources: input.resources } : {}),
 					});
 					return {
 						ok: true,
-						value:
-							typeof verified.value === "string"
-								? verified.value
-								: JSON.stringify({
-										ok: true,
-										accepted: "wait_upstream",
-										issues: input.issues.map(refKey),
-										...(input.resources !== undefined ? { resources: input.resources } : {}),
-									}),
+						value: responseJson,
 					};
 				},
 				async acquireResource(input) {

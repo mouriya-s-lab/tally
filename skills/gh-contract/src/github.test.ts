@@ -20,6 +20,7 @@ import {
   parseHttpResponse,
   parseRateLimitHeaders,
   parseRestCheckRuns,
+  parseRestCommitStatus,
   postQueueKeepalive,
   prBehindBy,
   prLabelsRest,
@@ -916,6 +917,11 @@ describe("github lean GraphQL reads, REST helpers, and mutations", () => {
       total_count: runs.length,
       check_runs: runs,
     });
+    const statusJson = (statuses: readonly Record<string, unknown>[]) => ({
+      state: statuses.length === 0 ? "pending" : "success",
+      total_count: statuses.length,
+      statuses,
+    });
 
     const first = await prLightProbeRest(
       prRef,
@@ -928,6 +934,9 @@ describe("github lean GraphQL reads, REST helpers, and mutations", () => {
           calls.push({ path, etag: etagIdx >= 0 ? argv[etagIdx + 1] : null });
           if (path.endsWith("/pulls/12")) {
             return http200('"pr-1"', 390, pullJson(sha1, [GHC_LABEL, "merge-queue: preparing"], true, "clean"));
+          }
+          if (path.includes("/status")) {
+            return http200('"st-1"', 389, statusJson([]));
           }
           return http200(
             '"chk-1"',
@@ -968,7 +977,7 @@ describe("github lean GraphQL reads, REST helpers, and mutations", () => {
       },
     });
     expect(first.rateLimitState.kind).toBe("low");
-    expect(first.etags).toEqual({ pr: '"pr-1"', checks: '"chk-1"', checksHeadSha: sha1 });
+    expect(first.etags).toEqual({ pr: '"pr-1"', checks: '"chk-1"', status: '"st-1"', checksHeadSha: sha1 });
 
     const second = await prLightProbeRest(
       prRef,
@@ -978,6 +987,7 @@ describe("github lean GraphQL reads, REST helpers, and mutations", () => {
         run: async (argv) => {
           const path = argv.at(-1) ?? "";
           if (path.endsWith("/pulls/12")) return http304('"pr-1"', 389);
+          if (path.includes("/status")) return http304('"st-1"', 389);
           return http304('"chk-1"', 389);
         },
       },
@@ -992,7 +1002,11 @@ describe("github lean GraphQL reads, REST helpers, and mutations", () => {
         now: () => 1_800_000_040_000,
         run: async (argv) => {
           const path = argv.at(-1) ?? "";
+          const hasIfNoneMatch = argv.includes("-H");
           if (path.endsWith("/pulls/12")) return http304('"pr-1"', 389);
+          if (path.includes("/status")) {
+            return hasIfNoneMatch ? http304('"st-1"', 389) : http200('"st-1"', 388, statusJson([]));
+          }
           return http200(
             '"chk-2"',
             388,
@@ -1023,6 +1037,9 @@ describe("github lean GraphQL reads, REST helpers, and mutations", () => {
           if (path.endsWith("/pulls/12")) {
             return http200('"pr-2"', 387, pullJson(sha2, [GHC_LABEL], false, "dirty"));
           }
+          if (path.includes("/status")) {
+            return http200('"st-sha2"', 386, statusJson([]));
+          }
           return http200('"chk-sha2"', 386, checksJson([]));
         },
       },
@@ -1032,7 +1049,7 @@ describe("github lean GraphQL reads, REST helpers, and mutations", () => {
     expect(fourth.snapshot.headSha).toBe(sha2);
     expect(fourth.snapshot.mergeable).toBe("CONFLICTING");
     expect(fourth.snapshot.mergeableState).toBe("dirty");
-    expect(fourthHeaders).toEqual(['If-None-Match: "pr-1"', null]);
+    expect(fourthHeaders).toEqual(['If-None-Match: "pr-1"', null, null]);
 
     const mergedCalls: string[] = [];
     const merged = await prLightProbeRest(
@@ -1060,6 +1077,180 @@ describe("github lean GraphQL reads, REST helpers, and mutations", () => {
       ],
     });
     expect(deduped).toEqual({ totalCount: 2, checks: [{ name: "ci", state: "success" }] });
+    resetRateLimitState();
+  });
+
+  test("parseRestCheckRuns preserves same-name jobs across distinct check_suite.id and prLightProbeRest merges StatusContext with independent ETag", async () => {
+    const sha = "d".repeat(40);
+    const baseSha = "e".repeat(40);
+    const crossSuite = parseRestCheckRuns({
+      total_count: 3,
+      check_runs: [
+        { id: 100, name: "test", status: "completed", conclusion: "failure", app: { slug: "github-actions" }, check_suite: { id: 501 }, started_at: "t1", completed_at: "t2" },
+        { id: 101, name: "test", status: "completed", conclusion: "success", app: { slug: "github-actions" }, check_suite: { id: 501 }, started_at: "t3", completed_at: "t4" },
+        { id: 102, name: "test", status: "in_progress", conclusion: null, app: { slug: "github-actions" }, check_suite: { id: 502 }, started_at: "t5", completed_at: null },
+      ],
+    });
+    expect(crossSuite).toEqual({
+      totalCount: 3,
+      checks: [
+        { name: "test", state: "success" },
+        { name: "test", state: "pending" },
+      ],
+    });
+
+    const parsedStatus = parseRestCommitStatus({
+      total_count: 2,
+      statuses: [
+        { id: 1, context: "ci/external", state: "pending", created_at: "t1", updated_at: "t1" },
+        { id: 2, context: "ci/lint", state: "error", created_at: "t2", updated_at: "t2" },
+      ],
+    });
+    expect(parsedStatus).toEqual({
+      totalCount: 2,
+      checks: [
+        { name: "ci/external", state: "pending" },
+        { name: "ci/lint", state: "failure" },
+      ],
+    });
+
+    const http200 = (etag: string, remaining: number, body: unknown) => ({
+      code: 0,
+      stdout: [
+        "HTTP/2.0 200 OK",
+        `Etag: ${etag}`,
+        "X-Ratelimit-Limit: 5000",
+        `X-Ratelimit-Remaining: ${remaining}`,
+        "X-Ratelimit-Reset: 1800003600",
+        "X-Ratelimit-Resource: core",
+        "",
+        JSON.stringify(body),
+      ].join("\r\n"),
+      stderr: "",
+    });
+    const http304 = (etag: string, remaining: number) => ({
+      code: 1,
+      stdout: [
+        "HTTP/2.0 304 Not Modified",
+        `Etag: ${etag}`,
+        "X-Ratelimit-Limit: 5000",
+        `X-Ratelimit-Remaining: ${remaining}`,
+        "X-Ratelimit-Reset: 1800003600",
+        "X-Ratelimit-Resource: core",
+        "",
+        "",
+      ].join("\r\n"),
+      stderr: "gh: HTTP 304\n",
+    });
+
+    const pullBody = {
+      state: "open",
+      merged: false,
+      draft: false,
+      head: { sha, ref: "tree/acme-app-7" },
+      base: { sha: baseSha, ref: "main" },
+      labels: [{ name: GHC_LABEL }],
+      mergeable: true,
+      mergeable_state: "clean",
+    };
+    const runsBody = {
+      total_count: 1,
+      check_runs: [
+        { id: 201, name: "test", status: "completed", conclusion: "success", app: { slug: "github-actions" }, check_suite: { id: 901 }, started_at: "t1", completed_at: "t2" },
+      ],
+    };
+
+    const p1 = await prLightProbeRest(
+      prRef,
+      {},
+      {
+        now: () => 1_800_000_000_000,
+        run: async (argv) => {
+          const path = argv.at(-1) ?? "";
+          if (path.endsWith("/pulls/12")) return http200('"pr-s1"', 4900, pullBody);
+          if (path.includes("/check-runs")) return http200('"chk-s1"', 4899, runsBody);
+          return http200('"st-s1"', 4898, {
+            total_count: 1,
+            statuses: [{ id: 11, context: "deploy/preview", state: "pending", updated_at: "t1" }],
+          });
+        },
+      },
+    );
+    expect(p1.kind).toBe("snapshot");
+    if (p1.kind !== "snapshot") throw new Error("expected snapshot");
+    expect(p1.snapshot.checks).toEqual({
+      headSha: sha,
+      checks: [
+        { name: "test", state: "success" },
+        { name: "deploy/preview", state: "pending" },
+      ],
+      totalCount: 2,
+      summary: "pending",
+      pendingChecks: ["deploy/preview"],
+      failedChecks: [],
+      hasTestCheck: true,
+    });
+    expect(p1.etags).toEqual({ pr: '"pr-s1"', checks: '"chk-s1"', status: '"st-s1"', checksHeadSha: sha });
+
+    const seenP2: { path: string; etag: string | null }[] = [];
+    const p2 = await prLightProbeRest(
+      prRef,
+      { etags: p1.etags, previous: p1.snapshot },
+      {
+        now: () => 1_800_000_010_000,
+        run: async (argv) => {
+          const path = argv.at(-1) ?? "";
+          const hIdx = argv.indexOf("-H");
+          seenP2.push({ path, etag: hIdx >= 0 ? (argv[hIdx + 1] ?? null) : null });
+          if (path.endsWith("/pulls/12")) return http304('"pr-s1"', 4898);
+          if (path.includes("/check-runs")) return http304('"chk-s1"', 4898);
+          return http304('"st-s1"', 4898);
+        },
+      },
+    );
+    expect(p2.kind).toBe("not_modified");
+    expect(seenP2.map((x) => x.etag)).toEqual([
+      'If-None-Match: "pr-s1"',
+      'If-None-Match: "chk-s1"',
+      'If-None-Match: "st-s1"',
+    ]);
+
+    const p3 = await prLightProbeRest(
+      prRef,
+      { etags: p1.etags, previous: p1.snapshot },
+      {
+        now: () => 1_800_000_020_000,
+        run: async (argv) => {
+          const path = argv.at(-1) ?? "";
+          const hasIfNoneMatch = argv.includes("-H");
+          if (path.endsWith("/pulls/12")) return http304('"pr-s1"', 4898);
+          if (path.includes("/check-runs")) {
+            return hasIfNoneMatch ? http304('"chk-s1"', 4898) : http200('"chk-s1"', 4897, runsBody);
+          }
+          return http200('"st-s2"', 4897, {
+            total_count: 1,
+            statuses: [{ id: 12, context: "deploy/preview", state: "failure", updated_at: "t2" }],
+          });
+        },
+      },
+    );
+    expect(p3.kind).toBe("snapshot");
+    if (p3.kind !== "snapshot") throw new Error("expected snapshot");
+    expect(p3.prNotModified).toBe(true);
+    expect(p3.checksNotModified).toBe(false);
+    expect(p3.snapshot.checks).toEqual({
+      headSha: sha,
+      checks: [
+        { name: "test", state: "success" },
+        { name: "deploy/preview", state: "failure" },
+      ],
+      totalCount: 2,
+      summary: "failure",
+      pendingChecks: [],
+      failedChecks: ["deploy/preview"],
+      hasTestCheck: true,
+    });
+    expect(p3.etags.status).toBe('"st-s2"');
     resetRateLimitState();
   });
 });

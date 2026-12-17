@@ -973,6 +973,7 @@ export type RestResponse<T = unknown> =
 export type PrProbeEtags = {
   readonly pr?: string | null;
   readonly checks?: string | null;
+  readonly status?: string | null;
   readonly checksHeadSha?: string | null;
 };
 
@@ -1212,6 +1213,12 @@ function restCheckState(status: string, conclusion: string | null): CheckState {
     : "failure";
 }
 
+function restStatusState(state: string): CheckState {
+  const upper = state.toUpperCase();
+  if (upper === "SUCCESS") return "success";
+  return upper === "PENDING" || upper === "EXPECTED" ? "pending" : "failure";
+}
+
 function restCheckSupersedes(prev: RestCheckEntry, next: RestCheckEntry): boolean {
   if (prev.id !== null && next.id !== null) return next.id >= prev.id;
   if (prev.timestamp !== null && next.timestamp !== null) return next.timestamp >= prev.timestamp;
@@ -1231,13 +1238,40 @@ export function parseRestCheckRuns(raw: unknown): { readonly totalCount: number;
     const conclusion = strOrNull(field(o, "conclusion"), "check_run.conclusion");
     const app = objOrNull(field(o, "app"), "check_run.app");
     const appSlug = app === null ? null : strOrNull(field(app, "slug"), "check_run.app.slug");
+    const checkSuite = objOrNull(field(o, "check_suite"), "check_run.check_suite");
+    const checkSuiteId = checkSuite === null ? null : numOrNull(field(checkSuite, "id"), "check_run.check_suite.id");
     const startedAt = strOrNull(field(o, "started_at"), "check_run.started_at");
     const completedAt = strOrNull(field(o, "completed_at"), "check_run.completed_at");
     const entry: RestCheckEntry = {
-      key: `${appSlug ?? ""}\0${name}`,
+      key: `${appSlug ?? ""}\0${checkSuiteId ?? ""}\0${name}`,
       check: { name, state: restCheckState(status, conclusion) },
       id: numOrNull(field(o, "id"), "check_run.id"),
       timestamp: startedAt ?? completedAt,
+    };
+    const prev = latest.get(entry.key);
+    if (prev === undefined || restCheckSupersedes(prev, entry)) latest.set(entry.key, entry);
+  }
+  return { totalCount, checks: [...latest.values()].map((e) => e.check) };
+}
+
+export function parseRestCommitStatus(raw: unknown): { readonly totalCount: number; readonly checks: readonly Check[] } {
+  const root = obj(raw, "commit_status");
+  const totalRaw = field(root, "total_count");
+  const rowsRaw = field(root, "statuses");
+  const rows = rowsRaw === undefined ? [] : arr(rowsRaw, "commit_status.statuses");
+  const totalCount = totalRaw === undefined ? rows.length : num(totalRaw, "commit_status.total_count");
+  const latest = new Map<string, RestCheckEntry>();
+  for (const item of rows) {
+    const o = obj(item, "commit_status.status");
+    const name = str(field(o, "context"), "commit_status.status.context");
+    const state = str(field(o, "state"), "commit_status.status.state");
+    const updatedAt = strOrNull(field(o, "updated_at"), "commit_status.status.updated_at");
+    const createdAt = strOrNull(field(o, "created_at"), "commit_status.status.created_at");
+    const entry: RestCheckEntry = {
+      key: name,
+      check: { name, state: restStatusState(state) },
+      id: numOrNull(field(o, "id"), "commit_status.status.id"),
+      timestamp: updatedAt ?? createdAt,
     };
     const prev = latest.get(entry.key);
     if (prev === undefined || restCheckSupersedes(prev, entry)) latest.set(entry.key, entry);
@@ -1309,6 +1343,71 @@ function parsePullLight(ref: Ref, raw: unknown): PrLightSnapshot {
   };
 }
 
+type CombinedChecksFetchResult =
+  | {
+      readonly kind: "not_modified";
+      readonly checksEtag: string | null;
+      readonly statusEtag: string | null;
+      readonly rateLimit: RateLimitStatus | null;
+    }
+  | {
+      readonly kind: "ok";
+      readonly checks: PrLightChecks;
+      readonly checksEtag: string | null;
+      readonly statusEtag: string | null;
+      readonly rateLimit: RateLimitStatus | null;
+    };
+
+async function fetchCombinedPrChecks(
+  ref: Ref,
+  headSha: string,
+  prevEtags: PrProbeEtags | undefined,
+  canReuse: boolean,
+  fetchRest: typeof ghRestConditional,
+  initialRateLimit: RateLimitStatus | null,
+): Promise<CombinedChecksFetchResult> {
+  const encodedSha = encodeURIComponent(headSha);
+  const checksPath = `/repos/${repoKey(ref.repo)}/commits/${encodedSha}/check-runs?per_page=100`;
+  const statusPath = `/repos/${repoKey(ref.repo)}/commits/${encodedSha}/status?per_page=100`;
+  const prevChecksEtag = canReuse ? (prevEtags?.checks ?? null) : null;
+  const prevStatusEtag = canReuse ? (prevEtags?.status ?? null) : null;
+
+  const checksRes = await fetchRest(checksPath, { etag: prevChecksEtag });
+  let rateLimit = checksRes.rateLimit ?? initialRateLimit;
+  let checksEtag = checksRes.etag ?? prevChecksEtag;
+
+  const statusRes = await fetchRest(statusPath, { etag: prevStatusEtag });
+  if (statusRes.rateLimit !== null) rateLimit = statusRes.rateLimit;
+  let statusEtag = statusRes.etag ?? prevStatusEtag;
+
+  if (canReuse && checksRes.kind === "not_modified" && statusRes.kind === "not_modified") {
+    return { kind: "not_modified", checksEtag, statusEtag, rateLimit };
+  }
+
+  const resolvedChecksRes = checksRes.kind === "ok" ? checksRes : await fetchRest(checksPath, { etag: null });
+  if (resolvedChecksRes.rateLimit !== null) rateLimit = resolvedChecksRes.rateLimit;
+  if (resolvedChecksRes.kind !== "ok") {
+    throw new EnvError(`gh api ${checksPath} returned unexpected HTTP ${resolvedChecksRes.status} without If-None-Match`);
+  }
+  if (resolvedChecksRes.etag !== null) checksEtag = resolvedChecksRes.etag;
+
+  const resolvedStatusRes = statusRes.kind === "ok" ? statusRes : await fetchRest(statusPath, { etag: null });
+  if (resolvedStatusRes.rateLimit !== null) rateLimit = resolvedStatusRes.rateLimit;
+  if (resolvedStatusRes.kind !== "ok") {
+    throw new EnvError(`gh api ${statusPath} returned unexpected HTTP ${resolvedStatusRes.status} without If-None-Match`);
+  }
+  if (resolvedStatusRes.etag !== null) statusEtag = resolvedStatusRes.etag;
+
+  const parsedRuns = parseRestCheckRuns(resolvedChecksRes.data);
+  const parsedStatus = parseRestCommitStatus(resolvedStatusRes.data);
+  const checks = buildPrLightChecks(
+    headSha,
+    parsedRuns.totalCount + parsedStatus.totalCount,
+    [...parsedRuns.checks, ...parsedStatus.checks],
+  );
+  return { kind: "ok", checks, checksEtag, statusEtag, rateLimit };
+}
+
 export async function prLightProbeRest(
   ref: Ref,
   opts?: PrLightProbeOptions,
@@ -1330,30 +1429,37 @@ export async function prLightProbeRest(
     if (!includeChecks || knownHeadSha === null || (opts?.previous !== undefined && opts.previous.state !== "OPEN")) {
       return {
         kind: "not_modified",
-        etags: { pr: prEtag, checks: opts?.etags?.checks ?? null, checksHeadSha: knownHeadSha },
+        etags: {
+          pr: prEtag,
+          checks: opts?.etags?.checks ?? null,
+          status: opts?.etags?.status ?? null,
+          checksHeadSha: knownHeadSha,
+        },
         rateLimit,
         rateLimitState: classifyRateLimit(rateLimit, { lowThreshold, nowMs: now() }),
       };
     }
-    const checksPath = `/repos/${repoKey(ref.repo)}/commits/${encodeURIComponent(knownHeadSha)}/check-runs?per_page=100`;
-    const checksRes = await fetchRest(checksPath, { etag: opts?.etags?.checks ?? null });
-    if (checksRes.rateLimit !== null) rateLimit = checksRes.rateLimit;
-    const checksEtag = checksRes.etag ?? opts?.etags?.checks ?? null;
-    if (checksRes.kind === "not_modified") {
+    const canReuseNotModChecks =
+      opts?.previous === undefined
+        ? opts?.etags?.checksHeadSha === knownHeadSha
+        : opts.previous.checks !== null &&
+          opts.previous.checks.headSha === knownHeadSha &&
+          opts?.etags?.checksHeadSha === knownHeadSha;
+    const combined = await fetchCombinedPrChecks(ref, knownHeadSha, opts?.etags, canReuseNotModChecks, fetchRest, rateLimit);
+    rateLimit = combined.rateLimit;
+    if (combined.kind === "not_modified") {
       return {
         kind: "not_modified",
-        etags: { pr: prEtag, checks: checksEtag, checksHeadSha: knownHeadSha },
+        etags: { pr: prEtag, checks: combined.checksEtag, status: combined.statusEtag, checksHeadSha: knownHeadSha },
         rateLimit,
         rateLimitState: classifyRateLimit(rateLimit, { lowThreshold, nowMs: now() }),
       };
     }
-    const parsedChecks = parseRestCheckRuns(checksRes.data);
-    const checks = buildPrLightChecks(knownHeadSha, parsedChecks.totalCount, parsedChecks.checks);
     if (opts?.previous !== undefined) {
       return {
         kind: "snapshot",
-        snapshot: { ...opts.previous, checks },
-        etags: { pr: prEtag, checks: checksEtag, checksHeadSha: knownHeadSha },
+        snapshot: { ...opts.previous, checks: combined.checks },
+        etags: { pr: prEtag, checks: combined.checksEtag, status: combined.statusEtag, checksHeadSha: knownHeadSha },
         prNotModified: true,
         checksNotModified: false,
         rateLimit,
@@ -1368,8 +1474,13 @@ export async function prLightProbeRest(
     const baseSnapshot = parsePullLight(ref, fullPrRes.data);
     return {
       kind: "snapshot",
-      snapshot: { ...baseSnapshot, checks },
-      etags: { pr: fullPrRes.etag ?? prEtag, checks: checksEtag, checksHeadSha: baseSnapshot.headSha },
+      snapshot: { ...baseSnapshot, checks: combined.checks },
+      etags: {
+        pr: fullPrRes.etag ?? prEtag,
+        checks: combined.checksEtag,
+        status: combined.statusEtag,
+        checksHeadSha: baseSnapshot.headSha,
+      },
       prNotModified: false,
       checksNotModified: false,
       rateLimit,
@@ -1382,7 +1493,7 @@ export async function prLightProbeRest(
     return {
       kind: "snapshot",
       snapshot: baseSnapshot,
-      etags: { pr: prEtag, checks: null, checksHeadSha: null },
+      etags: { pr: prEtag, checks: null, status: null, checksHeadSha: null },
       prNotModified: false,
       checksNotModified: false,
       rateLimit,
@@ -1395,16 +1506,14 @@ export async function prLightProbeRest(
     opts?.previous?.checks !== null &&
     opts?.previous?.checks !== undefined &&
     opts.previous.checks.headSha === baseSnapshot.headSha;
-  const checksPath = `/repos/${repoKey(ref.repo)}/commits/${encodeURIComponent(baseSnapshot.headSha)}/check-runs?per_page=100`;
-  const checksRes = await fetchRest(checksPath, { etag: canReuseChecksEtag ? (opts?.etags?.checks ?? null) : null });
-  if (checksRes.rateLimit !== null) rateLimit = checksRes.rateLimit;
-  const checksEtag = checksRes.etag ?? (canReuseChecksEtag ? (opts?.etags?.checks ?? null) : null);
+  const combined = await fetchCombinedPrChecks(ref, baseSnapshot.headSha, opts?.etags, canReuseChecksEtag, fetchRest, rateLimit);
+  rateLimit = combined.rateLimit;
 
-  if (checksRes.kind === "not_modified" && canReuseChecksEtag && opts?.previous?.checks != null) {
+  if (combined.kind === "not_modified" && canReuseChecksEtag && opts?.previous?.checks != null) {
     return {
       kind: "snapshot",
       snapshot: { ...baseSnapshot, checks: opts.previous.checks },
-      etags: { pr: prEtag, checks: checksEtag, checksHeadSha: baseSnapshot.headSha },
+      etags: { pr: prEtag, checks: combined.checksEtag, status: combined.statusEtag, checksHeadSha: baseSnapshot.headSha },
       prNotModified: false,
       checksNotModified: true,
       rateLimit,
@@ -1412,18 +1521,23 @@ export async function prLightProbeRest(
     };
   }
 
-  const resolvedChecksRes =
-    checksRes.kind === "ok" ? checksRes : await fetchRest(checksPath, { etag: null });
-  if (resolvedChecksRes.rateLimit !== null) rateLimit = resolvedChecksRes.rateLimit;
-  if (resolvedChecksRes.kind !== "ok") {
-    throw new EnvError(`gh api ${checksPath} returned unexpected HTTP ${resolvedChecksRes.status} without If-None-Match`);
+  const resolvedChecks =
+    combined.kind === "ok"
+      ? combined
+      : await fetchCombinedPrChecks(ref, baseSnapshot.headSha, undefined, false, fetchRest, rateLimit);
+  rateLimit = resolvedChecks.rateLimit;
+  if (resolvedChecks.kind !== "ok") {
+    throw new EnvError(`gh api checks for ${repoKey(ref.repo)}@${baseSnapshot.headSha} returned unexpected 304 without If-None-Match`);
   }
-  const parsedChecks = parseRestCheckRuns(resolvedChecksRes.data);
-  const checks = buildPrLightChecks(baseSnapshot.headSha, parsedChecks.totalCount, parsedChecks.checks);
   return {
     kind: "snapshot",
-    snapshot: { ...baseSnapshot, checks },
-    etags: { pr: prEtag, checks: resolvedChecksRes.etag ?? checksEtag, checksHeadSha: baseSnapshot.headSha },
+    snapshot: { ...baseSnapshot, checks: resolvedChecks.checks },
+    etags: {
+      pr: prEtag,
+      checks: resolvedChecks.checksEtag,
+      status: resolvedChecks.statusEtag,
+      checksHeadSha: baseSnapshot.headSha,
+    },
     prNotModified: false,
     checksNotModified: false,
     rateLimit,

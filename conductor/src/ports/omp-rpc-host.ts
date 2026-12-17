@@ -97,7 +97,23 @@ async function raceTimeout(promise: Promise<unknown>, ms: number): Promise<void>
 	}
 }
 
+function isSafePathSegment(segment: string): boolean {
+	return (
+		segment.length > 0 &&
+		segment !== "." &&
+		segment !== ".." &&
+		!segment.includes("/") &&
+		!segment.includes("\\") &&
+		!segment.includes("..") &&
+		!segment.includes("\0")
+	);
+}
+
 export async function openOmpRpcSession(options: OmpRpcOpenOptions): Promise<Result<OmpRpcSession, string>> {
+	const rawSeatId = options.seatId?.trim() ?? "";
+	if (rawSeatId !== "" && !isSafePathSegment(rawSeatId)) {
+		return { ok: false, error: `Invalid seatId path segment: ${rawSeatId}` };
+	}
 	await mkdir(options.sessionDir, { recursive: true, mode: 0o700 });
 	if (options.worktreeDir !== undefined) {
 		await mkdir(options.worktreeDir, { recursive: true, mode: 0o700 });
@@ -110,7 +126,6 @@ export async function openOmpRpcSession(options: OmpRpcOpenOptions): Promise<Res
 		ompBin: options.ompBin,
 		resume,
 	});
-	const rawSeatId = options.seatId?.trim() ?? "";
 	const stderrLogPath = rawSeatId !== "" ? join(options.sessionDir, `${rawSeatId}.stderr.log`) : null;
 
 	let proc: Bun.Subprocess<"pipe", "pipe", "pipe">;

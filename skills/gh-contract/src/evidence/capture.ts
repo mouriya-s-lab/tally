@@ -14,7 +14,7 @@ import { type Ref, type Repo, refKey, repoKey, sameRepo } from "../ref.ts";
 import { defaultStep, isStep, requirementFor, type Step } from "../requirements.ts";
 import { uploadAttachment } from "../upload.ts";
 import { baseRefFor, reportUnlabeledEvidenceSkip } from "./publish.ts";
-import { type Attachment, type CheckoutState, type Completion, type EvidenceRecord, missingQuotes, newRecordDir, saveRecord } from "./record.ts";
+import { type Attachment, type CheckoutState, type Completion, type EvidenceRecord, missingQuotes, moveToFailedDir, newRecordDir, saveRecord } from "./record.ts";
 import { scanSecrets } from "./secrets.ts";
 
 export type CaptureOptions = {
@@ -248,6 +248,129 @@ const label = (r: EvidenceRecord): string => `结果 ${r.results.map((x) => x.id
 const checkoutSummary = (cs: readonly CheckoutState[]): string =>
   cs.map((c) => `${c.repo}@${c.head.slice(0, 7)}${c.patchId === null ? "" : ` (patch ${c.patchId.slice(0, 7)})`}`).join(", ");
 
+const MAX_FAILURE_TAIL_LINES = 80;
+const MAX_TAIL_LINE_CHARS = 1000;
+
+type StreamTail = {
+  readonly text: string;
+  readonly total: number;
+  readonly shown: number;
+};
+
+type OutputTailSummary = {
+  readonly stdout: StreamTail;
+  readonly stderr: StreamTail;
+  readonly lines: readonly string[];
+};
+
+type RunFailure =
+  | { readonly kind: "nonzero"; readonly code: number }
+  | { readonly kind: "timeout"; readonly seconds: number }
+  | { readonly kind: "signal"; readonly signal: string };
+
+function splitLines(text: string): readonly string[] {
+  const normalized = text.replace(/\r\n/g, "\n").replace(/\n$/, "");
+  return normalized === "" ? [] : normalized.split("\n");
+}
+
+function clampLine(line: string): string {
+  return line.length > MAX_TAIL_LINE_CHARS
+    ? `${line.slice(0, MAX_TAIL_LINE_CHARS)}…(${line.length - MAX_TAIL_LINE_CHARS} chars truncated)`
+    : line;
+}
+
+function sliceTail(all: readonly string[], budget: number): StreamTail {
+  if (all.length === 0 || budget <= 0) return { text: "", total: all.length, shown: 0 };
+  const kept = all.slice(-budget).map(clampLine);
+  return { text: kept.join("\n"), total: all.length, shown: kept.length };
+}
+
+function summarizeFailureOutput(
+  stdoutText: string,
+  stderrText: string,
+  maxLines = MAX_FAILURE_TAIL_LINES,
+): OutputTailSummary {
+  const stdoutAll = splitLines(stdoutText);
+  const stderrAll = splitLines(stderrText);
+  const half = Math.floor(maxLines / 2);
+  const stderrNeed = stderrAll.length;
+  const stdoutNeed = stdoutAll.length;
+  let stderrBudget = 0;
+  let stdoutBudget = 0;
+  if (stderrNeed === 0) {
+    stdoutBudget = Math.min(stdoutNeed, maxLines);
+  } else if (stdoutNeed === 0) {
+    stderrBudget = Math.min(stderrNeed, maxLines);
+  } else {
+    stderrBudget = Math.min(stderrNeed, half);
+    stdoutBudget = Math.min(stdoutNeed, maxLines - stderrBudget);
+    const remaining = maxLines - stderrBudget - stdoutBudget;
+    if (remaining > 0) {
+      if (stderrBudget < stderrNeed) stderrBudget = Math.min(stderrNeed, stderrBudget + remaining);
+      else if (stdoutBudget < stdoutNeed) stdoutBudget = Math.min(stdoutNeed, stdoutBudget + remaining);
+    }
+  }
+  const stderr = sliceTail(stderrAll, stderrBudget);
+  const stdout = sliceTail(stdoutAll, stdoutBudget);
+  const lines: string[] = [];
+  if (stderr.shown > 0) {
+    lines.push(`stderr 末尾（${stderr.shown}/${stderr.total} 行）：`);
+    for (const l of stderr.text.split("\n")) lines.push(`  ${l}`);
+  }
+  if (stdout.shown > 0) {
+    lines.push(`stdout 末尾（${stdout.shown}/${stdout.total} 行）：`);
+    for (const l of stdout.text.split("\n")) lines.push(`  ${l}`);
+  }
+  if (lines.length === 0) {
+    lines.push("输出为空（stdout 0 行，stderr 0 行）");
+  }
+  return { stdout, stderr, lines };
+}
+
+function classifyCompletion(
+  completion: Completion,
+): { readonly ok: true } | { readonly ok: false; readonly failure: RunFailure } {
+  switch (completion.kind) {
+    case "exited":
+      return completion.code === 0
+        ? { ok: true }
+        : { ok: false, failure: { kind: "nonzero", code: completion.code } };
+    case "timeout":
+      return { ok: false, failure: { kind: "timeout", seconds: completion.seconds } };
+    case "signal":
+      return { ok: false, failure: { kind: "signal", signal: completion.signal } };
+  }
+}
+
+function describeFailure(
+  failure: RunFailure,
+  failedDir: string,
+): { readonly exitCode: number; readonly compText: string; readonly reason: string; readonly nextStep: string } {
+  switch (failure.kind) {
+    case "nonzero":
+      return {
+        exitCode: failure.code,
+        compText: `exit ${failure.code}`,
+        reason: `命令执行失败，退出码为 ${failure.code}`,
+        nextStep: `检查诊断日志 ${failedDir}（stdout.txt / stderr.txt）并修复后重新采集`,
+      };
+    case "timeout":
+      return {
+        exitCode: 124,
+        compText: `超时 ${failure.seconds}s`,
+        reason: `命令执行超时（${failure.seconds}s）`,
+        nextStep: `增大 --timeout 或改用耗时更短的观察命令重新采集（诊断日志：${failedDir}）`,
+      };
+    case "signal":
+      return {
+        exitCode: 128,
+        compText: `信号 ${failure.signal} 终止`,
+        reason: `命令被信号 ${failure.signal} 终止`,
+        nextStep: `排查命令被信号终止的原因并重新采集（诊断日志：${failedDir}）`,
+      };
+  }
+}
+
 export type RunOptions = CaptureOptions & {
   readonly argv: readonly string[];
   readonly artifacts: string | null;
@@ -321,17 +444,6 @@ export async function evRun(o: RunOptions, deps: CaptureDeps = LIVE_CAPTURE): Pr
       : { kind: "exited", code };
   const stdoutText = await Bun.file(join(dir, "stdout.txt")).text();
   const stderrText = await Bun.file(join(dir, "stderr.txt")).text();
-  if (completion.kind === "exited") {
-    const output = `${stdoutText}\n${stderrText}`;
-    const missing = missingQuotes(output, o.quotes);
-    if (missing.length > 0) {
-      await rm(dir, { recursive: true, force: true });
-      throw new UsageError("引文不在命令输出里，没有保存这条记录", {
-        diagnostics: missing.map((q) => `找不到：${q}`),
-        nextSteps: ["--quote 只写输出里原样出现的文字（空白差异不计），改正后重新采集"],
-      });
-    }
-  }
   const secretHits = [
     ...scanSecrets("command", command),
     ...scanSecrets("shows", t.shows),
@@ -344,6 +456,57 @@ export async function evRun(o: RunOptions, deps: CaptureDeps = LIVE_CAPTURE): Pr
     throw new UsageError(`发现 ${secretHits.length} 处疑似凭据，没有保存这条记录`, {
       diagnostics: secretHits.map((h) => `疑似凭据（${h.kind}）在 ${h.where} 第 ${h.line} 行`),
       nextSteps: ["改用不打印凭据的命令（或脱敏输出）重新运行 ghc ev run"],
+    });
+  }
+  const completionOutcome = classifyCompletion(completion);
+  if (!completionOutcome.ok) {
+    const failedDir = await moveToFailedDir(o.issue, id, dir);
+    const tailSummary = summarizeFailureOutput(stdoutText, stderrText, MAX_FAILURE_TAIL_LINES);
+    const info = describeFailure(completionOutcome.failure, failedDir);
+    const summary = `命令失败（${refKey(o.issue)} · ${info.compText}），未保存为有效证据，日志已保留在 ${failedDir}`;
+    const reasons = [info.reason, `诊断日志已保留：${failedDir}`, ...tailSummary.lines];
+    const nextSteps = [info.nextStep];
+    if (o.json) {
+      writeJson({
+        ok: false,
+        command: "ev run",
+        status: "fail",
+        target: { kind: "issue", ref: refKey(o.issue), results: o.results, face: t.face, evidenceKind: t.kind, step: t.step },
+        summary,
+        reasons,
+        warnings: [...new Set(warnings)],
+        nextSteps,
+        data: {
+          recordId: null,
+          saved: false,
+          recordValid: false,
+          exitCode: info.exitCode,
+          completion,
+          failedDir,
+          stdoutLines,
+          stderrLines,
+          stdoutTail: tailSummary.stdout.text,
+          stderrTail: tailSummary.stderr.text,
+        },
+      });
+    } else {
+      process.stderr.write(`ghc: ${summary}\n`);
+      process.stderr.write(`ghc: 诊断日志：${failedDir}（stdout ${stdoutLines} 行 · stderr ${stderrLines} 行）\n`);
+      for (const w of new Set(warnings)) process.stderr.write(`ghc: 警告：${w}\n`);
+      process.stderr.write(`ghc: 未通过原因：${info.reason}\n`);
+      for (const line of tailSummary.lines) process.stderr.write(`ghc: ${line}\n`);
+      for (const s of nextSteps) process.stderr.write(`ghc: 下一步：${s}\n`);
+    }
+    return info.exitCode;
+  }
+  const output = `${stdoutText}\n${stderrText}`;
+  const missing = missingQuotes(output, o.quotes);
+  if (missing.length > 0) {
+    const failedDir = await moveToFailedDir(o.issue, id, dir);
+    const tailSummary = summarizeFailureOutput(stdoutText, stderrText, MAX_FAILURE_TAIL_LINES);
+    throw new UsageError("引文不在命令输出里，没有保存这条记录", {
+      diagnostics: [...missing.map((q) => `找不到：${q}`), `诊断日志已保留：${failedDir}`, ...tailSummary.lines],
+      nextSteps: [`查看诊断日志 ${failedDir}，对照实际输出修正 --quote 后重新采集（空白差异不计）`],
     });
   }
   const post = await snapshot(artifactsDir);
@@ -370,32 +533,17 @@ export async function evRun(o: RunOptions, deps: CaptureDeps = LIVE_CAPTURE): Pr
     attachments,
   };
   await saveRecord(dir, record);
-  const exitCode = completion.kind === "exited" ? completion.code : completion.kind === "timeout" ? 124 : 128;
-  const recordValid = completion.kind === "exited";
-  const compText =
-    completion.kind === "exited"
-      ? `exit ${completion.code}`
-      : completion.kind === "timeout"
-        ? `超时 ${completion.seconds}s（注意：该记录在 ghc ev check 中会被判为 invalid）`
-        : `信号 ${completion.signal} 终止（注意：该记录在 ghc ev check 中会被判为 invalid）`;
+  const exitCode = 0;
+  const recordValid = true;
+  const compText = "exit 0";
   const reasons: string[] = [];
-  const nextSteps: string[] = [];
-  if (completion.kind === "timeout") {
-    reasons.push(`命令执行超时（${completion.seconds}s），记录 ${id} 在 ghc ev check 中将被判为 invalid`);
-    nextSteps.push("增大 --timeout 或改用耗时更短的观察命令重新采集");
-  } else if (completion.kind === "signal") {
-    reasons.push(`命令被信号 ${completion.signal} 终止，记录 ${id} 在 ghc ev check 中将被判为 invalid`);
-    nextSteps.push("排查命令被信号终止的原因并重新采集");
-  } else if (completion.code !== 0) {
-    reasons.push(`被观察命令退出码为 ${completion.code}（若预期为失败场景可忽略，否则请检查输出后重采）`);
-  }
-  if (nextSteps.length === 0) nextSteps.push(`运行 ghc ev check ${refKey(o.issue)} 检查证据完备性`);
+  const nextSteps = [`运行 ghc ev check ${refKey(o.issue)} 检查证据完备性`];
   const summary = `已记录 ${id}（${refKey(o.issue)} ${label(record)} · ${compText}${attachments.length > 0 ? ` · 截图 ${attachments.length} 张` : ""}）`;
   if (o.json) {
     writeJson({
-      ok: exitCode === 0,
+      ok: true,
       command: "ev run",
-      status: exitCode !== 0 ? "fail" : warnings.length > 0 ? "warn" : "pass",
+      status: warnings.length > 0 ? "warn" : "pass",
       target: { kind: "issue", ref: refKey(o.issue), results: o.results, face: t.face, evidenceKind: t.kind, step: t.step },
       summary,
       reasons,
@@ -417,10 +565,6 @@ export async function evRun(o: RunOptions, deps: CaptureDeps = LIVE_CAPTURE): Pr
     process.stderr.write(`ghc: ${summary}\n`);
     process.stderr.write(`ghc: 检出 ${checkoutSummary(after.checkouts)} · stdout ${stdoutLines} 行 · stderr ${stderrLines} 行 · 目录 ${dir}\n`);
     for (const w of new Set(warnings)) process.stderr.write(`ghc: 警告：${w}\n`);
-    if (!recordValid) {
-      for (const r of reasons) process.stderr.write(`ghc: 未通过原因：${r}\n`);
-      for (const s of nextSteps) process.stderr.write(`ghc: 下一步：${s}\n`);
-    }
   }
   return exitCode;
 }

@@ -19,14 +19,17 @@ import {
   collectExternalDependencies,
   createChildIssue,
   createManagedIssue,
+  createPrLightProbeCache,
   createTickCache,
   type ItemDeps,
   loadTallyGraph,
   openDeliveryPr,
   openHeldTransitPrs,
   prMergeQueueState,
+  probePrLight,
   promoteStandaloneIssueToBug,
   releaseTransitTransaction,
+  samePrLightSnapshot,
 } from "./probe.ts";
 import type { PrSnapshot, TallyGraph, TallyNodeSpec } from "./protocol.ts";
 
@@ -2796,5 +2799,114 @@ describe("assessTransit judges a transit from its items to the landing", () => {
     expect(calls).toBe(2);
     expect(g.rootComments).toEqual([rootComment]);
     expect(g.nodes[0]?.comments).toEqual([childComment]);
+  });
+
+  test("probePrLight caches ETags and snapshots, reporting unchanged on 304 or equivalent 200 and changed on check/label transitions", async () => {
+    const cache = createPrLightProbeCache();
+    const rl = {
+      limit: 5000,
+      remaining: 4500,
+      used: 500,
+      resetEpochSeconds: 1800003600,
+      resetAtMs: 1_800_003_600_000,
+      resource: "core",
+      observedAt: 1_800_000_000_000,
+    };
+    const snap1 = {
+      ref: appPr,
+      state: "OPEN" as const,
+      isDraft: false,
+      headSha: H1,
+      headRefName: "tree/acme-app-7",
+      baseRefName: "main",
+      baseSha: "0".repeat(40),
+      labels: [GHC_LABEL, "merge-queue: preparing"],
+      mergeable: "MERGEABLE" as const,
+      mergeableState: "clean",
+      checks: {
+        headSha: H1,
+        checks: [{ name: "test", state: "pending" as const }],
+        totalCount: 1,
+        summary: "pending" as const,
+        pendingChecks: ["test"],
+        failedChecks: [],
+        hasTestCheck: true,
+      },
+    };
+    const seenEtags: (string | null | undefined)[] = [];
+    let step = 0;
+    const fakeProbe = async (_r: Ref, opts?: { readonly etags?: { readonly pr?: string | null; readonly checks?: string | null; readonly checksHeadSha?: string | null } }) => {
+      step += 1;
+      seenEtags.push(opts?.etags?.pr);
+      if (step === 1) {
+        return {
+          kind: "snapshot" as const,
+          snapshot: snap1,
+          etags: { pr: '"e1"', checks: '"c1"', checksHeadSha: H1 },
+          prNotModified: false,
+          checksNotModified: false,
+          rateLimit: rl,
+          rateLimitState: { kind: "ok" as const, status: rl },
+        };
+      }
+      if (step === 2) {
+        return {
+          kind: "not_modified" as const,
+          etags: { pr: '"e1"', checks: '"c1"', checksHeadSha: H1 },
+          rateLimit: rl,
+          rateLimitState: { kind: "ok" as const, status: rl },
+        };
+      }
+      if (step === 3) {
+        return {
+          kind: "snapshot" as const,
+          snapshot: { ...snap1, labels: ["merge-queue: preparing", GHC_LABEL] },
+          etags: { pr: '"e2"', checks: '"c1"', checksHeadSha: H1 },
+          prNotModified: false,
+          checksNotModified: true,
+          rateLimit: rl,
+          rateLimitState: { kind: "ok" as const, status: rl },
+        };
+      }
+      return {
+        kind: "snapshot" as const,
+        snapshot: {
+          ...snap1,
+          checks: {
+            headSha: H1,
+            checks: [{ name: "test", state: "success" as const }],
+            totalCount: 1,
+            summary: "success" as const,
+            pendingChecks: [],
+            failedChecks: [],
+            hasTestCheck: true,
+          },
+        },
+        etags: { pr: '"e2"', checks: '"c2"', checksHeadSha: H1 },
+        prNotModified: true,
+        checksNotModified: false,
+        rateLimit: rl,
+        rateLimitState: { kind: "ok" as const, status: rl },
+      };
+    };
+
+    const r1 = await probePrLight(appPr, { cache }, { prLightProbeRest: fakeProbe });
+    expect(r1.kind).toBe("changed");
+    expect(r1.kind === "changed" ? r1.previous : undefined).toBeNull();
+
+    const r2 = await probePrLight(appPr, { cache }, { prLightProbeRest: fakeProbe });
+    expect(r2.kind).toBe("unchanged");
+    expect(r2.snapshot).toEqual(snap1);
+
+    const r3 = await probePrLight(appPr, { cache }, { prLightProbeRest: fakeProbe });
+    expect(r3.kind).toBe("unchanged");
+    expect(samePrLightSnapshot(snap1, { ...snap1, labels: ["merge-queue: preparing", GHC_LABEL] })).toBe(true);
+
+    const r4 = await probePrLight(appPr, { cache }, { prLightProbeRest: fakeProbe });
+    expect(r4.kind).toBe("changed");
+    if (r4.kind !== "changed") throw new Error("expected changed");
+    expect(r4.snapshot.checks?.summary).toBe("success");
+    expect(r4.previous?.checks?.summary).toBe("pending");
+    expect(seenEtags).toEqual([undefined, '"e1"', '"e1"', '"e2"']);
   });
 });

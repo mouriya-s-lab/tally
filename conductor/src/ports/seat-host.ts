@@ -60,7 +60,7 @@ export type SeatLaunchRequest = {
 		readonly issues: readonly Ref[];
 		readonly reason: string;
 		readonly resources?: readonly string[];
-	}) => Promise<Result<void, string>>;
+	}) => Promise<Result<string | undefined, string>>;
 	readonly onAcquireResource?: (input: {
 		readonly resources: readonly string[];
 		readonly reason: string;
@@ -511,12 +511,15 @@ export function createSeatHost(options: SeatHostOptions): SeatHost {
 					});
 					return {
 						ok: true,
-						value: JSON.stringify({
-							ok: true,
-							accepted: "wait_upstream",
-							issues: input.issues.map(refKey),
-							...(input.resources !== undefined ? { resources: input.resources } : {}),
-						}),
+						value:
+							typeof verified.value === "string"
+								? verified.value
+								: JSON.stringify({
+										ok: true,
+										accepted: "wait_upstream",
+										issues: input.issues.map(refKey),
+										...(input.resources !== undefined ? { resources: input.resources } : {}),
+									}),
 					};
 				},
 				async acquireResource(input) {

@@ -958,9 +958,10 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 	let lastTickUnreadable = 0;
 
 	const currentRateLimitRemaining = (): number | null => {
-		if (options.rateLimitRemaining === undefined) return null;
+		const reader = options.rateLimitRemaining ?? contract.rateLimitRemaining;
+		if (reader === undefined) return null;
 		try {
-			const val = options.rateLimitRemaining();
+			const val = reader();
 			return typeof val === "number" && Number.isFinite(val) && val >= 0 ? val : null;
 		} catch {
 			return null;
@@ -1466,7 +1467,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 				readonly issues: readonly Ref[];
 				readonly reason: string;
 				readonly resources?: readonly string[];
-			}): Promise<Result<void, string>> => {
+			}): Promise<Result<string, string>> => {
 				const normalizedExtraRes = normalizeResources(input.resources ?? []);
 				if (!normalizedExtraRes.ok) return normalizedExtraRes;
 				const currentGraph = graph ?? g;
@@ -1569,7 +1570,10 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 				if (promotedAny) {
 					await triggerLauncherPoolTick();
 				}
-				return { ok: true, value: undefined };
+				return {
+					ok: true,
+					value: formatWaitUpstreamResponse(resolvedList, normalizedExtraRes.value.length > 0 ? normalizedExtraRes.value : undefined),
+				};
 			};
 
 		const acquireResourceFor =
@@ -2817,6 +2821,42 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 									break;
 								}
 							}
+						} else if (
+							!itemDeadlineReached &&
+							contract.prLightProbe !== undefined &&
+							s.transit.stage.reasons.length > 0 &&
+							s.transit.stage.reasons.every((r) => LEADING_PR_REF_RE.test(r))
+						) {
+							const seenPr = new Set<string>();
+							const ciPrs: Ref[] = [];
+							for (const reason of s.transit.stage.reasons) {
+								const m = LEADING_PR_REF_RE.exec(reason);
+								const parsed = m?.[1] !== undefined ? parseRef(m[1]) : null;
+								if (parsed !== null) {
+									const k = refKey(parsed).toLowerCase();
+									if (!seenPr.has(k)) {
+										seenPr.add(k);
+										ciPrs.push(parsed);
+									}
+								}
+							}
+							if (ciPrs.length === 0) {
+								dirtyTransit = true;
+							} else {
+								for (const prRef of ciPrs) {
+									try {
+										const delta = await contract.prLightProbe(prRef, { includeChecks: true });
+										if (delta.kind === "changed" || delta.snapshot === null || delta.snapshot.state !== "OPEN") {
+											dirtyTransit = true;
+											break;
+										}
+									} catch (error) {
+										unreadable += 1;
+										if (await recordGitHubError(error, "assess_error", s.transit.key)) rateLimitHitThisTick = true;
+										break;
+									}
+								}
+							}
 						} else {
 							dirtyTransit = true;
 						}
@@ -2829,13 +2869,22 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 						) {
 							for (const waited of waitingQueuePrs) {
 								try {
-									const watch =
-										contract.prQueueWatch !== undefined
-											? await contract.prQueueWatch(waited.pr)
-											: { open: true, labels: await contract.prLabels(waited.pr) };
-									if (!watch.open || !labelsStillMatchQueueState(waited.state, watch.labels)) {
-										dirtyTransit = true;
-										break;
+									if (contract.prLightProbe !== undefined) {
+										const delta = await contract.prLightProbe(waited.pr, { includeChecks: false });
+										const snap = delta.snapshot;
+										if (snap === null || snap.state !== "OPEN" || !labelsStillMatchQueueState(waited.state, snap.labels)) {
+											dirtyTransit = true;
+											break;
+										}
+									} else {
+										const watch =
+											contract.prQueueWatch !== undefined
+												? await contract.prQueueWatch(waited.pr)
+												: { open: true, labels: await contract.prLabels(waited.pr) };
+										if (!watch.open || !labelsStillMatchQueueState(waited.state, watch.labels)) {
+											dirtyTransit = true;
+											break;
+										}
 									}
 								} catch (error) {
 									unreadable += 1;

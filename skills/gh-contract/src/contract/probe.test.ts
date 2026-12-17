@@ -18,6 +18,7 @@ import {
   classifyReview,
   collectExternalDependencies,
   createChildIssue,
+  createManagedIssue,
   createTickCache,
   type ItemDeps,
   loadTallyGraph,
@@ -30,6 +31,7 @@ import type { PrSnapshot, TallyGraph, TallyNodeSpec } from "./protocol.ts";
 
 const repo = { owner: "acme", name: "app" };
 const libRepo = { owner: "acme", name: "lib" };
+const otherRepo = { owner: "acme", name: "other" };
 const ref = { repo, number: 7 };
 const TRANSIT = treeBranch(ref);
 const P1 = "1".repeat(40);
@@ -337,16 +339,174 @@ describe("loadTallyGraph shapes a transit around its root", () => {
 
   test("a single-issue root with sub-issues is not a tree: nodes are the root then every sub-issue", async () => {
     const fixA = child(21);
-    const fixB: IssueData = { ...child(22, "acme/lib"), ref: { repo: libRepo, number: 22 } };
+    const fixB = child(22);
     const root = issueData(7, { body: issueText(false), subIssues: [asSub(fixA), asSub(fixB)] });
     const graph = await loadTallyGraph(ref, { getIssue: loader([root, fixA, fixB]) });
     expect(graph.isTree).toBe(false);
     expect(graph.transitBranch).toBe("tree/acme-app-7");
-    expect(graph.nodes.map((n) => n.key)).toEqual(["acme/app#7", "acme/app#21", "acme/lib#22"]);
+    expect(graph.nodes.map((n) => n.key)).toEqual(["acme/app#7", "acme/app#21", "acme/app#22"]);
     expect(graph.nodes.map((n) => n.targetBase)).toEqual(["tree/acme-app-7", "tree/acme-app-7", "tree/acme-app-7"]);
     expect(graph.integrationNode).toBeNull();
-    expect(graph.repos).toEqual([repo, libRepo]);
+    expect(graph.repos).toEqual([repo]);
+    expect(graph.plannedRepos).toEqual([repo]);
     expect(graph.lintErrors).toEqual([]);
+  });
+
+  test("loadTallyGraph rejects cross-repo sub-issues on single-issue root without expanding repos or plannedRepos", async () => {
+    const crossRepoChild: IssueData = {
+      ...child(22, "acme/lib"),
+      ref: { repo: libRepo, number: 22 },
+    };
+    const mismatchBodyChild = child(23, "acme/other");
+    const root = issueData(7, {
+      body: issueText(false),
+      subIssues: [asSub(crossRepoChild), asSub(mismatchBodyChild)],
+    });
+    const graph = await loadTallyGraph(ref, { getIssue: loader([root, crossRepoChild, mismatchBodyChild]) });
+    expect(graph.isTree).toBe(false);
+    expect(graph.repos).toEqual([repo]);
+    expect(graph.plannedRepos).toEqual([repo]);
+    expect(graph.lintErrors.some((e) => e.includes("acme/lib#22") && e.includes("禁止挂载跨仓 sub-issue"))).toBe(true);
+    expect(graph.lintErrors.some((e) => e.includes("acme/app#23") && e.includes("禁止挂载跨仓 sub-issue"))).toBe(true);
+  });
+
+  test("loadTallyGraph computes plannedRepos for trees and refuses to expand repos for out-of-plan dynamic findings", async () => {
+    const rootCauseBody = [
+      "树形：根因扩散",
+      SESSION,
+      "",
+      "## 原始意图",
+      "x",
+      "",
+      "## 现场",
+      "### 观察 1",
+      "- 入口：x",
+      "- 看到：`a`",
+      "- 本该：b",
+      "",
+      "## 原因",
+      "x",
+      "",
+      "## 契约",
+      "x",
+      "",
+      "## 范围",
+      "- app：owner",
+      "- lib：跟随",
+      "",
+      "## 依赖图",
+      "- app -> lib",
+      "",
+      "## 不在范围内",
+      "- 无",
+      "",
+    ].join("\n");
+    const ownerBody = [
+      "角色：owner",
+      "场景：工具行为",
+      SESSION,
+      "## 必须先读",
+      "- acme/app#7",
+      "## 现场",
+      "### 观察 1",
+      "- 入口：x",
+      "- 看到：`a`",
+      "- 本该：b",
+      "## 目标",
+      "x",
+      "## 上下文",
+      "- **Repo**: acme/app",
+      "- **Anchors**: a.ts",
+      "## 责任",
+      "x",
+      "## 预期结果",
+      "- 结果 1 [新]：ok",
+      "## 范围边界",
+      "- **不应残留**: 无",
+      "- **不在范围**: 无",
+      "## 影响范围",
+      "- cli",
+      "## 测试形态",
+      "集成",
+      "## 依赖关系",
+      "- Depends on: 无",
+    ].join("\n");
+    const followerBody = [
+      "角色：跟随",
+      "场景：工具行为",
+      SESSION,
+      "## 必须先读",
+      "- acme/app#7",
+      "## 现场",
+      "### 观察 1",
+      "- 入口：x",
+      "- 看到：`a`",
+      "- 本该：b",
+      "## 目标",
+      "x",
+      "## 上下文",
+      "- **Repo**: acme/lib",
+      "- **Anchors**: b.ts",
+      "## 预期结果",
+      "- 结果 1 [新]：ok",
+      "## 范围边界",
+      "- **不应残留**: 无",
+      "- **不在范围**: 无",
+      "## 影响范围",
+      "- cli",
+      "## 测试形态",
+      "集成",
+      "## 依赖关系",
+      "- Depends on: acme/app#21",
+    ].join("\n");
+    const integBody = [
+      "类型：总体验收",
+      SESSION,
+      "## 目标",
+      "x",
+      "## 组合对象",
+      "- acme/app#21",
+      "- acme/lib#22",
+      "## 影响范围",
+      "- cli",
+      "## 预期结果",
+      "- 结果 1 [新]；经由 acme/app#21 acme/lib#22：ok",
+      "## 依赖关系",
+      "- Depends on: acme/app#21, acme/lib#22",
+    ].join("\n");
+    const ownerChild = issueData(21, { body: ownerBody, parent: ref });
+    const followerChild: IssueData = { ...issueData(22, { body: followerBody, parent: ref }), ref: { repo: libRepo, number: 22 } };
+    const integChild = issueData(23, { body: integBody, parent: ref });
+    const inPlanFinding: IssueData = {
+      ...child(24, "acme/lib"),
+      ref: { repo: libRepo, number: 24 },
+    };
+    const outOfPlanFinding: IssueData = {
+      ...child(25, "acme/other"),
+      ref: { repo: otherRepo, number: 25 },
+    };
+
+    const validTree = issueData(7, {
+      body: rootCauseBody,
+      subIssues: [asSub(ownerChild), asSub(followerChild), asSub(integChild), asSub(inPlanFinding)],
+    });
+    const validGraph = await loadTallyGraph(ref, {
+      getIssue: loader([validTree, ownerChild, followerChild, integChild, inPlanFinding]),
+    });
+    expect(validGraph.lintErrors).toEqual([]);
+    expect(validGraph.plannedRepos).toEqual([repo, libRepo]);
+    expect(validGraph.repos).toEqual([repo, libRepo]);
+
+    const rogueTree = issueData(7, {
+      body: rootCauseBody,
+      subIssues: [asSub(ownerChild), asSub(followerChild), asSub(integChild), asSub(outOfPlanFinding)],
+    });
+    const rogueGraph = await loadTallyGraph(ref, {
+      getIssue: loader([rogueTree, ownerChild, followerChild, integChild, outOfPlanFinding]),
+    });
+    expect(rogueGraph.plannedRepos).toEqual([repo, libRepo]);
+    expect(rogueGraph.repos).toEqual([repo, libRepo]);
+    expect(rogueGraph.lintErrors.some((e) => e.includes("acme/other#25") && e.includes("未计划仓库"))).toBe(true);
   });
 
   test("a single issue without sub-issues still has a transit branch of its own and itself as the only node", async () => {
@@ -477,6 +637,7 @@ describe("loadTallyGraph shapes a transit around its root", () => {
       isTree: true,
       transitBranch: TRANSIT,
       repos: [repo],
+      plannedRepos: [repo],
       nodes: [childNode],
       integrationNode: integNode,
       lintErrors: [],
@@ -672,6 +833,7 @@ describe("assessTransit judges a transit from its items to the landing", () => {
       isTree: root.body.startsWith("树形"),
       transitBranch: TRANSIT,
       repos: [repo],
+      plannedRepos: [repo],
       nodes: [],
       integrationNode: null,
       lintErrors: [],
@@ -737,11 +899,27 @@ describe("assessTransit judges a transit from its items to the landing", () => {
   });
 
   test("ci_failed lists every failing transit PR head sorted, whatever order the repos are visited in", async () => {
+    const appSub = sub(8, { body: issueText(true) });
     const lib: IssueData = { ...issueData(22, { body: issueText(true, "acme/lib"), parent: ref }), ref: { repo: libRepo, number: 22 } };
+    const multiAcceptance = [
+      "类型：总体验收",
+      SESSION,
+      "## 目标",
+      "x",
+      "## 组合对象",
+      "- acme/app#8",
+      "- acme/lib#22",
+      "## 影响范围",
+      "- gui",
+      "## 预期结果",
+      "- 结果 1 [新]；经由 acme/app#8 acme/lib#22：提交后可读",
+      "## 依赖关系",
+      "- Depends on: acme/app#8, acme/lib#22",
+    ].join("\n");
     const { res } = await assess({
-      root: issueData(7, { body: NO_CODE }),
-      subs: [lib],
-      merged: [7, 22],
+      root: issueData(7, { body: TREE_ROOT }),
+      subs: [appSub, lib, sub(9, { body: multiAcceptance })],
+      merged: [8, 22],
       pr: { checks: [{ name: "test", state: "failure" }] },
       libPr: { checks: [{ name: "test", state: "failure" }, { name: "lint", state: "failure" }] },
     });
@@ -1487,7 +1665,40 @@ describe("assessTransit judges a transit from its items to the landing", () => {
   test("assessTransit enforces strict Ordered 2PL, lock-held conflict fix, behind/settling waits, dynamic rank-inversion release, and commit-phase completion", async () => {
     const labelQueue = async () => "label" as const;
     const libPr: Ref = { repo: libRepo, number: 91 };
+    const appSub = sub(8, { body: issueText(true) });
     const lib: IssueData = { ...issueData(22, { body: issueText(true, "acme/lib"), parent: ref }), ref: { repo: libRepo, number: 22 } };
+    const multiAcceptanceBody = [
+      "类型：总体验收",
+      SESSION,
+      "## 目标",
+      "x",
+      "## 组合对象",
+      "- acme/app#8",
+      "- acme/lib#22",
+      "## 影响范围",
+      "- cli",
+      "## 预期结果",
+      "- 结果 1 [新]；经由 acme/app#8 acme/lib#22：提交后可读",
+      "## 依赖关系",
+      "- Depends on: acme/app#8, acme/lib#22",
+    ].join("\n");
+    const multiOutcome = outcomeOf(multiAcceptanceBody, true);
+    const multiPack = packComment(
+      3,
+      checkOf(multiOutcome, proofsFor(multiOutcome).linked, {
+        modeKind: "integration",
+        heads: [
+          { repo, head: TIP, patchId: P2 },
+          { repo: libRepo, head: TIP, patchId: P2 },
+        ],
+      }),
+    );
+    const multiAcceptance = sub(9, { body: multiAcceptanceBody, comments: [multiPack] });
+    const multiTree = {
+      root: issueData(7, { body: TREE_ROOT }),
+      subs: [appSub, lib, multiAcceptance],
+      merged: [8, 22],
+    };
     const behindCalls: string[] = [];
     const trackBehind =
       (byRepo: Readonly<Record<string, number>>) =>
@@ -1497,9 +1708,7 @@ describe("assessTransit judges a transit from its items to the landing", () => {
       };
 
     const bothIdle = await assess({
-      root: issueData(7, { body: NO_CODE }),
-      subs: [lib],
-      merged: [7, 22],
+      ...multiTree,
       queueMode: labelQueue,
       prBehindBy: trackBehind({}),
       pr: { labels: [GHC_LABEL], mergeable: "CONFLICTING" },
@@ -1513,9 +1722,7 @@ describe("assessTransit judges a transit from its items to the landing", () => {
     expect(behindCalls).toEqual([]);
 
     const appQueuedLibIdle = await assess({
-      root: issueData(7, { body: NO_CODE }),
-      subs: [lib],
-      merged: [7, 22],
+      ...multiTree,
       queueMode: labelQueue,
       prBehindBy: trackBehind({}),
       pr: { labels: [GHC_LABEL, MERGE_QUEUE_LABELS.preparing, MERGE_QUEUE_LABELS.ready], mergeable: "CONFLICTING" },
@@ -1529,9 +1736,7 @@ describe("assessTransit judges a transit from its items to the landing", () => {
     expect(behindCalls).toEqual([]);
 
     const appBehindRebasing = await assess({
-      root: issueData(7, { body: NO_CODE }),
-      subs: [lib],
-      merged: [7, 22],
+      ...multiTree,
       queueMode: labelQueue,
       prBehindBy: trackBehind({ "acme/app#90": 2 }),
       pr: {
@@ -1549,9 +1754,7 @@ describe("assessTransit judges a transit from its items to the landing", () => {
     expect(behindCalls).toEqual(["acme/app#90"]);
 
     const appStaleDirty = await assess({
-      root: issueData(7, { body: NO_CODE }),
-      subs: [lib],
-      merged: [7, 22],
+      ...multiTree,
       queueMode: labelQueue,
       prBehindBy: trackBehind({ "acme/app#90": 0 }),
       pr: {
@@ -1568,9 +1771,7 @@ describe("assessTransit judges a transit from its items to the landing", () => {
     });
 
     const appActiveConflict = await assess({
-      root: issueData(7, { body: NO_CODE }),
-      subs: [lib],
-      merged: [7, 22],
+      ...multiTree,
       queueMode: labelQueue,
       prBehindBy: trackBehind({ "acme/app#90": 1 }),
       pr: {
@@ -1588,9 +1789,7 @@ describe("assessTransit judges a transit from its items to the landing", () => {
     }
 
     const rankInversion = await assess({
-      root: issueData(7, { body: NO_CODE }),
-      subs: [lib],
-      merged: [7, 22],
+      ...multiTree,
       queueMode: labelQueue,
       prBehindBy: trackBehind({ "acme/lib#91": 0 }),
       pr: { labels: [GHC_LABEL], ...GREEN },
@@ -1606,9 +1805,7 @@ describe("assessTransit judges a transit from its items to the landing", () => {
     }
 
     const appAlignedLibBegin = await assess({
-      root: issueData(7, { body: NO_CODE }),
-      subs: [lib],
-      merged: [7, 22],
+      ...multiTree,
       queueMode: labelQueue,
       prBehindBy: trackBehind({ "acme/app#90": 0 }),
       pr: {
@@ -1626,9 +1823,7 @@ describe("assessTransit judges a transit from its items to the landing", () => {
     });
 
     const commitPhaseRemainingPrep = await assess({
-      root: issueData(7, { body: NO_CODE }),
-      subs: [lib],
-      merged: [7, 22],
+      ...multiTree,
       queueMode: labelQueue,
       prBehindBy: trackBehind({ "acme/lib#91": 0 }),
       pr: {
@@ -1645,9 +1840,7 @@ describe("assessTransit judges a transit from its items to the landing", () => {
     expect(commitPhaseRemainingPrep.res.kind).toBe("ready_to_land");
 
     const commitPhaseHighHeldWait = await assess({
-      root: issueData(7, { body: NO_CODE }),
-      subs: [lib],
-      merged: [7, 22],
+      ...multiTree,
       queueMode: labelQueue,
       pr: {
         labels: [GHC_LABEL, MERGE_QUEUE_LABELS.actionRequired],
@@ -1665,9 +1858,7 @@ describe("assessTransit judges a transit from its items to the landing", () => {
     });
 
     const commitPhaseAfterHighMerged = await assess({
-      root: issueData(7, { body: NO_CODE }),
-      subs: [lib],
-      merged: [7, 22],
+      ...multiTree,
       mergedRepos: [libRepo],
       queueMode: labelQueue,
       pr: {
@@ -1719,6 +1910,7 @@ describe("assessTransit judges a transit from its items to the landing", () => {
       isTree: true,
       transitBranch: TRANSIT,
       repos: [repo, libRepo],
+      plannedRepos: [repo, libRepo],
       nodes: [],
       integrationNode: null,
       lintErrors: [],
@@ -1854,6 +2046,298 @@ describe("assessTransit judges a transit from its items to the landing", () => {
     expect(created.node.parent).toEqual(ref);
     expect(created.node.targetBase).toBe(TRANSIT);
     expect(created.node.body).toBe(validBody);
+  });
+
+  test("createChildIssue enforces repo boundary for single-issue root, body Repo mismatch, dynamic findings, and allows build-time multi-repo tree creation", async () => {
+    const rootSingle = issueData(7, { body: issueText(false), nodeId: "I_SINGLE_7" });
+    let mutated = false;
+    const rejectDeps = (issues: readonly IssueData[]) => ({
+      getIssue: async (r: Ref) => {
+        const found = issues.find((i) => refKey(i.ref) === refKey(r));
+        if (found === undefined) throw new Error(`missing fixture ${refKey(r)}`);
+        return found;
+      },
+      ensureLabel: async () => {
+        mutated = true;
+      },
+      createIssue: async () => {
+        mutated = true;
+        throw new Error("createIssue must not be called");
+      },
+      attachSubIssue: async () => {
+        mutated = true;
+      },
+    });
+
+    await expect(
+      createChildIssue(
+        { parent: ref, repo, title: "Mismatched body repo", body: issueText(true, "acme/lib") },
+        rejectDeps([rootSingle]),
+      ),
+    ).rejects.toThrow("必须与目标仓库");
+    expect(mutated).toBe(false);
+
+    await expect(
+      createChildIssue(
+        {
+          parent: ref,
+          parentNodeId: "I_SINGLE_7",
+          repo: libRepo,
+          title: "Cross-repo under single root",
+          body: issueText(true, "acme/lib"),
+        },
+        rejectDeps([rootSingle]),
+      ),
+    ).rejects.toThrow("单 issue 根");
+    expect(mutated).toBe(false);
+
+    const plannedOwnerBody = [
+      "角色：owner",
+      "场景：工具行为",
+      SESSION,
+      "## 必须先读",
+      "- acme/app#7",
+      "## 现场",
+      "### 观察 1",
+      "- 入口：x",
+      "- 看到：`a`",
+      "- 本该：b",
+      "## 目标",
+      "x",
+      "## 上下文",
+      "- **Repo**: acme/lib",
+      "- **Anchors**: lib.ts",
+      "## 责任",
+      "x",
+      "## 预期结果",
+      "- 结果 1 [新]：ok",
+      "## 范围边界",
+      "- **不应残留**: 无",
+      "- **不在范围**: 无",
+      "## 影响范围",
+      "- cli",
+      "## 测试形态",
+      "集成",
+      "## 依赖关系",
+      "- Depends on: 无",
+    ].join("\n");
+    const plannedFollowerBody = [
+      "角色：跟随",
+      "场景：工具行为",
+      SESSION,
+      "## 必须先读",
+      "- acme/app#7",
+      "## 现场",
+      "### 观察 1",
+      "- 入口：x",
+      "- 看到：`a`",
+      "- 本该：b",
+      "## 目标",
+      "x",
+      "## 上下文",
+      "- **Repo**: acme/other",
+      "- **Anchors**: other.ts",
+      "## 预期结果",
+      "- 结果 1 [新]：ok",
+      "## 范围边界",
+      "- **不应残留**: 无",
+      "- **不在范围**: 无",
+      "## 影响范围",
+      "- cli",
+      "## 测试形态",
+      "集成",
+      "## 依赖关系",
+      "- Depends on: acme/lib#21",
+    ].join("\n");
+    const plannedMigrationBody = [
+      "角色：迁移",
+      "场景：工具行为",
+      SESSION,
+      "## 必须先读",
+      "- acme/app#7",
+      "## 现场",
+      "### 观察 1",
+      "- 入口：x",
+      "- 看到：`a`",
+      "- 本该：b",
+      "## 目标",
+      "x",
+      "## 上下文",
+      "- **Repo**: acme/lib",
+      "- **Anchors**: mig.ts",
+      "## 预期结果",
+      "- 结果 1 [新]：ok",
+      "## 范围边界",
+      "- **不应残留**: 无",
+      "- **不在范围**: 无",
+      "## 影响范围",
+      "- cli",
+      "## 测试形态",
+      "集成",
+    ].join("\n");
+    const integBody = [
+      "类型：总体验收",
+      SESSION,
+      "## 目标",
+      "x",
+      "## 组合对象",
+      "- acme/lib#21",
+      "## 影响范围",
+      "- cli",
+      "## 预期结果",
+      "- 结果 1 [新]；经由 acme/lib#21：ok",
+      "## 依赖关系",
+      "- Depends on: acme/lib#21",
+    ].join("\n");
+
+    const ownerInLib: IssueData = {
+      ...issueData(21, { body: plannedOwnerBody, parent: ref }),
+      ref: { repo: libRepo, number: 21 },
+    };
+    const rootCauseTree = issueData(7, {
+      body: "树形：根因扩散\n",
+      nodeId: "I_TREE_7",
+      subIssues: [{ ref: ownerInLib.ref, state: "OPEN", title: ownerInLib.title }],
+    });
+
+    await expect(
+      createChildIssue(
+        {
+          parent: ref,
+          parentNodeId: "I_TREE_7",
+          repo: otherRepo,
+          title: "Out-of-plan dynamic finding",
+          body: issueText(true, "acme/other"),
+        },
+        rejectDeps([rootCauseTree, ownerInLib]),
+      ),
+    ).rejects.toThrow("禁止挂入本树");
+    expect(mutated).toBe(false);
+
+    const allowDeps = (issues: readonly IssueData[]) => {
+      const created: string[] = [];
+      let nextNum = 50;
+      return {
+        created,
+        deps: {
+          getIssue: async (r: Ref) => {
+            const found = issues.find((i) => refKey(i.ref) === refKey(r));
+            if (found === undefined) throw new Error(`missing fixture ${refKey(r)}`);
+            return found;
+          },
+          ensureLabel: async () => {},
+          createIssue: async (r: Repo, title: string) => {
+            nextNum += 1;
+            created.push(`${r.owner}/${r.name}:${title}`);
+            return { ref: { repo: r, number: nextNum }, nodeId: `I_${nextNum}`, url: `https://github.com/${r.owner}/${r.name}/issues/${nextNum}` };
+          },
+          attachSubIssue: async () => {},
+        },
+      };
+    };
+
+    const inPlanRun = allowDeps([rootCauseTree, ownerInLib]);
+    await createChildIssue(
+      { parent: ref, repo: libRepo, title: "In-plan dynamic finding", body: issueText(true, "acme/lib") },
+      inPlanRun.deps,
+    );
+    expect(inPlanRun.created).toEqual(["acme/lib:In-plan dynamic finding"]);
+
+    const emptyRootCauseTree = issueData(7, { body: "树形：根因扩散\n", nodeId: "I_TREE_7" });
+    const extChangeTree = issueData(7, { body: "树形：外部变更\n", nodeId: "I_TREE_7" });
+    const groupedFindingTree = issueData(7, { body: "树形：发现成组\n", nodeId: "I_TREE_7" });
+
+    const buildRun = allowDeps([emptyRootCauseTree]);
+    await createChildIssue({ parent: ref, repo: libRepo, title: "Owner in lib", body: plannedOwnerBody }, buildRun.deps);
+    await createChildIssue({ parent: ref, repo: otherRepo, title: "Follower in other", body: plannedFollowerBody }, buildRun.deps);
+    await createChildIssue({ parent: ref, repo: libRepo, title: "Acceptance in lib", body: integBody }, buildRun.deps);
+    expect(buildRun.created).toEqual([
+      "acme/lib:Owner in lib",
+      "acme/other:Follower in other",
+      "acme/lib:Acceptance in lib",
+    ]);
+
+    const migrationRun = allowDeps([extChangeTree]);
+    await createChildIssue({ parent: ref, repo: libRepo, title: "Migration in lib", body: plannedMigrationBody }, migrationRun.deps);
+    expect(migrationRun.created).toEqual(["acme/lib:Migration in lib"]);
+
+    const groupedRun = allowDeps([groupedFindingTree]);
+    await createChildIssue({ parent: ref, repo: libRepo, title: "Grouped finding in lib", body: issueText(true, "acme/lib") }, groupedRun.deps);
+    expect(groupedRun.created).toEqual(["acme/lib:Grouped finding in lib"]);
+  });
+
+  test("createManagedIssue rejects standalone Repo mismatch and forbidDependsOn cycles offline, while creating valid standalone issues", async () => {
+    let ghCalled = false;
+    const rejectDeps = {
+      getIssue: async () => {
+        ghCalled = true;
+        throw new Error("should not call getIssue");
+      },
+      ensureLabel: async () => {
+        ghCalled = true;
+      },
+      createIssue: async () => {
+        ghCalled = true;
+        throw new Error("should not call createIssue");
+      },
+      attachSubIssue: async () => {
+        ghCalled = true;
+      },
+    };
+
+    await expect(
+      createManagedIssue(
+        { repo: libRepo, title: "Mismatch standalone", body: issueText(false, "acme/app"), parent: null },
+        rejectDeps,
+      ),
+    ).rejects.toThrow("必须与目标仓库");
+    expect(ghCalled).toBe(false);
+
+    const cyclicBody = `${issueText(false, "acme/lib")}\n## 依赖关系\n- Depends on: Acme/App#7\n`;
+    await expect(
+      createManagedIssue(
+        {
+          repo: libRepo,
+          title: "Cyclic upstream bug",
+          body: cyclicBody,
+          parent: null,
+          forbidDependsOn: new Set(["acme/app#7", "acme/app#21"]),
+        },
+        rejectDeps,
+      ),
+    ).rejects.toThrow("禁止反向依赖");
+    expect(ghCalled).toBe(false);
+
+    const calls: string[] = [];
+    const validBody = `${issueText(false, "acme/lib")}\n## 依赖关系\n- Depends on: ext/core#3\n`;
+    const created = await createManagedIssue(
+      {
+        repo: libRepo,
+        title: "Upstream bug",
+        body: validBody,
+        parent: null,
+        forbidDependsOn: new Set(["acme/app#7"]),
+      },
+      {
+        getIssue: async () => {
+          throw new Error("should not call getIssue");
+        },
+        ensureLabel: async (r, label) => {
+          calls.push(`ensureLabel:${r.owner}/${r.name}:${label}`);
+        },
+        createIssue: async (r, title, _body, labels) => {
+          calls.push(`createIssue:${r.owner}/${r.name}:${title}:${labels.join(",")}`);
+          return { ref: { repo: r, number: 42 }, nodeId: "I_42", url: "https://github.com/acme/lib/issues/42" };
+        },
+        attachSubIssue: async () => {
+          throw new Error("should not call attachSubIssue for standalone");
+        },
+      },
+    );
+    expect(calls).toEqual(["ensureLabel:acme/lib:ghc", "createIssue:acme/lib:Upstream bug:ghc"]);
+    expect(created.issue.ref).toEqual({ repo: libRepo, number: 42 });
+    expect(created.issue.parent).toBeNull();
+    expect(created.node?.codeRepo).toEqual(libRepo);
   });
 
   test("openDeliveryPr validates Closes and body sections before calling GitHub, then creates or updates PR with ghc label", async () => {

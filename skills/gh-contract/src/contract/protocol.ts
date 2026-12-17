@@ -39,6 +39,7 @@ export type TallyGraph = {
   readonly isTree: boolean;
   readonly transitBranch: string;
   readonly repos: readonly Repo[];
+  readonly plannedRepos: readonly Repo[];
   readonly nodes: readonly TallyNodeSpec[];
   readonly integrationNode: TallyNodeSpec | null;
   readonly lintErrors: readonly string[];

@@ -19,8 +19,9 @@ import {
   repoDefaultBranch,
   repoMergeQueueMode,
 } from "./github.ts";
-import { codeRepo, type IssueBody, isRootText, outcomesDigest, parseIssue } from "./issue.ts";
-import { formatDiagnostic } from "./lint.ts";
+import { codeRepo, type IssueBody, isRootText, issueKindOf, outcomesDigest, parseIssue, shapeOf } from "./issue.ts";
+import { formatDiagnostic, isDynamicFindingChild, plannedReposOfTree } from "./lint.ts";
+import { parseDoc } from "./markdown.ts";
 import { type Diagnostic, err } from "./model.ts";
 import { type CommandStatus, type JsonEnvelope, writeJson } from "./output.ts";
 import { type PatchId, type PatchIds, patchIdsOfDiff, prPatchIds } from "./patch.ts";
@@ -345,9 +346,57 @@ export async function treeStatus(rootRef: Ref, deps: TreeDeps = TREE_DEPS, opts:
   const repos: Repo[] = [rootRepo];
   let integration: { data: IssueData; heads: readonly PackHead[] | null; composed: readonly Ref[] } | null = null;
   const items: IssueData[] = isTree ? [] : [root];
+  const subDataList: IssueData[] = [];
   for (const s of root.subIssues) {
-    const data = await deps.getIssue(s.ref);
+    subDataList.push(await deps.getIssue(s.ref));
+  }
+  const rootShape = isTree ? shapeOf(root.body) : null;
+  const plannedRepos: readonly Repo[] = isTree
+    ? plannedReposOfTree(
+        rootRepo,
+        rootShape,
+        subDataList.map((data) => ({ repo: data.ref.repo, text: data.body })),
+      )
+    : [rootRepo];
+  const invalidCrossRepoKeys = new Set<string>();
+  for (const data of subDataList) {
     const p = isTree ? parseIssue(data.body, { repo: data.ref.repo, hasParent: true }) : null;
+    if (!isTree) {
+      const childCodeRepo = codeRepo(data.body, data.ref.repo);
+      if (!sameRepo(data.ref.repo, rootRepo) || !sameRepo(childCodeRepo, rootRepo)) {
+        invalidCrossRepoKeys.add(refKey(data.ref));
+        d.push(
+          err(
+            refKey(data.ref),
+            `单 issue 根（${rootKey}，代码仓 ${repoKey(rootRepo)}）禁止挂载跨仓 sub-issue（所在仓 ${repoKey(data.ref.repo)}，代码仓 ${repoKey(childCodeRepo)}）`,
+          ),
+        );
+      }
+      items.push(data);
+      continue;
+    }
+    const childKind = p?.value?.kind ?? issueKindOf(parseDoc(data.body)).kind;
+    if (isDynamicFindingChild(rootShape, childKind, data.body)) {
+      const childCodeRepo = codeRepo(data.body, data.ref.repo);
+      if (!sameRepo(data.ref.repo, childCodeRepo)) {
+        invalidCrossRepoKeys.add(refKey(data.ref));
+        d.push(
+          err(
+            refKey(data.ref),
+            `运行时动态发现单的上下文 **Repo**（${repoKey(childCodeRepo)}）必须与所在仓（${repoKey(data.ref.repo)}）一致`,
+          ),
+        );
+      }
+      if (!plannedRepos.some((r) => sameRepo(r, childCodeRepo))) {
+        invalidCrossRepoKeys.add(refKey(data.ref));
+        d.push(
+          err(
+            refKey(data.ref),
+            `运行时动态发现单禁止跨仓挂入未计划仓库 ${repoKey(childCodeRepo)}（本树计划仓库：${plannedRepos.map(repoKey).join("、")}）`,
+          ),
+        );
+      }
+    }
     if (p?.value?.kind !== "integration") {
       items.push(data);
       continue;
@@ -360,10 +409,10 @@ export async function treeStatus(rootRef: Ref, deps: TreeDeps = TREE_DEPS, opts:
     });
     const latest = packs.at(-1);
     if (!opts.deferEvidence) {
-      if (latest === undefined) d.push(err(refKey(s.ref), "总体验收 issue 上没有证据包：先 ghc ev publish 该 issue"));
+      if (latest === undefined) d.push(err(refKey(data.ref), "总体验收 issue 上没有证据包：先 ghc ev publish 该 issue"));
       else {
-        if (!packComplete(latest.pack)) d.push(err(refKey(s.ref), `最新证据包不齐全：${latest.url}`));
-        if (latest.pack.outcomesRev !== outcomesDigest(p.value.outcomes)) d.push(err(refKey(s.ref), `最新证据包采集之后预期结果的文字改过：${latest.url}`));
+        if (!packComplete(latest.pack)) d.push(err(refKey(data.ref), `最新证据包不齐全：${latest.url}`));
+        if (latest.pack.outcomesRev !== outcomesDigest(p.value.outcomes)) d.push(err(refKey(data.ref), `最新证据包采集之后预期结果的文字改过：${latest.url}`));
       }
     }
     integration = { data, heads: latest?.pack.heads ?? null, composed: p.value.composed };
@@ -371,11 +420,13 @@ export async function treeStatus(rootRef: Ref, deps: TreeDeps = TREE_DEPS, opts:
   if (isTree && integration === null) d.push(err(rootKey, "树里没有总体验收 issue"));
   for (const data of items) {
     if (data.state === "CLOSED") continue;
+    if (invalidCrossRepoKeys.has(refKey(data.ref))) continue;
     const m = await deps.transitMerge(data, cache);
-    // Composed children without a transit merge are already reported by the integration check.
     if (m === null) {
       if (!integration?.composed.some((r) => sameRef(r, data.ref))) d.push(err(refKey(data.ref), `还没有合入 ${transit} 的 PR`));
-    } else if (!repos.some((r) => sameRepo(r, m.ref.repo))) repos.push(m.ref.repo);
+    } else if (plannedRepos.some((r) => sameRepo(r, m.ref.repo)) && !repos.some((r) => sameRepo(r, m.ref.repo))) {
+      repos.push(m.ref.repo);
+    }
   }
   const treePrs: { repo: Repo; pr: Ref }[] = [];
   const transitTips: { repo: Repo; head: string }[] = [];

@@ -28,9 +28,9 @@ import {
   prsFrom,
   removeLabel,
 } from "../github.ts";
-import { codeRepo, type IssueBody, isRootText, outcomesDigest, parseIssue, parseRoot } from "../issue.ts";
+import { codeRepo, type IssueBody, isRootText, outcomesDigest, parseIssue, parseRoot, shapeOf } from "../issue.ts";
 import { type LandOutcome, landPrDetailed, type TreeLandOutcome, landTreeDetailed } from "../land.ts";
-import { checkTree } from "../lint.ts";
+import { checkTree, isDynamicFindingChild, plannedReposOfTree } from "../lint.ts";
 import { packCoverage, packCoverageProblem, TREE_DEPS, type TreeDeps, type TreeStatus, transitPackProblems, treeStatus } from "../merge.ts";
 import { missingTreePrCloses, type OpenedTreePr, openTreePrs, type SyncedTreePrCloses, syncTreePrCloses } from "../tree-pr.ts";
 import { type Diagnostic, err, proofOf } from "../model.ts";
@@ -237,13 +237,20 @@ export async function loadTallyGraph(rootRef: Ref, deps: GraphDeps = GRAPH_DEPS,
     for (const d of parsed.diagnostics) {
       if (d.severity === "error") lintErrors.push(`${d.where}: ${d.message}`);
     }
-    for (const child of children) {
+    const rootSpec = nodeSpecOf(rootIssue);
+    for (const [i, child] of children.entries()) {
       const childParsed = parseIssue(child.body, { repo: child.ref.repo, hasParent: true });
       for (const d of childParsed.diagnostics) {
         if (d.severity === "error") lintErrors.push(`${refKey(child.ref)} ${d.where}: ${d.message}`);
       }
+      const childSpec = childSpecs[i]!;
+      if (!sameRepo(child.ref.repo, rootSpec.codeRepo) || !sameRepo(childSpec.codeRepo, rootSpec.codeRepo)) {
+        lintErrors.push(
+          `${refKey(child.ref)}: 单 issue 根（${rootKey}，代码仓 ${repoKey(rootSpec.codeRepo)}）禁止挂载跨仓 sub-issue（所在仓 ${repoKey(child.ref.repo)}，代码仓 ${repoKey(childSpec.codeRepo)}）`,
+        );
+      }
     }
-    const rootSpec = nodeSpecOf(rootIssue);
+    const plannedRepos: readonly Repo[] = [rootSpec.codeRepo];
     return {
       root: rootIssue.ref,
       rootKey,
@@ -254,7 +261,8 @@ export async function loadTallyGraph(rootRef: Ref, deps: GraphDeps = GRAPH_DEPS,
       rootDependsOn: rootSpec.dependsOn,
       isTree: false,
       transitBranch: treeBranch(rootIssue.ref),
-      repos: reposOf(rootSpec.codeRepo, childSpecs),
+      repos: plannedRepos,
+      plannedRepos,
       nodes: [rootSpec, ...childSpecs],
       integrationNode: null,
       lintErrors,
@@ -270,6 +278,18 @@ export async function loadTallyGraph(rootRef: Ref, deps: GraphDeps = GRAPH_DEPS,
   for (const d of treeChecked.diagnostics) {
     if (d.severity === "error") lintErrors.push(`${d.where}: ${d.message}`);
   }
+  const shape = rootParsed.value?.shape ?? null;
+  const plannedRepos = plannedReposOfTree(
+    rootIssue.ref.repo,
+    shape,
+    children.map((child) => ({ repo: child.ref.repo, text: child.body })),
+  );
+  const legalChildSpecs = childSpecs.filter((spec, i) => {
+    const child = children[i]!;
+    const kind = spec.kind === "no_code" ? "no-code" : spec.kind;
+    if (!isDynamicFindingChild(shape, kind, child.body)) return true;
+    return sameRepo(child.ref.repo, spec.codeRepo) && plannedRepos.some((r) => sameRepo(r, spec.codeRepo));
+  });
   return {
     root: rootIssue.ref,
     rootKey,
@@ -280,7 +300,8 @@ export async function loadTallyGraph(rootRef: Ref, deps: GraphDeps = GRAPH_DEPS,
     rootDependsOn: rootParsed.value?.deps.dependsOn ?? [],
     isTree: true,
     transitBranch: treeBranch(rootIssue.ref),
-    repos: reposOf(rootIssue.ref.repo, childSpecs),
+    repos: reposOf(rootIssue.ref.repo, legalChildSpecs),
+    plannedRepos,
     nodes: childSpecs,
     integrationNode: childSpecs.find((n) => n.kind === "integration") ?? null,
     lintErrors,
@@ -1411,7 +1432,49 @@ export async function createChildIssue(
       nextSteps: ["按 ghc template --role <角色> --scene <场景> 补齐正文后重试"],
     });
   }
-  const parentNodeId = input.parentNodeId ?? (await deps.getIssue(input.parent)).nodeId;
+  const declaredRepo = codeRepo(input.body, input.repo);
+  if (!sameRepo(declaredRepo, input.repo)) {
+    throw new UsageError(
+      `child issue 上下文 **Repo**（${repoKey(declaredRepo)}）必须与目标仓库（${repoKey(input.repo)}）一致`,
+      {
+        nextSteps: [`将正文 ## 上下文 的 **Repo** 改为 ${repoKey(input.repo)}，或在目标仓创建独立顶层 issue`],
+      },
+    );
+  }
+  let parentIssue: IssueData | null = null;
+  if (!sameRepo(input.repo, input.parent.repo)) {
+    parentIssue = await deps.getIssue(input.parent);
+    if (!isRootText(parentIssue.body)) {
+      const parentCodeRepo = codeRepo(parentIssue.body, parentIssue.ref.repo);
+      if (!sameRepo(input.repo, parentCodeRepo)) {
+        throw new UsageError(
+          `单 issue 根（${refKey(input.parent)}，代码仓 ${repoKey(parentCodeRepo)}）禁止挂载跨仓 sub-issue（目标仓 ${repoKey(input.repo)}）；请在 ${repoKey(input.repo)} 创建独立顶层 issue 并通过 Depends on 等待`,
+          {
+            nextSteps: [`在 ${repoKey(input.repo)} 使用独立 issue 模板创建 parent=null 的顶层受管 issue`],
+          },
+        );
+      }
+    } else {
+      const parentShape = shapeOf(parentIssue.body);
+      if (isDynamicFindingChild(parentShape, parsed.value.kind, input.body)) {
+        const existingSubs = await Promise.all(parentIssue.subIssues.map((s) => deps.getIssue(s.ref)));
+        const plannedRepos = plannedReposOfTree(
+          parentIssue.ref.repo,
+          parentShape,
+          existingSubs.map((s) => ({ repo: s.ref.repo, text: s.body })),
+        );
+        if (!plannedRepos.some((r) => sameRepo(r, input.repo))) {
+          throw new UsageError(
+            `运行时发现的树外跨仓 bug（${repoKey(input.repo)}）禁止挂入本树 ${refKey(input.parent)}（本树计划仓库：${plannedRepos.map(repoKey).join("、")}）；请在 ${repoKey(input.repo)} 创建独立顶层 issue 并通过 Depends on 等待`,
+            {
+              nextSteps: [`在 ${repoKey(input.repo)} 使用独立 issue 模板创建 parent=null 的顶层受管 issue`],
+            },
+          );
+        }
+      }
+    }
+  }
+  const parentNodeId = input.parentNodeId ?? parentIssue?.nodeId ?? (await deps.getIssue(input.parent)).nodeId;
   await deps.ensureLabel(input.repo, GHC_LABEL);
   const created = await deps.createIssue(input.repo, title, input.body, [GHC_LABEL]);
   await deps.attachSubIssue(parentNodeId, created.nodeId);
@@ -1439,6 +1502,7 @@ export type CreateManagedIssueInput = {
   readonly title: string;
   readonly body: string;
   readonly parent?: Ref | null;
+  readonly forbidDependsOn?: ReadonlySet<string>;
 };
 
 export async function createManagedIssue(
@@ -1452,9 +1516,9 @@ export async function createManagedIssue(
   if (title === "") throw new UsageError("issue title 不能为空");
   if (input.body.trim() === "") throw new UsageError("issue body 不能为空");
   const isRoot = isRootText(input.body);
-  const diags = isRoot
-    ? parseRoot(input.body, input.repo).diagnostics
-    : parseIssue(input.body, { repo: input.repo, hasParent: false }).diagnostics;
+  const parsedRoot = isRoot ? parseRoot(input.body, input.repo) : null;
+  const parsedIssue = isRoot ? null : parseIssue(input.body, { repo: input.repo, hasParent: false });
+  const diags = parsedRoot !== null ? parsedRoot.diagnostics : (parsedIssue?.diagnostics ?? []);
   const errors = diags.filter((d) => d.severity === "error");
   if (errors.length > 0) {
     const diagnostics = errors.map((d) => `${d.where}: ${d.message}`);
@@ -1462,6 +1526,30 @@ export async function createManagedIssue(
       diagnostics,
       nextSteps: ["按 ghc template 修正正文并通过 ghc lint --file 检查后重试"],
     });
+  }
+  if (!isRoot) {
+    const declaredRepo = codeRepo(input.body, input.repo);
+    if (!sameRepo(declaredRepo, input.repo)) {
+      throw new UsageError(
+        `issue 上下文 **Repo**（${repoKey(declaredRepo)}）必须与目标仓库（${repoKey(input.repo)}）一致`,
+        {
+          nextSteps: [`将正文 ## 上下文 的 **Repo** 改为 ${repoKey(input.repo)}`],
+        },
+      );
+    }
+  }
+  if (input.forbidDependsOn !== undefined && input.forbidDependsOn.size > 0) {
+    const forbidden = new Set<string>([...input.forbidDependsOn].map((k) => k.trim().toLowerCase()));
+    const dependsOn = parsedRoot !== null ? (parsedRoot.value?.deps.dependsOn ?? []) : (parsedIssue?.value?.deps.dependsOn ?? []);
+    const cyclic = dependsOn.filter((dep) => forbidden.has(refKey(dep).toLowerCase()));
+    if (cyclic.length > 0) {
+      throw new UsageError(
+        `禁止反向依赖当前发现任务或同树节点（Depends on 命中禁止列表：${cyclic.map(refKey).join("、")}），避免形成依赖环`,
+        {
+          nextSteps: ["从 ## 依赖关系 移除指向发现方任务的 Depends on；如需溯源，在 ## 原始意图 或 ## 现场 以散文提及"],
+        },
+      );
+    }
   }
   await deps.ensureLabel(input.repo, GHC_LABEL);
   const created = await deps.createIssue(input.repo, title, input.body, [GHC_LABEL]);

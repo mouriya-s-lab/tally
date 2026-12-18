@@ -1072,11 +1072,11 @@ describe("agenda daemon with real git, store, seat host and an omp rpc peer", ()
 	}, 60_000);
 
 	test("hidden tally-conductor metadata links cross-repo workspace siblings and env for omp seats without touching the workspace on cleanup", async () => {
-		const r = rig("pepgent-workspace-siblings", "submit");
-		const ws = join(r.dir, "pepgent-ws");
-		const wsDesign = join(ws, "pepgent-design");
-		const wsStore = join(ws, "pepgent-soroi-store");
-		const wsSelf = join(ws, "pepgent-app");
+		const r = rig("acme-workspace-siblings", "submit");
+		const ws = join(r.dir, "acme-ws");
+		const wsDesign = join(ws, "acme-design");
+		const wsStore = join(ws, "acme-store");
+		const wsSelf = join(ws, "acme-app");
 		mkdirSync(join(wsDesign, "traces"), { recursive: true });
 		mkdirSync(join(wsStore, "src"), { recursive: true });
 		mkdirSync(wsSelf, { recursive: true });
@@ -1087,14 +1087,14 @@ describe("agenda daemon with real git, store, seat host and an omp rpc peer", ()
 
 		for (const [dirPath, url] of [
 			[wsDesign, "https://github.com/acme/design.git"],
-			[wsStore, "git@github.com:acme/soroi-store.git"],
+			[wsStore, "git@github.com:acme/store.git"],
 			[wsSelf, "https://github.com/acme/app.git"],
 		] as const) {
 			git(dirPath, "init", "--quiet", "-b", "main");
 			git(dirPath, "remote", "add", "origin", url);
 		}
 
-		const hiddenBody = ["<!-- tally-conductor", `workspace: ${ws}`, "env:", `  PEPGENT_DESIGN_DIR: ${wsDesign}`, "-->"].join("\n");
+		const hiddenBody = ["<!-- tally-conductor", `workspace: ${ws}`, "env:", `  ACME_DESIGN_DIR: ${wsDesign}`, "-->"].join("\n");
 		const wsGraph: TallyGraph = { ...graph, rootBody: hiddenBody };
 		const port = contract({
 			loadGraph: async () => wsGraph,
@@ -1106,11 +1106,11 @@ describe("agenda daemon with real git, store, seat host and an omp rpc peer", ()
 		const result = await run(r, spec.ref, port);
 		expect(result.state.status).toBe("completed");
 		const [deliver] = r.entries();
-		expect(deliver?.env?.PEPGENT_DESIGN_DIR).toBe(wsDesign);
+		expect(deliver?.env?.ACME_DESIGN_DIR).toBe(wsDesign);
 		expect(deliver?.siblings).toContain("AGENTS.md");
-		expect(deliver?.siblings).toContain("pepgent-design");
-		expect(deliver?.siblings).toContain("pepgent-soroi-store");
-		expect(deliver?.siblings).not.toContain("pepgent-app");
+		expect(deliver?.siblings).toContain("acme-design");
+		expect(deliver?.siblings).toContain("acme-store");
+		expect(deliver?.siblings).not.toContain("acme-app");
 		expect(existsSync(join(ws, "AGENTS.md"))).toBe(true);
 		expect(existsSync(join(wsDesign, "traces", "manifest.json"))).toBe(true);
 		expect(existsSync(join(wsStore, "src", "contract.ts"))).toBe(true);
@@ -1697,7 +1697,7 @@ process.exit(res.ok ? res.value.exitCode : 1);
 				reference: "acme/app#7",
 				dataDir: r.dataDir,
 				cliEntry,
-				extraArgs: ["--workspace", "/tmp/demo-ws", "--env", "PEPGENT_DESIGN_DIR=/tmp/demo-design"],
+				extraArgs: ["--workspace", "/tmp/demo-ws", "--env", "ACME_DESIGN_DIR=/tmp/demo-design"],
 			});
 			expect(started.kind).toBe("started");
 			const agendaId = agendaIdForRef(spec.ref);
@@ -1730,7 +1730,7 @@ process.exit(res.ok ? res.value.exitCode : 1);
 			expect(pausedState.value.pausedAt).not.toBeNull();
 			expect(pausedState.value.activeSeats).toEqual({});
 			expect(pausedState.value.launch.workspace).toBe("/tmp/demo-ws");
-			expect(pausedState.value.launch.env).toEqual({ PEPGENT_DESIGN_DIR: "/tmp/demo-design" });
+			expect(pausedState.value.launch.env).toEqual({ ACME_DESIGN_DIR: "/tmp/demo-design" });
 			expect(pausedState.value.items["acme/app#7"]?.reviewCycles).toBe(1);
 			expect(pausedState.value.items["acme/app#7"]?.prRef).toEqual(ref(12));
 			expect(pausedState.value.items["acme/app#7"]?.runs).toBeNull();
@@ -3216,7 +3216,7 @@ for await (const chunk of Bun.stdin.stream()) {
 			contract: port,
 			seatHost: r.seatHost(),
 			worktrees: r.worktrees,
-			launch: { ...EMPTY_LAUNCH, env: { PEPGENT_DESIGN_DIR: "/design/path", EXTRA_FLAG: "1" } },
+			launch: { ...EMPTY_LAUNCH, env: { ACME_DESIGN_DIR: "/design/path", EXTRA_FLAG: "1" } },
 			log: () => {},
 		});
 		expect(res.ok).toBe(true);
@@ -3226,7 +3226,7 @@ for await (const chunk of Bun.stdin.stream()) {
 		expect(observed.opts?.staleOnly).toBe(true);
 		expect(observed.opts?.timeoutSeconds).toBe(900);
 		expect(observed.opts?.env).toEqual({
-			PEPGENT_DESIGN_DIR: "/design/path",
+			ACME_DESIGN_DIR: "/design/path",
 			EXTRA_FLAG: "1",
 			TALLY_AGENDA_ROOT: "acme/app#1",
 			TALLY_HELD_RESOURCES: "",
@@ -3301,7 +3301,7 @@ for await (const chunk of Bun.stdin.stream()) {
 		expect(postLandRes.events.some((e) => e.kind === "daemon_completed")).toBe(true);
 	}, 60_000);
 
-	test("single-repo Pepgent/e2e#6 regression: blocks cross-repo tally_file_issue, allows tally_file_upstream_issue with dedup/permission guidance/pool enqueue, and parks on wait_upstream and submit fallback with lock release", async () => {
+	test("single-repo acme/e2e#6 regression: blocks cross-repo tally_file_issue, allows tally_file_upstream_issue with dedup/permission guidance/pool enqueue, and parks on wait_upstream and submit fallback with lock release", async () => {
 		const writeScriptedOmp = (
 			dir: string,
 			fileName: string,
@@ -3386,7 +3386,7 @@ for await (const chunk of Bun.stdin.stream()) {
 		const otherRepo: Repo = { owner: "acme", name: "other" };
 		const rDeliver = rig("e2e6-deliver-upstream", "submit");
 		const deliverSpec = node(7, {
-			body: "<!-- tally-conductor\nresources:\n  - soroic:acceptance\n-->\n",
+			body: "<!-- tally-conductor\nresources:\n  - testbed:acceptance\n-->\n",
 		});
 		const deliverGraph: TallyGraph = {
 			...standaloneGraph(deliverSpec),
@@ -3520,7 +3520,7 @@ for await (const chunk of Bun.stdin.stream()) {
 		expect(upEntry?.launch.env).toEqual({ BASE_ENV: "yes", UPSTREAM_ONLY: "1" });
 		expect(discEntry).toBeDefined();
 		expect(discEntry?.after).toEqual(["acme/other#22"]);
-		expect(discEntry?.resources).toEqual(["soroic:acceptance"]);
+		expect(discEntry?.resources).toEqual(["testbed:acceptance"]);
 
 		const rAcc = rig("e2e6-acceptance-submit-fallback", "submit");
 		rAcc.pushBranch(transitBranch, "transit.txt");
@@ -3997,7 +3997,7 @@ for await (const chunk of Bun.stdin.stream()) {
 	test("tally_wait_upstream auto-promotes eligible open standalone managed issues to bug and enqueues with priority without inheriting discoverer resources", async () => {
 		const r = rig("wait-upstream-promote-bug", "submit");
 		const discovererSpec = node(7, {
-			body: "<!-- tally-conductor\nresources:\n  - soroic:acceptance\n-->\n",
+			body: "<!-- tally-conductor\nresources:\n  - testbed:acceptance\n-->\n",
 		});
 		const discovererGraph: TallyGraph = {
 			...standaloneGraph(discovererSpec),
@@ -4294,8 +4294,8 @@ for await (const chunk of Bun.stdin.stream()) {
 				args: {
 					repo: "acme/other",
 					title: "Testbed bug plain",
-					body: "## 原始意图\n\nNeeds soroic.",
-					resources: ["soroic:acceptance"],
+					body: "## 原始意图\n\nNeeds testbed.",
+					resources: ["testbed:acceptance"],
 				},
 			},
 			{
@@ -4305,7 +4305,7 @@ for await (const chunk of Bun.stdin.stream()) {
 					repo: "acme/other",
 					title: "Testbed bug with meta",
 					body: '## 原始意图\n\nHas env.\n\n<!-- tally-conductor\nenv:\n  FOO: "bar"\n-->',
-					resources: ["soroic:acceptance"],
+					resources: ["testbed:acceptance"],
 				},
 			},
 			{
@@ -4334,7 +4334,7 @@ for await (const chunk of Bun.stdin.stream()) {
 				args: {
 					issues: ["acme/other#90"],
 					reason: "wait with monotonic resource union",
-					resources: ["soroic:acceptance"],
+					resources: ["testbed:acceptance"],
 				},
 			},
 		]);
@@ -4382,9 +4382,9 @@ for await (const chunk of Bun.stdin.stream()) {
 			policy,
 			contract: port,
 			seatHost: r.seatHost(script.bin),
-			resources: ["soroic:acceptance"],
+			resources: ["testbed:acceptance"],
 			repoResources: {
-				[repoKey(deployRepo)]: ["soroic:acceptance"],
+				[repoKey(deployRepo)]: ["testbed:acceptance"],
 				[repoKey(otherRepo)]: ["repo-default:acceptance"],
 			},
 			log: () => {},
@@ -4393,51 +4393,51 @@ for await (const chunk of Bun.stdin.stream()) {
 		if (!res.ok) throw new Error(res.error);
 		expect(res.value.exitCode).toBe(0);
 		expect(res.value.state.status).toBe("waiting_external_deps");
-		expect(res.value.state.resources).toEqual(["soroic:acceptance"]);
+		expect(res.value.state.resources).toEqual(["testbed:acceptance"]);
 		expect(res.value.state.transit.upstreamIssuesFiled).toBe(4);
 
 		const trace = JSON.parse(readFileSync(script.tracePath, "utf8")) as Array<{ id: string; isError: boolean; text: string }>;
 		expect(trace.every((t) => !t.isError)).toBe(true);
 		const seatCtx = JSON.parse(trace[0]!.text) as { resources: string[]; heldResources: string[] };
-		expect(seatCtx.resources).toEqual(["soroic:acceptance"]);
+		expect(seatCtx.resources).toEqual(["testbed:acceptance"]);
 		expect(seatCtx.heldResources).toEqual([]);
 
 		const r1 = JSON.parse(trace[1]!.text) as { issueKey: string; resources: string[]; notice: string };
-		expect(r1.resources).toEqual(["soroic:acceptance", "repo-default:acceptance"]);
+		expect(r1.resources).toEqual(["testbed:acceptance", "repo-default:acceptance"]);
 		expect(r1.notice).toContain("tally_wait_upstream");
 		const body1 = createdBodies.get(r1.issueKey) ?? "";
 		const parsed1 = parseIssueConductorMeta(body1);
-		expect(parsed1.ok && parsed1.value?.resources).toEqual(["soroic:acceptance", "repo-default:acceptance"]);
+		expect(parsed1.ok && parsed1.value?.resources).toEqual(["testbed:acceptance", "repo-default:acceptance"]);
 
 		const r2 = JSON.parse(trace[2]!.text) as { issueKey: string };
 		const body2 = createdBodies.get(r2.issueKey) ?? "";
 		const parsed2 = parseIssueConductorMeta(body2);
 		expect(parsed2.ok && parsed2.value?.env).toEqual({ FOO: "bar" });
-		expect(parsed2.ok && parsed2.value?.resources).toEqual(["soroic:acceptance", "repo-default:acceptance"]);
+		expect(parsed2.ok && parsed2.value?.resources).toEqual(["testbed:acceptance", "repo-default:acceptance"]);
 
 		const r3 = JSON.parse(trace[3]!.text) as { issueKey: string; resources: string[] };
 		expect(r3.resources).toEqual([]);
 		expect(createdBodies.get(r3.issueKey)).not.toContain("tally-conductor");
 
 		const r4 = JSON.parse(trace[4]!.text) as { issueKey: string; resources: string[] };
-		expect(r4.resources).toEqual(["soroic:acceptance"]);
+		expect(r4.resources).toEqual(["testbed:acceptance"]);
 		const parsed4 = parseIssueConductorMeta(createdBodies.get(r4.issueKey) ?? "");
-		expect(parsed4.ok && parsed4.value?.resources).toEqual(["soroic:acceptance"]);
+		expect(parsed4.ok && parsed4.value?.resources).toEqual(["testbed:acceptance"]);
 
 		const poolLoaded = await loadPoolState(r.dataDir);
 		expect(poolLoaded.ok).toBe(true);
 		if (!poolLoaded.ok) throw new Error(poolLoaded.error);
 		expect(poolLoaded.value.entries.find((e) => e.rootKey === r1.issueKey)?.resources).toEqual([
-			"soroic:acceptance",
+			"testbed:acceptance",
 			"repo-default:acceptance",
 		]);
 		expect(poolLoaded.value.entries.find((e) => e.rootKey === r3.issueKey)?.resources).toEqual([]);
-		expect(poolLoaded.value.entries.find((e) => e.rootKey === r4.issueKey)?.resources).toEqual(["soroic:acceptance"]);
+		expect(poolLoaded.value.entries.find((e) => e.rootKey === r4.issueKey)?.resources).toEqual(["testbed:acceptance"]);
 		expect(poolLoaded.value.entries.find((e) => e.rootKey === "acme/other#90")?.resources).toEqual([
 			"existing:acceptance",
 			"meta-res:acceptance",
 			"repo-default:acceptance",
-			"soroic:acceptance",
+			"testbed:acceptance",
 		]);
 		expect(repoKey(localRepo)).toBe("acme/local");
 	}, 60_000);
@@ -4450,7 +4450,7 @@ for await (const chunk of Bun.stdin.stream()) {
 		expect(holderLock.ok).toBe(true);
 		if (!holderLock.ok) throw new Error("failed to acquire holder lock");
 		try {
-			const holderState = initPendingAgenda(holderId, refKey(holderRef), 100, EMPTY_LAUNCH, ["soroic:acceptance"]);
+			const holderState = initPendingAgenda(holderId, refKey(holderRef), 100, EMPTY_LAUNCH, ["testbed:acceptance"]);
 			await saveAgendaState(r.dataDir, {
 				...holderState,
 				transit: {
@@ -4459,7 +4459,7 @@ for await (const chunk of Bun.stdin.stream()) {
 					updatedAt: 100,
 				},
 			});
-			await enqueuePoolEntry({ dataDir: r.dataDir, reference: refKey(holderRef), resources: ["soroic:acceptance"], now: () => 100 });
+			await enqueuePoolEntry({ dataDir: r.dataDir, reference: refKey(holderRef), resources: ["testbed:acceptance"], now: () => 100 });
 
 			const accSpec = node(51, { key: "acme/app#51", targetBase: "tree/acme-app-51" });
 			const accGraph = standaloneGraph(accSpec);
@@ -4497,7 +4497,7 @@ for await (const chunk of Bun.stdin.stream()) {
 				policy,
 				contract: accPort,
 				seatHost: fakeSeatHost,
-				resources: ["soroic:acceptance"],
+				resources: ["testbed:acceptance"],
 				log: () => {},
 				onEvent: (ev) => eventsAcc.push(ev),
 			});
@@ -4515,7 +4515,7 @@ for await (const chunk of Bun.stdin.stream()) {
 			if (!poolAfterAcc.ok) throw new Error(poolAfterAcc.error);
 			const entry51 = poolAfterAcc.value.entries.find((e) => e.rootKey === "acme/app#51");
 			expect(entry51?.status).toBe("paused_for_resource");
-			expect(entry51?.pausedForResource).toBe("soroic:acceptance");
+			expect(entry51?.pausedForResource).toBe("testbed:acceptance");
 			expect(entry51?.lastReason).toContain("acme/app#50");
 
 			const repSpec = node(52, { key: "acme/app#52", targetBase: "tree/acme-app-52" });
@@ -4548,7 +4548,7 @@ for await (const chunk of Bun.stdin.stream()) {
 				policy,
 				contract: repPort,
 				seatHost: fakeSeatHost,
-				resources: ["soroic:acceptance"],
+				resources: ["testbed:acceptance"],
 				log: () => {},
 			});
 			expect(repRun.ok).toBe(true);
@@ -4645,9 +4645,9 @@ for await (const chunk of Bun.stdin.stream()) {
 		const freeSpec = node(61, { key: "acme/app#61", targetBase: "tree/acme-app-61" });
 		const freeGraph = standaloneGraph(freeSpec);
 		const freeScript = writeAcquireOmp(rFree.dir, "omp-acq-free", [
-			{ id: "f-1", tool: "tally_acquire_resource", args: { resources: ["soroic:acceptance"], reason: "need soroic" } },
+			{ id: "f-1", tool: "tally_acquire_resource", args: { resources: ["testbed:acceptance"], reason: "need testbed" } },
 			{ id: "f-2", tool: "tally_seat", args: {} },
-			{ id: "f-3", tool: "tally_submit", args: { summary: "verified on soroic" } },
+			{ id: "f-3", tool: "tally_submit", args: { summary: "verified on testbed" } },
 		]);
 		let freeTransitChecks = 0;
 		const freeEvents: AgendaEvent[] = [];
@@ -4675,7 +4675,7 @@ for await (const chunk of Bun.stdin.stream()) {
 		if (!freeRes.ok) throw new Error(freeRes.error);
 		expect(freeRes.value.exitCode).toBe(0);
 		expect(freeRes.value.state.status).toBe("completed");
-		expect(freeRes.value.state.resources).toEqual(["soroic:acceptance"]);
+		expect(freeRes.value.state.resources).toEqual(["testbed:acceptance"]);
 		expect(freeEvents.some((e) => e.kind === "resource_acquired")).toBe(true);
 		const freeTrace = JSON.parse(readFileSync(freeScript.tracePath, "utf8")) as Array<{
 			id: string;
@@ -4684,8 +4684,8 @@ for await (const chunk of Bun.stdin.stream()) {
 			initialHeldEnv: string;
 		}>;
 		expect(freeTrace[0]?.initialHeldEnv).toBe("");
-		expect(JSON.parse(freeTrace[0]!.text)).toMatchObject({ ok: true, status: "granted", heldResources: ["soroic"] });
-		expect(JSON.parse(freeTrace[1]!.text)).toMatchObject({ resources: ["soroic:acceptance"], heldResources: ["soroic"] });
+		expect(JSON.parse(freeTrace[0]!.text)).toMatchObject({ ok: true, status: "granted", heldResources: ["testbed"] });
+		expect(JSON.parse(freeTrace[1]!.text)).toMatchObject({ resources: ["testbed:acceptance"], heldResources: ["testbed"] });
 
 		const rBusy = rig("acquire-resource-busy", "submit");
 		rBusy.pushBranch("tree/acme-app-62", "t.txt");
@@ -4695,7 +4695,7 @@ for await (const chunk of Bun.stdin.stream()) {
 		expect(holderLock.ok).toBe(true);
 		if (!holderLock.ok) throw new Error("failed to acquire holder lock");
 		try {
-			const holderState = initPendingAgenda(holderId, refKey(holderRef), 100, EMPTY_LAUNCH, ["soroic:acceptance"]);
+			const holderState = initPendingAgenda(holderId, refKey(holderRef), 100, EMPTY_LAUNCH, ["testbed:acceptance"]);
 			await saveAgendaState(rBusy.dataDir, {
 				...holderState,
 				transit: {
@@ -4704,12 +4704,12 @@ for await (const chunk of Bun.stdin.stream()) {
 					updatedAt: 100,
 				},
 			});
-			await enqueuePoolEntry({ dataDir: rBusy.dataDir, reference: refKey(holderRef), resources: ["soroic:acceptance"], now: () => 100 });
+			await enqueuePoolEntry({ dataDir: rBusy.dataDir, reference: refKey(holderRef), resources: ["testbed:acceptance"], now: () => 100 });
 
 			const busySpec = node(62, { key: "acme/app#62", targetBase: "tree/acme-app-62" });
 			const busyGraph = standaloneGraph(busySpec);
 			const busyScript = writeAcquireOmp(rBusy.dir, "omp-acq-busy", [
-				{ id: "b-1", tool: "tally_acquire_resource", args: { resources: ["soroic:acceptance"], reason: "need soroic" } },
+				{ id: "b-1", tool: "tally_acquire_resource", args: { resources: ["testbed:acceptance"], reason: "need testbed" } },
 			]);
 			const releasedBusy: string[] = [];
 			const busyEvents: AgendaEvent[] = [];
@@ -4742,7 +4742,7 @@ for await (const chunk of Bun.stdin.stream()) {
 			if (!busyRes.ok) throw new Error(busyRes.error);
 			expect(busyRes.value.exitCode).toBe(0);
 			expect(busyRes.value.state.status).toBe("paused");
-			expect(busyRes.value.state.resources).toEqual(["soroic:acceptance"]);
+			expect(busyRes.value.state.resources).toEqual(["testbed:acceptance"]);
 			expect(busyRes.value.state.transit.resourceHeldSince).toBeNull();
 			expect(releasedBusy).toEqual(["acme/app#620"]);
 			expect(busyEvents.some((e) => e.kind === "resource_deferred" && e.data?.holder === "acme/app#60")).toBe(true);
@@ -4866,12 +4866,12 @@ for await (const chunk of Bun.stdin.stream()) {
 			rootLabels: [GHC_LABEL, "bug"],
 		};
 
-		await enqueuePoolEntry({ dataDir: r.dataDir, reference: "acme/app#79", resources: ["soroic:acceptance"], now: () => 10 });
+		await enqueuePoolEntry({ dataDir: r.dataDir, reference: "acme/app#79", resources: ["testbed:acceptance"], now: () => 10 });
 		const poolBefore = await loadPoolState(r.dataDir);
 		if (!poolBefore.ok) throw new Error(poolBefore.error);
 		await saveAgendaState(
 			r.dataDir,
-			pauseAgenda(initPendingAgenda(agendaIdForRef(ref(79)), "acme/app#79", 10, EMPTY_LAUNCH, ["soroic:acceptance"]), 10),
+			pauseAgenda(initPendingAgenda(agendaIdForRef(ref(79)), "acme/app#79", 10, EMPTY_LAUNCH, ["testbed:acceptance"]), 10),
 		);
 		const waiterEntry = poolBefore.value.entries.find((e) => e.rootKey === "acme/app#79")!;
 		await Bun.write(
@@ -4882,9 +4882,9 @@ for await (const chunk of Bun.stdin.stream()) {
 					{
 						...waiterEntry,
 						status: "paused_for_resource",
-						pausedForResource: "soroic:acceptance",
+						pausedForResource: "testbed:acceptance",
 						pausedForResourceAt: 20,
-						lastReason: "paused for resource soroic:acceptance (held by acme/app#70)",
+						lastReason: "paused for resource testbed:acceptance (held by acme/app#70)",
 					},
 				],
 			})}\n`,
@@ -4939,7 +4939,7 @@ for await (const chunk of Bun.stdin.stream()) {
 			policy: cbPolicy,
 			contract: port,
 			seatHost: r.seatHost(bin),
-			resources: ["soroic:acceptance"],
+			resources: ["testbed:acceptance"],
 			now: () => {
 				clock += 100;
 				return clock;
@@ -4974,7 +4974,7 @@ for await (const chunk of Bun.stdin.stream()) {
 			policy: cbPolicy,
 			contract: port,
 			seatHost: r.seatHost(bin),
-			resources: ["soroic:acceptance"],
+			resources: ["testbed:acceptance"],
 			log: () => {},
 		});
 		expect(secondRun.ok).toBe(true);
@@ -5027,7 +5027,7 @@ for await (const chunk of Bun.stdin.stream()) {
 		} else if (msg.type === "prompt") {
 			promptId = msg.id;
 			write({ id: msg.id, type: "response", command: "prompt", success: true });
-			write({ type: "host_tool_call", id: "acq-1", toolCallId: "acq-1", toolName: "tally_acquire_resource", arguments: { resources: ["soroic:acceptance"], reason: "repro on soroic" } });
+			write({ type: "host_tool_call", id: "acq-1", toolCallId: "acq-1", toolName: "tally_acquire_resource", arguments: { resources: ["testbed:acceptance"], reason: "repro on testbed" } });
 		} else if (msg.type === "host_tool_result" && msg.id === "acq-1") {
 			while (!existsSync(gateFile)) await Bun.sleep(20);
 			write({ type: "host_tool_call", id: "sub-1", toolCallId: "sub-1", toolName: "tally_submit", arguments: { summary: "done" } });
@@ -5071,16 +5071,16 @@ for await (const chunk of Bun.stdin.stream()) {
 			const activeList = Object.values(persistedWhileRunning.value.activeSeats);
 			expect(activeList.length).toBe(1);
 			expect(activeList[0]?.role).toBe("deliver");
-			expect(activeList[0]?.heldResources).toEqual(["soroic"]);
+			expect(activeList[0]?.heldResources).toEqual(["testbed"]);
 		}
 
-		const competitorDuringDeliver = await tryClaimOrDeferResources(rDeliver.dataDir, "acme/app#99", ["soroic:acceptance"]);
+		const competitorDuringDeliver = await tryClaimOrDeferResources(rDeliver.dataDir, "acme/app#99", ["testbed:acceptance"]);
 		expect(competitorDuringDeliver.ok).toBe(true);
 		if (competitorDuringDeliver.ok) {
 			expect(competitorDuringDeliver.value).toEqual({
 				kind: "deferred",
-				resourceName: "soroic",
-				resourceRaw: "soroic:acceptance",
+				resourceName: "testbed",
+				resourceRaw: "testbed:acceptance",
 				holder: "acme/app#81",
 			});
 			acquiredVerified = true;
@@ -5092,8 +5092,8 @@ for await (const chunk of Bun.stdin.stream()) {
 		expect(acquiredVerified).toBe(true);
 		expect(dRes.ok && dRes.value.state.status === "completed").toBe(true);
 
-		const competitorAfterDeliver = await tryClaimOrDeferResources(rDeliver.dataDir, "acme/app#99", ["soroic:acceptance"]);
-		expect(competitorAfterDeliver).toEqual({ ok: true, value: { kind: "claimed", heldResourceNames: ["soroic"] } });
+		const competitorAfterDeliver = await tryClaimOrDeferResources(rDeliver.dataDir, "acme/app#99", ["testbed:acceptance"]);
+		expect(competitorAfterDeliver).toEqual({ ok: true, value: { kind: "claimed", heldResourceNames: ["testbed"] } });
 
 		const rReserve = rig("reg3-deliver-reclaim-reservation", "submit");
 		rReserve.pushBranch("tree/acme-app-82", "t.txt");
@@ -5102,7 +5102,7 @@ for await (const chunk of Bun.stdin.stream()) {
 		const enqRes = await enqueuePoolEntry({
 			dataDir: rReserve.dataDir,
 			reference: "acme/app#82",
-			resources: ["soroic:acceptance"],
+			resources: ["testbed:acceptance"],
 			now: () => 100,
 		});
 		expect(enqRes.ok).toBe(true);
@@ -5111,7 +5111,7 @@ for await (const chunk of Bun.stdin.stream()) {
 		await savePoolState(rReserve.dataDir, {
 			...loadedPoolRes.value,
 			entries: loadedPoolRes.value.entries.map((e) => ({ ...e, status: "running", startedAt: 100 })),
-			reservations: { soroic: { rootKey: "acme/app#82", reservedAt: Date.now() } },
+			reservations: { testbed: { rootKey: "acme/app#82", reservedAt: Date.now() } },
 		});
 		const observedEnvPath = join(rReserve.dir, "res-env.json");
 		const rBin = join(rReserve.dir, "omp-reg3-reserve");
@@ -5182,9 +5182,9 @@ for await (const chunk of Bun.stdin.stream()) {
 		});
 		expect(rRes.ok && rRes.value.state.status === "completed").toBe(true);
 		const envSeen = JSON.parse(readFileSync(observedEnvPath, "utf8")) as { held: string; root: string };
-		expect(envSeen).toEqual({ held: "soroic", root: "acme/app#82" });
+		expect(envSeen).toEqual({ held: "testbed", root: "acme/app#82" });
 		const poolAfterReclaim = await loadPoolState(rReserve.dataDir);
-		expect(poolAfterReclaim.ok && poolAfterReclaim.value.reservations?.soroic).toBeUndefined();
+		expect(poolAfterReclaim.ok && poolAfterReclaim.value.reservations?.testbed).toBeUndefined();
 
 		const rAcc = rig("reg3-record-and-replay-env", "submit");
 		rAcc.pushBranch("tree/acme-app-83", "t.txt");
@@ -5225,7 +5225,7 @@ for await (const chunk of Bun.stdin.stream()) {
 		} else if (msg.type === "prompt") {
 			promptId = msg.id;
 			write({ id: msg.id, type: "response", command: "prompt", success: true });
-			write({ type: "host_tool_call", id: "acq-1", toolCallId: "acq-1", toolName: "tally_acquire_resource", arguments: { resources: ["soroic:acceptance"], reason: "live e2e" } });
+			write({ type: "host_tool_call", id: "acq-1", toolCallId: "acq-1", toolName: "tally_acquire_resource", arguments: { resources: ["testbed:acceptance"], reason: "live e2e" } });
 		} else if (msg.type === "host_tool_result" && msg.id === "acq-1") {
 			write({ type: "host_tool_call", id: "rec-1", toolCallId: "rec-1", toolName: "tally_record_evidence", arguments: { results: [1], shows: "verified live", quotes: ["ok"], command: "echo ok" } });
 		} else if (msg.type === "host_tool_result" && msg.id === "rec-1") {
@@ -5271,7 +5271,7 @@ for await (const chunk of Bun.stdin.stream()) {
 		expect(aRes.ok && aRes.value.state.status === "completed").toBe(true);
 		expect(recordedEnv?.CUSTOM_KEY).toBe("v1");
 		expect(recordedEnv?.TALLY_AGENDA_ROOT).toBe("acme/app#83");
-		expect(recordedEnv?.TALLY_HELD_RESOURCES).toBe("soroic");
+		expect(recordedEnv?.TALLY_HELD_RESOURCES).toBe("testbed");
 		expect(recordedEnv?.TALLY_SEAT_ID).toStartWith("seat-");
 
 		const rReplay = rig("reg3-replay-env", "submit");
@@ -5357,7 +5357,7 @@ for await (const chunk of Bun.stdin.stream()) {
 			policy,
 			contract: fPort,
 			seatHost: wrappedSeatHost,
-			resources: ["soroic:acceptance"],
+			resources: ["testbed:acceptance"],
 			log: () => {},
 			onEvent: (ev) => {
 				events.push(ev);
@@ -5385,7 +5385,7 @@ for await (const chunk of Bun.stdin.stream()) {
 		const holderLock = await acquireAgendaLock(rDefer.dataDir, holderId, "acme/app#87");
 		if (!holderLock.ok) throw new Error("failed to acquire holder lock");
 		try {
-			const holderBase = initPendingAgenda(holderId, "acme/app#87", 10, EMPTY_LAUNCH, ["soroic:acceptance"]);
+			const holderBase = initPendingAgenda(holderId, "acme/app#87", 10, EMPTY_LAUNCH, ["testbed:acceptance"]);
 			await saveAgendaState(rDefer.dataDir, {
 				...holderBase,
 				transit: {
@@ -5412,20 +5412,20 @@ for await (const chunk of Bun.stdin.stream()) {
 				policy,
 				contract: defPort,
 				seatHost: rDefer.seatHost(),
-				resources: ["soroic:acceptance"],
+				resources: ["testbed:acceptance"],
 				log: () => {},
 			});
 			expect(defRes.ok).toBe(true);
 			if (!defRes.ok) throw new Error(defRes.error);
 			expect(defRes.value.exitCode).toBe(0);
 			expect(defRes.value.state.status).toBe("paused");
-			expect(defRes.value.state.pausedForResource).toBe("soroic:acceptance");
+			expect(defRes.value.state.pausedForResource).toBe("testbed:acceptance");
 			const persisted = await loadAgendaState(rDefer.dataDir, agendaIdForRef(defGraph.root));
-			expect(persisted.ok && persisted.value?.pausedForResource).toBe("soroic:acceptance");
+			expect(persisted.ok && persisted.value?.pausedForResource).toBe("testbed:acceptance");
 			const poolAfter = await loadPoolState(rDefer.dataDir);
 			const poolEntry = poolAfter.ok ? poolAfter.value.entries.find((e) => e.rootKey === "acme/app#86") : undefined;
 			expect(poolEntry?.status).toBe("paused_for_resource");
-			expect(poolEntry?.pausedForResource).toBe("soroic:acceptance");
+			expect(poolEntry?.pausedForResource).toBe("testbed:acceptance");
 		} finally {
 			await holderLock.value.release();
 		}

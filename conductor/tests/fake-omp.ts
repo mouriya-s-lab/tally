@@ -265,8 +265,8 @@ if (import.meta.main) {
 			prompt: text,
 			plan: next.kind,
 			env: {
-				PEPGENT_DESIGN_DIR: process.env.PEPGENT_DESIGN_DIR ?? null,
-				PEPGENT_LAB_DIR: process.env.PEPGENT_LAB_DIR ?? null,
+				ACME_DESIGN_DIR: process.env.ACME_DESIGN_DIR ?? null,
+				ACME_LAB_DIR: process.env.ACME_LAB_DIR ?? null,
 			},
 			siblings: parentEntries,
 		};

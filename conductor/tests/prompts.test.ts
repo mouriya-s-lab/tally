@@ -111,9 +111,12 @@ describe("built-in seat prompt contracts", () => {
 			expect(blockerSection).toContain("## 依赖关系");
 			expect(blockerSection).toContain("tally_file_upstream_issue");
 			expect(blockerSection).toContain("{ repo, title, body, resources }");
-			expect(blockerSection).toContain("Match the upstream bug's acceptance boundary to `repo` itself");
-			expect(blockerSection).toContain("deterministic real integration/concurrency tests inside `repo` and pass `resources: []`");
-			expect(blockerSection).toContain("NEVER duplicate the discovering task's full-cluster 22-scenario `Pepgent/e2e` regression");
+			expect(blockerSection).toContain("All upstream tests and verification MUST run on `soroic`");
+			expect(blockerSection).toContain("NEVER fall back to local macOS workstation tests or substitute `--dry-run`");
+			expect(blockerSection).toContain('explicitly pass `resources: ["soroic:acceptance"]`');
+			expect(blockerSection).toContain("stateless `soroic` sandbox");
+			expect(blockerSection).not.toContain("22-scenario");
+			expect(blockerSection).not.toContain("pass `resources: []`");
 			expect(blockerSection).toContain('["soroic:acceptance"]');
 			expect(blockerSection).toContain("$TALLY_HELD_RESOURCES");
 			expect(blockerSection).toContain("tally_acquire_resource");
@@ -149,20 +152,34 @@ describe("built-in seat prompt contracts", () => {
 		expect(rendered).toContain("git push --force-with-lease");
 	});
 
-	test("deliver prompt forbids lockless soroic-ci access and acceptance prompt requires minimal deploy builds", async () => {
+	test("deliver and conflict_fix prompts require soroic execution and lock discipline, and acceptance prompt requires transitive builds and batched evidence", async () => {
 		const deliverRendered = renderTemplate(await loadPromptTemplate("deliver", null), SAMPLE_VARS.deliver);
 		expect(deliverRendered).toContain("soroic-ci");
 		expect(deliverRendered).toContain("pepgent-e2e");
 		expect(deliverRendered).toContain('tally_acquire_resource(["soroic:acceptance"])');
-		expect(deliverRendered).toContain("--dry-run");
+		expect(deliverRendered).toContain("real tests and verification checks on `soroic`");
+		expect(deliverRendered).toContain("on the local macOS workstation or substitute `--dry-run`");
+		expect(deliverRendered).not.toContain("verify locally");
+		expect(deliverRendered).not.toContain("stays strictly local");
+
+		const conflictFixRendered = renderTemplate(await loadPromptTemplate("conflict_fix", null), SAMPLE_VARS.conflict_fix);
+		expect(conflictFixRendered).toContain("real verification suite on `soroic`");
+		expect(conflictFixRendered).toContain("NEVER run test suites on the local macOS workstation or substitute `--dry-run`");
+		expect(conflictFixRendered).toContain('tally_acquire_resource(["soroic:acceptance"])');
+		expect(conflictFixRendered).not.toContain("local verification suite");
+		expect(conflictFixRendered).not.toContain("locally verified");
 
 		const acceptanceRendered = renderTemplate(await loadPromptTemplate("acceptance", null), SAMPLE_VARS.acceptance);
 		expect(acceptanceRendered).toContain("Pepgent/deploy");
-		expect(acceptanceRendered).toContain("ONLY the image targets whose source actually changed in `builds`");
+		expect(acceptanceRendered).toContain("central.py release");
+		expect(acceptanceRendered).toContain("transitive downstream consumer images in `builds`");
+		expect(acceptanceRendered).toContain("pipeline.py");
 		expect(acceptanceRendered).toContain("omp-agent");
 		expect(acceptanceRendered).toContain("biomni");
 		expect(acceptanceRendered).toContain("omp-pepgent");
 		expect(acceptanceRendered).toContain("lab-web");
+		expect(acceptanceRendered).toContain("ghc ev run ... --result");
+		expect(acceptanceRendered).not.toContain("ONLY the image targets whose source actually changed in `builds`");
 	});
 
 	test("review seat prompt renders cleanly, enforces tool/context hygiene, and never mentions tally_wait_upstream", async () => {

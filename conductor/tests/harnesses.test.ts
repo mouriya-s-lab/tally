@@ -71,9 +71,6 @@ function makeHandlers(calls: string[]): SeatToolHandlers {
 function makeStubWorktrees(repoRoot: string): WorktreeManager {
 	mkdirSync(repoRoot, { recursive: true });
 	return {
-		async withPrimaryCheckout(_spec, branch, work) {
-			return work({ repoRoot, head: "a".repeat(40), baseRef: "origin/main", branch });
-		},
 		async prepare(worktreePath, spec) {
 			mkdirSync(worktreePath, { recursive: true });
 			return {
@@ -90,9 +87,6 @@ function makeStubWorktrees(repoRoot: string): WorktreeManager {
 		},
 		async linkWorkspaceSiblings() {
 			return [];
-		},
-		async resolveOvnfsCommand() {
-			return "ovnfs";
 		},
 		async release() {
 			return { ok: true, value: null };
@@ -304,7 +298,7 @@ process.exit(2);
 			expect(deliverListJson.result.tools.map((t) => t.name)).toContain("tally_file_upstream_issue");
 			expect(deliverListJson.result.tools.map((t) => t.name)).toContain("tally_acquire_resource");
 
-			const missingResCall = await fetch(deliverReg.url, {
+			const defaultResCall = await fetch(deliverReg.url, {
 				method: "POST",
 				headers: { "content-type": "application/json" },
 				body: JSON.stringify({
@@ -313,12 +307,28 @@ process.exit(2);
 					method: "tools/call",
 					params: {
 						name: "tally_file_upstream_issue",
-						arguments: { repo: "other/lib", title: "Missing resources", body: "standalone body" },
+						arguments: { repo: "other/lib", title: "Default resources", body: "standalone body" },
 					},
 				}),
 			});
-			const missingResJson = (await missingResCall.json()) as { result: { isError: boolean } };
-			expect(missingResJson.result.isError).toBe(true);
+			const defaultResJson = (await defaultResCall.json()) as { result: { isError: boolean } };
+			expect(defaultResJson.result.isError).toBe(false);
+
+			const invalidResCall = await fetch(deliverReg.url, {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({
+					jsonrpc: "2.0",
+					id: 40,
+					method: "tools/call",
+					params: {
+						name: "tally_file_upstream_issue",
+						arguments: { repo: "other/lib", title: "Bad resources", body: "standalone body", resources: "testbed:acceptance" },
+					},
+				}),
+			});
+			const invalidResJson = (await invalidResCall.json()) as { result: { isError: boolean } };
+			expect(invalidResJson.result.isError).toBe(true);
 
 			const upstreamCallRes = await fetch(deliverReg.url, {
 				method: "POST",
@@ -329,7 +339,7 @@ process.exit(2);
 					method: "tools/call",
 					params: {
 						name: "tally_file_upstream_issue",
-						arguments: { repo: "other/lib", title: "Fix upstream 404", body: "standalone body", resources: ["soroic:acceptance"] },
+						arguments: { repo: "other/lib", title: "Fix upstream 404", body: "standalone body", resources: ["testbed:acceptance"] },
 					},
 				}),
 			});
@@ -364,7 +374,7 @@ process.exit(2);
 					method: "tools/call",
 					params: {
 						name: "tally_acquire_resource",
-						arguments: { resources: ["soroic:acceptance"], reason: "need live E2E" },
+						arguments: { resources: ["testbed:acceptance"], reason: "need live E2E" },
 					},
 				}),
 			});
@@ -373,11 +383,12 @@ process.exit(2);
 			expect(JSON.parse(acquireCallJson.result.content[0]!.text)).toEqual({
 				ok: true,
 				status: "granted",
-				resources: ["soroic:acceptance"],
+				resources: ["testbed:acceptance"],
 			});
 			expect(deliverCalls).toEqual([
-				"fileUpstreamIssue:other/lib:Fix upstream 404:[soroic:acceptance]",
-				"acquireResource:[soroic:acceptance]:need live E2E",
+				"fileUpstreamIssue:other/lib:Default resources:[]",
+				"fileUpstreamIssue:other/lib:Fix upstream 404:[testbed:acceptance]",
+				"acquireResource:[testbed:acceptance]:need live E2E",
 			]);
 		} finally {
 			await server.close();
@@ -497,7 +508,7 @@ for await (const chunk of Bun.stdin.stream()) {
 				arguments: {
 					issues: ["other/lib#7", "other/lib#7", "other/api#3"],
 					reason: "upstream bug open",
-					resources: ["soroic:acceptance", "soroic:acceptance"],
+					resources: ["testbed:acceptance", "testbed:acceptance"],
 				},
 			});
 		} else if (msg.type === "host_tool_result" && msg.id === "tc-2") {
@@ -566,13 +577,13 @@ for await (const chunk of Bun.stdin.stream()) {
 						{ repo: { owner: "other", name: "api" }, number: 3 },
 					],
 					reason: "upstream bug open",
-					resources: ["soroic:acceptance"],
+					resources: ["testbed:acceptance"],
 				},
 				sessionId: "sess-wu",
 			});
 			expect(seenCalls).toEqual([
 				{ issues: ["acme/app#1"], reason: "closed or in-tree" },
-				{ issues: ["other/lib#7", "other/api#3"], reason: "upstream bug open", resources: ["soroic:acceptance"] },
+				{ issues: ["other/lib#7", "other/api#3"], reason: "upstream bug open", resources: ["testbed:acceptance"] },
 			]);
 			const trace = JSON.parse(readFileSync(tracePath, "utf8")) as Array<Record<string, unknown>>;
 			expect(trace).toEqual([{ id: "tc-1", isError: true }, { id: "tc-2", isError: false }, { aborted: true }]);
@@ -712,7 +723,7 @@ for await (const chunk of Bun.stdin.stream()) {
 				id: "tc-1",
 				toolCallId: "c1",
 				toolName: "tally_file_upstream_issue",
-				arguments: { repo: "other/lib", title: "Fix upstream 404", body: "standalone body", resources: ["soroic:acceptance"] },
+				arguments: { repo: "other/lib", title: "Fix upstream 404", body: "standalone body", resources: ["testbed:acceptance"] },
 			});
 		} else if (msg.type === "host_tool_result" && msg.id === "tc-1") {
 			const text = msg.result?.content?.[0]?.text ?? "";
@@ -777,7 +788,7 @@ for await (const chunk of Bun.stdin.stream()) {
 				},
 				sessionId: "sess-fu",
 			});
-			expect(seen).toEqual([{ repo: "other/lib", title: "Fix upstream 404", body: "standalone body", resources: ["soroic:acceptance"] }]);
+			expect(seen).toEqual([{ repo: "other/lib", title: "Fix upstream 404", body: "standalone body", resources: ["testbed:acceptance"] }]);
 
 			const absentDone = Promise.withResolvers<SeatOutcome>();
 			const absentLaunch = await host.launch(
@@ -1021,7 +1032,7 @@ for await (const chunk of Bun.stdin.stream()) {
 				id: "tc-1",
 				toolCallId: "c1",
 				toolName: "tally_acquire_resource",
-				arguments: { resources: ["soroic:acceptance"], reason: "need live testbed" },
+				arguments: { resources: ["testbed:acceptance"], reason: "need live testbed" },
 			});
 		} else if (msg.type === "host_tool_result" && msg.id === "tc-1") {
 			const text = msg.result?.content?.[0]?.text ?? "";
@@ -1075,12 +1086,12 @@ for await (const chunk of Bun.stdin.stream()) {
 					harness: { kind: "omp", profile: "tally" },
 					worktreeSpec: { kind: "branch", repo: { owner: "acme", name: "app" }, targetBase: "main", branchName: "tally/ar-granted" },
 					env: { TALLY_HELD_RESOURCES: "spoofed", TALLY_SEAT_ID: "spoofed-seat" },
-					heldResources: ["soroic:acceptance"],
+					heldResources: ["testbed:acceptance"],
 					brief: () => "granted",
 					seatContext: async () => "{}",
 					onAcquireResource: async (input) => {
 						grantedCalls.push(input);
-						return { ok: true, value: { kind: "granted", message: "soroic acquired" } };
+						return { ok: true, value: { kind: "granted", message: "testbed acquired" } };
 					},
 					onVerdict: async () => ({ ok: false, error: "unused" }),
 					onRecordEvidence: async () => ({ ok: false, error: "unused" }),
@@ -1093,14 +1104,14 @@ for await (const chunk of Bun.stdin.stream()) {
 			if (grantedOutcome.kind === "handed_off" && grantedOutcome.handoff.kind === "submit") {
 				const [arPart, envPart] = grantedOutcome.handoff.summary.split("|env:");
 				expect(arPart).toBe(
-					'ar:false:{"ok":true,"status":"granted","resources":["soroic:acceptance"],"heldResources":["soroic:acceptance"],"message":"soroic acquired"}',
+					'ar:false:{"ok":true,"status":"granted","resources":["testbed:acceptance"],"heldResources":["testbed:acceptance"],"message":"testbed acquired"}',
 				);
 				const envObj = JSON.parse(envPart!) as { seatId: string; root: string; held: string };
 				expect(envObj.seatId).toStartWith("seat-");
 				expect(envObj.root).toBe("acme/app#1");
-				expect(envObj.held).toBe("soroic");
+				expect(envObj.held).toBe("testbed");
 			}
-			expect(grantedCalls).toEqual([{ resources: ["soroic:acceptance"], reason: "need live testbed" }]);
+			expect(grantedCalls).toEqual([{ resources: ["testbed:acceptance"], reason: "need live testbed" }]);
 
 			const waitDone = Promise.withResolvers<SeatOutcome>();
 			const waitLaunch = await host.launch(
@@ -1116,7 +1127,7 @@ for await (const chunk of Bun.stdin.stream()) {
 					seatContext: async () => "{}",
 					onAcquireResource: async () => ({
 						ok: true,
-						value: { kind: "paused_for_resource", message: "soroic held by other agenda" },
+						value: { kind: "paused_for_resource", message: "testbed held by other agenda" },
 					}),
 					onVerdict: async () => ({ ok: false, error: "unused" }),
 					onRecordEvidence: async () => ({ ok: false, error: "unused" }),
@@ -1128,7 +1139,7 @@ for await (const chunk of Bun.stdin.stream()) {
 				kind: "handed_off",
 				handoff: {
 					kind: "acquire_resource_wait",
-					resources: ["soroic:acceptance"],
+					resources: ["testbed:acceptance"],
 					reason: "need live testbed",
 				},
 				sessionId: "sess-ar",
@@ -1143,7 +1154,7 @@ for await (const chunk of Bun.stdin.stream()) {
 					revision: 1,
 					harness: { kind: "omp", profile: "tally" },
 					worktreeSpec: { kind: "branch", repo: { owner: "acme", name: "app" }, targetBase: "main", branchName: "tally/ar-absent" },
-					env: { TALLY_HELD_RESOURCES: "soroic" },
+					env: { TALLY_HELD_RESOURCES: "testbed" },
 					brief: () => "absent",
 					seatContext: async () => "{}",
 					onVerdict: async () => ({ ok: false, error: "unused" }),

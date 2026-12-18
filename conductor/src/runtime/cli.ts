@@ -21,7 +21,14 @@ import { isProcessAlive, killProcessTree, signalProcess } from "../ports/flock.t
 import { createSeatHost } from "../ports/seat-host.ts";
 import { createLiveTallyContractPort, type TallyContractPort } from "../ports/tally-contract.ts";
 import { createWorktreeManager } from "../ports/worktrees.ts";
-import { defaultResourcesForRepo, expandPath, loadConductorConfig } from "./config.ts";
+import {
+	applyWorkspaceConfigToLaunch,
+	defaultResourcesForRepo,
+	expandPath,
+	loadConductorConfig,
+	loadWorkspaceConductorConfig,
+	mergeRepoResources,
+} from "./config.ts";
 import { runAgendaDaemon } from "./daemon.ts";
 import {
 	enqueuePoolEntry,
@@ -49,8 +56,8 @@ import {
 const HELP = `tally-conductor — standalone daemon issue processor for tally
 
 Usage:
-  tally-conductor run <owner/repo#N> [--config PATH] [--harness omp|omp:<profile>|agy|oar:<rt>] [--prompts-dir DIR] [--workspace DIR] [--env K=V] [--once] [--json]
-  tally-conductor start <owner/repo#N> [--config PATH] [--harness omp|omp:<profile>|agy|oar:<rt>] [--prompts-dir DIR] [--workspace DIR] [--env K=V] [--json]
+  tally-conductor run <owner/repo#N> [--config PATH] [--harness omp|omp:<profile>|agy|oar:<rt>] [--prompts-dir DIR] [--workspace DIR] [--auto-replay-evidence|--no-auto-replay-evidence] [--env K=V] [--once] [--json]
+  tally-conductor start <owner/repo#N> [--config PATH] [--harness omp|omp:<profile>|agy|oar:<rt>] [--prompts-dir DIR] [--workspace DIR] [--auto-replay-evidence|--no-auto-replay-evidence] [--env K=V] [--json]
   tally-conductor pause [<owner/repo#N>] [--all] [--force] [--grace-ms N] [--config PATH] [--json]
   tally-conductor resume [<owner/repo#N>] [--all] [--max-parallel N] [--config PATH] [--json]
   tally-conductor retry <owner/repo#N> [--config PATH] [--json]
@@ -58,8 +65,8 @@ Usage:
   tally-conductor ls [--config PATH] [--json]
   tally-conductor stop [<owner/repo#N>] [--all] [--force] [--grace-ms N] [--config PATH] [--json]
   tally-conductor logs <owner/repo#N> [--tail N] [--config PATH]
-  tally-conductor config [--config PATH] [--json]
-  tally-conductor queue add <owner/repo#N> [--after <owner/repo#M>]... [--resource <tag>]... [--priority] [--harness ...] [--prompts-dir DIR] [--workspace DIR] [--env K=V]... [--config PATH] [--json]
+  tally-conductor config [--config PATH] [--workspace DIR] [--json]
+  tally-conductor queue add <owner/repo#N> [--after <owner/repo#M>]... [--resource <tag>]... [--priority] [--harness ...] [--prompts-dir DIR] [--workspace DIR] [--auto-replay-evidence|--no-auto-replay-evidence] [--env K=V]... [--config PATH] [--json]
   tally-conductor queue ls [--config PATH] [--json]
   tally-conductor queue rm <owner/repo#N> [--config PATH] [--json]
   tally-conductor queue parallel <N> [--config PATH] [--json]
@@ -84,7 +91,17 @@ type ParsedArgs = {
 function parseArgs(argv: readonly string[]): ParsedArgs {
 	const valued = new Set(["--config", "--harness", "--prompts-dir", "--workspace", "--tail", "--grace-ms", "--max-parallel"]);
 	const repeatable = new Set(["--after", "--resource"]);
-	const bools = new Set(["--once", "--json", "--all", "--force", "--priority", "--help", "-h"]);
+	const bools = new Set([
+		"--once",
+		"--json",
+		"--all",
+		"--force",
+		"--priority",
+		"--auto-replay-evidence",
+		"--no-auto-replay-evidence",
+		"--help",
+		"-h",
+	]);
 	const out: ParsedArgs = { positional: [], values: new Map(), multi: new Map(), env: {}, bools: new Set() };
 	for (let i = 0; i < argv.length; i += 1) {
 		const arg = argv[i]!;
@@ -129,6 +146,8 @@ export function launchToCliArgs(launch: AgendaLaunch): readonly string[] {
 	if (launch.harness !== null) args.push("--harness", formatHarnessArg(launch.harness));
 	if (launch.promptsDir !== null) args.push("--prompts-dir", launch.promptsDir);
 	if (launch.workspace !== null) args.push("--workspace", launch.workspace);
+	if (launch.autoReplayEvidence === true) args.push("--auto-replay-evidence");
+	else if (launch.autoReplayEvidence === false) args.push("--no-auto-replay-evidence");
 	for (const [k, v] of Object.entries(launch.env)) args.push("--env", `${k}=${v}`);
 	return args;
 }
@@ -141,6 +160,12 @@ function extractCliLaunch(args: ParsedArgs): AgendaLaunch {
 		if (!parsed.ok) throw new Error(parsed.error);
 		harness = parsed.value;
 	}
+	const enableReplay = args.bools.has("--auto-replay-evidence");
+	const disableReplay = args.bools.has("--no-auto-replay-evidence");
+	if (enableReplay && disableReplay) {
+		throw new Error("Cannot specify both --auto-replay-evidence and --no-auto-replay-evidence");
+	}
+	const autoReplayEvidence = enableReplay ? true : disableReplay ? false : undefined;
 	const promptsArg = args.values.get("--prompts-dir");
 	const workspaceArg = args.values.get("--workspace");
 	const configArg = args.values.get("--config");
@@ -151,12 +176,14 @@ function extractCliLaunch(args: ParsedArgs): AgendaLaunch {
 		workspace: workspaceArg !== undefined ? expandPath(workspaceArg) : null,
 		repos: {},
 		env: { ...args.env },
+		...(autoReplayEvidence !== undefined ? { autoReplayEvidence } : {}),
 	};
 }
 
 function applyPolicyOverrides(policy: ConductorPolicy, launch: AgendaLaunch): ConductorPolicy {
 	return {
 		...policy,
+		...(launch.autoReplayEvidence !== undefined ? { autoReplayEvidence: launch.autoReplayEvidence } : {}),
 		routing: {
 			...policy.routing,
 			...(launch.harness !== null ? { defaultHarness: launch.harness } : {}),
@@ -446,6 +473,7 @@ export type QueueAddPreflightInput = {
 	readonly cliAfter?: readonly string[];
 	readonly cliResources?: readonly string[];
 	readonly repoResources?: Readonly<Record<string, readonly string[]>>;
+	readonly configLaunch?: AgendaLaunch;
 	readonly cliLaunch: AgendaLaunch;
 	readonly skipPreflight?: boolean;
 	readonly deps?: QueueAddPreflightDeps;
@@ -463,8 +491,14 @@ export async function preflightQueueAdd(input: QueueAddPreflightInput): Promise<
 	const ref = parseRef(input.reference);
 	if (ref === null) return { ok: false, error: `Invalid issue reference: ${input.reference}` };
 	const rootKey = refKey(ref);
-	const refRepoDefaults = defaultResourcesForRepo(input.repoResources, repoKey(ref.repo));
 	if (input.skipPreflight) {
+		const workspaceDir = input.cliLaunch.workspace ?? input.configLaunch?.workspace ?? null;
+		const wsLoaded = workspaceDir !== null ? await loadWorkspaceConductorConfig(workspaceDir) : { ok: true as const, value: null };
+		if (!wsLoaded.ok) return wsLoaded;
+		const mergedRepoResources = mergeRepoResources(input.repoResources, wsLoaded.value?.repoResources);
+		if (!mergedRepoResources.ok) return mergedRepoResources;
+		const refRepoDefaults = defaultResourcesForRepo(mergedRepoResources.value, repoKey(ref.repo));
+		const launch = mergeAgendaLaunch(applyWorkspaceConfigToLaunch(EMPTY_LAUNCH, wsLoaded.value), input.cliLaunch);
 		const rawResources = [...refRepoDefaults, ...(input.cliResources ?? [])];
 		const normalized = normalizeResources(rawResources);
 		if (!normalized.ok) return normalized;
@@ -481,7 +515,7 @@ export async function preflightQueueAdd(input: QueueAddPreflightInput): Promise<
 				priority: Boolean(input.cliPriority),
 				...(input.cliAfter !== undefined ? { after: input.cliAfter } : {}),
 				...(hasResources ? { resources: normalized.value } : {}),
-				launch: input.cliLaunch,
+				launch,
 				warnings: [],
 			},
 		};
@@ -509,9 +543,15 @@ export async function preflightQueueAdd(input: QueueAddPreflightInput): Promise<
 		return { ok: false, error: `invalid tally-conductor metadata on ${rootKey}: ${metaParsed.error}` };
 	}
 	const meta = metaParsed.value;
-	const launch = mergeAgendaLaunch(applyMetaToLaunch(EMPTY_LAUNCH, meta), input.cliLaunch);
+	const workspaceDir = input.cliLaunch.workspace ?? meta?.workspace ?? input.configLaunch?.workspace ?? null;
+	const wsLoaded = workspaceDir !== null ? await loadWorkspaceConductorConfig(workspaceDir) : { ok: true as const, value: null };
+	if (!wsLoaded.ok) return wsLoaded;
+	const mergedRepoResources = mergeRepoResources(input.repoResources, wsLoaded.value?.repoResources);
+	if (!mergedRepoResources.ok) return mergedRepoResources;
+	const launch = mergeAgendaLaunch(applyMetaToLaunch(applyWorkspaceConfigToLaunch(EMPTY_LAUNCH, wsLoaded.value), meta), input.cliLaunch);
+	const refRepoDefaults = defaultResourcesForRepo(mergedRepoResources.value, repoKey(ref.repo));
 	const targetRepo = graph.nodes.find((n) => n.key === graph.rootKey)?.codeRepo ?? graph.plannedRepos[0] ?? graph.root.repo;
-	const targetRepoDefaults = defaultResourcesForRepo(input.repoResources, repoKey(targetRepo));
+	const targetRepoDefaults = defaultResourcesForRepo(mergedRepoResources.value, repoKey(targetRepo));
 	const metaResources = meta?.resources ?? [];
 	const normalizedRes = normalizeResources([...refRepoDefaults, ...targetRepoDefaults, ...metaResources, ...(input.cliResources ?? [])]);
 	if (!normalizedRes.ok) return normalizedRes;
@@ -595,14 +635,29 @@ async function main(): Promise<number> {
 	switch (cmd) {
 		case "config": {
 			const cliLaunch = extractCliLaunch(args);
-			const effectiveLaunch = mergeAgendaLaunch(config.launchDefaults, cliLaunch);
+			const workspaceDir = cliLaunch.workspace ?? config.launchDefaults.workspace;
+			const wsLoaded = workspaceDir !== null ? await loadWorkspaceConductorConfig(workspaceDir) : { ok: true as const, value: null };
+			if (!wsLoaded.ok) {
+				process.stderr.write(`tally-conductor: ${wsLoaded.error}\n`);
+				return 2;
+			}
+			const mergedRepoResources = mergeRepoResources(config.repoResources, wsLoaded.value?.repoResources);
+			if (!mergedRepoResources.ok) {
+				process.stderr.write(`tally-conductor: ${mergedRepoResources.error}\n`);
+				return 2;
+			}
+			const effectiveLaunch = mergeAgendaLaunch(applyWorkspaceConfigToLaunch(config.launchDefaults, wsLoaded.value), cliLaunch);
 			const policy = applyPolicyOverrides(config.policy, effectiveLaunch);
-			if (json) process.stdout.write(`${JSON.stringify({ ...config, policy, launchDefaults: effectiveLaunch }, null, 2)}\n`);
-			else {
+			if (json) {
+				process.stdout.write(
+					`${JSON.stringify({ ...config, policy, launchDefaults: effectiveLaunch, repoResources: mergedRepoResources.value }, null, 2)}\n`,
+				);
+			} else {
 				process.stdout.write(`configPath: ${config.configPath}\n`);
 				process.stdout.write(`dataDir: ${config.dataDir}\n`);
 				process.stdout.write(`defaultHarness: ${JSON.stringify(policy.routing.defaultHarness)}\n`);
 				process.stdout.write(`promptsDir: ${policy.routing.promptsDir ?? "(built-in)"}\n`);
+				process.stdout.write(`autoReplayEvidence: ${policy.autoReplayEvidence}\n`);
 				process.stdout.write(`workspace: ${effectiveLaunch.workspace ?? "(none)"}\n`);
 			}
 			return 0;
@@ -879,15 +934,13 @@ async function main(): Promise<number> {
 				return 2;
 			}
 			const cliLaunch = extractCliLaunch(args);
-			const effectiveLaunch = mergeAgendaLaunch(config.launchDefaults, cliLaunch);
-			const policy = applyPolicyOverrides(config.policy, effectiveLaunch);
 			const worktrees = createWorktreeManager(`${config.dataDir}/repos`);
 			const seatHost = createSeatHost({
 				dataDir: config.dataDir,
 				worktrees,
-				idleTimeoutMs: policy.seatIdleTimeoutSeconds * 1000,
-				toolTimeoutMs: (policy.seatToolTimeoutSeconds ?? 1800) * 1000,
-				maxRuntimeMs: (policy.seatMaxRuntimeSeconds ?? 7200) * 1000,
+				idleTimeoutMs: config.policy.seatIdleTimeoutSeconds * 1000,
+				toolTimeoutMs: (config.policy.seatToolTimeoutSeconds ?? 1800) * 1000,
+				maxRuntimeMs: (config.policy.seatMaxRuntimeSeconds ?? 7200) * 1000,
 			});
 			const contract = createLiveTallyContractPort();
 			const poolLoaded = await loadPoolState(config.dataDir);
@@ -897,7 +950,7 @@ async function main(): Promise<number> {
 			const result = await runAgendaDaemon({
 				rootRef: ref,
 				dataDir: config.dataDir,
-				policy,
+				policy: config.policy,
 				contract,
 				seatHost,
 				worktrees,
@@ -933,6 +986,7 @@ async function main(): Promise<number> {
 						...(args.multi.has("--after") ? { cliAfter: args.multi.get("--after")! } : {}),
 						...(args.multi.has("--resource") ? { cliResources: args.multi.get("--resource")! } : {}),
 						...(config.repoResources !== undefined ? { repoResources: config.repoResources } : {}),
+						configLaunch: config.launchDefaults,
 						cliLaunch,
 						skipPreflight: process.env.TALLY_QUEUE_PREFLIGHT === "0",
 					});
@@ -946,7 +1000,6 @@ async function main(): Promise<number> {
 						priority: preflight.value.priority,
 						...(preflight.value.after !== undefined ? { after: preflight.value.after } : {}),
 						...(preflight.value.resources !== undefined ? { resources: preflight.value.resources } : {}),
-						...(config.repoResources !== undefined ? { repoResources: config.repoResources } : {}),
 						launch: preflight.value.launch,
 					});
 					if (!added.ok) {

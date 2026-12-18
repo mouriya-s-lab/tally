@@ -35,6 +35,10 @@ function strOrNull(v: unknown, path: string): string | null {
 	return v === null ? null : str(v, path);
 }
 
+function bool(v: unknown, path: string): boolean {
+	return typeof v === "boolean" ? v : fail(path, "boolean");
+}
+
 function int(v: unknown, path: string): number {
 	return typeof v === "number" && Number.isInteger(v) ? v : fail(path, "integer");
 }
@@ -280,6 +284,7 @@ function launch(v: unknown, path: string): AgendaLaunch {
 		workspace: strOrNull(r.workspace, `${path}.workspace`),
 		repos: keyed(r.repos, `${path}.repos`, str),
 		env: keyed(r.env, `${path}.env`, str),
+		...(r.autoReplayEvidence === undefined ? {} : { autoReplayEvidence: bool(r.autoReplayEvidence, `${path}.autoReplayEvidence`) }),
 	};
 }
 

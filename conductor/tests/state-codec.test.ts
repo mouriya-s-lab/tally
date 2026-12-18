@@ -108,8 +108,8 @@ describe("state.json through the store", () => {
 				...b,
 				status: stage.kind === "done" ? "completed" : stage.kind === "waiting_external_deps" ? "waiting_external_deps" : "paused",
 				pausedAt: stage.kind === "done" || stage.kind === "waiting_external_deps" ? null : 42,
-				pausedForResource: stage.kind === "collecting_evidence" ? "soroic:acceptance" : null,
-				resources: ["soroic:acceptance"],
+				pausedForResource: stage.kind === "collecting_evidence" ? "testbed:acceptance" : null,
+				resources: ["testbed:acceptance"],
 				waitingOn: stage.kind === "waiting_external_deps" ? ["acme/upstream#9", "acme/lib#4"] : [],
 				launch: {
 					configPath: "/tmp/conductor.yml",
@@ -117,7 +117,8 @@ describe("state.json through the store", () => {
 					promptsDir: "/tmp/prompts",
 					workspace: "/tmp/ws",
 					repos: { "acme/app": "/tmp/ws/app" },
-					env: { PEPGENT_DESIGN_DIR: "/tmp/ws/design" },
+					env: { ACME_DESIGN_DIR: "/tmp/ws/design" },
+					...(stage.kind === "collecting_evidence" ? { autoReplayEvidence: false } : {}),
 				},
 				items,
 				activeSeats: seats,
@@ -262,6 +263,12 @@ describe("state.json through the store", () => {
 		expect(parsedBadPausedForResource.ok).toBe(false);
 		if (!parsedBadPausedForResource.ok) expect(parsedBadPausedForResource.error).toContain("state.pausedForResource");
 
+		const badLaunchReplay = JSON.parse(JSON.stringify(b));
+		badLaunchReplay.launch.autoReplayEvidence = "false";
+		const parsedBadLaunchReplay = parseAgendaState(badLaunchReplay);
+		expect(parsedBadLaunchReplay.ok).toBe(false);
+		if (!parsedBadLaunchReplay.ok) expect(parsedBadLaunchReplay.error).toContain("state.launch.autoReplayEvidence");
+
 		const seatWithHeld = JSON.parse(JSON.stringify(b));
 		seatWithHeld.activeSeats = {
 			s1: {
@@ -274,12 +281,12 @@ describe("state.json through the store", () => {
 				pid: null,
 				revision: 1,
 				startedAt: 1,
-				heldResources: ["soroic"],
+				heldResources: ["testbed"],
 			},
 		};
 		const parsedSeatHeld = parseAgendaState(seatWithHeld);
 		expect(parsedSeatHeld.ok).toBe(true);
-		if (parsedSeatHeld.ok) expect(parsedSeatHeld.value.activeSeats.s1?.heldResources).toEqual(["soroic"]);
+		if (parsedSeatHeld.ok) expect(parsedSeatHeld.value.activeSeats.s1?.heldResources).toEqual(["testbed"]);
 
 		const badSeatHeld = JSON.parse(JSON.stringify(seatWithHeld));
 		badSeatHeld.activeSeats.s1.heldResources = [123];
@@ -292,7 +299,7 @@ describe("state.json through the store", () => {
 		const b = base();
 		const state: AgendaState = {
 			...b,
-			resources: ["soroic:acceptance"],
+			resources: ["testbed:acceptance"],
 			transit: {
 				...b.transit,
 				acceptanceCycles: 2,
@@ -304,7 +311,7 @@ describe("state.json through the store", () => {
 		};
 		await saveAgendaState(dataDir, state);
 		const [summary] = await listAgendas(dataDir);
-		expect(summary?.resources).toEqual(["soroic:acceptance"]);
+		expect(summary?.resources).toEqual(["testbed:acceptance"]);
 		expect(summary?.acceptanceCycles).toBe(2);
 		expect(summary?.dynamicFindings).toBe(3);
 		expect(summary?.dynamicFindingsByRepo).toEqual({ "acme/app": 2, "acme/lib": 1 });

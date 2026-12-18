@@ -13,7 +13,7 @@ import { mergeAgendaLaunch } from "../domain/issue-meta.ts";
 import { clearAgendaExternalWait, parkAgendaForExternalDeps } from "../domain/machine.ts";
 import { type AgendaLaunch, type AgendaState, EMPTY_LAUNCH, type HarnessSpec, type Millis, type Result } from "../domain/types.ts";
 import { isProcessAlive, lockExclusive } from "../ports/flock.ts";
-import { defaultResourcesForRepo } from "./config.ts";
+import { applyWorkspaceConfigToLaunch, defaultResourcesForRepo, loadWorkspaceConductorConfig, mergeRepoResources } from "./config.ts";
 import {
 	acquireAgendaLock,
 	agendaIdForRef,
@@ -216,6 +216,12 @@ function parseLaunch(v: unknown, path: string): AgendaLaunch {
 	for (const k of Object.keys(envRaw)) {
 		if (!ENV_KEY.test(k)) fail(`${path}.env.${k}`, "valid environment variable name");
 	}
+	const autoReplayEvidence =
+		r.autoReplayEvidence === undefined
+			? undefined
+			: typeof r.autoReplayEvidence === "boolean"
+				? r.autoReplayEvidence
+				: fail(`${path}.autoReplayEvidence`, "boolean");
 	return {
 		configPath: strOrNull(r.configPath, `${path}.configPath`),
 		harness: parseHarness(r.harness, `${path}.harness`),
@@ -223,6 +229,7 @@ function parseLaunch(v: unknown, path: string): AgendaLaunch {
 		workspace: strOrNull(r.workspace, `${path}.workspace`),
 		repos,
 		env: envRaw,
+		...(autoReplayEvidence !== undefined ? { autoReplayEvidence } : {}),
 	};
 }
 
@@ -394,6 +401,8 @@ function poolLaunchToCliArgs(launch: AgendaLaunch): readonly string[] {
 	if (launch.harness !== null) args.push("--harness", formatHarness(launch.harness));
 	if (launch.promptsDir !== null) args.push("--prompts-dir", launch.promptsDir);
 	if (launch.workspace !== null) args.push("--workspace", launch.workspace);
+	if (launch.autoReplayEvidence === true) args.push("--auto-replay-evidence");
+	else if (launch.autoReplayEvidence === false) args.push("--no-auto-replay-evidence");
 	for (const [k, v] of Object.entries(launch.env)) args.push("--env", `${k}=${v}`);
 	return args;
 }
@@ -487,9 +496,16 @@ export async function enqueuePoolEntry(options: {
 	const rootKey = refKey(ref);
 	const after = normalizeAfter(rootKey, options.after ?? []);
 	if (!after.ok) return after;
-	const repoDefaults = defaultResourcesForRepo(options.repoResources, repoKey(ref.repo));
+	const rawLaunch = options.launch ?? EMPTY_LAUNCH;
+	const wsLoaded =
+		rawLaunch.workspace !== null ? await loadWorkspaceConductorConfig(rawLaunch.workspace) : { ok: true as const, value: null };
+	if (!wsLoaded.ok) return wsLoaded;
+	const mergedRepoResources = mergeRepoResources(options.repoResources, wsLoaded.value?.repoResources);
+	if (!mergedRepoResources.ok) return mergedRepoResources;
+	const repoDefaults = defaultResourcesForRepo(mergedRepoResources.value, repoKey(ref.repo));
 	const resources = normalizeResources([...(options.resources ?? []), ...repoDefaults]);
 	if (!resources.ok) return resources;
+	const launch = mergeAgendaLaunch(applyWorkspaceConfigToLaunch(EMPTY_LAUNCH, wsLoaded.value), rawLaunch);
 	const now = options.now ?? Date.now;
 
 	return withPoolLock(options.dataDir, async () => {
@@ -500,7 +516,6 @@ export async function enqueuePoolEntry(options: {
 		const holder = await agendaLockHolder(options.dataDir, agendaId);
 		const alive = holder !== null;
 		const existingIdx = loaded.value.entries.findIndex((e) => e.rootKey === rootKey);
-		const launch = options.launch ?? EMPTY_LAUNCH;
 		let parkedExternalWait = false;
 		if (!alive && options.after !== undefined && after.value.length > 0) {
 			const persisted = await loadAgendaState(options.dataDir, agendaId);

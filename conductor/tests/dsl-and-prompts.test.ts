@@ -10,9 +10,11 @@ import {
 	parseResourceSpec,
 	TRANSIT_STAGE_KINDS,
 } from "../src/domain/dsl.ts";
-import { parseIssueConductorMeta } from "../src/domain/issue-meta.ts";
+import { applyMetaToLaunch, mergeAgendaLaunch, parseIssueConductorMeta } from "../src/domain/issue-meta.ts";
 import { loadPromptTemplate, renderTemplate } from "../src/domain/prompts.ts";
+import { EMPTY_LAUNCH } from "../src/domain/types.ts";
 import { loadConductorConfig } from "../src/runtime/config.ts";
+import { formatConductorMetaYaml } from "../src/runtime/daemon.ts";
 
 const tempRoot = mkdtempSync("/tmp/tally-conductor-dsl-");
 afterAll(() => rmSync(tempRoot, { recursive: true, force: true }));
@@ -78,32 +80,32 @@ routing:
 
 	test("parses resource specs from domain dsl including waiting_external_deps stage", () => {
 		expect(TRANSIT_STAGE_KINDS).toContain("waiting_external_deps");
-		expect(parseResourceSpec(" soroic ")).toEqual({ ok: true, value: { raw: "soroic", name: "soroic", mode: "whole" } });
-		expect(parseResourceSpec("soroic:acceptance")).toEqual({
+		expect(parseResourceSpec(" testbed ")).toEqual({ ok: true, value: { raw: "testbed", name: "testbed", mode: "whole" } });
+		expect(parseResourceSpec("testbed:acceptance")).toEqual({
 			ok: true,
-			value: { raw: "soroic:acceptance", name: "soroic", mode: "acceptance" },
+			value: { raw: "testbed:acceptance", name: "testbed", mode: "acceptance" },
 		});
-		expect(parseResourceSpec("soroic:transit")).toEqual({
+		expect(parseResourceSpec("testbed:transit")).toEqual({
 			ok: true,
-			value: { raw: "soroic:transit", name: "soroic", mode: "transit" },
+			value: { raw: "testbed:transit", name: "testbed", mode: "transit" },
 		});
-		expect(parseResourceSpec("soroic:waiting_external_deps")).toEqual({
+		expect(parseResourceSpec("testbed:waiting_external_deps")).toEqual({
 			ok: true,
-			value: { raw: "soroic:waiting_external_deps", name: "soroic", mode: "stage", stage: "waiting_external_deps" },
+			value: { raw: "testbed:waiting_external_deps", name: "testbed", mode: "stage", stage: "waiting_external_deps" },
 		});
 		expect(parseResourceSpec("").ok).toBe(false);
-		expect(parseResourceSpec("soroic:bogus").ok).toBe(false);
+		expect(parseResourceSpec("testbed:bogus").ok).toBe(false);
 		expect(parseResourceSpec("bad tag").ok).toBe(false);
 	});
 
-	test("issue conductor meta accepts normalized resources and explicitly rejects after", () => {
+	test("issue conductor meta accepts normalized resources, optional autoReplayEvidence, and explicitly rejects after", () => {
 		const body = [
 			"<!-- tally-conductor",
-			"workspace: /Users/dev/pepgent",
+			"workspace: /Users/dev/acme",
 			"resources:",
-			"  - ' soroic:acceptance '",
+			"  - ' testbed:acceptance '",
 			"  - gpu-node",
-			"  - soroic:acceptance",
+			"  - testbed:acceptance",
 			"-->",
 			'<!-- tally-conductor {"resources": ["gpu-node", "ci:transit"]} -->',
 		].join("\n");
@@ -111,24 +113,55 @@ routing:
 		expect(parsed).toEqual({
 			ok: true,
 			value: {
-				workspace: "/Users/dev/pepgent",
+				workspace: "/Users/dev/acme",
 				repos: {},
 				env: {},
 				harness: null,
 				promptsDir: null,
-				resources: ["soroic:acceptance", "gpu-node", "ci:transit"],
+				resources: ["testbed:acceptance", "gpu-node", "ci:transit"],
 			},
 		});
 
 		const omitted = parseIssueConductorMeta("<!-- tally-conductor\nworkspace: /tmp/ws\n-->");
 		expect(omitted.ok).toBe(true);
-		if (omitted.ok) expect(omitted.value?.resources).toEqual([]);
+		if (omitted.ok) {
+			expect(omitted.value?.resources).toEqual([]);
+			expect("autoReplayEvidence" in (omitted.value ?? {})).toBe(false);
+		}
 
-		expect(parseIssueConductorMeta("<!-- tally-conductor\nresources: soroic:acceptance\n-->").ok).toBe(false);
+		const withReplay = parseIssueConductorMeta("<!-- tally-conductor\nautoReplayEvidence: false\n-->");
+		expect(withReplay).toEqual({
+			ok: true,
+			value: {
+				workspace: null,
+				repos: {},
+				env: {},
+				harness: null,
+				promptsDir: null,
+				resources: [],
+				autoReplayEvidence: false,
+			},
+		});
+		if (withReplay.ok) {
+			const merged = applyMetaToLaunch(EMPTY_LAUNCH, withReplay.value);
+			expect(merged.autoReplayEvidence).toBe(false);
+			expect(mergeAgendaLaunch(merged, { autoReplayEvidence: true }).autoReplayEvidence).toBe(true);
+			expect("autoReplayEvidence" in mergeAgendaLaunch(EMPTY_LAUNCH, {})).toBe(false);
+		}
+		const formatted = `<!-- tally-conductor\n${formatConductorMetaYaml({ autoReplayEvidence: false, resources: ["testbed:acceptance"] })}\n-->`;
+		const roundTripped = parseIssueConductorMeta(formatted);
+		expect(roundTripped.ok).toBe(true);
+		if (roundTripped.ok) {
+			expect(roundTripped.value?.autoReplayEvidence).toBe(false);
+			expect(roundTripped.value?.resources).toEqual(["testbed:acceptance"]);
+		}
+
+		expect(parseIssueConductorMeta("<!-- tally-conductor\nautoReplayEvidence: 'no'\n-->").ok).toBe(false);
+		expect(parseIssueConductorMeta("<!-- tally-conductor\nresources: testbed:acceptance\n-->").ok).toBe(false);
 		expect(parseIssueConductorMeta("<!-- tally-conductor\nresources:\n  - 123\n-->").ok).toBe(false);
-		expect(parseIssueConductorMeta("<!-- tally-conductor\nresources:\n  - soroic:unknown\n-->").ok).toBe(false);
+		expect(parseIssueConductorMeta("<!-- tally-conductor\nresources:\n  - testbed:unknown\n-->").ok).toBe(false);
 
-		const rejectedAfter = parseIssueConductorMeta("<!-- tally-conductor\nafter:\n  - Pepgent/Pepgent#459\n-->");
+		const rejectedAfter = parseIssueConductorMeta("<!-- tally-conductor\nafter:\n  - acme/app#459\n-->");
 		expect(rejectedAfter.ok).toBe(false);
 		if (!rejectedAfter.ok) {
 			expect(rejectedAfter.error).toContain("after");

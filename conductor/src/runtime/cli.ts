@@ -411,11 +411,12 @@ export async function resumeAgendas(options: {
 		if (state.status === "blocked") {
 			return { kind: "skipped", rootKey, reason: "agenda is blocked; run tally-conductor retry" };
 		}
+		const resumeLaunch = state.cliLaunch ?? state.launch;
 		const started = await spawn({
 			reference: rootKey,
 			dataDir: options.dataDir,
-			configPath: options.configPathOverride ?? state.launch.configPath ?? undefined,
-			extraArgs: launchToCliArgs(state.launch),
+			configPath: options.configPathOverride ?? resumeLaunch.configPath ?? state.launch.configPath ?? undefined,
+			extraArgs: launchToCliArgs(resumeLaunch),
 		});
 		return started.kind === "existing"
 			? { kind: "existing", rootKey, pid: started.pid, logPath: started.logPath }
@@ -484,6 +485,7 @@ export type QueueAddPreflightOutput = {
 	readonly after?: readonly string[];
 	readonly resources?: readonly string[];
 	readonly launch: AgendaLaunch;
+	readonly cliLaunch?: AgendaLaunch;
 	readonly warnings: readonly string[];
 };
 
@@ -491,14 +493,15 @@ export async function preflightQueueAdd(input: QueueAddPreflightInput): Promise<
 	const ref = parseRef(input.reference);
 	if (ref === null) return { ok: false, error: `Invalid issue reference: ${input.reference}` };
 	const rootKey = refKey(ref);
+	const baseLaunch = input.configLaunch ?? EMPTY_LAUNCH;
 	if (input.skipPreflight) {
-		const workspaceDir = input.cliLaunch.workspace ?? input.configLaunch?.workspace ?? null;
+		const workspaceDir = input.cliLaunch.workspace ?? baseLaunch.workspace;
 		const wsLoaded = workspaceDir !== null ? await loadWorkspaceConductorConfig(workspaceDir) : { ok: true as const, value: null };
 		if (!wsLoaded.ok) return wsLoaded;
 		const mergedRepoResources = mergeRepoResources(input.repoResources, wsLoaded.value?.repoResources);
 		if (!mergedRepoResources.ok) return mergedRepoResources;
 		const refRepoDefaults = defaultResourcesForRepo(mergedRepoResources.value, repoKey(ref.repo));
-		const launch = mergeAgendaLaunch(applyWorkspaceConfigToLaunch(EMPTY_LAUNCH, wsLoaded.value), input.cliLaunch);
+		const launch = mergeAgendaLaunch(applyWorkspaceConfigToLaunch(baseLaunch, wsLoaded.value), input.cliLaunch);
 		const rawResources = [...refRepoDefaults, ...(input.cliResources ?? [])];
 		const normalized = normalizeResources(rawResources);
 		if (!normalized.ok) return normalized;
@@ -516,6 +519,7 @@ export async function preflightQueueAdd(input: QueueAddPreflightInput): Promise<
 				...(input.cliAfter !== undefined ? { after: input.cliAfter } : {}),
 				...(hasResources ? { resources: normalized.value } : {}),
 				launch,
+				cliLaunch: input.cliLaunch,
 				warnings: [],
 			},
 		};
@@ -543,12 +547,12 @@ export async function preflightQueueAdd(input: QueueAddPreflightInput): Promise<
 		return { ok: false, error: `invalid tally-conductor metadata on ${rootKey}: ${metaParsed.error}` };
 	}
 	const meta = metaParsed.value;
-	const workspaceDir = input.cliLaunch.workspace ?? meta?.workspace ?? input.configLaunch?.workspace ?? null;
+	const workspaceDir = input.cliLaunch.workspace ?? meta?.workspace ?? baseLaunch.workspace;
 	const wsLoaded = workspaceDir !== null ? await loadWorkspaceConductorConfig(workspaceDir) : { ok: true as const, value: null };
 	if (!wsLoaded.ok) return wsLoaded;
 	const mergedRepoResources = mergeRepoResources(input.repoResources, wsLoaded.value?.repoResources);
 	if (!mergedRepoResources.ok) return mergedRepoResources;
-	const launch = mergeAgendaLaunch(applyMetaToLaunch(applyWorkspaceConfigToLaunch(EMPTY_LAUNCH, wsLoaded.value), meta), input.cliLaunch);
+	const launch = mergeAgendaLaunch(applyMetaToLaunch(applyWorkspaceConfigToLaunch(baseLaunch, wsLoaded.value), meta), input.cliLaunch);
 	const refRepoDefaults = defaultResourcesForRepo(mergedRepoResources.value, repoKey(ref.repo));
 	const targetRepo = graph.nodes.find((n) => n.key === graph.rootKey)?.codeRepo ?? graph.plannedRepos[0] ?? graph.root.repo;
 	const targetRepoDefaults = defaultResourcesForRepo(mergedRepoResources.value, repoKey(targetRepo));
@@ -611,6 +615,7 @@ export async function preflightQueueAdd(input: QueueAddPreflightInput): Promise<
 			...(after !== undefined ? { after } : {}),
 			...(resources !== undefined ? { resources } : {}),
 			launch,
+			cliLaunch: input.cliLaunch,
 			warnings,
 		},
 	};
@@ -883,11 +888,13 @@ async function main(): Promise<number> {
 				process.stderr.write(`${refKey(ref)} daemon is running (PID ${lock.error.holder?.pid ?? "?"}); stop or pause it before retry.\n`);
 				return 1;
 			}
-			let savedLaunch: AgendaLaunch = EMPTY_LAUNCH;
+			let savedCliLaunch: AgendaLaunch = EMPTY_LAUNCH;
+			let savedConfigPath: string | null = null;
 			try {
 				const stateLoaded = await loadAgendaState(config.dataDir, agendaId);
 				if (stateLoaded.ok && stateLoaded.value !== null) {
-					savedLaunch = stateLoaded.value.launch;
+					savedCliLaunch = stateLoaded.value.cliLaunch ?? stateLoaded.value.launch;
+					savedConfigPath = savedCliLaunch.configPath ?? stateLoaded.value.launch.configPath;
 					await saveAgendaState(config.dataDir, retryAgenda(stateLoaded.value, Date.now()));
 				}
 			} finally {
@@ -896,8 +903,8 @@ async function main(): Promise<number> {
 			const started = await spawnDetachedConductor({
 				reference: refKey(ref),
 				dataDir: config.dataDir,
-				configPath: args.values.get("--config") ?? savedLaunch.configPath ?? undefined,
-				extraArgs: launchToCliArgs(savedLaunch),
+				configPath: args.values.get("--config") ?? savedConfigPath ?? undefined,
+				extraArgs: launchToCliArgs(savedCliLaunch),
 			});
 			if (json) process.stdout.write(`${JSON.stringify(started, null, 2)}\n`);
 			else
@@ -1001,6 +1008,7 @@ async function main(): Promise<number> {
 						...(preflight.value.after !== undefined ? { after: preflight.value.after } : {}),
 						...(preflight.value.resources !== undefined ? { resources: preflight.value.resources } : {}),
 						launch: preflight.value.launch,
+						cliLaunch: preflight.value.cliLaunch ?? cliLaunch,
 					});
 					if (!added.ok) {
 						process.stderr.write(`tally-conductor queue add: ${added.error}\n`);

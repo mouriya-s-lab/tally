@@ -100,6 +100,7 @@ export function initPendingAgenda(
 	now: Millis,
 	launch: AgendaLaunch = EMPTY_LAUNCH,
 	resources: readonly string[] = [],
+	cliLaunch?: AgendaLaunch,
 ): AgendaState {
 	return {
 		version: AGENDA_STATE_VERSION,
@@ -107,6 +108,7 @@ export function initPendingAgenda(
 		rootKey,
 		status: "running",
 		launch,
+		...(cliLaunch !== undefined ? { cliLaunch } : {}),
 		resources,
 		pausedAt: null,
 		pausedForResource: null,
@@ -126,8 +128,9 @@ export function initAgenda(
 	now: Millis,
 	launch: AgendaLaunch = EMPTY_LAUNCH,
 	resources: readonly string[] = [],
+	cliLaunch?: AgendaLaunch,
 ): AgendaState {
-	return syncGraph(initPendingAgenda(agendaId, graph.rootKey, now, launch, resources), graph, now);
+	return syncGraph(initPendingAgenda(agendaId, graph.rootKey, now, launch, resources, cliLaunch), graph, now);
 }
 
 export function pauseAgenda(state: AgendaState, now: Millis, pausedForResource: string | null = null): AgendaState {

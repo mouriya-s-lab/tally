@@ -315,6 +315,7 @@ export function parseAgendaState(raw: unknown): Result<AgendaState, string> {
 					"waiting_external_deps",
 				]),
 				launch: launch(r.launch, "state.launch"),
+				...(r.cliLaunch === undefined ? {} : { cliLaunch: launch(r.cliLaunch, "state.cliLaunch") }),
 				resources: r.resources === undefined ? [] : strings(r.resources, "state.resources"),
 				pausedAt: intOrNull(r.pausedAt, "state.pausedAt"),
 				pausedForResource: r.pausedForResource === undefined ? null : strOrNull(r.pausedForResource, "state.pausedForResource"),

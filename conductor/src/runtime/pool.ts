@@ -43,6 +43,7 @@ export type PoolEntry = {
 	readonly after: readonly string[];
 	readonly resources: readonly string[];
 	readonly launch: AgendaLaunch;
+	readonly cliLaunch?: AgendaLaunch;
 	readonly enqueuedAt: Millis;
 	readonly status: PoolEntryStatus;
 	readonly startedAt: Millis | null;
@@ -277,6 +278,7 @@ function parseEntry(v: unknown, path: string): PoolEntry {
 		after,
 		resources,
 		launch: parseLaunch(r.launch, `${path}.launch`),
+		...(r.cliLaunch === undefined ? {} : { cliLaunch: parseLaunch(r.cliLaunch, `${path}.cliLaunch`) }),
 		enqueuedAt: int(r.enqueuedAt, `${path}.enqueuedAt`),
 		status: oneOf(r.status, `${path}.status`, POOL_STATUSES),
 		startedAt: intOrNull(r.startedAt, `${path}.startedAt`),
@@ -489,6 +491,7 @@ export async function enqueuePoolEntry(options: {
 	readonly resources?: readonly string[];
 	readonly repoResources?: Readonly<Record<string, readonly string[]>>;
 	readonly launch?: AgendaLaunch;
+	readonly cliLaunch?: AgendaLaunch;
 	readonly now?: () => Millis;
 }): Promise<Result<{ readonly entry: PoolEntry; readonly state: PoolState; readonly created: boolean }, string>> {
 	const ref = parseRef(options.reference);
@@ -506,6 +509,7 @@ export async function enqueuePoolEntry(options: {
 	const resources = normalizeResources([...(options.resources ?? []), ...repoDefaults]);
 	if (!resources.ok) return resources;
 	const launch = mergeAgendaLaunch(applyWorkspaceConfigToLaunch(EMPTY_LAUNCH, wsLoaded.value), rawLaunch);
+	const incomingCliLaunch = options.cliLaunch !== undefined ? options.cliLaunch : options.launch !== undefined ? rawLaunch : undefined;
 	const now = options.now ?? Date.now;
 
 	return withPoolLock(options.dataDir, async () => {
@@ -539,7 +543,9 @@ export async function enqueuePoolEntry(options: {
 			const prev = loaded.value.entries[existingIdx]!;
 			const mergedResources = normalizeResources([...prev.resources, ...resources.value]);
 			if (!mergedResources.ok) return mergedResources;
-			const mergedLaunch = mergeAgendaLaunch(prev.launch, launch);
+			const mergedLaunch = options.launch !== undefined ? mergeAgendaLaunch(prev.launch, launch) : prev.launch;
+			const mergedCliLaunch =
+				incomingCliLaunch !== undefined ? mergeAgendaLaunch(prev.cliLaunch ?? prev.launch, incomingCliLaunch) : prev.cliLaunch;
 			const nextStatus: PoolEntryStatus = alive
 				? "running"
 				: parkedExternalWait
@@ -555,6 +561,7 @@ export async function enqueuePoolEntry(options: {
 				after: options.after !== undefined ? after.value : prev.after,
 				resources: mergedResources.value,
 				launch: mergedLaunch,
+				...(mergedCliLaunch !== undefined ? { cliLaunch: mergedCliLaunch } : {}),
 				status: nextStatus,
 				startedAt: alive ? (prev.startedAt ?? ts) : prev.startedAt,
 				pausedForResource: nextStatus === "paused_for_resource" ? prev.pausedForResource : null,
@@ -577,6 +584,7 @@ export async function enqueuePoolEntry(options: {
 			after: after.value,
 			resources: resources.value,
 			launch,
+			cliLaunch: incomingCliLaunch ?? EMPTY_LAUNCH,
 			enqueuedAt: ts,
 			status: alive ? "running" : parkedExternalWait ? "waiting_external_deps" : "queued",
 			startedAt: alive ? ts : null,
@@ -713,7 +721,8 @@ function entryDiffers(a: PoolEntry, b: PoolEntry): boolean {
 		a.enqueuedAt !== b.enqueuedAt ||
 		JSON.stringify(a.after) !== JSON.stringify(b.after) ||
 		JSON.stringify(a.resources) !== JSON.stringify(b.resources) ||
-		JSON.stringify(a.launch) !== JSON.stringify(b.launch)
+		JSON.stringify(a.launch) !== JSON.stringify(b.launch) ||
+		JSON.stringify(a.cliLaunch ?? null) !== JSON.stringify(b.cliLaunch ?? null)
 	);
 }
 
@@ -917,7 +926,7 @@ export async function markPoolEntryPausedForResource(
 	resources: readonly string[],
 	launch: AgendaLaunch,
 	now: Millis = Date.now(),
-	opts?: { readonly priority?: boolean },
+	opts?: { readonly priority?: boolean; readonly cliLaunch?: AgendaLaunch },
 ): Promise<Result<void, string>> {
 	const ref = parseRef(rootKey);
 	if (ref === null) return { ok: false, error: `Invalid issue reference: ${rootKey}` };
@@ -947,6 +956,7 @@ export async function markPoolEntryPausedForResource(
 					priority: prev.priority || Boolean(opts?.priority),
 					resources: mergedRes.ok ? mergedRes.value : prev.resources,
 					launch: mergeAgendaLaunch(prev.launch, launch),
+					...(opts?.cliLaunch !== undefined ? { cliLaunch: mergeAgendaLaunch(prev.cliLaunch ?? prev.launch, opts.cliLaunch) } : {}),
 					status: "paused_for_resource",
 					pausedForResource: parsedSpec.value.raw,
 					pausedForResourceAt: prev.pausedForResourceAt ?? now,
@@ -961,6 +971,7 @@ export async function markPoolEntryPausedForResource(
 				after: [],
 				resources: effectiveResources,
 				launch,
+				...(opts?.cliLaunch !== undefined ? { cliLaunch: opts.cliLaunch } : {}),
 				enqueuedAt: now,
 				status: "paused_for_resource",
 				startedAt: now,
@@ -995,6 +1006,7 @@ export async function tryClaimOrDeferResources(
 	now: Millis = Date.now(),
 	opts?: {
 		readonly launch?: AgendaLaunch;
+		readonly cliLaunch?: AgendaLaunch;
 		readonly priority?: boolean;
 		readonly reservationTtlMs?: number;
 		readonly onClaimed?: () => Promise<void>;
@@ -1055,6 +1067,7 @@ export async function tryClaimOrDeferResources(
 						priority: prev.priority || Boolean(opts?.priority),
 						resources: mergedRes.ok ? mergedRes.value : prev.resources,
 						launch: opts?.launch !== undefined ? mergeAgendaLaunch(prev.launch, opts.launch) : prev.launch,
+						...(opts?.cliLaunch !== undefined ? { cliLaunch: mergeAgendaLaunch(prev.cliLaunch ?? prev.launch, opts.cliLaunch) } : {}),
 						status: "paused_for_resource",
 						pausedForResource: blocker.spec.raw,
 						pausedForResourceAt: now,
@@ -1069,6 +1082,7 @@ export async function tryClaimOrDeferResources(
 					after: [],
 					resources: normalizedRes.value,
 					launch: opts?.launch ?? EMPTY_LAUNCH,
+					...(opts?.cliLaunch !== undefined ? { cliLaunch: opts.cliLaunch } : {}),
 					enqueuedAt: now,
 					status: "paused_for_resource",
 					startedAt: now,
@@ -1163,6 +1177,7 @@ export async function tryAcquireDynamicResources(
 	now: Millis = Date.now(),
 	opts?: {
 		readonly existingResources?: readonly string[];
+		readonly cliLaunch?: AgendaLaunch;
 		readonly priority?: boolean;
 		readonly reservationTtlMs?: number;
 		readonly onGranted?: (effectiveResources: readonly string[]) => Promise<void>;
@@ -1248,6 +1263,7 @@ export async function tryAcquireDynamicResources(
 						priority: prev.priority || Boolean(opts?.priority),
 						resources: effectiveResources,
 						launch: mergeAgendaLaunch(prev.launch, launch),
+						...(opts?.cliLaunch !== undefined ? { cliLaunch: mergeAgendaLaunch(prev.cliLaunch ?? prev.launch, opts.cliLaunch) } : {}),
 						status: "paused_for_resource",
 						pausedForResource: blocker.spec.raw,
 						pausedForResourceAt: now,
@@ -1262,6 +1278,7 @@ export async function tryAcquireDynamicResources(
 					after: [],
 					resources: effectiveResources,
 					launch,
+					...(opts?.cliLaunch !== undefined ? { cliLaunch: opts.cliLaunch } : {}),
 					enqueuedAt: now,
 					status: "paused_for_resource",
 					startedAt: now,
@@ -1300,6 +1317,7 @@ export async function tryAcquireDynamicResources(
 					priority: prev.priority || Boolean(opts?.priority),
 					resources: effectiveResources,
 					launch: mergeAgendaLaunch(prev.launch, launch),
+					...(opts?.cliLaunch !== undefined ? { cliLaunch: mergeAgendaLaunch(prev.cliLaunch ?? prev.launch, opts.cliLaunch) } : {}),
 					status: "running",
 					startedAt: prev.startedAt ?? now,
 					pausedForResource: null,
@@ -1315,6 +1333,7 @@ export async function tryAcquireDynamicResources(
 				after: [],
 				resources: effectiveResources,
 				launch,
+				...(opts?.cliLaunch !== undefined ? { cliLaunch: opts.cliLaunch } : {}),
 				enqueuedAt: now,
 				status: "running",
 				startedAt: now,
@@ -1870,14 +1889,18 @@ export async function reconcilePool(options: PoolReconcileOptions): Promise<Resu
 					entries[idx] = updateEntry(entry, { lastReason: `waiting for slot (max-parallel=${slotLimit})` }, ts);
 					continue;
 				}
-				const effectiveLaunch = agendaState !== null ? mergeAgendaLaunch(agendaState.launch, entry.launch) : entry.launch;
+				const entryCliLaunch = entry.cliLaunch ?? entry.launch;
+				const stateCliLaunch = agendaState !== null ? (agendaState.cliLaunch ?? agendaState.launch) : null;
+				const spawnCliLaunch = stateCliLaunch !== null ? mergeAgendaLaunch(stateCliLaunch, entryCliLaunch) : entryCliLaunch;
+				const spawnConfigPath =
+					spawnCliLaunch.configPath ?? options.configPath ?? entry.launch.configPath ?? agendaState?.launch.configPath ?? undefined;
 				const prevResource = entry.pausedForResource ?? specs[0]?.raw ?? "resource";
 				try {
 					const launched = await options.spawn({
 						reference: entry.rootKey,
 						dataDir: options.dataDir,
-						configPath: effectiveLaunch.configPath ?? options.configPath,
-						extraArgs: poolLaunchToCliArgs(effectiveLaunch),
+						configPath: spawnConfigPath,
+						extraArgs: poolLaunchToCliArgs(spawnCliLaunch),
 					});
 					liveAgendaIds.add(agendaId);
 					for (const spec of specs) {
@@ -1991,13 +2014,17 @@ export async function reconcilePool(options: PoolReconcileOptions): Promise<Resu
 					agendaStates.set(agendaId, cleared);
 				}
 
-				const effectiveLaunch = agendaState !== null ? mergeAgendaLaunch(agendaState.launch, entry.launch) : entry.launch;
+				const entryCliLaunch = entry.cliLaunch ?? entry.launch;
+				const stateCliLaunch = agendaState !== null ? (agendaState.cliLaunch ?? agendaState.launch) : null;
+				const spawnCliLaunch = stateCliLaunch !== null ? mergeAgendaLaunch(stateCliLaunch, entryCliLaunch) : entryCliLaunch;
+				const spawnConfigPath =
+					spawnCliLaunch.configPath ?? options.configPath ?? entry.launch.configPath ?? agendaState?.launch.configPath ?? undefined;
 				try {
 					const launched = await options.spawn({
 						reference: entry.rootKey,
 						dataDir: options.dataDir,
-						configPath: effectiveLaunch.configPath ?? options.configPath,
-						extraArgs: poolLaunchToCliArgs(effectiveLaunch),
+						configPath: spawnConfigPath,
+						extraArgs: poolLaunchToCliArgs(spawnCliLaunch),
 					});
 					liveAgendaIds.add(agendaId);
 					for (const spec of specs) {

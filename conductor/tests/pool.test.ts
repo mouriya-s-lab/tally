@@ -2589,7 +2589,8 @@ for (;;) {
 			pause: async () => {},
 		});
 		expect(tick.ok).toBe(true);
-		expect(spawnedArgs[0]).toContain("--no-auto-replay-evidence");
+		expect(spawnedArgs[0]).toEqual(["--workspace", wsDir]);
+		expect(spawnedArgs[0]).not.toContain("--no-auto-replay-evidence");
 
 		const badWs = dir("ws-host-key");
 		mkdirSync(join(badWs, ".tally"), { recursive: true });
@@ -2602,5 +2603,120 @@ for (;;) {
 		});
 		expect(rejected.ok).toBe(false);
 		if (!rejected.ok) expect(rejected.error).toContain("dataDir");
+	});
+
+	test("preflightQueueAdd preserves configLaunch.workspace and keeps cliLaunch separate so reconcilePool never promotes workspace or meta into CLI args", async () => {
+		const dataDir = dir("pool-cli-launch-isolation");
+		const wsDir = dir("ws-cli-isolation");
+		mkdirSync(join(wsDir, ".tally"), { recursive: true });
+		writeFileSync(
+			join(wsDir, ".tally", "conductor.yml"),
+			["autoReplayEvidence: false", "harness: omp:ws-profile", "env:", "  WS_ONLY: from-ws", "  SHARED: from-ws"].join("\n"),
+		);
+
+		const makeGraph = (rootBody: string): TallyGraph => ({
+			root: makeRef(1),
+			rootKey: "acme/app#1",
+			rootTitle: "Root",
+			rootState: "OPEN",
+			rootBody,
+			rootDependsOn: [],
+			isTree: true,
+			transitBranch: "tree/acme-app-1",
+			repos: [{ owner: "acme", name: "app" }],
+			plannedRepos: [{ owner: "acme", name: "app" }],
+			nodes: [],
+			integrationNode: null,
+			lintErrors: [],
+		});
+
+		const configLaunch = {
+			...EMPTY_LAUNCH,
+			configPath: "/tmp/global.yml",
+			workspace: wsDir,
+			env: { GLOBAL_ONLY: "from-global" },
+		};
+
+		const normalPreflight = await preflightQueueAdd({
+			dataDir,
+			reference: "acme/app#1",
+			configLaunch,
+			cliLaunch: EMPTY_LAUNCH,
+			deps: { loadGraph: async () => makeGraph("<!-- tally-conductor\nenv:\n  META_ONLY: from-meta\n-->") },
+		});
+		expect(normalPreflight.ok).toBe(true);
+		if (!normalPreflight.ok) throw new Error(normalPreflight.error);
+		expect(normalPreflight.value.launch.workspace).toBe(wsDir);
+		expect(normalPreflight.value.launch.autoReplayEvidence).toBe(false);
+		expect(normalPreflight.value.launch.harness).toEqual({ kind: "omp", profile: "ws-profile" });
+		expect(normalPreflight.value.launch.env).toEqual({
+			GLOBAL_ONLY: "from-global",
+			WS_ONLY: "from-ws",
+			SHARED: "from-ws",
+			META_ONLY: "from-meta",
+		});
+		expect(normalPreflight.value.cliLaunch).toEqual(EMPTY_LAUNCH);
+
+		const skipPreflight = await preflightQueueAdd({
+			dataDir,
+			reference: "acme/app#2",
+			configLaunch,
+			cliLaunch: EMPTY_LAUNCH,
+			skipPreflight: true,
+		});
+		expect(skipPreflight.ok).toBe(true);
+		if (!skipPreflight.ok) throw new Error(skipPreflight.error);
+		expect(skipPreflight.value.launch.workspace).toBe(wsDir);
+		expect(skipPreflight.value.launch.autoReplayEvidence).toBe(false);
+		expect(skipPreflight.value.cliLaunch).toEqual(EMPTY_LAUNCH);
+
+		await setPoolMaxParallel({ dataDir, maxParallel: 4, now: () => 10 });
+		const addedNormal = await enqueuePoolEntry({
+			dataDir,
+			reference: "acme/app#1",
+			launch: normalPreflight.value.launch,
+			cliLaunch: normalPreflight.value.cliLaunch,
+			now: () => 20,
+		});
+		expect(addedNormal.ok).toBe(true);
+		if (!addedNormal.ok) throw new Error(addedNormal.error);
+		expect(addedNormal.value.entry.launch.autoReplayEvidence).toBe(false);
+		expect(addedNormal.value.entry.cliLaunch).toEqual(EMPTY_LAUNCH);
+
+		const addedExplicitCli = await enqueuePoolEntry({
+			dataDir,
+			reference: "acme/app#2",
+			launch: normalPreflight.value.launch,
+			cliLaunch: { ...EMPTY_LAUNCH, autoReplayEvidence: false, env: { CLI_VAR: "yes" } },
+			now: () => 30,
+		});
+		expect(addedExplicitCli.ok).toBe(true);
+
+		const reloaded = await loadPoolState(dataDir);
+		expect(reloaded.ok).toBe(true);
+		if (!reloaded.ok) throw new Error(reloaded.error);
+		const badCliPool = JSON.parse(JSON.stringify(reloaded.value));
+		badCliPool.entries[0].cliLaunch.autoReplayEvidence = "bad";
+		expect(parsePoolState(badCliPool).ok).toBe(false);
+
+		const legacyPool = JSON.parse(JSON.stringify(reloaded.value));
+		delete legacyPool.entries[0].cliLaunch;
+		const parsedLegacy = parsePoolState(legacyPool);
+		expect(parsedLegacy.ok).toBe(true);
+		if (parsedLegacy.ok) expect(parsedLegacy.value.entries[0]?.cliLaunch).toBeUndefined();
+
+		const spawnedByRef = new Map<string, readonly string[] | undefined>();
+		const tick = await reconcilePool({
+			dataDir,
+			now: () => 40,
+			spawn: async (opts) => {
+				spawnedByRef.set(opts.reference, opts.extraArgs);
+				return { kind: "started", pid: 5000 + spawnedByRef.size, logPath: "/tmp/l.log" };
+			},
+			pause: async () => {},
+		});
+		expect(tick.ok).toBe(true);
+		expect(spawnedByRef.get("acme/app#1")).toEqual([]);
+		expect(spawnedByRef.get("acme/app#2")).toEqual(["--no-auto-replay-evidence", "--env", "CLI_VAR=yes"]);
 	});
 });

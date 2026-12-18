@@ -110,7 +110,7 @@ const ALL_DEFINITIONS: Readonly<Record<SeatToolName, SeatToolDefinition>> = {
 	tally_file_upstream_issue: {
 		name: "tally_file_upstream_issue",
 		description:
-			'Validate and create a standalone top-level (parent = null) managed bug issue with `--label ghc` in another deliverable repository and auto-enqueue it for independent pool scheduling. All tests and runtime verification MUST run on `soroic` — NEVER run tests on the local macOS workstation or substitute `--dry-run`. `resources` expresses ONLY shared-state lock granularity on `soroic`: pass `["soroic:acceptance"]` whenever verification modifies or touches the shared `soroic-central` / Komodo / `PEPGENT_*_REF` / Slurm / `pepgent-e2e` live cluster (including cross-component or server contract defects exposed during cluster E2E); omit `soroic:acceptance` ONLY when a stateless `soroic` sandbox completely verifies the fix without touching shared cluster state — NEVER fall back to local workstation tests. NEVER poll or sleep in the shell waiting for the newly filed upstream issue to close — follow up with tally_wait_upstream to release held locks and park until it lands.',
+			'Validate and create a standalone top-level (parent = null) managed bug issue with `--label ghc` in another deliverable repository and auto-enqueue it for independent pool scheduling. Specify optional `resources` (for example `["<resource>:acceptance"]`) whenever verification requires exclusive access to a shared execution resource or testbed; omit `resources` or pass `[]` when worktree-local or isolated verification completely verifies the fix without touching shared external state. NEVER poll or sleep in the shell waiting for the newly filed upstream issue to close — follow up with tally_wait_upstream to release held locks and park until it lands.',
 		parameters: {
 			type: "object",
 			properties: {
@@ -123,16 +123,16 @@ const ALL_DEFINITIONS: Readonly<Record<SeatToolName, SeatToolDefinition>> = {
 				body: {
 					type: "string",
 					description:
-						"Standalone top-level managed issue markdown body drafted with `ghc template --scene <场景>` (no `角色：` line, `测试形态：e2e`, `## 上下文` `**Repo**` equal to `repo`, and `## 依赖关系` must not reverse-depend on the current task or tree). Every test and verification step in `## 预期结果` MUST execute on `soroic` — NEVER downgrade verification to local macOS workstation runs or `--dry-run`.",
+						"Standalone top-level managed issue markdown body drafted with `ghc template --scene <场景>` (no `角色：` line, `测试形态：e2e`, `## 上下文` `**Repo**` equal to `repo`, and `## 依赖关系` must not reverse-depend on the current task or tree). Define real verification steps in `## 预期结果` matching the target repository's contract and documentation — never substitute `--dry-run` or fake mocks.",
 				},
 				resources: {
 					type: "array",
 					items: { type: "string" },
 					description:
-						'Shared-state lock granularity on `soroic` (NEVER "local vs soroic"): pass `["soroic:acceptance"]` whenever verification modifies or touches the shared `soroic-central` / Komodo / `PEPGENT_*_REF` / Slurm / `pepgent-e2e` live cluster (including cross-component/server contract defects exposed during cluster E2E); pass `[]` ONLY when a stateless `soroic` sandbox completely verifies the fix without touching shared cluster state (never local macOS tests).',
+						'Optional shared resource specs (for example `["<resource>:acceptance"]`): pass them whenever verification modifies or depends on a shared execution resource or testbed; omit or pass `[]` when verification is fully self-contained in an isolated worktree or sandbox.',
 				},
 			},
-			required: ["repo", "title", "body", "resources"],
+			required: ["repo", "title", "body"],
 			additionalProperties: false,
 		},
 	},
@@ -211,7 +211,7 @@ const ALL_DEFINITIONS: Readonly<Record<SeatToolName, SeatToolDefinition>> = {
 					type: "array",
 					items: { type: "string" },
 					description:
-						'Optional shared resource specs (for example ["soroic:acceptance"]) to monotonically union onto the waited external issue(s) when promoting/enqueuing them.',
+						'Optional shared resource specs (for example ["<resource>:acceptance"]) to monotonically union onto the waited external issue(s) when promoting/enqueuing them.',
 				},
 			},
 			required: ["issues", "reason"],
@@ -221,14 +221,14 @@ const ALL_DEFINITIONS: Readonly<Record<SeatToolName, SeatToolDefinition>> = {
 	tally_acquire_resource: {
 		name: "tally_acquire_resource",
 		description:
-			'Dynamically claim one or more shared resources (such as ["soroic:acceptance"]) before touching a shared testbed when this seat does not already hold them in $TALLY_HELD_RESOURCES. If free, conductor grants ownership and this seat may continue; if held by another agenda, conductor cleanly parks this seat in paused_for_resource until the resource is free.',
+			'Dynamically claim one or more shared resources (such as ["<resource>:acceptance"]) before touching a shared testbed or execution resource when this seat does not already hold them in $TALLY_HELD_RESOURCES. If free, conductor grants ownership and this seat may continue; if held by another agenda, conductor cleanly parks this seat in paused_for_resource until the resource is free.',
 		parameters: {
 			type: "object",
 			properties: {
 				resources: {
 					type: "array",
 					items: { type: "string" },
-					description: 'Nonempty list of shared resource specs to acquire (for example ["soroic:acceptance"]).',
+					description: 'Nonempty list of shared resource specs to acquire (for example ["<resource>:acceptance"]).',
 				},
 				reason: {
 					type: "string",
@@ -380,7 +380,10 @@ export async function dispatchSeatTool(
 			if (!title.ok) return title;
 			const body = asString(args.body, "body");
 			if (!body.ok) return body;
-			const resources = parseResources(args.resources, "resources", { allowEmpty: true });
+			const resources =
+				args.resources === undefined
+					? ({ ok: true, value: [] } as const)
+					: parseResources(args.resources, "resources", { allowEmpty: true });
 			if (!resources.ok) return resources;
 			if (handlers.fileUpstreamIssue === undefined) {
 				return { ok: false, error: "tally_file_upstream_issue is not available for this seat" };

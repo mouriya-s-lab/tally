@@ -148,7 +148,7 @@ describe("seat tool dispatch", () => {
 			error: "Tool tally_wait_upstream is not available for review seat",
 		});
 		expect(
-			await dispatchSeatTool("tally_acquire_resource", { resources: ["soroic:acceptance"], reason: "need soroic" }, "review", handlers),
+			await dispatchSeatTool("tally_acquire_resource", { resources: ["testbed:acceptance"], reason: "need testbed" }, "review", handlers),
 		).toEqual({
 			ok: false,
 			error: "Tool tally_acquire_resource is not available for review seat",
@@ -163,28 +163,21 @@ describe("seat tool dispatch", () => {
 			expect(names).toContain("tally_file_upstream_issue");
 			expect(names).toContain("tally_acquire_resource");
 			const upstreamDef = defs.find((t) => t.name === "tally_file_upstream_issue");
-			expect(upstreamDef?.parameters.required).toEqual(["repo", "title", "body", "resources"]);
-			expect(upstreamDef?.description).toContain("soroic:acceptance");
-			expect(upstreamDef?.description).toContain("MUST run on `soroic`");
-			expect(upstreamDef?.description).toContain("NEVER run tests on the local macOS workstation or substitute `--dry-run`");
-			expect(upstreamDef?.description).toContain("stateless `soroic` sandbox");
-			expect(upstreamDef?.description).not.toContain("resources: []");
-			expect(upstreamDef?.description).not.toContain("22-scenario");
+			expect(upstreamDef?.parameters.required).toEqual(["repo", "title", "body"]);
+			expect(upstreamDef?.description).toContain('["<resource>:acceptance"]');
 			expect(upstreamDef?.description).toContain("NEVER poll");
+			expect(upstreamDef?.description).toContain("tally_wait_upstream");
 			const upstreamProps = upstreamDef?.parameters.properties as Record<string, { readonly description?: string }> | undefined;
-			expect(upstreamProps?.body?.description).toContain("MUST execute on `soroic`");
-			expect(upstreamProps?.body?.description).toContain("NEVER downgrade verification to local macOS workstation runs or `--dry-run`");
-			expect(upstreamProps?.body?.description).not.toContain("deterministic real integration/concurrency tests");
-			expect(upstreamProps?.body?.description).not.toContain("22-scenario");
-			expect(upstreamProps?.resources?.description).toContain("Shared-state lock granularity on `soroic`");
-			expect(upstreamProps?.resources?.description).toContain('["soroic:acceptance"]');
-			expect(upstreamProps?.resources?.description).toContain("stateless `soroic` sandbox");
-			expect(upstreamProps?.resources?.description).not.toContain("deterministic real integration/concurrency tests");
+			expect(upstreamProps?.body?.description).toContain("ghc template --scene");
+			expect(upstreamProps?.body?.description).toContain("--dry-run");
+			expect(upstreamProps?.resources?.description).toContain('["<resource>:acceptance"]');
 			const waitDef = defs.find((t) => t.name === "tally_wait_upstream");
 			expect(waitDef?.parameters.required).toEqual(["issues", "reason"]);
-			expect((waitDef?.parameters.properties as Record<string, unknown> | undefined)?.resources).toBeDefined();
+			const waitProps = waitDef?.parameters.properties as Record<string, { readonly description?: string }> | undefined;
+			expect(waitProps?.resources?.description).toContain('["<resource>:acceptance"]');
 			const acquireDef = defs.find((t) => t.name === "tally_acquire_resource");
 			expect(acquireDef?.parameters.required).toEqual(["resources", "reason"]);
+			expect(acquireDef?.description).toContain('["<resource>:acceptance"]');
 			const childDef = defs.find((t) => t.name === "tally_file_issue");
 			expect(childDef?.description).toContain("tally_file_upstream_issue");
 		}
@@ -223,14 +216,21 @@ describe("seat tool dispatch", () => {
 				)
 			).ok,
 		).toBe(false);
-		expect((await dispatchSeatTool("tally_file_upstream_issue", { repo: "acme/lib", title: "t", body: "b" }, "deliver", handlers)).ok).toBe(
-			false,
-		);
 		expect(
 			(
 				await dispatchSeatTool(
 					"tally_file_upstream_issue",
-					{ repo: "acme/lib", title: "t", body: "b", resources: "soroic:acceptance" },
+					{ repo: "acme/lib", title: "t", body: "b", resources: null },
+					"deliver",
+					handlers,
+				)
+			).ok,
+		).toBe(false);
+		expect(
+			(
+				await dispatchSeatTool(
+					"tally_file_upstream_issue",
+					{ repo: "acme/lib", title: "t", body: "b", resources: "testbed:acceptance" },
 					"deliver",
 					handlers,
 				)
@@ -250,7 +250,7 @@ describe("seat tool dispatch", () => {
 			(
 				await dispatchSeatTool(
 					"tally_file_upstream_issue",
-					{ repo: "acme/lib", title: "t", body: "b", resources: ["soroic:bogus"] },
+					{ repo: "acme/lib", title: "t", body: "b", resources: ["testbed:bogus"] },
 					"deliver",
 					handlers,
 				)
@@ -278,7 +278,7 @@ describe("seat tool dispatch", () => {
 			(
 				await dispatchSeatTool(
 					"tally_wait_upstream",
-					{ issues: ["acme/lib#4"], reason: "blocked", resources: "soroic:acceptance" },
+					{ issues: ["acme/lib#4"], reason: "blocked", resources: "testbed:acceptance" },
 					"deliver",
 					handlers,
 				)
@@ -292,28 +292,28 @@ describe("seat tool dispatch", () => {
 			(
 				await dispatchSeatTool(
 					"tally_wait_upstream",
-					{ issues: ["acme/lib#4"], reason: "blocked", resources: ["soroic:invalid_stage"] },
+					{ issues: ["acme/lib#4"], reason: "blocked", resources: ["testbed:invalid_stage"] },
 					"deliver",
 					handlers,
 				)
 			).ok,
 		).toBe(false);
-		expect((await dispatchSeatTool("tally_acquire_resource", { resources: [], reason: "need soroic" }, "acceptance", handlers)).ok).toBe(
+		expect((await dispatchSeatTool("tally_acquire_resource", { resources: [], reason: "need testbed" }, "acceptance", handlers)).ok).toBe(
 			false,
 		);
-		expect((await dispatchSeatTool("tally_acquire_resource", { reason: "need soroic" }, "acceptance", handlers)).ok).toBe(false);
+		expect((await dispatchSeatTool("tally_acquire_resource", { reason: "need testbed" }, "acceptance", handlers)).ok).toBe(false);
 		expect(
-			(await dispatchSeatTool("tally_acquire_resource", { resources: ["  "], reason: "need soroic" }, "acceptance", handlers)).ok,
+			(await dispatchSeatTool("tally_acquire_resource", { resources: ["  "], reason: "need testbed" }, "acceptance", handlers)).ok,
 		).toBe(false);
 		expect(
-			(await dispatchSeatTool("tally_acquire_resource", { resources: ["soroic:unknown"], reason: "need soroic" }, "acceptance", handlers))
+			(await dispatchSeatTool("tally_acquire_resource", { resources: ["testbed:unknown"], reason: "need testbed" }, "acceptance", handlers))
 				.ok,
 		).toBe(false);
 		expect(
-			(await dispatchSeatTool("tally_acquire_resource", { resources: ["soroic:acceptance"], reason: "  " }, "deliver", handlers)).ok,
+			(await dispatchSeatTool("tally_acquire_resource", { resources: ["testbed:acceptance"], reason: "  " }, "deliver", handlers)).ok,
 		).toBe(false);
 		expect(
-			await dispatchSeatTool("tally_acquire_resource", { resources: ["soroic:acceptance"], reason: "need soroic" }, "acceptance", {
+			await dispatchSeatTool("tally_acquire_resource", { resources: ["testbed:acceptance"], reason: "need testbed" }, "acceptance", {
 				...handlers,
 				acquireResource: undefined,
 			}),
@@ -324,6 +324,13 @@ describe("seat tool dispatch", () => {
 		await dispatchSeatTool("tally_open_pr", { title: "PR title", body: "Closes acme/app#7" }, "deliver", handlers);
 		await dispatchSeatTool("tally_file_issue", { title: "Fix CI", body: "body" }, "ci_fix", handlers);
 		await dispatchSeatTool("tally_file_issue", { title: "Fix App", body: "body", repo: "acme/lib" }, "acceptance", handlers);
+		const upstreamFiledDefault = await dispatchSeatTool(
+			"tally_file_upstream_issue",
+			{ repo: "other/backend", title: "Fix default resources", body: "standalone body" },
+			"deliver",
+			handlers,
+		);
+		expect(upstreamFiledDefault).toEqual({ ok: true, value: "ok" });
 		const upstreamFiledLocal = await dispatchSeatTool(
 			"tally_file_upstream_issue",
 			{ repo: " other/backend ", title: " Fix local 404 ", body: " standalone body ", resources: [] },
@@ -331,18 +338,18 @@ describe("seat tool dispatch", () => {
 			handlers,
 		);
 		expect(upstreamFiledLocal).toEqual({ ok: true, value: "ok" });
-		const upstreamFiledSoroic = await dispatchSeatTool(
+		const upstreamFiledShared = await dispatchSeatTool(
 			"tally_file_upstream_issue",
 			{
 				repo: "other/backend",
-				title: "Fix soroic 500",
+				title: "Fix testbed 500",
 				body: "standalone body",
-				resources: [" soroic:acceptance ", "soroic:acceptance"],
+				resources: [" testbed:acceptance ", "testbed:acceptance"],
 			},
 			"acceptance",
 			handlers,
 		);
-		expect(upstreamFiledSoroic).toEqual({ ok: true, value: "ok" });
+		expect(upstreamFiledShared).toEqual({ ok: true, value: "ok" });
 		await dispatchSeatTool("tally_submit", { summary: "x", pr: "acme/app#12" }, "deliver", handlers);
 		await dispatchSeatTool("tally_verdict", { result: "FAIL@Gate3", body: "x" }, "review", handlers);
 		const waited = await dispatchSeatTool(
@@ -360,7 +367,7 @@ describe("seat tool dispatch", () => {
 			{
 				issues: ["other/repo#9"],
 				reason: "needs testbed",
-				resources: [" soroic:acceptance ", "soroic:acceptance"],
+				resources: [" testbed:acceptance ", "testbed:acceptance"],
 			},
 			"acceptance",
 			handlers,
@@ -369,7 +376,7 @@ describe("seat tool dispatch", () => {
 		const acquired = await dispatchSeatTool(
 			"tally_acquire_resource",
 			{
-				resources: [" soroic:acceptance ", "soroic:acceptance"],
+				resources: [" testbed:acceptance ", "testbed:acceptance"],
 				reason: " run live E2E ",
 			},
 			"acceptance",
@@ -380,13 +387,14 @@ describe("seat tool dispatch", () => {
 			"openPr PR title",
 			"fileIssue default Fix CI",
 			"fileIssue acme/lib Fix App",
+			"fileUpstreamIssue other/backend Fix default resources []",
 			"fileUpstreamIssue other/backend Fix local 404 []",
-			"fileUpstreamIssue other/backend Fix soroic 500 [soroic:acceptance]",
+			"fileUpstreamIssue other/backend Fix testbed 500 [testbed:acceptance]",
 			"submit app#12",
 			"verdict fail",
 			"waitUpstream acme/lib#4,other/repo#9 waiting on upstream fix",
-			"waitUpstream other/repo#9 needs testbed [soroic:acceptance]",
-			"acquireResource [soroic:acceptance] run live E2E",
+			"waitUpstream other/repo#9 needs testbed [testbed:acceptance]",
+			"acquireResource [testbed:acceptance] run live E2E",
 		]);
 	});
 
@@ -549,26 +557,26 @@ describe("hidden issue conductor metadata", () => {
 			"-->",
 			"```",
 			"<!-- tally-conductor",
-			"workspace: /Users/dev/pepgent",
+			"workspace: /Users/dev/acme",
 			"harness: omp:tally",
 			"repos:",
-			"  Pepgent/design: /Users/dev/pepgent/pepgent-design",
+			"  acme/design: /Users/dev/acme/acme-design",
 			"env:",
-			"  PEPGENT_DESIGN_DIR: /Users/dev/pepgent/pepgent-design",
+			"  ACME_DESIGN_DIR: /Users/dev/acme/acme-design",
 			"-->",
-			'<!-- tally-conductor {"env":{"PEPGENT_LAB_DIR":"/Users/dev/pepgent/pepgent"}} -->',
+			'<!-- tally-conductor {"env":{"ACME_LAB_DIR":"/Users/dev/acme/acme-app"}} -->',
 		].join("\n");
 		const parsed = parseIssueConductorMeta(body);
 		expect(parsed).toEqual({
 			ok: true,
 			value: {
-				workspace: "/Users/dev/pepgent",
+				workspace: "/Users/dev/acme",
 				harness: { kind: "omp", profile: "tally" },
 				promptsDir: null,
-				repos: { "Pepgent/design": "/Users/dev/pepgent/pepgent-design" },
+				repos: { "acme/design": "/Users/dev/acme/acme-design" },
 				env: {
-					PEPGENT_DESIGN_DIR: "/Users/dev/pepgent/pepgent-design",
-					PEPGENT_LAB_DIR: "/Users/dev/pepgent/pepgent",
+					ACME_DESIGN_DIR: "/Users/dev/acme/acme-design",
+					ACME_LAB_DIR: "/Users/dev/acme/acme-app",
 				},
 				resources: [],
 			},
@@ -578,11 +586,11 @@ describe("hidden issue conductor metadata", () => {
 			harness: { kind: "omp", profile: "custom" },
 			env: { EXTRA: "1" },
 		});
-		expect(merged.workspace).toBe("/Users/dev/pepgent");
+		expect(merged.workspace).toBe("/Users/dev/acme");
 		expect(merged.harness).toEqual({ kind: "omp", profile: "custom" });
 		expect(merged.env).toEqual({
-			PEPGENT_DESIGN_DIR: "/Users/dev/pepgent/pepgent-design",
-			PEPGENT_LAB_DIR: "/Users/dev/pepgent/pepgent",
+			ACME_DESIGN_DIR: "/Users/dev/acme/acme-design",
+			ACME_LAB_DIR: "/Users/dev/acme/acme-app",
 			EXTRA: "1",
 		});
 	});
@@ -597,45 +605,45 @@ describe("hidden issue conductor metadata", () => {
 describe("resource scope validation and conductor config defaults", () => {
 	test("validateResourceScopesAcrossPool allows consistent scopes and rejects mixing :acceptance with :transit or whole scope", () => {
 		expect(validateResourceScopesAcrossPool([])).toEqual({ ok: true, value: undefined });
-		expect(validateResourceScopesAcrossPool(["soroic:acceptance", "soroic:acceptance", "gpu:transit", "build-cache"])).toEqual({
+		expect(validateResourceScopesAcrossPool(["testbed:acceptance", "testbed:acceptance", "gpu:transit", "build-cache"])).toEqual({
 			ok: true,
 			value: undefined,
 		});
-		expect(normalizeResources([" soroic:acceptance ", "soroic:acceptance", "gpu:transit"])).toEqual({
+		expect(normalizeResources([" testbed:acceptance ", "testbed:acceptance", "gpu:transit"])).toEqual({
 			ok: true,
-			value: ["soroic:acceptance", "gpu:transit"],
+			value: ["testbed:acceptance", "gpu:transit"],
 		});
-		expect(normalizeResources(["soroic:bad"]).ok).toBe(false);
+		expect(normalizeResources(["testbed:bad"]).ok).toBe(false);
 
-		const mixTransit = validateResourceScopesAcrossPool(["soroic:acceptance", "soroic:transit"]);
+		const mixTransit = validateResourceScopesAcrossPool(["testbed:acceptance", "testbed:transit"]);
 		expect(mixTransit.ok).toBe(false);
 		if (!mixTransit.ok) {
-			expect(mixTransit.error).toContain("soroic");
-			expect(mixTransit.error).toContain("soroic:acceptance");
-			expect(mixTransit.error).toContain("soroic:transit");
+			expect(mixTransit.error).toContain("testbed");
+			expect(mixTransit.error).toContain("testbed:acceptance");
+			expect(mixTransit.error).toContain("testbed:transit");
 		}
 
-		const mixWhole = validateResourceScopesAcrossPool(["soroic", "soroic:acceptance"]);
+		const mixWhole = validateResourceScopesAcrossPool(["testbed", "testbed:acceptance"]);
 		expect(mixWhole.ok).toBe(false);
 		if (!mixWhole.ok) {
-			expect(mixWhole.error).toContain("soroic");
-			expect(mixWhole.error).toContain("soroic:acceptance");
+			expect(mixWhole.error).toContain("testbed");
+			expect(mixWhole.error).toContain("testbed:acceptance");
 		}
 
-		const mixStage = validateResourceScopesAcrossPool(["soroic:collecting_evidence", "soroic:transit"]);
+		const mixStage = validateResourceScopesAcrossPool(["testbed:collecting_evidence", "testbed:transit"]);
 		expect(mixStage.ok).toBe(false);
 
-		const mixWaitingCi = validateResourceScopesAcrossPool(["soroic:waiting_ci", "soroic:acceptance"]);
+		const mixWaitingCi = validateResourceScopesAcrossPool(["testbed:waiting_ci", "testbed:acceptance"]);
 		expect(mixWaitingCi.ok).toBe(false);
 		if (!mixWaitingCi.ok) {
-			expect(mixWaitingCi.error).toContain("soroic:waiting_ci");
-			expect(mixWaitingCi.error).toContain("soroic:acceptance");
+			expect(mixWaitingCi.error).toContain("testbed:waiting_ci");
+			expect(mixWaitingCi.error).toContain("testbed:acceptance");
 		}
 
-		const mixBeginQueue = validateResourceScopesAcrossPool(["soroic:beginning_queue_transaction", "soroic:collecting_evidence"]);
+		const mixBeginQueue = validateResourceScopesAcrossPool(["testbed:beginning_queue_transaction", "testbed:collecting_evidence"]);
 		expect(mixBeginQueue.ok).toBe(false);
 
-		expect(validateResourceScopesAcrossPool(["soroic:collecting_evidence", "soroic:replaying_evidence", "soroic:acceptance"])).toEqual({
+		expect(validateResourceScopesAcrossPool(["testbed:collecting_evidence", "testbed:replaying_evidence", "testbed:acceptance"])).toEqual({
 			ok: true,
 			value: undefined,
 		});
@@ -644,7 +652,7 @@ describe("resource scope validation and conductor config defaults", () => {
 	});
 
 	test("formatYamlScalar and formatConductorMetaYaml round-trip reserved YAML scalars and @-prefixed strings safely", () => {
-		for (const sample of ["@foo", "true", "false", "null", "123", "soroic:acceptance", "a: b # c"]) {
+		for (const sample of ["@foo", "true", "false", "null", "123", "testbed:acceptance", "a: b # c"]) {
 			const scalar = formatYamlScalar(sample);
 			expect(scalar.startsWith('"') && scalar.endsWith('"')).toBe(true);
 			expect(Bun.YAML.parse(scalar)).toBe(sample);
@@ -658,7 +666,7 @@ describe("resource scope validation and conductor config defaults", () => {
 				NUM_STR: "123",
 				AT_VAL: "@foo",
 			},
-			resources: ["soroic:acceptance"],
+			resources: ["testbed:acceptance"],
 		});
 		const parsed = parseIssueConductorMeta(`<!-- tally-conductor\n${yaml}\n-->`);
 		expect(parsed.ok).toBe(true);
@@ -671,7 +679,7 @@ describe("resource scope validation and conductor config defaults", () => {
 			NUM_STR: "123",
 			AT_VAL: "@foo",
 		});
-		expect(parsed.value.resources).toEqual(["soroic:acceptance"]);
+		expect(parsed.value.resources).toEqual(["testbed:acceptance"]);
 	});
 
 	test("loadConductorConfig parses repoResources (lowercased and validated) and circuit-breaker policy overrides", async () => {
@@ -690,11 +698,11 @@ policy:
   maxBugAcceptanceCycles: 2
   maxDynamicFindingsPerRepo: 4
 repoResources:
-  Pepgent/e2e:
-    - " soroic:acceptance "
-    - soroic:acceptance
-  Pepgent/Deploy:
-    - soroic:acceptance
+  acme/e2e:
+    - " testbed:acceptance "
+    - testbed:acceptance
+  acme/Deploy:
+    - testbed:acceptance
     - gpu:transit
 `,
 		);
@@ -706,25 +714,25 @@ repoResources:
 		expect(loaded.value.policy.maxBugAcceptanceCycles).toBe(2);
 		expect(loaded.value.policy.maxDynamicFindingsPerRepo).toBe(4);
 		expect(loaded.value.repoResources).toEqual({
-			"pepgent/e2e": ["soroic:acceptance"],
-			"pepgent/deploy": ["soroic:acceptance", "gpu:transit"],
+			"acme/e2e": ["testbed:acceptance"],
+			"acme/deploy": ["testbed:acceptance", "gpu:transit"],
 		});
-		expect(defaultResourcesForRepo(loaded.value.repoResources, "Pepgent/E2E")).toEqual(["soroic:acceptance"]);
-		expect(defaultResourcesForRepo(loaded.value.repoResources, "Pepgent/unknown")).toEqual([]);
+		expect(defaultResourcesForRepo(loaded.value.repoResources, "acme/E2E")).toEqual(["testbed:acceptance"]);
+		expect(defaultResourcesForRepo(loaded.value.repoResources, "acme/unknown")).toEqual([]);
 
 		const invalidRepo = join(configTmpRoot, "bad-repo.yml");
-		writeFileSync(invalidRepo, "repoResources:\n  not-a-repo: [soroic:acceptance]\n");
+		writeFileSync(invalidRepo, "repoResources:\n  not-a-repo: [testbed:acceptance]\n");
 		expect((await loadConductorConfig(invalidRepo)).ok).toBe(false);
 
 		const invalidSpec = join(configTmpRoot, "bad-spec.yml");
-		writeFileSync(invalidSpec, "repoResources:\n  Pepgent/e2e: [soroic:invalid]\n");
+		writeFileSync(invalidSpec, "repoResources:\n  acme/e2e: [testbed:invalid]\n");
 		expect((await loadConductorConfig(invalidSpec)).ok).toBe(false);
 
 		const conflictingScope = join(configTmpRoot, "conflict-scope.yml");
-		writeFileSync(conflictingScope, "repoResources:\n  Pepgent/e2e: [soroic:acceptance]\n  Pepgent/deploy: [soroic:transit]\n");
+		writeFileSync(conflictingScope, "repoResources:\n  acme/e2e: [testbed:acceptance]\n  acme/deploy: [testbed:transit]\n");
 		const conflictRes = await loadConductorConfig(conflictingScope);
 		expect(conflictRes.ok).toBe(false);
-		if (!conflictRes.ok) expect(conflictRes.error).toContain("soroic");
+		if (!conflictRes.ok) expect(conflictRes.error).toContain("testbed");
 
 		expect(parsePolicyYaml("warnResourceHoldSeconds: 0").ok).toBe(false);
 		expect(parsePolicyYaml("maxAcceptanceCycles: 0").ok).toBe(false);

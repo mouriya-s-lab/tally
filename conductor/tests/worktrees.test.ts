@@ -181,38 +181,6 @@ if (args[0] === "new") {
 		expect(existsSync(wtDir)).toBe(false);
 	});
 
-	test("withPrimaryCheckout detaches primary checkout at target commit and clears stale local branch before omp /wt", async () => {
-		const { remote, head } = makeOrigin("primary-lock");
-		const dir = join(tempRoot, "primary-lock");
-		const manager = createWorktreeManager(join(dir, "repos"), { ovnfsBin: null });
-
-		const first = await manager.withPrimaryCheckout(
-			{ kind: "branch", repo: { owner: "acme", name: "app" }, targetBase: "main", branchName: "tally/acme-app-5", remoteUrl: remote },
-			"tally/acme-app-5",
-			async (primary) => {
-				expect(primary.head).toBe(head);
-				expect(gitSync(primary.repoRoot, "rev-parse", "HEAD")).toBe(head);
-				expect(Bun.spawnSync(["git", "-C", primary.repoRoot, "symbolic-ref", "-q", "HEAD"]).exitCode).not.toBe(0);
-				gitSync(primary.repoRoot, "branch", "tally/acme-app-5", head);
-				return { ok: true, value: primary.repoRoot };
-			},
-		);
-		expect(first.ok).toBe(true);
-		if (!first.ok) return;
-
-		const second = await manager.withPrimaryCheckout(
-			{ kind: "branch", repo: { owner: "acme", name: "app" }, targetBase: "main", branchName: "tally/acme-app-5", remoteUrl: remote },
-			"tally/acme-app-5",
-			async (primary) => {
-				expect(
-					Bun.spawnSync(["git", "-C", primary.repoRoot, "show-ref", "--verify", "--quiet", "refs/heads/tally/acme-app-5"]).exitCode,
-				).not.toBe(0);
-				return { ok: true, value: primary.branch };
-			},
-		);
-		expect(second).toEqual({ ok: true, value: "tally/acme-app-5" });
-	});
-
 	if (Bun.which("omp") !== null) {
 		test("live omp integration: host prepare uses real omp worktree add (APFS clone) and omp RPC keeps --session-dir without /wt", async () => {
 			const { remote, head } = makeOrigin("real-omp-wt");
@@ -220,15 +188,16 @@ if (args[0] === "new") {
 			const manager = createWorktreeManager(join(dir, "repos"));
 			const wtDir = join(dir, "worktrees", "agenda-live");
 
-			const seeded = await manager.withPrimaryCheckout(
+			const seedPath = join(wtDir, "seat-seed");
+			const seeded = await manager.prepare(
+				seedPath,
 				{ kind: "base_readonly", repo: { owner: "acme", name: "app" }, targetBase: "main", remoteUrl: remote },
-				"tally-wt/seed-check",
-				async (primary) => {
-					writeFileSync(join(primary.repoRoot, "ignored.cache"), "apfs-carried\n");
-					return { ok: true, value: primary.repoRoot };
-				},
+				{ worktreeDir: wtDir },
 			);
 			expect(seeded.ok).toBe(true);
+			if (!seeded.ok) return;
+			writeFileSync(join(seeded.value.repoRoot, "ignored.cache"), "apfs-carried\n");
+			expect((await manager.release(seeded.value)).ok).toBe(true);
 
 			const agyWtPath = join(wtDir, "seat-agy");
 			const agyPrepared = await manager.prepare(
@@ -258,7 +227,7 @@ if (args[0] === "new") {
 			};
 			const seatDir = join(wtDir, "seat-live-siblings");
 			const wsDir = join(dir, "live-workspace");
-			const wsDesign = join(wsDir, "pepgent-design");
+			const wsDesign = join(wsDir, "acme-design");
 			mkdirSync(join(wsDesign, "traces"), { recursive: true });
 			writeFileSync(join(wsDir, "AGENTS.md"), "# live workspace\n");
 			writeFileSync(join(wsDesign, "traces", "manifest.json"), '{"ok":true}\n');
@@ -285,7 +254,7 @@ if (args[0] === "new") {
 				seatId: "seat-live-rpc",
 				worktreeDir: seatDir,
 				handlers,
-				env: { PEPGENT_DESIGN_DIR: wsDesign },
+				env: { ACME_DESIGN_DIR: wsDesign },
 			});
 			expect(ompOpened.ok).toBe(true);
 			if (!ompOpened.ok) return;
@@ -301,7 +270,7 @@ if (args[0] === "new") {
 			expect(preparedOmp.value.path.startsWith(seatDir)).toBe(true);
 			expect(gitSync(preparedOmp.value.path, "rev-parse", "HEAD")).toBe(head);
 			expect(lstatSync(join(dirname(preparedOmp.value.path), "AGENTS.md")).isSymbolicLink()).toBe(true);
-			expect(existsSync(join(preparedOmp.value.path, "..", "pepgent-design", "traces", "manifest.json"))).toBe(true);
+			expect(existsSync(join(preparedOmp.value.path, "..", "acme-design", "traces", "manifest.json"))).toBe(true);
 			await session.dispose();
 
 			const released = await manager.release(preparedOmp.value);

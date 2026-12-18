@@ -8,7 +8,6 @@ import type { Result } from "../domain/types.ts";
 import { lockExclusive } from "./flock.ts";
 
 const runFile = promisify(execFile);
-const OVNFS_OMP_RECORD_DIR = ".ovnfs";
 const OVNFS_TALLY_RECORD_DIR = ".tally-ovnfs";
 
 async function git(args: readonly string[], cwd?: string): Promise<string> {
@@ -102,13 +101,6 @@ export type PreparedWorktree = {
 	readonly isolation: WorktreeIsolation;
 };
 
-export type PrimaryCheckout = {
-	readonly repoRoot: string;
-	readonly head: string;
-	readonly baseRef: string;
-	readonly branch: string;
-};
-
 export type WorktreeManagerOptions = {
 	readonly ompBin?: string;
 	readonly ovnfsBin?: string | null;
@@ -123,14 +115,8 @@ export type LinkWorkspaceOptions = {
 };
 
 export type WorktreeManager = {
-	withPrimaryCheckout<T>(
-		spec: WorktreeSpec,
-		branch: string,
-		work: (primary: PrimaryCheckout) => Promise<Result<T, string>>,
-	): Promise<Result<T, string>>;
 	prepare(worktreePath: string, spec: WorktreeSpec, opts?: { readonly worktreeDir?: string }): Promise<Result<PreparedWorktree, string>>;
 	linkWorkspaceSiblings(seatDir: string, opts: LinkWorkspaceOptions): Promise<readonly string[]>;
-	resolveOvnfsCommand(worktreeDir: string, checkout: string): Promise<string>;
 	release(worktree: PreparedWorktree): Promise<Result<null, string>>;
 	discardStale(worktreeDir: string): Promise<void>;
 };
@@ -227,13 +213,6 @@ async function resolveStartCommit(repoRoot: string, spec: WorktreeSpec, baseRemo
 	const branchRemoteRef = `refs/remotes/origin/${spec.branchName}`;
 	const startRef = (await gitOk(["-C", repoRoot, "rev-parse", "--verify", "--quiet", branchRemoteRef])) ? branchRemoteRef : baseRemoteRef;
 	return git(["-C", repoRoot, "rev-parse", `${startRef}^{commit}`]);
-}
-
-async function detachPrimaryAt(repoRoot: string, commit: string): Promise<void> {
-	await git(["-C", repoRoot, "worktree", "prune"]).catch(() => {});
-	await git(["-C", repoRoot, "checkout", "--detach", "--force", "--quiet", commit]);
-	await git(["-C", repoRoot, "reset", "--hard", "--quiet", commit]);
-	await git(["-C", repoRoot, "clean", "-fd", "--quiet"]);
 }
 
 async function detachIfOnBranch(repoRoot: string, branchName: string): Promise<void> {
@@ -348,15 +327,13 @@ async function cleanupWorktreeContainer(worktreeDir: string): Promise<void> {
 	}
 	if (!st.isDirectory()) return;
 	const entries = await readdir(worktreeDir).catch(() => []);
-	for (const sub of [OVNFS_OMP_RECORD_DIR, OVNFS_TALLY_RECORD_DIR]) {
-		for (const { record } of await readOvnfsRecordFiles(join(worktreeDir, sub))) {
-			if (!record.removed) {
-				await removeOvnfsCheckout(record.command, record.checkout).catch(() => {});
-			}
+	for (const { record } of await readOvnfsRecordFiles(join(worktreeDir, OVNFS_TALLY_RECORD_DIR))) {
+		if (!record.removed) {
+			await removeOvnfsCheckout(record.command, record.checkout).catch(() => {});
 		}
 	}
 	for (const name of entries) {
-		if (name === OVNFS_OMP_RECORD_DIR || name === OVNFS_TALLY_RECORD_DIR) continue;
+		if (name === OVNFS_TALLY_RECORD_DIR) continue;
 		await cleanupLinkedWorktreeDir(join(worktreeDir, name)).catch(() => {});
 	}
 	await rm(worktreeDir, { recursive: true, force: true });
@@ -367,24 +344,6 @@ export function createWorktreeManager(reposDir: string, options?: WorktreeManage
 	const repoPathFor = (repo: Repo): string => join(reposDir, `${repo.owner}__${repo.name}`.toLowerCase());
 
 	return {
-		async withPrimaryCheckout(spec, branch, work) {
-			const cachePath = repoPathFor(spec.repo);
-			try {
-				return await lockRepo(cachePath, async () => {
-					const repoRoot = await ensurePrimaryCheckout(cachePath, spec.repo, spec.remoteUrl);
-					const baseRemoteRef = await ensureTargetBase(repoRoot, spec);
-					const startCommit = await resolveStartCommit(repoRoot, spec, baseRemoteRef);
-					await detachPrimaryAt(repoRoot, startCommit);
-					if (await gitOk(["-C", repoRoot, "show-ref", "--verify", "--quiet", `refs/heads/${branch}`])) {
-						await git(["-C", repoRoot, "branch", "-D", branch]);
-					}
-					return work({ repoRoot, head: startCommit, baseRef: `origin/${spec.targetBase}`, branch });
-				});
-			} catch (error) {
-				return { ok: false, error: error instanceof Error ? error.message : String(error) };
-			}
-		},
-
 		async prepare(worktreePath, spec, opts) {
 			const cachePath = repoPathFor(spec.repo);
 			try {
@@ -533,16 +492,6 @@ export function createWorktreeManager(reposDir: string, options?: WorktreeManage
 			}
 
 			return created;
-		},
-
-		async resolveOvnfsCommand(worktreeDir, checkout) {
-			for (const sub of [OVNFS_OMP_RECORD_DIR, OVNFS_TALLY_RECORD_DIR]) {
-				const records = await readOvnfsRecordFiles(join(worktreeDir, sub));
-				const hit = records.find((entry) => entry.record.checkout === checkout && !entry.record.removed);
-				if (hit !== undefined) return hit.record.command;
-			}
-			const fallback = await resolveExecutable(options?.ovnfsBin, "ovnfs");
-			return fallback ?? options?.ovnfsBin ?? "ovnfs";
 		},
 
 		async release(worktree) {

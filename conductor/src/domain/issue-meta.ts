@@ -9,10 +9,11 @@ export type IssueConductorMeta = {
 	readonly harness: HarnessSpec | null;
 	readonly promptsDir: string | null;
 	readonly resources: readonly string[];
+	readonly autoReplayEvidence?: boolean;
 };
 
 const ENV_KEY = /^[A-Za-z_][A-Za-z0-9_]*$/;
-const ALLOWED_KEYS = new Set(["workspace", "repos", "env", "harness", "promptsDir", "resources"]);
+const ALLOWED_KEYS = new Set(["workspace", "repos", "env", "harness", "promptsDir", "resources", "autoReplayEvidence"]);
 const FENCE = /^\s*(```|~~~)/;
 
 function extractMetaBlocks(body: string): readonly string[] {
@@ -102,6 +103,7 @@ export function parseIssueConductorMeta(body: string): Result<IssueConductorMeta
 	let repos: Record<string, string> = {};
 	let env: Record<string, string> = {};
 	const resources: string[] = [];
+	let autoReplayEvidence: boolean | undefined;
 
 	for (const [idx, block] of blocks.entries()) {
 		const prefix = `tally-conductor[${idx}]`;
@@ -158,12 +160,30 @@ export function parseIssueConductorMeta(body: string): Result<IssueConductorMeta
 				if (!resources.includes(tag)) resources.push(tag);
 			}
 		}
+		if (rec.autoReplayEvidence !== undefined && rec.autoReplayEvidence !== null) {
+			if (typeof rec.autoReplayEvidence !== "boolean") {
+				return { ok: false, error: `${prefix}.autoReplayEvidence must be a boolean` };
+			}
+			autoReplayEvidence = rec.autoReplayEvidence;
+		}
 	}
 
-	return { ok: true, value: { workspace, repos, env, harness, promptsDir, resources } };
+	return {
+		ok: true,
+		value: {
+			workspace,
+			repos,
+			env,
+			harness,
+			promptsDir,
+			resources,
+			...(autoReplayEvidence !== undefined ? { autoReplayEvidence } : {}),
+		},
+	};
 }
 
 export function mergeAgendaLaunch(base: AgendaLaunch, override: Partial<AgendaLaunch>): AgendaLaunch {
+	const autoReplayEvidence = override.autoReplayEvidence !== undefined ? override.autoReplayEvidence : base.autoReplayEvidence;
 	return {
 		configPath: override.configPath !== undefined && override.configPath !== null ? override.configPath : base.configPath,
 		harness: override.harness !== undefined && override.harness !== null ? override.harness : base.harness,
@@ -171,6 +191,7 @@ export function mergeAgendaLaunch(base: AgendaLaunch, override: Partial<AgendaLa
 		workspace: override.workspace !== undefined && override.workspace !== null ? override.workspace : base.workspace,
 		repos: override.repos !== undefined ? { ...base.repos, ...override.repos } : base.repos,
 		env: override.env !== undefined ? { ...base.env, ...override.env } : base.env,
+		...(autoReplayEvidence !== undefined ? { autoReplayEvidence } : {}),
 	};
 }
 

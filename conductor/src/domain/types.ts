@@ -141,6 +141,7 @@ export type AgendaLaunch = {
 	readonly workspace: string | null;
 	readonly repos: Readonly<Record<string, string>>;
 	readonly env: Readonly<Record<string, string>>;
+	readonly autoReplayEvidence?: boolean;
 };
 
 export const EMPTY_LAUNCH: AgendaLaunch = {

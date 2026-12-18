@@ -1278,35 +1278,35 @@ describe("dynamic findings observability and acceptance circuit breaker", () => 
 	};
 
 	test("recordDynamicFinding normalizes repo keys, tracks per-repo rework, and recordUpstreamFiled tracks upstream count", () => {
-		let state = initAgenda("t", tree, 10, undefined, ["soroic:acceptance"]);
-		expect(state.resources).toEqual(["soroic:acceptance"]);
+		let state = initAgenda("t", tree, 10, undefined, ["testbed:acceptance"]);
+		expect(state.resources).toEqual(["testbed:acceptance"]);
 		expect(state.transit.acceptanceCycles).toBe(0);
 		expect(state.transit.dynamicFindings).toBe(0);
 		expect(state.transit.dynamicFindingsByRepo).toEqual({});
 		expect(state.transit.upstreamIssuesFiled).toBe(0);
 		expect(state.transit.resourceHeldSince).toBeNull();
 
-		const first = recordDynamicFinding(state, "Pepgent/Pepgent", true, 20);
+		const first = recordDynamicFinding(state, "Acme/App", true, 20);
 		expect(first.repoCount).toBe(1);
 		expect(first.acceptanceCycles).toBe(1);
 		expect(first.isRepeatedRepoRework).toBe(false);
 		expect(first.state.transit.dynamicFindings).toBe(1);
-		expect(first.state.transit.dynamicFindingsByRepo).toEqual({ "pepgent/pepgent": 1 });
+		expect(first.state.transit.dynamicFindingsByRepo).toEqual({ "acme/app": 1 });
 
-		const otherRepo = recordDynamicFinding(first.state, "Pepgent/omp-pepgent", false, 30);
+		const otherRepo = recordDynamicFinding(first.state, "Acme/Harness", false, 30);
 		expect(otherRepo.repoCount).toBe(1);
 		expect(otherRepo.acceptanceCycles).toBe(1);
 		expect(otherRepo.isRepeatedRepoRework).toBe(false);
 		expect(otherRepo.state.transit.dynamicFindings).toBe(2);
 
-		const repeat = recordDynamicFinding(otherRepo.state, "pepgent/pepgent", true, 40);
+		const repeat = recordDynamicFinding(otherRepo.state, "acme/app", true, 40);
 		expect(repeat.repoCount).toBe(2);
 		expect(repeat.acceptanceCycles).toBe(2);
 		expect(repeat.isRepeatedRepoRework).toBe(true);
 		expect(repeat.state.transit.dynamicFindings).toBe(3);
 		expect(repeat.state.transit.dynamicFindingsByRepo).toEqual({
-			"pepgent/pepgent": 2,
-			"pepgent/omp-pepgent": 1,
+			"acme/app": 2,
+			"acme/harness": 1,
 		});
 
 		state = recordUpstreamFiled(repeat.state, 50);

@@ -2,8 +2,9 @@ import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { parseRepo, repoKey } from "../../../skills/gh-contract/src/contract/index.ts";
-import { DEFAULT_POLICY, parsePolicyObject, parseResourceSpec, validateResourceScopesAcrossPool } from "../domain/dsl.ts";
-import { type AgendaLaunch, type ConductorPolicy, EMPTY_LAUNCH, type Result } from "../domain/types.ts";
+import { DEFAULT_POLICY, parseHarnessSpec, parsePolicyObject, parseResourceSpec, validateResourceScopesAcrossPool } from "../domain/dsl.ts";
+import { mergeAgendaLaunch } from "../domain/issue-meta.ts";
+import { type AgendaLaunch, type ConductorPolicy, EMPTY_LAUNCH, type HarnessSpec, type Result } from "../domain/types.ts";
 
 export type LauncherConfig = {
 	readonly linkPort: number;
@@ -97,7 +98,50 @@ function parseLauncherConfig(raw: unknown): Result<LauncherConfig, string> {
 	};
 }
 
+export type WorkspaceConductorConfig = {
+	readonly configPath: string;
+	readonly harness: HarnessSpec | null;
+	readonly promptsDir: string | null;
+	readonly repos: Readonly<Record<string, string>>;
+	readonly env: Readonly<Record<string, string>>;
+	readonly autoReplayEvidence?: boolean;
+	readonly repoResources: Readonly<Record<string, readonly string[]>>;
+};
+
+export const WORKSPACE_CONFIG_REL_PATH = join(".tally", "conductor.yml");
+const WORKSPACE_ALLOWED_KEYS = new Set(["env", "repos", "promptsDir", "harness", "autoReplayEvidence", "repoResources"]);
+const HOST_ONLY_KEYS = new Set(["dataDir", "launcher"]);
+
 const ENV_KEY = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+function parseReposMap(raw: unknown, baseDir: string = process.cwd()): Result<Readonly<Record<string, string>>, string> {
+	const repos: Record<string, string> = {};
+	if (raw === undefined || raw === null) return { ok: true, value: repos };
+	if (typeof raw !== "object" || Array.isArray(raw)) {
+		return { ok: false, error: "repos must be a mapping of owner/repo to directory path" };
+	}
+	for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+		const parsed = parseRepo(k);
+		if (parsed === null) return { ok: false, error: `repos.${k}: expected owner/repo` };
+		if (typeof v !== "string" || v.trim() === "") return { ok: false, error: `repos.${k} must be a nonempty string` };
+		repos[repoKey(parsed)] = expandPath(v.trim(), baseDir);
+	}
+	return { ok: true, value: repos };
+}
+
+function parseEnvMap(raw: unknown): Result<Readonly<Record<string, string>>, string> {
+	const env: Record<string, string> = {};
+	if (raw === undefined || raw === null) return { ok: true, value: env };
+	if (typeof raw !== "object" || Array.isArray(raw)) {
+		return { ok: false, error: "env must be a mapping of KEY to string" };
+	}
+	for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+		if (!ENV_KEY.test(k)) return { ok: false, error: `env.${k}: invalid environment variable name` };
+		if (typeof v !== "string") return { ok: false, error: `env.${k} must be a string` };
+		env[k] = v;
+	}
+	return { ok: true, value: env };
+}
 
 function parseLaunchDefaults(rec: Readonly<Record<string, unknown>>, configPath: string): Result<AgendaLaunch, string> {
 	let workspace: string | null = null;
@@ -107,37 +151,18 @@ function parseLaunchDefaults(rec: Readonly<Record<string, unknown>>, configPath:
 		}
 		workspace = expandPath(rec.workspace.trim());
 	}
-	const repos: Record<string, string> = {};
-	if (rec.repos !== undefined && rec.repos !== null) {
-		if (typeof rec.repos !== "object" || Array.isArray(rec.repos)) {
-			return { ok: false, error: "repos must be a mapping of owner/repo to directory path" };
-		}
-		for (const [k, v] of Object.entries(rec.repos as Record<string, unknown>)) {
-			const parsed = parseRepo(k);
-			if (parsed === null) return { ok: false, error: `repos.${k}: expected owner/repo` };
-			if (typeof v !== "string" || v.trim() === "") return { ok: false, error: `repos.${k} must be a nonempty string` };
-			repos[repoKey(parsed)] = expandPath(v.trim());
-		}
-	}
-	const env: Record<string, string> = {};
-	if (rec.env !== undefined && rec.env !== null) {
-		if (typeof rec.env !== "object" || Array.isArray(rec.env)) {
-			return { ok: false, error: "env must be a mapping of KEY to string" };
-		}
-		for (const [k, v] of Object.entries(rec.env as Record<string, unknown>)) {
-			if (!ENV_KEY.test(k)) return { ok: false, error: `env.${k}: invalid environment variable name` };
-			if (typeof v !== "string") return { ok: false, error: `env.${k} must be a string` };
-			env[k] = v;
-		}
-	}
+	const repos = parseReposMap(rec.repos);
+	if (!repos.ok) return repos;
+	const env = parseEnvMap(rec.env);
+	if (!env.ok) return env;
 	return {
 		ok: true,
 		value: {
 			...EMPTY_LAUNCH,
 			configPath,
 			workspace,
-			repos,
-			env,
+			repos: repos.value,
+			env: env.value,
 		},
 	};
 }
@@ -176,6 +201,122 @@ export function defaultResourcesForRepo(
 ): readonly string[] {
 	if (repoResources === undefined) return [];
 	return repoResources[repo.trim().toLowerCase()] ?? [];
+}
+
+export function mergeRepoResources(
+	base: Readonly<Record<string, readonly string[]>> | undefined,
+	override: Readonly<Record<string, readonly string[]>> | undefined,
+): Result<Readonly<Record<string, readonly string[]>>, string> {
+	const merged: Record<string, readonly string[]> = {};
+	if (base !== undefined) {
+		for (const [k, v] of Object.entries(base)) {
+			merged[k.trim().toLowerCase()] = [...v];
+		}
+	}
+	if (override !== undefined) {
+		for (const [k, v] of Object.entries(override)) {
+			merged[k.trim().toLowerCase()] = [...v];
+		}
+	}
+	const allResources = Object.values(merged).flat();
+	const scopeCheck = validateResourceScopesAcrossPool(allResources);
+	if (!scopeCheck.ok) return { ok: false, error: `repoResources: ${scopeCheck.error}` };
+	return { ok: true, value: merged };
+}
+
+export function applyWorkspaceConfigToLaunch(base: AgendaLaunch, ws: WorkspaceConductorConfig | null): AgendaLaunch {
+	if (ws === null) return base;
+	return mergeAgendaLaunch(base, {
+		harness: ws.harness,
+		promptsDir: ws.promptsDir,
+		repos: ws.repos,
+		env: ws.env,
+		...(ws.autoReplayEvidence !== undefined ? { autoReplayEvidence: ws.autoReplayEvidence } : {}),
+	});
+}
+
+export async function loadWorkspaceConductorConfig(workspaceDir: string): Promise<Result<WorkspaceConductorConfig | null, string>> {
+	const resolvedWorkspace = expandPath(workspaceDir);
+	const configPath = join(resolvedWorkspace, WORKSPACE_CONFIG_REL_PATH);
+	const text = await readFile(configPath, "utf8").catch((error: NodeJS.ErrnoException) => {
+		if (error.code === "ENOENT" || error.code === "ENOTDIR") return null;
+		throw error;
+	});
+	if (text === null) return { ok: true, value: null };
+	let raw: unknown = null;
+	if (text.trim() !== "") {
+		try {
+			raw = Bun.YAML.parse(text);
+		} catch (error) {
+			return { ok: false, error: `${configPath}: invalid YAML: ${error instanceof Error ? error.message : String(error)}` };
+		}
+	}
+	if (raw === undefined || raw === null) {
+		return {
+			ok: true,
+			value: {
+				configPath,
+				harness: null,
+				promptsDir: null,
+				repos: {},
+				env: {},
+				repoResources: {},
+			},
+		};
+	}
+	if (typeof raw !== "object" || Array.isArray(raw)) {
+		return { ok: false, error: `${configPath}: root document must be a mapping` };
+	}
+	const rec = raw as Readonly<Record<string, unknown>>;
+	for (const key of Object.keys(rec)) {
+		if (HOST_ONLY_KEYS.has(key)) {
+			return { ok: false, error: `${configPath}: host-level key "${key}" is not allowed in workspace config` };
+		}
+		if (!WORKSPACE_ALLOWED_KEYS.has(key)) {
+			return {
+				ok: false,
+				error: `${configPath}: unsupported workspace config key "${key}" (allowed: ${[...WORKSPACE_ALLOWED_KEYS].join(", ")})`,
+			};
+		}
+	}
+	let harness: HarnessSpec | null = null;
+	if (rec.harness !== undefined && rec.harness !== null) {
+		const parsedHarness = parseHarnessSpec(rec.harness, "harness");
+		if (!parsedHarness.ok) return { ok: false, error: `${configPath}: ${parsedHarness.error}` };
+		harness = parsedHarness.value;
+	}
+	let promptsDir: string | null = null;
+	if (rec.promptsDir !== undefined && rec.promptsDir !== null) {
+		if (typeof rec.promptsDir !== "string" || rec.promptsDir.trim() === "") {
+			return { ok: false, error: `${configPath}: promptsDir must be a nonempty string` };
+		}
+		promptsDir = expandPath(rec.promptsDir.trim(), resolvedWorkspace);
+	}
+	const repos = parseReposMap(rec.repos, resolvedWorkspace);
+	if (!repos.ok) return { ok: false, error: `${configPath}: ${repos.error}` };
+	const env = parseEnvMap(rec.env);
+	if (!env.ok) return { ok: false, error: `${configPath}: ${env.error}` };
+	let autoReplayEvidence: boolean | undefined;
+	if (rec.autoReplayEvidence !== undefined && rec.autoReplayEvidence !== null) {
+		if (typeof rec.autoReplayEvidence !== "boolean") {
+			return { ok: false, error: `${configPath}: autoReplayEvidence must be a boolean` };
+		}
+		autoReplayEvidence = rec.autoReplayEvidence;
+	}
+	const repoResources = parseRepoResources(rec.repoResources);
+	if (!repoResources.ok) return { ok: false, error: `${configPath}: ${repoResources.error}` };
+	return {
+		ok: true,
+		value: {
+			configPath,
+			harness,
+			promptsDir,
+			repos: repos.value,
+			env: env.value,
+			...(autoReplayEvidence !== undefined ? { autoReplayEvidence } : {}),
+			repoResources: repoResources.value,
+		},
+	};
 }
 
 export async function loadConductorConfig(overridePath?: string | null): Promise<Result<ConductorConfig, string>> {

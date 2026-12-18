@@ -182,6 +182,7 @@ export type AgendaState = {
 	readonly rootKey: string;
 	readonly status: AgendaStatus;
 	readonly launch: AgendaLaunch;
+	readonly cliLaunch?: AgendaLaunch;
 	readonly resources: readonly string[];
 	readonly pausedAt: Millis | null;
 	readonly pausedForResource: string | null;

@@ -269,6 +269,26 @@ describe("state.json through the store", () => {
 		expect(parsedBadLaunchReplay.ok).toBe(false);
 		if (!parsedBadLaunchReplay.ok) expect(parsedBadLaunchReplay.error).toContain("state.launch.autoReplayEvidence");
 
+		const withCliLaunch = JSON.parse(JSON.stringify(b));
+		withCliLaunch.cliLaunch = {
+			configPath: "/tmp/cli.yml",
+			harness: { kind: "omp", profile: "cli" },
+			promptsDir: null,
+			workspace: "/tmp/cli-ws",
+			repos: {},
+			env: { CLI_ONLY: "1" },
+			autoReplayEvidence: false,
+		};
+		const parsedWithCliLaunch = parseAgendaState(withCliLaunch);
+		expect(parsedWithCliLaunch.ok).toBe(true);
+		if (parsedWithCliLaunch.ok) expect(parsedWithCliLaunch.value.cliLaunch).toEqual(withCliLaunch.cliLaunch);
+
+		const badCliLaunch = JSON.parse(JSON.stringify(withCliLaunch));
+		badCliLaunch.cliLaunch.autoReplayEvidence = "nope";
+		const parsedBadCliLaunch = parseAgendaState(badCliLaunch);
+		expect(parsedBadCliLaunch.ok).toBe(false);
+		if (!parsedBadCliLaunch.ok) expect(parsedBadCliLaunch.error).toContain("state.cliLaunch.autoReplayEvidence");
+
 		const seatWithHeld = JSON.parse(JSON.stringify(b));
 		seatWithHeld.activeSeats = {
 			s1: {

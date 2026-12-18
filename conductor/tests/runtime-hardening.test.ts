@@ -21,6 +21,7 @@ import {
 	pauseAgenda,
 	planEffects,
 	reconcileTransit,
+	retryAgenda,
 	stageMark,
 } from "../src/domain/machine.ts";
 import { type AgendaState, type ConductorPolicy, EMPTY_LAUNCH, type ItemRecord, type TransitStage } from "../src/domain/types.ts";
@@ -28,7 +29,7 @@ import { openOmpRpcSession } from "../src/ports/omp-rpc-host.ts";
 import { createSeatHost, type SeatHost, type SeatLaunchRequest, type SeatOutcome } from "../src/ports/seat-host.ts";
 import type { TallyContractPort } from "../src/ports/tally-contract.ts";
 import { createWorktreeManager } from "../src/ports/worktrees.ts";
-import { haltAgenda, launchToCliArgs } from "../src/runtime/cli.ts";
+import { haltAgenda, launchToCliArgs, preflightQueueAdd, resumeAgendas } from "../src/runtime/cli.ts";
 import { loadWorkspaceConductorConfig, mergeRepoResources } from "../src/runtime/config.ts";
 import {
 	classifyWaitingCiReasons,
@@ -2150,5 +2151,690 @@ describe("workspace .tally/conductor.yml config, host-key rejection, and precede
 		});
 		expect(badProc.exitCode).toBe(2);
 		expect(badProc.stderr.toString()).toContain("launcher");
+	});
+
+	test("loadWorkspaceConductorConfig returns Result error on EISDIR and mergeRepoResources normalizes, deduplicates, and rejects invalid keys", async () => {
+		const dirAsFileWs = makeDir("ws-eisdir");
+		mkdirSync(join(dirAsFileWs, ".tally", "conductor.yml"), { recursive: true });
+		const dirRes = await loadWorkspaceConductorConfig(dirAsFileWs);
+		expect(dirRes.ok).toBe(false);
+		if (!dirRes.ok) expect(dirRes.error).toContain(join(dirAsFileWs, ".tally", "conductor.yml"));
+
+		const normalized = mergeRepoResources(
+			{
+				"Acme/App": [" legacy:acceptance ", "legacy:acceptance", "gpu:acceptance"],
+				"acme/lib": [" shared:acceptance "],
+			},
+			{
+				"acme/app": [" testbed:acceptance ", "testbed:acceptance"],
+			},
+		);
+		expect(normalized).toEqual({
+			ok: true,
+			value: {
+				"acme/app": ["testbed:acceptance"],
+				"acme/lib": ["shared:acceptance"],
+			},
+		});
+
+		const badBaseKey = mergeRepoResources({ "not-a-repo": ["testbed:acceptance"] }, undefined);
+		expect(badBaseKey.ok).toBe(false);
+		if (!badBaseKey.ok) expect(badBaseKey.error).toBe("repoResources.not-a-repo: expected owner/repo");
+
+		const badOverrideKey = mergeRepoResources({ "acme/app": ["testbed:acceptance"] }, { badkey: ["gpu:acceptance"] });
+		expect(badOverrideKey.ok).toBe(false);
+		if (!badOverrideKey.ok) expect(badOverrideKey.error).toBe("repoResources.badkey: expected owner/repo");
+
+		const badSpec = mergeRepoResources({ "acme/app": ["testbed:unknown_stage"] }, undefined);
+		expect(badSpec.ok).toBe(false);
+		if (!badSpec.ok) expect(badSpec.error).toContain("repoResources.acme/app:");
+	});
+
+	test("plan tree queue add -> pool -> run, pause -> resume, and blocked -> retry never elevate workspace/meta into CLI args and honor child, integrationNode, and updated configs", async () => {
+		const dataDir = makeDir("r2-5layer-e2e");
+		const wsDir = makeDir("ws-5layer-e2e");
+		mkdirSync(join(wsDir, ".tally"), { recursive: true });
+		writeFileSync(
+			join(wsDir, ".tally", "conductor.yml"),
+			[
+				"autoReplayEvidence: false",
+				"harness: omp:from-ws",
+				"env:",
+				"  WS_VAR: v1",
+				"  SHARED: ws-v1",
+				"repoResources:",
+				"  acme/app:",
+				"    - testbed:acceptance",
+			].join("\n"),
+		);
+
+		const rootRef = ref(950);
+		const childSpec = makeNode(951, {
+			parent: rootRef,
+			body: "<!-- tally-conductor\nharness: omp:child-override\nenv:\n  SHARED: child-v1\n-->",
+		});
+		const integrationSpec = makeNode(952, {
+			kind: "integration",
+			parent: rootRef,
+			body: "<!-- tally-conductor\nautoReplayEvidence: true\nenv:\n  SHARED: integration-meta\n-->",
+		});
+		const treeGraph = (childBody: string, integrationBody: string): TallyGraph => ({
+			root: rootRef,
+			rootKey: refKey(rootRef),
+			rootTitle: "Plan Tree Root",
+			rootState: "OPEN",
+			rootBody: `<!-- tally-conductor\nworkspace: ${wsDir}\n-->`,
+			rootDependsOn: [],
+			rootLabels: [],
+			isTree: true,
+			transitBranch: "tree/acme-app-950",
+			repos: [repo()],
+			plannedRepos: [repo()],
+			nodes: [
+				{ ...childSpec, body: childBody },
+				{ ...integrationSpec, body: integrationBody },
+			],
+			integrationNode: { ...integrationSpec, body: integrationBody },
+			lintErrors: [],
+		});
+
+		const preflight = await preflightQueueAdd({
+			dataDir,
+			reference: refKey(rootRef),
+			cliLaunch: EMPTY_LAUNCH,
+			deps: { loadGraph: async () => treeGraph(childSpec.body ?? "", integrationSpec.body ?? "") },
+		});
+		expect(preflight.ok).toBe(true);
+		if (!preflight.ok) throw new Error(preflight.error);
+		expect(preflight.value.launch.autoReplayEvidence).toBe(false);
+		expect(preflight.value.cliLaunch).toEqual(EMPTY_LAUNCH);
+
+		const enqueued = await enqueuePoolEntry({
+			dataDir,
+			reference: refKey(rootRef),
+			launch: preflight.value.launch,
+			cliLaunch: preflight.value.cliLaunch,
+			now: () => 10,
+		});
+		expect(enqueued.ok).toBe(true);
+
+		const poolSpawnArgs: (readonly string[] | undefined)[] = [];
+		const poolTick = await reconcilePool({
+			dataDir,
+			now: () => 20,
+			spawn: async (opts) => {
+				poolSpawnArgs.push(opts.extraArgs);
+				return { kind: "started", pid: 7001, logPath: "/tmp/p.log" };
+			},
+			pause: async () => {},
+		});
+		expect(poolTick.ok).toBe(true);
+		expect(poolSpawnArgs).toEqual([[]]);
+
+		const firstSeats: SeatLaunchRequest[] = [];
+		let firstReplayCalls = 0;
+		let firstReplayEnv: Readonly<Record<string, string>> | undefined;
+		let itemMerged = false;
+		let transitCalls = 0;
+		const makeHost = (sink: SeatLaunchRequest[], outcome: "submit" | "escalate"): SeatHost => ({
+			launch: async (req, onDone) => {
+				sink.push(req);
+				const seat = {
+					seatId: `seat-${sink.length}`,
+					targetKey: req.targetKey,
+					role: req.role,
+					harness: req.harness,
+					worktree: "/tmp/wt",
+					sessionId: `sess-${sink.length}`,
+					pid: null,
+					revision: req.revision,
+					startedAt: 100,
+					heldResources: req.heldResources,
+				};
+				setTimeout(() => {
+					if (outcome === "submit") {
+						itemMerged = true;
+						onDone(seat, {
+							kind: "handed_off",
+							handoff: { kind: "submit", prRef: null, summary: "done" },
+							sessionId: seat.sessionId,
+						});
+					} else {
+						onDone(seat, {
+							kind: "escalated",
+							reason: "pause for retry test",
+							sessionId: seat.sessionId,
+						});
+					}
+				}, 5);
+				return { ok: true, value: seat };
+			},
+			discardStale: async () => {},
+			cancelAll: async () => {},
+			dispose: async () => {},
+		});
+
+		const firstRun = await runAgendaDaemon({
+			rootRef,
+			dataDir,
+			policy: { ...fastPolicy, autoReplayEvidence: true },
+			launch: EMPTY_LAUNCH,
+			repoResources: { "acme/app": ["legacy:acceptance"] },
+			contract: makeContractPort({
+				loadGraph: async () => treeGraph(childSpec.body ?? "", integrationSpec.body ?? ""),
+				assessItem: async () =>
+					itemMerged
+						? { kind: "merged_to_transit", mergeCommit: "abc", prNumber: 960, mergedAt: "2026-12-01T00:00:00Z" }
+						: { kind: "needs_implementation", pr: null, reason: "no PR" },
+				assessTransit: async (): Promise<TransitAssessment> => {
+					transitCalls += 1;
+					if (transitCalls === 1) {
+						return {
+							kind: "evidence_replayable",
+							target: integrationSpec.ref,
+							runnableCount: 1,
+							manualCount: 0,
+							check: check(false),
+						};
+					}
+					return {
+						kind: "blocked",
+						problems: [{ severity: "error", where: refKey(rootRef), message: "stop before purge to inspect state" }],
+					};
+				},
+				replayEvidence: async (target, replayOpts) => {
+					firstReplayCalls += 1;
+					firstReplayEnv = replayOpts?.env;
+					return {
+						targetRef: refKey(target),
+						issueRef: refKey(integrationSpec.ref),
+						replayed: [{ sourceRecordId: "ev-1", ok: true, exitCode: 0, command: "bun test" }],
+						manual: [],
+						unpushed: [],
+						check: check(true),
+					};
+				},
+			}),
+			seatHost: makeHost(firstSeats, "submit"),
+			log: () => {},
+		});
+		expect(firstRun.ok).toBe(true);
+		if (!firstRun.ok) throw new Error(firstRun.error);
+		expect(firstRun.value.state.status).toBe("blocked");
+		expect(firstRun.value.state.resources).toEqual(["testbed:acceptance"]);
+		expect(firstRun.value.state.resources).not.toContain("legacy:acceptance");
+		expect(firstRun.value.state.cliLaunch).toEqual(EMPTY_LAUNCH);
+		expect(firstSeats).toHaveLength(1);
+		expect(firstSeats[0]?.harness).toEqual({ kind: "omp", profile: "child-override" });
+		expect(firstSeats[0]?.env).toEqual({ WS_VAR: "v1", SHARED: "child-v1" });
+		expect(firstReplayCalls).toBe(1);
+		expect(firstReplayEnv?.SHARED).toBe("integration-meta");
+		expect(firstReplayEnv?.TALLY_HELD_RESOURCES).toBe("testbed");
+
+		const agendaId = agendaIdForRef(rootRef);
+		const paused = pauseAgenda(firstRun.value.state, 500);
+		await saveAgendaState(dataDir, paused);
+		const resumeSpawnArgs: (readonly string[] | undefined)[] = [];
+		const resumed = await resumeAgendas({
+			dataDir,
+			target: rootRef,
+			maxParallel: null,
+			spawn: async (opts) => {
+				resumeSpawnArgs.push(opts.extraArgs);
+				return { kind: "started", pid: 7002, logPath: "/tmp/r.log" };
+			},
+		});
+		expect(resumed).toHaveLength(1);
+		expect(resumed[0]?.kind).toBe("resumed");
+		expect(resumeSpawnArgs).toEqual([[]]);
+
+		writeFileSync(
+			join(wsDir, ".tally", "conductor.yml"),
+			[
+				"autoReplayEvidence: true",
+				"harness: omp:from-ws-v2",
+				"env:",
+				"  WS_VAR: v2",
+				"  SHARED: ws-v2",
+				"repoResources:",
+				"  acme/app:",
+				"    - testbed:acceptance",
+			].join("\n"),
+		);
+		await saveAgendaState(dataDir, retryAgenda(firstRun.value.state, 600));
+		const retrySeats: SeatLaunchRequest[] = [];
+		let retryReplayCalls = 0;
+		const retryRun = await runAgendaDaemon({
+			rootRef,
+			dataDir,
+			policy: { ...fastPolicy, autoReplayEvidence: true },
+			launch: EMPTY_LAUNCH,
+			contract: makeContractPort({
+				loadGraph: async () =>
+					treeGraph(
+						childSpec.body ?? "",
+						"<!-- tally-conductor\nautoReplayEvidence: false\nharness: omp:int-v2\nenv:\n  SHARED: int-v2\n-->",
+					),
+				assessItem: async () => ({
+					kind: "merged_to_transit",
+					mergeCommit: "abc",
+					prNumber: 960,
+					mergedAt: "2026-12-01T00:00:00Z",
+				}),
+				assessTransit: async (): Promise<TransitAssessment> => ({
+					kind: "evidence_replayable",
+					target: integrationSpec.ref,
+					runnableCount: 1,
+					manualCount: 0,
+					check: check(false),
+				}),
+				replayEvidence: async () => {
+					retryReplayCalls += 1;
+					throw new Error("updated integrationNode autoReplayEvidence: false must skip replay");
+				},
+			}),
+			seatHost: makeHost(retrySeats, "escalate"),
+			log: () => {},
+		});
+		expect(retryRun.ok).toBe(true);
+		if (!retryRun.ok) throw new Error(retryRun.error);
+		expect(retryRun.value.state.launch.harness).toEqual({ kind: "omp", profile: "from-ws-v2" });
+		expect(retryRun.value.state.launch.env).toEqual({ WS_VAR: "v2", SHARED: "ws-v2" });
+		expect(retryReplayCalls).toBe(0);
+		expect(retrySeats).toHaveLength(1);
+		expect(retrySeats[0]?.role).toBe("acceptance");
+		expect(retrySeats[0]?.harness).toEqual({ kind: "omp", profile: "int-v2" });
+		expect(retrySeats[0]?.env).toEqual({ WS_VAR: "v2", SHARED: "int-v2" });
+
+		const savedAfterRetry = await loadAgendaState(dataDir, agendaId);
+		expect(savedAfterRetry.ok && savedAfterRetry.value?.cliLaunch).toEqual(EMPTY_LAUNCH);
+
+		const legacyPaused = { ...paused };
+		delete (legacyPaused as { cliLaunch?: unknown }).cliLaunch;
+		await saveAgendaState(dataDir, legacyPaused);
+		const legacyResumeArgs: (readonly string[] | undefined)[] = [];
+		const legacyResumed = await resumeAgendas({
+			dataDir,
+			target: rootRef,
+			maxParallel: null,
+			spawn: async (opts) => {
+				legacyResumeArgs.push(opts.extraArgs);
+				return { kind: "started", pid: 7003, logPath: "/tmp/r2.log" };
+			},
+		});
+		expect(legacyResumed).toHaveLength(1);
+		expect(legacyResumed[0]?.kind).toBe("resumed");
+		expect(legacyResumeArgs[0]).toContain("--no-auto-replay-evidence");
+	});
+
+	test("daemon fails closed into blocked on broken root workspace config, EISDIR, repoResources scope conflict, invalid meta, and broken child/replay workspace", async () => {
+		const runRootFailureCase = async (
+			tag: string,
+			opts: {
+				readonly rootBody: string;
+				readonly repoResources?: Readonly<Record<string, readonly string[]>>;
+			},
+		) => {
+			const dataDir = makeDir(`r2-fail-closed-${tag}`);
+			const spec = makeNode(970);
+			const graph: TallyGraph = {
+				...makeStandaloneGraph(spec),
+				rootBody: opts.rootBody,
+			};
+			let seatLaunches = 0;
+			let replayCalls = 0;
+			const events: AgendaEvent[] = [];
+			const res = await runAgendaDaemon({
+				rootRef: graph.root,
+				dataDir,
+				policy: { ...fastPolicy, autoReplayEvidence: true },
+				...(opts.repoResources !== undefined ? { repoResources: opts.repoResources } : {}),
+				contract: makeContractPort({
+					loadGraph: async () => graph,
+					assessItem: async () => ({ kind: "needs_implementation", pr: null, reason: "no PR" }),
+					replayEvidence: async () => {
+						replayCalls += 1;
+						throw new Error("replayEvidence must not execute when fail-closed");
+					},
+				}),
+				seatHost: {
+					launch: async () => {
+						seatLaunches += 1;
+						throw new Error("seatHost.launch must not execute when fail-closed");
+					},
+					discardStale: async () => {},
+					cancelAll: async () => {},
+					dispose: async () => {},
+				},
+				log: () => {},
+				onEvent: (ev) => events.push(ev),
+			});
+			expect(res.ok).toBe(true);
+			if (!res.ok) throw new Error(res.error);
+			expect(res.value.exitCode).toBe(1);
+			expect(res.value.state.status).toBe("blocked");
+			expect(res.value.state.graphErrors.length).toBeGreaterThan(0);
+			expect(events.some((e) => e.kind === "meta_error")).toBe(true);
+			expect(seatLaunches).toBe(0);
+			expect(replayCalls).toBe(0);
+			return res.value.state;
+		};
+
+		const badYamlWs = makeDir("ws-broken-yaml");
+		mkdirSync(join(badYamlWs, ".tally"), { recursive: true });
+		writeFileSync(join(badYamlWs, ".tally", "conductor.yml"), "dataDir: /forbidden\n");
+		const badYamlState = await runRootFailureCase("host-key", {
+			rootBody: `<!-- tally-conductor\nworkspace: ${badYamlWs}\n-->`,
+		});
+		expect(badYamlState.graphErrors.join(" ")).toContain("dataDir");
+
+		const eisdirWs = makeDir("ws-root-eisdir");
+		mkdirSync(join(eisdirWs, ".tally", "conductor.yml"), { recursive: true });
+		const eisdirState = await runRootFailureCase("eisdir", {
+			rootBody: `<!-- tally-conductor\nworkspace: ${eisdirWs}\n-->`,
+		});
+		expect(eisdirState.graphErrors.join(" ")).toContain("conductor.yml");
+
+		const scopeConflictWs = makeDir("ws-scope-conflict");
+		mkdirSync(join(scopeConflictWs, ".tally"), { recursive: true });
+		writeFileSync(join(scopeConflictWs, ".tally", "conductor.yml"), "repoResources:\n  acme/other:\n    - testbed:transit\n");
+		const conflictState = await runRootFailureCase("scope-conflict", {
+			rootBody: `<!-- tally-conductor\nworkspace: ${scopeConflictWs}\n-->`,
+			repoResources: { "acme/app": ["testbed:acceptance"] },
+		});
+		expect(conflictState.graphErrors.join(" ")).toContain("repoResources");
+
+		const badMetaState = await runRootFailureCase("bad-root-meta", {
+			rootBody: "<!-- tally-conductor\nunknownKey: 123\n-->",
+		});
+		expect(badMetaState.graphErrors.join(" ")).toContain("unknownKey");
+
+		const badChildWs = makeDir("ws-child-broken");
+		mkdirSync(join(badChildWs, ".tally"), { recursive: true });
+		writeFileSync(join(badChildWs, ".tally", "conductor.yml"), "launcher:\n  linkPort: 9999\n");
+
+		const childDataDir = makeDir("r2-child-fail-closed");
+		const rootRef = ref(975);
+		const badChildSpec = makeNode(976, {
+			parent: rootRef,
+			body: `<!-- tally-conductor\nworkspace: ${badChildWs}\n-->`,
+		});
+		const childTreeGraph: TallyGraph = {
+			root: rootRef,
+			rootKey: refKey(rootRef),
+			rootTitle: "Child Bad WS",
+			rootState: "OPEN",
+			rootBody: "",
+			rootDependsOn: [],
+			rootLabels: [],
+			isTree: true,
+			transitBranch: "tree/acme-app-975",
+			repos: [repo()],
+			plannedRepos: [repo()],
+			nodes: [badChildSpec],
+			integrationNode: null,
+			lintErrors: [],
+		};
+		let childSeatLaunches = 0;
+		const childEvents: AgendaEvent[] = [];
+		const childRes = await runAgendaDaemon({
+			rootRef,
+			dataDir: childDataDir,
+			policy: { ...fastPolicy, maxRunsWithoutProgress: 1 },
+			contract: makeContractPort({
+				loadGraph: async () => childTreeGraph,
+				assessItem: async () => ({ kind: "needs_implementation", pr: null, reason: "no PR" }),
+			}),
+			seatHost: {
+				launch: async () => {
+					childSeatLaunches += 1;
+					throw new Error("child seat must not launch when child workspace config is broken");
+				},
+				discardStale: async () => {},
+				cancelAll: async () => {},
+				dispose: async () => {},
+			},
+			log: () => {},
+			onEvent: (ev) => childEvents.push(ev),
+		});
+		expect(childRes.ok).toBe(true);
+		if (!childRes.ok) throw new Error(childRes.error);
+		expect(childRes.value.exitCode).toBe(1);
+		expect(childRes.value.state.status).toBe("blocked");
+		expect(childSeatLaunches).toBe(0);
+		expect(childEvents.some((e) => e.kind === "seat_launch_failed" && e.detail.includes("launcher"))).toBe(true);
+
+		const replayDataDir = makeDir("r2-replay-fail-closed");
+		const replaySpec = makeNode(978, {
+			body: `<!-- tally-conductor\nworkspace: ${badChildWs}\n-->`,
+		});
+		const replayGraph: TallyGraph = {
+			...makeStandaloneGraph(replaySpec),
+			rootBody: "",
+		};
+		let replayInvoked = 0;
+		const replayRes = await runAgendaDaemon({
+			rootRef: replayGraph.root,
+			dataDir: replayDataDir,
+			policy: { ...fastPolicy, autoReplayEvidence: true },
+			contract: makeContractPort({
+				loadGraph: async () => replayGraph,
+				assessItem: async () => ({ kind: "merged_to_transit", mergeCommit: "abc", prNumber: 979, mergedAt: "2026-12-01T00:00:00Z" }),
+				assessTransit: async () => ({
+					kind: "evidence_replayable",
+					target: replaySpec.ref,
+					runnableCount: 1,
+					manualCount: 0,
+					check: check(false),
+				}),
+				replayEvidence: async () => {
+					replayInvoked += 1;
+					throw new Error("replayEvidence must not execute when target workspace config is broken");
+				},
+			}),
+			seatHost: {
+				launch: async () => ({ ok: false, error: "unused" }),
+				discardStale: async () => {},
+				cancelAll: async () => {},
+				dispose: async () => {},
+			},
+			log: () => {},
+		});
+		expect(replayRes.ok).toBe(true);
+		if (!replayRes.ok) throw new Error(replayRes.error);
+		expect(replayRes.value.exitCode).toBe(1);
+		expect(replayRes.value.state.status).toBe("blocked");
+		expect(replayInvoked).toBe(0);
+		expect(replayRes.value.state.transit.stage.kind).toBe("blocked");
+	});
+
+	test("fileUpstreamIssueFor and waitUpstreamFor isolate target workspace config and repoResources without leaking discoverer launch fields or mutating existing entries", async () => {
+		const dataDir = makeDir("r2-upstream-isolation");
+		const ws1 = makeDir("ws-discoverer");
+		const ws2 = makeDir("ws-target");
+		mkdirSync(join(ws1, ".tally"), { recursive: true });
+		mkdirSync(join(ws2, ".tally"), { recursive: true });
+		writeFileSync(
+			join(ws1, ".tally", "conductor.yml"),
+			[
+				"autoReplayEvidence: false",
+				"harness: omp:ws1-profile",
+				"env:",
+				"  WS1_ONLY: yes",
+				"  SHARED: ws1",
+				"repoResources:",
+				"  acme/other:",
+				"    - ws1-res:acceptance",
+			].join("\n"),
+		);
+		writeFileSync(
+			join(ws2, ".tally", "conductor.yml"),
+			[
+				"autoReplayEvidence: true",
+				"harness: omp:ws2-profile",
+				"env:",
+				"  WS2_ONLY: yes",
+				"  SHARED: ws2",
+				"repoResources:",
+				"  acme/other:",
+				"    - ws2-res:acceptance",
+			].join("\n"),
+		);
+
+		const existingQueued = await enqueuePoolEntry({
+			dataDir,
+			reference: "acme/other#901",
+			launch: { ...EMPTY_LAUNCH, workspace: ws2, env: { EXISTING_ONLY: "keep" } },
+			cliLaunch: EMPTY_LAUNCH,
+			now: () => 10,
+		});
+		expect(existingQueued.ok).toBe(true);
+
+		const spec = makeNode(980, {
+			body: `<!-- tally-conductor\nworkspace: ${ws1}\n-->`,
+		});
+		const graph: TallyGraph = {
+			...makeStandaloneGraph(spec),
+			rootBody: spec.body,
+		};
+
+		let createdNum = 910;
+		const seatHost: SeatHost = {
+			launch: async (req, onDone) => {
+				const seat = {
+					seatId: "seat-upstream-iso",
+					targetKey: req.targetKey,
+					role: req.role,
+					harness: req.harness,
+					worktree: "/tmp/wt",
+					sessionId: "sess-upstream-iso",
+					pid: null,
+					revision: req.revision,
+					startedAt: 100,
+				};
+				queueMicrotask(async () => {
+					const r1 = await req.onFileUpstreamIssue?.({
+						repo: repo("other"),
+						title: "Bug in ws2",
+						body: `<!-- tally-conductor\nworkspace: ${ws2}\nenv:\n  ISSUE_VAR: from-issue\n-->\nbody`,
+						resources: [],
+					});
+					expect(r1?.ok).toBe(true);
+					const r2 = await req.onFileUpstreamIssue?.({
+						repo: repo("other"),
+						title: "Bug inheriting ws1 fallback",
+						body: "<!-- tally-conductor\nenv:\n  FALLBACK_VAR: yes\n-->\nbody",
+						resources: [],
+					});
+					expect(r2?.ok).toBe(true);
+					const w = await req.onWaitUpstream?.({
+						issues: [ref(901, "other"), ref(902, "other")],
+						reason: "wait on both existing and newly promoted upstreams",
+					});
+					expect(w?.ok).toBe(true);
+					onDone(seat, {
+						kind: "handed_off",
+						handoff: {
+							kind: "wait_upstream",
+							issues: [ref(901, "other"), ref(902, "other")],
+							reason: "wait on upstreams",
+						},
+						sessionId: seat.sessionId,
+					});
+				});
+				return { ok: true, value: seat };
+			},
+			discardStale: async () => {},
+			cancelAll: async () => {},
+			dispose: async () => {},
+		};
+
+		const port = makeContractPort({
+			loadGraph: async () => graph,
+			assessItem: async () => ({ kind: "needs_implementation", pr: null, reason: "no PR" }),
+			createStandaloneIssue: async (input) => {
+				const num = createdNum++;
+				const createdRef = ref(num, input.repo.name);
+				return {
+					issue: issueData(createdRef, { title: input.title, body: input.body, parent: null }),
+					node: makeNode(num, {
+						ref: createdRef,
+						key: refKey(createdRef),
+						title: input.title,
+						codeRepo: input.repo,
+						parent: null,
+						body: input.body,
+					}),
+				};
+			},
+			getIssue: async (target) => {
+				if (refKey(target) === "acme/other#901") {
+					return issueData(target, { state: "OPEN", parent: null, labels: [GHC_LABEL], body: "existing queued issue" });
+				}
+				if (refKey(target) === "acme/other#902") {
+					return issueData(target, {
+						state: "OPEN",
+						parent: null,
+						labels: [GHC_LABEL],
+						body: `<!-- tally-conductor\nworkspace: ${ws2}\nenv:\n  DEP902: ok\n-->\nbody`,
+					});
+				}
+				return issueData(target, { state: "OPEN", parent: null, labels: [GHC_LABEL], body: "plain" });
+			},
+			promoteStandaloneBug: async () => true,
+		});
+
+		const res = await runAgendaDaemon({
+			rootRef: graph.root,
+			dataDir,
+			policy: fastPolicy,
+			contract: port,
+			seatHost,
+			launch: { ...EMPTY_LAUNCH, env: { DISCOVERER_CLI: "leak-check" } },
+			log: () => {},
+		});
+		expect(res.ok).toBe(true);
+		if (!res.ok) throw new Error(res.error);
+		expect(res.value.state.status).toBe("waiting_external_deps");
+
+		const poolLoaded = await loadPoolState(dataDir);
+		expect(poolLoaded.ok).toBe(true);
+		if (!poolLoaded.ok) throw new Error(poolLoaded.error);
+
+		const entryWs2 = poolLoaded.value.entries.find((e) => e.rootKey === "acme/other#910");
+		expect(entryWs2).toBeDefined();
+		expect(entryWs2?.launch.workspace).toBe(ws2);
+		expect(entryWs2?.launch.harness).toEqual({ kind: "omp", profile: "ws2-profile" });
+		expect(entryWs2?.launch.autoReplayEvidence).toBe(true);
+		expect(entryWs2?.launch.env).toEqual({ WS2_ONLY: "yes", SHARED: "ws2", ISSUE_VAR: "from-issue" });
+		expect(entryWs2?.resources).toEqual(["ws2-res:acceptance"]);
+		expect(entryWs2?.cliLaunch).toEqual(EMPTY_LAUNCH);
+
+		const entryFallback = poolLoaded.value.entries.find((e) => e.rootKey === "acme/other#911");
+		expect(entryFallback).toBeDefined();
+		expect(entryFallback?.launch.workspace).toBe(ws1);
+		expect(entryFallback?.launch.harness).toEqual({ kind: "omp", profile: "ws1-profile" });
+		expect(entryFallback?.launch.autoReplayEvidence).toBe(false);
+		expect(entryFallback?.launch.env).toEqual({ WS1_ONLY: "yes", SHARED: "ws1", FALLBACK_VAR: "yes" });
+		expect(entryFallback?.resources).toEqual(["ws1-res:acceptance"]);
+		expect(entryFallback?.cliLaunch).toEqual(EMPTY_LAUNCH);
+
+		const entryExisting = poolLoaded.value.entries.find((e) => e.rootKey === "acme/other#901");
+		expect(entryExisting).toBeDefined();
+		expect(entryExisting?.priority).toBe(true);
+		expect(entryExisting?.launch.workspace).toBe(ws2);
+		expect(entryExisting?.launch.harness).toEqual({ kind: "omp", profile: "ws2-profile" });
+		expect(entryExisting?.launch.autoReplayEvidence).toBe(true);
+		expect(entryExisting?.launch.env).toEqual({ WS2_ONLY: "yes", SHARED: "ws2", EXISTING_ONLY: "keep" });
+		expect(entryExisting?.cliLaunch).toEqual(EMPTY_LAUNCH);
+
+		const entry902 = poolLoaded.value.entries.find((e) => e.rootKey === "acme/other#902");
+		expect(entry902).toBeDefined();
+		expect(entry902?.launch.workspace).toBe(ws2);
+		expect(entry902?.launch.harness).toEqual({ kind: "omp", profile: "ws2-profile" });
+		expect(entry902?.launch.autoReplayEvidence).toBe(true);
+		expect(entry902?.launch.env).toEqual({ WS2_ONLY: "yes", SHARED: "ws2", DEP902: "ok" });
+		expect(entry902?.resources).toEqual(["ws2-res:acceptance"]);
+		expect(entry902?.cliLaunch).toEqual(EMPTY_LAUNCH);
 	});
 });

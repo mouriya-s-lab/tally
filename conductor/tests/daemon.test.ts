@@ -3517,7 +3517,8 @@ for await (const chunk of Bun.stdin.stream()) {
 		expect(upEntry?.priority).toBe(true);
 		expect(upEntry?.resources).toEqual([]);
 		expect(upEntry?.launch.workspace).toBe("/tmp/ws");
-		expect(upEntry?.launch.env).toEqual({ BASE_ENV: "yes", UPSTREAM_ONLY: "1" });
+		expect(upEntry?.launch.env).toEqual({ UPSTREAM_ONLY: "1" });
+		expect(upEntry?.cliLaunch).toEqual(EMPTY_LAUNCH);
 		expect(discEntry).toBeDefined();
 		expect(discEntry?.after).toEqual(["acme/other#22"]);
 		expect(discEntry?.resources).toEqual(["testbed:acceptance"]);
@@ -4186,7 +4187,8 @@ for await (const chunk of Bun.stdin.stream()) {
 		expect(entry88?.after).toEqual(["acme/core#12"]);
 		expect(entry88?.resources).toEqual(["other:acceptance"]);
 		expect(entry88?.launch.workspace).toBe("/tmp/ws");
-		expect(entry88?.launch.env).toEqual({ BASE_ENV: "yes", DEP_ONLY: "yes" });
+		expect(entry88?.launch.env).toEqual({ DEP_ONLY: "yes" });
+		expect(entry88?.cliLaunch).toEqual(EMPTY_LAUNCH);
 		expect(entry89).toBeDefined();
 		expect(entry89?.priority).toBe(true);
 		expect(entry89?.after).toEqual(["acme/pre#1"]);

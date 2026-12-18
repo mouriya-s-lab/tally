@@ -2,7 +2,14 @@ import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { parseRepo, repoKey } from "../../../skills/gh-contract/src/contract/index.ts";
-import { DEFAULT_POLICY, parseHarnessSpec, parsePolicyObject, parseResourceSpec, validateResourceScopesAcrossPool } from "../domain/dsl.ts";
+import {
+	DEFAULT_POLICY,
+	normalizeResources,
+	parseHarnessSpec,
+	parsePolicyObject,
+	parseResourceSpec,
+	validateResourceScopesAcrossPool,
+} from "../domain/dsl.ts";
 import { mergeAgendaLaunch } from "../domain/issue-meta.ts";
 import { type AgendaLaunch, type ConductorPolicy, EMPTY_LAUNCH, type HarnessSpec, type Result } from "../domain/types.ts";
 
@@ -208,16 +215,21 @@ export function mergeRepoResources(
 	override: Readonly<Record<string, readonly string[]>> | undefined,
 ): Result<Readonly<Record<string, readonly string[]>>, string> {
 	const merged: Record<string, readonly string[]> = {};
-	if (base !== undefined) {
-		for (const [k, v] of Object.entries(base)) {
-			merged[k.trim().toLowerCase()] = [...v];
+	const applySource = (source: Readonly<Record<string, readonly string[]>> | undefined): Result<void, string> => {
+		if (source === undefined) return { ok: true, value: undefined };
+		for (const [k, v] of Object.entries(source)) {
+			const parsedRepo = parseRepo(k);
+			if (parsedRepo === null) return { ok: false, error: `repoResources.${k}: expected owner/repo` };
+			const normalized = normalizeResources(v);
+			if (!normalized.ok) return { ok: false, error: `repoResources.${k}: ${normalized.error}` };
+			merged[repoKey(parsedRepo).toLowerCase()] = normalized.value;
 		}
-	}
-	if (override !== undefined) {
-		for (const [k, v] of Object.entries(override)) {
-			merged[k.trim().toLowerCase()] = [...v];
-		}
-	}
+		return { ok: true, value: undefined };
+	};
+	const baseRes = applySource(base);
+	if (!baseRes.ok) return baseRes;
+	const overrideRes = applySource(override);
+	if (!overrideRes.ok) return overrideRes;
 	const allResources = Object.values(merged).flat();
 	const scopeCheck = validateResourceScopesAcrossPool(allResources);
 	if (!scopeCheck.ok) return { ok: false, error: `repoResources: ${scopeCheck.error}` };
@@ -238,11 +250,14 @@ export function applyWorkspaceConfigToLaunch(base: AgendaLaunch, ws: WorkspaceCo
 export async function loadWorkspaceConductorConfig(workspaceDir: string): Promise<Result<WorkspaceConductorConfig | null, string>> {
 	const resolvedWorkspace = expandPath(workspaceDir);
 	const configPath = join(resolvedWorkspace, WORKSPACE_CONFIG_REL_PATH);
-	const text = await readFile(configPath, "utf8").catch((error: NodeJS.ErrnoException) => {
-		if (error.code === "ENOENT" || error.code === "ENOTDIR") return null;
-		throw error;
-	});
-	if (text === null) return { ok: true, value: null };
+	let text: string;
+	try {
+		text = await readFile(configPath, "utf8");
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException).code;
+		if (code === "ENOENT" || code === "ENOTDIR") return { ok: true, value: null };
+		return { ok: false, error: `${configPath}: ${error instanceof Error ? error.message : String(error)}` };
+	}
 	let raw: unknown = null;
 	if (text.trim() !== "") {
 		try {

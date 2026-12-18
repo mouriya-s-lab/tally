@@ -1078,7 +1078,8 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 	};
 
 	let state: AgendaState;
-	let persistedBaseLaunch = configLaunch;
+	let baseConfigLaunch = configLaunch;
+	let effectiveCliLaunch = cliLaunch;
 	let activeWorkspaceConfig: WorkspaceConductorConfig | null = null;
 	let effectiveRepoResources: Readonly<Record<string, readonly string[]>> | undefined = options.repoResources;
 	let transitAutoReplayOverride: boolean | undefined;
@@ -1198,6 +1199,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 				...(rootResources.length > 0 ? { resources: rootResources } : {}),
 				...(effectiveRepoResources !== undefined ? { repoResources: effectiveRepoResources } : {}),
 				launch: rootEffectiveLaunch,
+				cliLaunch: effectiveCliLaunch,
 				now,
 			}).catch(() => {});
 			return;
@@ -1342,24 +1344,28 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 			? initialPool.value.entries.find((e) => e.rootKey.toLowerCase() === rootKey.toLowerCase())
 			: undefined;
 		if (loaded.ok && loaded.value !== null) {
-			persistedBaseLaunch = mergeAgendaLaunch(configLaunch, loaded.value.launch);
+			effectiveCliLaunch = mergeAgendaLaunch(loaded.value.cliLaunch ?? loaded.value.launch, cliLaunch);
 		}
-		const initialWorkspace = cliLaunch.workspace ?? persistedBaseLaunch.workspace;
+		if (baseConfigLaunch.workspace === null && initialPoolEntry !== undefined && initialPoolEntry.launch.workspace !== null) {
+			baseConfigLaunch = { ...baseConfigLaunch, workspace: initialPoolEntry.launch.workspace };
+		}
+		const initialWorkspace = effectiveCliLaunch.workspace ?? baseConfigLaunch.workspace;
 		if (initialWorkspace !== null) {
 			const wsLoaded = await loadWorkspaceConductorConfig(initialWorkspace);
 			if (!wsLoaded.ok) return { ok: false, error: wsLoaded.error };
-			activeWorkspaceConfig = wsLoaded.value;
-			const mergedRR = mergeRepoResources(options.repoResources, activeWorkspaceConfig?.repoResources);
+			const mergedRR = mergeRepoResources(options.repoResources, wsLoaded.value?.repoResources);
 			if (!mergedRR.ok) return { ok: false, error: mergedRR.error };
+			activeWorkspaceConfig = wsLoaded.value;
 			effectiveRepoResources = mergedRR.value;
 		}
 		rootEffectiveLaunch = expandLaunchPaths(
-			mergeAgendaLaunch(applyWorkspaceConfigToLaunch(persistedBaseLaunch, activeWorkspaceConfig), cliLaunch),
+			mergeAgendaLaunch(applyWorkspaceConfigToLaunch(baseConfigLaunch, activeWorkspaceConfig), effectiveCliLaunch),
 		);
-		const initialRepoDefaults = defaultResourcesForRepo(effectiveRepoResources, repoKey(options.rootRef.repo));
 		if (loaded.ok && loaded.value !== null) {
 			const startedAt = now();
 			const baseState = loaded.value.status === "paused" ? resumeWaitTimestamps(loaded.value, startedAt) : loaded.value;
+			const initialRepoDefaults =
+				initialWorkspace !== null ? defaultResourcesForRepo(effectiveRepoResources, repoKey(options.rootRef.repo)) : [];
 			const mergedResources = mergeNormalizedResources(
 				baseState.resources,
 				options.resources,
@@ -1372,14 +1378,15 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 				pausedAt: null,
 				pausedForResource: null,
 				launch: rootEffectiveLaunch,
+				cliLaunch: effectiveCliLaunch,
 				resources: mergedResources,
 				activeSeats: {},
 				updatedAt: startedAt,
 			};
 		} else {
 			if (!loaded.ok) await emit("state_reset", loaded.error);
-			const initialResources = mergeNormalizedResources(options.resources, initialPoolEntry?.resources, initialRepoDefaults);
-			state = initPendingAgenda(agendaId, rootKey, now(), rootEffectiveLaunch, initialResources);
+			const initialResources = mergeNormalizedResources(options.resources, initialPoolEntry?.resources);
+			state = initPendingAgenda(agendaId, rootKey, now(), rootEffectiveLaunch, initialResources, effectiveCliLaunch);
 		}
 		await persist(state);
 		await emit("daemon_started", `root=${rootKey} pid=${process.pid}`);
@@ -1514,9 +1521,22 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 				if (!parsedInputMeta.ok) {
 					return { ok: false, error: `Invalid tally-conductor metadata in upstream issue body: ${parsedInputMeta.error}` };
 				}
+				const targetWs =
+					parsedInputMeta.value !== null && parsedInputMeta.value.workspace !== null
+						? expandPath(parsedInputMeta.value.workspace)
+						: rootEffectiveLaunch.workspace;
+				const targetWsLoaded = targetWs !== null ? await loadWorkspaceConductorConfig(targetWs) : { ok: true as const, value: null };
+				if (!targetWsLoaded.ok) {
+					return { ok: false, error: `Invalid target workspace config for upstream issue: ${targetWsLoaded.error}` };
+				}
+				const targetMergedRR = mergeRepoResources(options.repoResources, targetWsLoaded.value?.repoResources);
+				if (!targetMergedRR.ok) {
+					return { ok: false, error: `Invalid target workspace repoResources for upstream issue: ${targetMergedRR.error}` };
+				}
+				const targetRepoResources = targetMergedRR.value;
 				const combinedRes = normalizeResources([
 					...input.resources,
-					...defaultResourcesForRepo(effectiveRepoResources, repoKey(input.repo)),
+					...defaultResourcesForRepo(targetRepoResources, repoKey(input.repo)),
 					...(parsedInputMeta.value?.resources ?? []),
 				]);
 				if (!combinedRes.ok) return combinedRes;
@@ -1576,7 +1596,14 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 				const newAfter = (created.node?.dependsOn ?? []).map(refKey).filter((k) => k.toLowerCase() !== newKey.toLowerCase());
 				const parsedNewMeta = parseIssueConductorMeta(created.issue.body);
 				const newMeta = parsedNewMeta.ok ? parsedNewMeta.value : null;
-				const upstreamLaunch = expandLaunchPaths(applyMetaToLaunch(rootEffectiveLaunch, newMeta));
+				const targetBaseLaunch: AgendaLaunch = {
+					...EMPTY_LAUNCH,
+					configPath: configLaunch.configPath,
+					workspace: targetWs,
+				};
+				const upstreamLaunch = expandLaunchPaths(
+					applyMetaToLaunch(applyWorkspaceConfigToLaunch(targetBaseLaunch, targetWsLoaded.value), newMeta),
+				);
 				const finalUpstreamResources = mergeNormalizedResources(effectiveResources, newMeta?.resources);
 				const enqueuedRes = await enqueuePoolEntry({
 					dataDir: options.dataDir,
@@ -1584,8 +1611,9 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 					priority: true,
 					...(newAfter.length > 0 ? { after: newAfter } : {}),
 					...(finalUpstreamResources.length > 0 ? { resources: finalUpstreamResources } : {}),
-					...(effectiveRepoResources !== undefined ? { repoResources: effectiveRepoResources } : {}),
+					repoResources: targetRepoResources,
 					launch: upstreamLaunch,
+					cliLaunch: EMPTY_LAUNCH,
 					now,
 				});
 				const enqueued = enqueuedRes.ok;
@@ -1710,12 +1738,26 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 					const depAfter = extractIssueDependsOnKeys(issue).filter((k) => k.toLowerCase() !== key.toLowerCase());
 					const parsedDepMeta = parseIssueConductorMeta(issue.body);
 					const depMeta = parsedDepMeta.ok ? parsedDepMeta.value : null;
-					const depLaunch = expandLaunchPaths(applyMetaToLaunch(rootEffectiveLaunch, depMeta));
-					const depRepoDefaults = defaultResourcesForRepo(effectiveRepoResources, repoKey(depRef.repo));
 					const poolLoaded = await loadPoolState(options.dataDir, now).catch(() => null);
 					const existingEntry = poolLoaded?.ok
 						? poolLoaded.value.entries.find((e) => e.rootKey.toLowerCase() === key.toLowerCase())
 						: undefined;
+					const targetWs =
+						depMeta !== null && depMeta.workspace !== null
+							? expandPath(depMeta.workspace)
+							: existingEntry !== undefined
+								? existingEntry.launch.workspace
+								: rootEffectiveLaunch.workspace;
+					const targetWsLoaded = targetWs !== null ? await loadWorkspaceConductorConfig(targetWs) : { ok: true as const, value: null };
+					if (!targetWsLoaded.ok) {
+						return { ok: false, error: `Invalid target workspace config for upstream issue ${key}: ${targetWsLoaded.error}` };
+					}
+					const targetMergedRR = mergeRepoResources(options.repoResources, targetWsLoaded.value?.repoResources);
+					if (!targetMergedRR.ok) {
+						return { ok: false, error: `Invalid target workspace repoResources for upstream issue ${key}: ${targetMergedRR.error}` };
+					}
+					const targetRepoResources = targetMergedRR.value;
+					const depRepoDefaults = defaultResourcesForRepo(targetRepoResources, repoKey(depRef.repo));
 					const mergedAfter =
 						existingEntry !== undefined
 							? depAfter.length > 0
@@ -1732,15 +1774,22 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 					]);
 					if (!combinedResources.ok) return combinedResources;
 					const mergedResources = combinedResources.value.length > 0 ? combinedResources.value : undefined;
-					const effectiveDepLaunch = existingEntry !== undefined ? mergeAgendaLaunch(depLaunch, existingEntry.launch) : depLaunch;
+					const targetBaseLaunch: AgendaLaunch = {
+						...EMPTY_LAUNCH,
+						configPath: configLaunch.configPath,
+						workspace: targetWs,
+					};
+					const depLaunch = expandLaunchPaths(
+						applyMetaToLaunch(applyWorkspaceConfigToLaunch(targetBaseLaunch, targetWsLoaded.value), depMeta),
+					);
 					const enqueuedRes = await enqueuePoolEntry({
 						dataDir: options.dataDir,
 						reference: key,
 						priority: true,
 						...(mergedAfter !== undefined ? { after: mergedAfter } : {}),
 						...(mergedResources !== undefined ? { resources: mergedResources } : {}),
-						...(effectiveRepoResources !== undefined ? { repoResources: effectiveRepoResources } : {}),
-						launch: effectiveDepLaunch,
+						repoResources: targetRepoResources,
+						...(existingEntry === undefined ? { launch: depLaunch, cliLaunch: EMPTY_LAUNCH } : {}),
 						now,
 					});
 					if (!enqueuedRes.ok && normalizedExtraRes.value.length > 0) {
@@ -1779,6 +1828,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 				const requestedNames = mergeResourceNames(input.resources);
 				const acquired = await tryAcquireDynamicResources(options.dataDir, rootKey, input.resources, rootEffectiveLaunch, at, {
 					existingResources: state.resources,
+					cliLaunch: effectiveCliLaunch,
 					priority: hasBugLabel(currentGraph.rootLabels),
 					onGranted: async (effectiveResources) => {
 						for (const name of requestedNames) currentlyHeldResourceNames.add(name);
@@ -1854,12 +1904,12 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 				};
 			};
 
-		const resolveLaunchForBody = async (body: string | undefined, targetKey: string): Promise<AgendaLaunch> => {
-			if (body === undefined || body === "") return rootEffectiveLaunch;
+		const resolveLaunchForBody = async (body: string | undefined, targetKey: string): Promise<Result<AgendaLaunch, string>> => {
+			if (body === undefined || body === "") return { ok: true, value: rootEffectiveLaunch };
 			const parsed = parseIssueConductorMeta(body);
 			if (!parsed.ok) {
 				await emit("meta_error", parsed.error, targetKey);
-				return rootEffectiveLaunch;
+				return { ok: false, error: `invalid tally-conductor metadata on ${targetKey}: ${parsed.error}` };
 			}
 			const meta = parsed.value;
 			let base = rootEffectiveLaunch;
@@ -1867,11 +1917,13 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 				const wsLoaded = await loadWorkspaceConductorConfig(meta.workspace);
 				if (!wsLoaded.ok) {
 					await emit("meta_error", wsLoaded.error, targetKey);
-				} else if (wsLoaded.value !== null) {
+					return { ok: false, error: wsLoaded.error };
+				}
+				if (wsLoaded.value !== null) {
 					base = applyWorkspaceConfigToLaunch(base, wsLoaded.value);
 				}
 			}
-			return expandLaunchPaths(mergeAgendaLaunch(applyMetaToLaunch(base, meta), cliLaunch));
+			return { ok: true, value: expandLaunchPaths(mergeAgendaLaunch(applyMetaToLaunch(base, meta), effectiveCliLaunch)) };
 		};
 
 		const materializeForSeat = async (
@@ -1965,7 +2017,9 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 				const transit = s.transit;
 				if (targetKey !== transit.key) return { ok: false, error: `Unknown transit target ${targetKey}` };
 				const targetBody = role === "acceptance" ? g.integrationNode?.body : undefined;
-				const seatLaunch = await resolveLaunchForBody(targetBody, targetKey);
+				const seatLaunchRes = await resolveLaunchForBody(targetBody, targetKey);
+				if (!seatLaunchRes.ok) return seatLaunchRes;
+				const seatLaunch = seatLaunchRes.value;
 				const seatPolicy = policyWithLaunch(basePolicy, seatLaunch);
 				const harness = harnessForRole(seatPolicy, role);
 				const template = await loadPromptTemplate(role, seatPolicy.routing.promptsDir);
@@ -2174,7 +2228,9 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 			if (spec === undefined) return { ok: false, error: `Unknown target ${targetKey}` };
 			const item = s.items[targetKey];
 			if (item === undefined) return { ok: false, error: `Unknown item ${targetKey}` };
-			const seatLaunch = await resolveLaunchForBody(spec.body, targetKey);
+			const seatLaunchRes = await resolveLaunchForBody(spec.body, targetKey);
+			if (!seatLaunchRes.ok) return seatLaunchRes;
+			const seatLaunch = seatLaunchRes.value;
 			const seatPolicy = policyWithLaunch(basePolicy, seatLaunch);
 			const harness = harnessForRole(seatPolicy, role);
 			const template = await loadPromptTemplate(role, seatPolicy.routing.promptsDir);
@@ -2355,7 +2411,11 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 							? g.integrationNode
 							: g.nodes.find((n) => sameRef(n.ref, effect.ref))) ?? null;
 					const targetRepo = targetNode?.codeRepo ?? effect.ref.repo;
-					const seatLaunch = await resolveLaunchForBody(targetNode?.body, effect.targetKey);
+					const seatLaunchRes = await resolveLaunchForBody(targetNode?.body, effect.targetKey);
+					if (!seatLaunchRes.ok) {
+						return { kind: "action_blocked", targetKey: effect.targetKey, reason: seatLaunchRes.error };
+					}
+					const seatLaunch = seatLaunchRes.value;
 					const timeoutSeconds = activePolicy.seatToolTimeoutSeconds ?? activePolicy.seatIdleTimeoutSeconds * 3;
 					const runReplay = async (checkouts?: readonly string[]): Promise<EffectResult> => {
 						const replayOpts: ReplayOptions = {
@@ -2797,72 +2857,109 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 					if (loadedGraph.lintErrors.length === 0 && loadedGraph.rootState !== "CLOSED") {
 						await resolveExternalDeps(loadedGraph, state, tickCache);
 					}
-					graph = loadedGraph;
-					needInitialSync = false;
-					needGraphReload = false;
 					let rootMetaResources: readonly string[] = [];
 					let parsedRootMetaValue: IssueConductorMeta | null = null;
-					let metaHadError = false;
-					if (graph.rootBody !== undefined) {
-						const parsedRootMeta = parseIssueConductorMeta(graph.rootBody);
+					const configErrors: string[] = [];
+					if (loadedGraph.rootBody !== undefined) {
+						const parsedRootMeta = parseIssueConductorMeta(loadedGraph.rootBody);
 						if (!parsedRootMeta.ok) {
-							metaHadError = true;
-							if (lastMetaError !== parsedRootMeta.error) {
-								lastMetaError = parsedRootMeta.error;
-								await emit("meta_error", parsedRootMeta.error, graph.rootKey);
-							}
+							configErrors.push(`invalid tally-conductor metadata on ${loadedGraph.rootKey}: ${parsedRootMeta.error}`);
 						} else {
 							parsedRootMetaValue = parsedRootMeta.value;
 							rootMetaResources = parsedRootMeta.value?.resources ?? [];
 						}
 					}
-					const targetWorkspace = cliLaunch.workspace ?? parsedRootMetaValue?.workspace ?? persistedBaseLaunch.workspace;
-					let wsError: string | null = null;
+					const targetWorkspace = effectiveCliLaunch.workspace ?? parsedRootMetaValue?.workspace ?? baseConfigLaunch.workspace;
+					let nextWorkspaceConfig: WorkspaceConductorConfig | null = null;
+					let nextRepoResources: Readonly<Record<string, readonly string[]>> | undefined = options.repoResources;
 					if (targetWorkspace !== null) {
 						const wsLoaded = await loadWorkspaceConductorConfig(targetWorkspace);
 						if (!wsLoaded.ok) {
-							wsError = wsLoaded.error;
+							configErrors.push(wsLoaded.error);
 						} else {
-							activeWorkspaceConfig = wsLoaded.value;
-							const mergedRR = mergeRepoResources(options.repoResources, activeWorkspaceConfig?.repoResources);
+							const mergedRR = mergeRepoResources(options.repoResources, wsLoaded.value?.repoResources);
 							if (!mergedRR.ok) {
-								wsError = mergedRR.error;
+								configErrors.push(mergedRR.error);
 							} else {
-								effectiveRepoResources = mergedRR.value;
+								nextWorkspaceConfig = wsLoaded.value;
+								nextRepoResources = mergedRR.value;
 							}
 						}
 					} else {
-						activeWorkspaceConfig = null;
-						effectiveRepoResources = options.repoResources;
-					}
-					if (wsError !== null) {
-						if (lastMetaError !== wsError) {
-							lastMetaError = wsError;
-							await emit("meta_error", wsError, graph.rootKey);
+						const mergedRR = mergeRepoResources(options.repoResources, undefined);
+						if (!mergedRR.ok) {
+							configErrors.push(mergedRR.error);
+						} else {
+							nextRepoResources = mergedRR.value;
 						}
-					} else if (!metaHadError) {
+					}
+					let nextTransitAutoReplayOverride: boolean | undefined;
+					if (loadedGraph.integrationNode?.body !== undefined) {
+						const parsedIntMeta = parseIssueConductorMeta(loadedGraph.integrationNode.body);
+						if (!parsedIntMeta.ok) {
+							configErrors.push(`invalid tally-conductor metadata on ${loadedGraph.integrationNode.key}: ${parsedIntMeta.error}`);
+						} else if (effectiveCliLaunch.autoReplayEvidence === undefined) {
+							let intWsAutoReplay: boolean | undefined;
+							if (
+								parsedIntMeta.value !== null &&
+								parsedIntMeta.value.workspace !== null &&
+								expandPath(parsedIntMeta.value.workspace) !== (targetWorkspace !== null ? expandPath(targetWorkspace) : null)
+							) {
+								const intWsLoaded = await loadWorkspaceConductorConfig(parsedIntMeta.value.workspace);
+								if (!intWsLoaded.ok) {
+									configErrors.push(intWsLoaded.error);
+								} else {
+									intWsAutoReplay = intWsLoaded.value?.autoReplayEvidence;
+								}
+							}
+							if (parsedIntMeta.value?.autoReplayEvidence !== undefined) {
+								nextTransitAutoReplayOverride = parsedIntMeta.value.autoReplayEvidence;
+							} else if (intWsAutoReplay !== undefined) {
+								nextTransitAutoReplayOverride = intWsAutoReplay;
+							}
+						}
+					}
+					if (configErrors.length > 0) {
+						const joinedError = configErrors.join("；");
+						if (lastMetaError !== joinedError) {
+							lastMetaError = joinedError;
+							await emit("meta_error", joinedError, loadedGraph.rootKey);
+						}
+					} else {
 						lastMetaError = null;
+						activeWorkspaceConfig = nextWorkspaceConfig;
+						effectiveRepoResources = nextRepoResources;
+						transitAutoReplayOverride = nextTransitAutoReplayOverride;
+						rootEffectiveLaunch = expandLaunchPaths(
+							mergeAgendaLaunch(
+								applyMetaToLaunch(applyWorkspaceConfigToLaunch(baseConfigLaunch, activeWorkspaceConfig), parsedRootMetaValue),
+								effectiveCliLaunch,
+							),
+						);
 					}
-					rootEffectiveLaunch = expandLaunchPaths(
-						mergeAgendaLaunch(
-							applyMetaToLaunch(applyWorkspaceConfigToLaunch(persistedBaseLaunch, activeWorkspaceConfig), parsedRootMetaValue),
-							cliLaunch,
-						),
-					);
-					transitAutoReplayOverride = undefined;
-					if (graph.integrationNode?.body !== undefined && cliLaunch.autoReplayEvidence === undefined) {
-						const parsedIntMeta = parseIssueConductorMeta(graph.integrationNode.body);
-						if (parsedIntMeta.ok && parsedIntMeta.value?.autoReplayEvidence !== undefined) {
-							transitAutoReplayOverride = parsedIntMeta.value.autoReplayEvidence;
-						}
-					}
-					const graphRepoDefaults = mergeNormalizedResources(
-						defaultResourcesForRepo(effectiveRepoResources, repoKey(graph.root.repo)),
-						defaultResourcesForRepo(effectiveRepoResources, repoKey(rootCodeRepoOf(graph))),
-					);
-					const nextResources = mergeNormalizedResources(state.resources, options.resources, rootMetaResources, graphRepoDefaults);
+					const effectiveGraph: TallyGraph =
+						configErrors.length > 0 ? { ...loadedGraph, lintErrors: [...loadedGraph.lintErrors, ...configErrors] } : loadedGraph;
+					graph = effectiveGraph;
+					needInitialSync = false;
+					needGraphReload = false;
+					const graphRepoDefaults =
+						configErrors.length === 0
+							? mergeNormalizedResources(
+									defaultResourcesForRepo(effectiveRepoResources, repoKey(effectiveGraph.root.repo)),
+									defaultResourcesForRepo(effectiveRepoResources, repoKey(rootCodeRepoOf(effectiveGraph))),
+								)
+							: [];
+					const nextResources =
+						configErrors.length === 0
+							? mergeNormalizedResources(state.resources, options.resources, rootMetaResources, graphRepoDefaults)
+							: state.resources;
 					const activePolicy = policyWithLaunch(basePolicy, rootEffectiveLaunch);
-					state = applyLoadedGraph({ ...state, launch: rootEffectiveLaunch, resources: nextResources }, graph, activePolicy, isBootSync);
+					state = applyLoadedGraph(
+						{ ...state, launch: rootEffectiveLaunch, cliLaunch: effectiveCliLaunch, resources: nextResources },
+						effectiveGraph,
+						activePolicy,
+						isBootSync,
+					);
 				} catch (error) {
 					unreadable += 1;
 					if (await recordGitHubError(error, "graph_error")) rateLimitHitThisTick = true;
@@ -3570,6 +3667,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 						claimAt,
 						{
 							launch: rootEffectiveLaunch,
+							cliLaunch: effectiveCliLaunch,
 							priority: hasBugLabel(graph.rootLabels),
 							onClaimed: async () => {
 								s = {
@@ -3749,7 +3847,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 				exitedForResource.resources,
 				rootEffectiveLaunch,
 				now(),
-				{ priority: exitedForResource.priority },
+				{ priority: exitedForResource.priority, cliLaunch: effectiveCliLaunch },
 			).catch(() => {});
 		}
 		if (exitedWaitingExternalDeps || exitedForResource !== null) {

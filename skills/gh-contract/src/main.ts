@@ -4,11 +4,21 @@
 import { join } from "node:path";
 import { evAttach, evRun } from "./evidence/capture.ts";
 import { evPlan } from "./evidence/plan.ts";
-import { evCheck, evPublish } from "./evidence/publish.ts";
+import { evCheck, evPublish, resolvePublishTarget, type Target } from "./evidence/publish.ts";
+import { latestPack } from "./evidence/render.ts";
 import { evReplay } from "./evidence/replay.ts";
 import { fetchWithReport, sceneLines, sceneWarnings } from "./fetch.ts";
-import { gateEntries, headerFor, latestValid, verdictText } from "./gate.ts";
-import { getIssue, getPr, hasGhcLabel } from "./github.ts";
+import {
+  evidenceHeaderFor,
+  evidenceReview,
+  gateEntries,
+  headerFor,
+  latestValid,
+  parseEvidenceHeader,
+  parseEvidenceVerdict,
+  verdictText,
+} from "./gate.ts";
+import { type Comment, getIssue, getPr, hasGhcLabel, objectKind } from "./github.ts";
 import { landCommand } from "./land.ts";
 import { lint, lintDraft } from "./lint.ts";
 import { mergeReadyCommand } from "./merge.ts";
@@ -50,13 +60,16 @@ const HELP = `ghc — GitHub issue/PR 内容契约
                                               回放可重跑的过期 run 证据记录
   ghc ev publish <中转 PR|总体验收 issue> [--json]
                                               发布证据包 comment（单 issue 根的中转 PR，或树的总体验收 issue）
-  ghc gate header <PR> --result PASS|FAIL|FAIL@Gate1..6 [--design REF] [--json]
-                                              review 结论 comment 的第一行（含当前 patch）
-  ghc gate list <PR> [--json]                 列出 review 结论的 patch 与有效性，以及当前 patch
+  ghc gate header <交付 PR> --result PASS|FAIL|FAIL@Gate1..6 [--design REF] [--json]
+                                              diff 审查结论 comment 的第一行（含当前 patch）
+  ghc gate header <中转 PR|总体验收 issue> --result PASS|FAIL [--json]
+                                              证据审查结论 comment 的第一行（绑定最新证据包）
+  ghc gate list <交付 PR|中转 PR|总体验收 issue> [--json]
+                                              列出审查结论与有效性（交付 PR 对当前 patch，证据审查对最新证据包）
   ghc merge-ready <PR> [--issue <ref>] [--head <sha>] [--json]
                                               带 ghc 标签的交付 PR 需要 --issue <ref> 并走完整契约检查；未打 ghc 标签的 PR 跳过契约检查，仅检查 OPEN/可合并
   ghc merge-ready <中转根> --tree [--json]
-                                              中转根合入默认分支前的检查：交付 PR 与全部 sub-issue 已合入中转分支、中转 PR 检查通过、验收证据覆盖当前补丁
+                                              中转根合入默认分支前的检查：交付 PR 与全部 sub-issue 已合入中转分支、中转 PR 检查通过、验收证据覆盖当前补丁且最新证据包有证据审查 PASS
   ghc land <PR> [--issue <ref>] [--checkout PATH] [--timeout SEC] [--json]
                                               带 ghc 标签的交付 PR 需要 --issue <ref> 并合入中转分支；未打 ghc 标签的 PR 跳过契约检查，仅托管合并（默认分支按队列或直合）
   ghc land <中转根> --tree [--timeout SEC] [--json]
@@ -196,18 +209,22 @@ issue 的 --checkout 是现场包对比用的已有检出（可多个）；PR �
   "ev publish": `用法：ghc ev publish <中转 PR|总体验收 issue> [--json]
 发布证据包 comment：单 issue 根的中转 PR，或树的总体验收 issue。`,
   gate: `用法：
-  ghc gate header <PR> --result PASS|FAIL|FAIL@Gate1..6 [--design REF] [--json]
-  ghc gate list <PR> [--json]`,
-  "gate header": `用法：ghc gate header <PR> --result PASS|FAIL|FAIL@Gate1..6 [--design REF] [--json]
-生成 review 结论 comment 的第一行（含当前 patch、HEAD、base、issue rev）。`,
-  "gate list": `用法：ghc gate list <PR> [--json]
-列出 PR 上全部 review 结论的有效性与当前 patch。`,
+  ghc gate header <交付 PR> --result PASS|FAIL|FAIL@Gate1..6 [--design REF] [--json]
+  ghc gate header <中转 PR|总体验收 issue> --result PASS|FAIL [--json]
+  ghc gate list <交付 PR|中转 PR|总体验收 issue> [--json]`,
+  "gate header": `用法：
+  ghc gate header <交付 PR> --result PASS|FAIL|FAIL@Gate1..6 [--design REF] [--json]
+  ghc gate header <中转 PR|总体验收 issue> --result PASS|FAIL [--json]
+交付 PR：生成 diff 审查结论 comment 的第一行（含当前 patch、HEAD、base、issue rev）。
+单 issue 根的中转 PR 或树的总体验收 issue：生成证据审查结论 comment 的第一行（绑定最新证据包与它展示的记录集合），落盘前提要求最新证据包有 PASS。`,
+  "gate list": `用法：ghc gate list <交付 PR|中转 PR|总体验收 issue> [--json]
+交付 PR：列出全部 diff 审查结论的有效性与当前 patch。中转 PR 或总体验收 issue：列出全部证据审查结论，只有绑定最新证据包的结论有效。`,
   "merge-ready": `用法：
   ghc merge-ready <PR> [--issue <ref>] [--head <sha>] [--json]
   ghc merge-ready <中转根> --tree [--json]
 带 ghc 标签的交付 PR：需要 --issue <ref>，检查合入中转分支前的全部契约前提（OPEN、可合并、HEAD 固定、身份与落点、当前补丁 PASS）。
 未打 ghc 标签的 PR：不需要 --issue，跳过全部契约检查，仅检查 OPEN、可合并与可选 --head，由 ghc 托管合并。
---tree：中转根合入默认分支前的检查（交付 PR 与全部 sub-issue 已合入中转分支、中转 PR 检查通过、验收证据覆盖当前补丁）。`,
+--tree：中转根合入默认分支前的检查（交付 PR 与全部 sub-issue 已合入中转分支、中转 PR 检查通过、验收证据覆盖当前补丁且最新证据包有证据审查 PASS）。`,
   land: `用法：
   ghc land <PR> [--issue <ref>] [--checkout PATH] [--timeout SEC] [--json]
   ghc land <中转根> --tree [--timeout SEC] [--json]
@@ -244,6 +261,93 @@ function commandName(argv: readonly string[]): string {
   if (cmd === undefined || cmd === "help" || cmd === "--help" || cmd === "-h") return "help";
   if (cmd === "ev" || cmd === "gate" || cmd === "scene" || cmd === "issue") return sub === undefined ? cmd : `${cmd} ${sub}`;
   return cmd;
+}
+
+function evidenceTargetOf(t: Target): { readonly key: string; readonly comments: readonly Comment[] } {
+  return t.kind === "pr" ? { key: refKey(t.pr.ref), comments: t.pr.comments } : { key: refKey(t.issue.ref), comments: t.issue.comments };
+}
+
+function evidenceGateHeader(t: Target, result: string, design: string | null, json: boolean): number {
+  if (design !== null) throw new UsageError("证据审查结论不带 --design：--design 只用于交付 PR 的 diff 审查结论");
+  const verdict = parseEvidenceVerdict(result);
+  if (verdict === null) throw new UsageError(`--result「${result}」无效：证据审查结论只能是 PASS 或 FAIL`);
+  const { key, comments } = evidenceTargetOf(t);
+  const { header, pack, records } = evidenceHeaderFor(comments, key, verdict);
+  if (json) {
+    writeJson({
+      ok: true,
+      command: "gate header",
+      status: "pass",
+      target: { kind: t.kind, ref: key, issue: refKey(t.issue.ref) },
+      summary: `已生成 ${key} 的证据审查结论首行（${result}，证据包 ${pack}）`,
+      reasons: [],
+      warnings: [],
+      nextSteps: [`将该行原样放在 ${key} 上证据审查 comment 的第一行发布`],
+      data: { header, kind: "evidence", verdict: result, pack, records },
+    });
+  } else {
+    process.stdout.write(`${header}\n`);
+  }
+  return 0;
+}
+
+function evidenceGateList(t: Target, json: boolean): number {
+  const { key, comments } = evidenceTargetOf(t);
+  const latest = latestPack(comments);
+  const entries = comments.flatMap((comment) => {
+    const header = parseEvidenceHeader(comment.body);
+    return header === null ? [] : [{ comment, header, valid: latest !== null && header.pack === latest.url }];
+  });
+  const review = latest === null ? null : evidenceReview(comments, latest.url);
+  const summary =
+    latest === null
+      ? `${key}：尚无证据包，无证据审查对象`
+      : review?.kind === "passed"
+        ? `${key}：最新证据包 ${latest.url} 的证据审查结论为 PASS（${review.verdictUrl}）`
+        : review?.kind === "failed"
+          ? `${key}：最新证据包 ${latest.url} 的证据审查结论为 FAIL（${review.verdictUrl}），阻断落盘`
+          : `${key}：最新证据包 ${latest.url} 尚无证据审查结论`;
+  const nextSteps =
+    latest === null
+      ? [`先运行 ghc ev publish ${key}`]
+      : review?.kind === "passed"
+        ? []
+        : review?.kind === "failed"
+          ? [`按 FAIL 结论重采后 ghc ev publish ${key}，再重审新证据包`]
+          : [`审查证据后运行 ghc gate header ${key} --result PASS|FAIL 生成结论首行`];
+  if (json) {
+    writeJson({
+      ok: true,
+      command: "gate list",
+      status: latest === null || review?.kind === "missing" ? "noop" : review?.kind === "failed" ? "warn" : "pass",
+      target: { kind: t.kind, ref: key, issue: refKey(t.issue.ref) },
+      summary,
+      reasons: [],
+      warnings: review?.kind === "failed" ? ["当前生效证据审查结论为 FAIL，阻断落盘"] : [],
+      nextSteps,
+      data: {
+        kind: "evidence",
+        latestPack: latest?.url ?? null,
+        entries: entries.map((e) => ({
+          verdict: e.header.verdict.kind === "pass" ? "PASS" : "FAIL",
+          pack: e.header.pack,
+          records: e.header.records,
+          valid: e.valid,
+          url: e.comment.url,
+          createdAt: e.comment.createdAt,
+          author: e.comment.author,
+        })),
+      },
+    });
+    return 0;
+  }
+  for (const e of entries) {
+    const state = e.valid ? "有效（绑定最新证据包）" : "失效（绑定的不是最新证据包）";
+    process.stdout.write(`evidence\t${e.header.verdict.kind === "pass" ? "PASS" : "FAIL"}\t${state}\t${e.comment.url}\n`);
+  }
+  process.stdout.write(`${summary}\n`);
+  for (const s of nextSteps) process.stdout.write(`下一步：${s}\n`);
+  return 0;
 }
 
 async function main(argv: readonly string[], json: boolean): Promise<number> {
@@ -437,8 +541,11 @@ async function main(argv: readonly string[], json: boolean): Promise<number> {
         const f = parseFlags(rest, ["--result", "--design"], []);
         ensureMaxPositional(f, 1, "gate header");
         const result = one(f, "--result");
-        if (result === null) throw new UsageError("gate header 需要 --result（PASS、FAIL 或 FAIL@Gate1..FAIL@Gate6）");
-        const pr = await getPr(parseRefArg(f.positional[0], "PR"));
+        if (result === null) throw new UsageError("gate header 需要 --result（交付 PR：PASS、FAIL 或 FAIL@Gate1..FAIL@Gate6；证据审查：PASS 或 FAIL）");
+        const ref = parseRefArg(f.positional[0], "交付 PR、中转 PR 或总体验收 issue");
+        const design = one(f, "--design");
+        if ((await objectKind(ref)) === "Issue") return evidenceGateHeader(await resolvePublishTarget(ref), result, design, json);
+        const pr = await getPr(ref);
         if (!hasGhcLabel(pr.labels)) {
           const prKey = refKey(pr.ref);
           const summary = `${prKey} 未打 ghc 标签，不做 review Gate 检查，ghc 仅托管合并；普通 PR 模板见 ghc template --pr`;
@@ -466,12 +573,9 @@ async function main(argv: readonly string[], json: boolean): Promise<number> {
             nextSteps: ["在 PR 正文第一行加上 Closes owner/repo#N"],
           });
         }
-        if (target.kind === "tree") {
-          throw new UsageError("中转 PR 没有 review 结论：合并前提用 ghc merge-ready <中转根> --tree");
-        }
+        if (target.kind === "tree") return evidenceGateHeader(await resolvePublishTarget(ref), result, design, json);
         const issue = await getIssue(target.issue);
         const { patchId: patch, patchIdU0: patchU0 } = await prPatchIds(pr.ref);
-        const design = one(f, "--design");
         const header = headerFor(pr, issue, result, design, patch, patchU0);
         if (json) {
           writeJson({
@@ -492,7 +596,9 @@ async function main(argv: readonly string[], json: boolean): Promise<number> {
       }
       const f = parseFlags(rest, [], []);
       ensureMaxPositional(f, 1, "gate list");
-      const pr = await getPr(parseRefArg(f.positional[0], "PR"));
+      const listRef = parseRefArg(f.positional[0], "交付 PR、中转 PR 或总体验收 issue");
+      if ((await objectKind(listRef)) === "Issue") return evidenceGateList(await resolvePublishTarget(listRef), json);
+      const pr = await getPr(listRef);
       if (!hasGhcLabel(pr.labels)) {
         const prKey = refKey(pr.ref);
         const summary = `${prKey} 未打 ghc 标签，不做 review Gate 检查，ghc 仅托管合并；普通 PR 模板见 ghc template --pr`;
@@ -520,9 +626,7 @@ async function main(argv: readonly string[], json: boolean): Promise<number> {
           nextSteps: ["在 PR 正文第一行加上 Closes owner/repo#N"],
         });
       }
-      if (target.kind === "tree") {
-        throw new UsageError("中转 PR 没有 review 结论：合并前提用 ghc merge-ready <中转根> --tree");
-      }
+      if (target.kind === "tree") return evidenceGateList(await resolvePublishTarget(listRef), json);
       const issue = await getIssue(target.issue);
       const { patchId: patch, patchIdU0: patchU0 } = await prPatchIds(pr.ref);
       const entries = gateEntries(pr, issue, patch, patchU0);

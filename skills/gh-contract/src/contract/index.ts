@@ -15,7 +15,7 @@ export {
   type SceneReport,
   type SessionReport,
 } from "../fetch.ts";
-export { parseVerdict, type Verdict, verdictText } from "../gate.ts";
+export { type EvidenceVerdict, evidenceVerdictText, parseEvidenceVerdict, parseVerdict, type Verdict, verdictText } from "../gate.ts";
 export {
   addLabels,
   attachSubIssueOnGitHub,
@@ -108,6 +108,7 @@ export {
   openHeldTransitPrs,
   openMissingTreePrs,
   outcomeCountSummary,
+  postEvidenceVerdict,
   postReviewVerdict,
   type PrLightProbeCache,
   type PrLightProbeCacheEntry,
@@ -126,6 +127,7 @@ export {
 export type {
   ChecksSummary,
   ItemAssessment,
+  PostedEvidenceVerdict,
   PostedVerdict,
   PrMergeQueueState,
   PrSnapshot,

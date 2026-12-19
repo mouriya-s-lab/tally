@@ -1,10 +1,29 @@
 import { type CheckResult, outcomeVerdict } from "../evidence/check.ts";
 import { resolvePublishTarget, runCheck, transitMerge } from "../evidence/publish.ts";
 import { type EvidenceRecord, loadRecordsDetailed, tail } from "../evidence/record.ts";
-import { type Pack, type PackHead, packComplete, parsePack, type RecordDetail, renderPack, toPack } from "../evidence/render.ts";
+import {
+  latestPack,
+  linkedRecordIds,
+  type PackHead,
+  packComplete,
+  parsePack,
+  type RecordDetail,
+  recordsDigest,
+  renderPack,
+  toPack,
+} from "../evidence/render.ts";
 import { type ReplayOptions, type ReplayReport, replayEvidence, selectReplayCandidates } from "../evidence/replay.ts";
 import { scanSecrets } from "../evidence/secrets.ts";
-import { gateEntries, headerFor, latestValid, type Verdict, verdictText } from "../gate.ts";
+import {
+  type EvidenceVerdict,
+  evidenceHeaderFor,
+  evidenceReview,
+  gateEntries,
+  headerFor,
+  latestValid,
+  type Verdict,
+  verdictText,
+} from "../gate.ts";
 import {
   addLabel,
   addLabels,
@@ -51,6 +70,7 @@ import { type Ref, type Repo, refKey, repoKey, sameRef, sameRepo, treeBranch } f
 import type {
   ChecksSummary,
   ItemAssessment,
+  PostedEvidenceVerdict,
   PostedVerdict,
   PrMergeQueueState,
   PrSnapshot,
@@ -501,15 +521,6 @@ function memoized(deps: TreeDeps, tickCache?: TickCache): TreeDeps {
   };
 }
 
-function latestPack(comments: readonly Comment[]): { readonly pack: Pack; readonly url: string } | undefined {
-  return comments
-    .flatMap((c) => {
-      const pack = parsePack(c.body);
-      return pack === null ? [] : [{ pack, url: c.url }];
-    })
-    .at(-1);
-}
-
 function evidenceGap(target: Ref, check: CheckResult): TransitAssessment {
   const selection = selectReplayCandidates(check, { staleOnly: true });
   if (selection.runnable.length > 0) {
@@ -518,9 +529,36 @@ function evidenceGap(target: Ref, check: CheckResult): TransitAssessment {
   return { kind: "needs_evidence", target, reasons: check.reasons, nextActions: check.nextActions, check };
 }
 
+async function evidenceReviewGap(
+  target: Ref,
+  comments: readonly Comment[],
+  packUrl: string,
+  current: () => Promise<CheckResult>,
+): Promise<TransitAssessment | null> {
+  const review = evidenceReview(comments, packUrl);
+  switch (review.kind) {
+    case "passed":
+      return null;
+    case "missing":
+      return { kind: "needs_evidence_review", target, packUrl };
+    case "failed": {
+      const check = await current();
+      if (!check.complete) return evidenceGap(target, check);
+      if (recordsDigest(linkedRecordIds(check)) !== review.records) {
+        return {
+          kind: "needs_evidence_publish",
+          target,
+          reason: `证据审查 FAIL（${review.verdictUrl}）之后记录已重采：重新发布证据包供重审`,
+        };
+      }
+      return { kind: "evidence_review_failed", target, packUrl, verdictUrl: review.verdictUrl, findings: review.findings };
+    }
+  }
+}
+
 function treePackProblem(issue: IssueData, body: IntegrationBody): string | null {
   const latest = latestPack(issue.comments);
-  if (latest === undefined) return `${refKey(issue.ref)} 上没有证据包`;
+  if (latest === null) return `${refKey(issue.ref)} 上没有证据包`;
   if (!packComplete(latest.pack)) return `最新证据包不齐全：${latest.url}`;
   if (latest.pack.outcomesRev !== outcomesDigest(body.outcomes)) return `最新证据包采集之后预期结果的文字改过：${latest.url}`;
   return null;
@@ -539,8 +577,10 @@ async function treeEvidence(issue: IssueData, body: IntegrationBody, status: Tre
   const key = refKey(issue.ref);
   const problem = treePackProblem(issue, body);
   const latest = latestPack(issue.comments);
-  const published = latest === undefined ? [] : await coverageGaps(latest.pack.heads, status.transitTips, transit, deps);
-  if (problem === null && published.length === 0) return null;
+  const published = latest === null ? [] : await coverageGaps(latest.pack.heads, status.transitTips, transit, deps);
+  if (problem === null && published.length === 0 && latest !== null) {
+    return evidenceReviewGap(issue.ref, issue.comments, latest.url, async () => (await deps.runCheck({ kind: "issue", issue, body })).check);
+  }
   const { check } = await deps.runCheck({ kind: "issue", issue, body });
   if (!check.complete) return evidenceGap(issue.ref, check);
   const taken = await coverageGaps(toPack(check, new Date().toISOString()).heads, status.transitTips, transit, deps);
@@ -747,7 +787,11 @@ async function rootEvidence(root: IssueData, treePrs: TreeStatus["treePrs"], dep
   if (errorProblems.length > 0) return { kind: "blocked", problems: errorProblems };
   if (!check.outcomes.some((x) => x.proof.kind === "records")) return null;
   const packProblems = transitPackProblems(pr, body, check);
-  return packProblems.length === 0 ? null : { kind: "needs_evidence_publish", target: pr.ref, reason: packProblems.map((p) => p.message).join("；") };
+  const latest = latestPack(pr.comments);
+  if (packProblems.length > 0 || latest === null) {
+    return { kind: "needs_evidence_publish", target: pr.ref, reason: packProblems.map((p) => p.message).join("；") };
+  }
+  return evidenceReviewGap(pr.ref, pr.comments, latest.url, async () => check);
 }
 
 type OpenPrEntry = {
@@ -1415,6 +1459,15 @@ export async function postReviewVerdict(
   const commentBody = body.trim() === "" ? header : `${header}\n\n${body.trim()}`;
   const url = await postComment(prRef, commentBody);
   return { header, url, patchId, patchIdU0 };
+}
+
+export async function postEvidenceVerdict(target: Ref, verdict: EvidenceVerdict, body: string): Promise<PostedEvidenceVerdict> {
+  const t = await resolvePublishTarget(target);
+  const where = t.kind === "pr" ? t.pr.ref : t.issue.ref;
+  const comments = t.kind === "pr" ? t.pr.comments : t.issue.comments;
+  const { header, pack, records } = evidenceHeaderFor(comments, refKey(where), verdict);
+  const url = await postComment(where, body.trim() === "" ? header : `${header}\n\n${body.trim()}`);
+  return { header, url, pack, records };
 }
 
 export async function landItemPr(

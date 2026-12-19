@@ -150,6 +150,15 @@ export type TransitAssessment =
   | { readonly kind: "evidence_replayable"; readonly target: Ref; readonly runnableCount: number; readonly manualCount: number; readonly check: CheckResult; readonly openPrHeads?: string }
   | { readonly kind: "needs_evidence"; readonly target: Ref; readonly reasons: readonly string[]; readonly nextActions: readonly string[]; readonly check: CheckResult; readonly openPrHeads?: string }
   | { readonly kind: "needs_evidence_publish"; readonly target: Ref; readonly reason: string; readonly openPrHeads?: string }
+  | { readonly kind: "needs_evidence_review"; readonly target: Ref; readonly packUrl: string; readonly openPrHeads?: string }
+  | {
+      readonly kind: "evidence_review_failed";
+      readonly target: Ref;
+      readonly packUrl: string;
+      readonly verdictUrl: string;
+      readonly findings: string;
+      readonly openPrHeads?: string;
+    }
   | { readonly kind: "blocked"; readonly problems: readonly Diagnostic[]; readonly releaseQueuePrs?: readonly Ref[]; readonly openPrHeads?: string }
   | { readonly kind: "ready_to_land"; readonly treePrs: readonly { readonly repo: Repo; readonly pr: Ref }[]; readonly repos: readonly Repo[]; readonly openPrHeads?: string };
 
@@ -163,4 +172,11 @@ export type PostedVerdict = {
   readonly url: string;
   readonly patchId: PatchId;
   readonly patchIdU0: PatchId;
+};
+
+export type PostedEvidenceVerdict = {
+  readonly header: string;
+  readonly url: string;
+  readonly pack: string;
+  readonly records: string;
 };

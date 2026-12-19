@@ -3,7 +3,7 @@ import type { CheckResult, Proof, StepStatus } from "../evidence/check.ts";
 import { transitMerge } from "../evidence/publish.ts";
 import type { EvidenceRecord } from "../evidence/record.ts";
 import { renderPack, toPack } from "../evidence/render.ts";
-import { renderHeader } from "../gate.ts";
+import { evidenceHeaderFor, renderHeader } from "../gate.ts";
 import { BUG_LABEL, type Comment, GHC_LABEL, type IssueData, MERGE_QUEUE_LABELS, type MergeQueueMode, type MergedPr, type PrData } from "../github.ts";
 import { parseIssue, type TypedOutcome } from "../issue.ts";
 import type { TreeDeps } from "../merge.ts";
@@ -713,6 +713,7 @@ describe("assessTransit judges a transit from its items to the landing", () => {
     const records = (status: StepStatus): Proof => ({ kind: "records", steps: [{ rule: { step: "run", needsImage: false }, status }], orderProblem: null });
     return {
       linked: records({ kind: "linked", record }),
+      retaken: records({ kind: "linked", record: { ...record, id: "r2" } }),
       missing: records({ kind: "missing" }),
       replayable: records({
         kind: "stale",
@@ -745,6 +746,8 @@ describe("assessTransit judges a transit from its items to the landing", () => {
   });
 
   const packComment = (id: number, check: CheckResult): Comment => comment(id, renderPack(toPack(check, "2026-11-04T00:00:00Z"), [], check));
+  const evidenceVerdict = (id: number, pack: Comment, kind: "pass" | "fail", findings = ""): Comment =>
+    comment(id, `${evidenceHeaderFor([pack], "acme/app#90", { kind }).header}\n\n${findings}`);
 
   const transitPr = (root: IssueData, subs: readonly IssueData[], prRepo: Repo, over: Partial<PrData> = {}): PrData => {
     const closing = [
@@ -991,13 +994,57 @@ describe("assessTransit judges a transit from its items to the landing", () => {
     expect(byTest.res).toEqual(ready);
 
     const current = checkOf(outcome, proofs.linked);
+    const pack = packComment(5, current);
     const covered = await assess({
       root: issueData(7, { body: STANDARD }),
       merged: [7],
       check: current,
-      pr: { ...GREEN, comments: [packComment(5, current)] },
+      pr: { ...GREEN, comments: [pack, evidenceVerdict(6, pack, "pass")] },
     });
     expect(covered.res).toEqual(ready);
+  });
+
+  test("a covering pack on the transit PR lands only after an evidence review PASS bound to that very pack", async () => {
+    const outcome = outcomeOf(STANDARD);
+    const current = checkOf(outcome, proofsFor(outcome).linked);
+    const older = packComment(5, current);
+    const latest = packComment(7, current);
+    const review = (comments: readonly Comment[]) =>
+      assess({ root: issueData(7, { body: STANDARD }), merged: [7], check: current, pr: { ...GREEN, comments } });
+
+    const unreviewed = await review([latest]);
+    expect(unreviewed.res).toEqual({ kind: "needs_evidence_review", target: appPr, packUrl: latest.url, openPrHeads: `acme/app@${H1}` });
+
+    const passOnOlderPack = await review([older, evidenceVerdict(6, older, "pass"), latest]);
+    expect(passOnOlderPack.res).toMatchObject({ kind: "needs_evidence_review", packUrl: latest.url });
+
+    const failThenPass = await review([latest, evidenceVerdict(8, latest, "fail", "结果 1 的输出是 echo 打印的字面量"), evidenceVerdict(9, latest, "pass")]);
+    expect(failThenPass.res.kind).toBe("ready_to_land");
+  });
+
+  test("an evidence review FAIL returns to collection with its findings until the records change, then asks for a new pack", async () => {
+    const outcome = outcomeOf(STANDARD);
+    const proofs = proofsFor(outcome);
+    const reviewed = checkOf(outcome, proofs.linked);
+    const pack = packComment(5, reviewed);
+    const fail = evidenceVerdict(6, pack, "fail", "结果 1：输出不是经真实入口观察的读数");
+    const withFail = (check: CheckResult) =>
+      assess({ root: issueData(7, { body: STANDARD }), merged: [7], check, pr: { ...GREEN, comments: [pack, fail] } });
+
+    const unchanged = await withFail(reviewed);
+    expect(unchanged.res).toMatchObject({
+      kind: "evidence_review_failed",
+      target: appPr,
+      packUrl: pack.url,
+      verdictUrl: fail.url,
+      findings: "结果 1：输出不是经真实入口观察的读数",
+    });
+
+    const republish = await withFail(checkOf(outcome, proofs.retaken));
+    expect(republish.res).toMatchObject({ kind: "needs_evidence_publish", target: appPr });
+
+    const incomplete = await withFail(checkOf(outcome, proofs.missing, { complete: false, reasons: ["no record"] }));
+    expect(incomplete.res).toMatchObject({ kind: "needs_evidence", target: appPr });
   });
 
   test("a no-code root is ready as soon as CI is green and never has evidence judged", async () => {
@@ -1052,9 +1099,14 @@ describe("assessTransit judges a transit from its items to the landing", () => {
     expect(incomplete.res).toMatchObject({ kind: "needs_evidence", target });
 
     const taken = checkOf(outcome, proofs.linked, { modeKind: "integration", heads: [{ repo, head: TIP, patchId: P2 }] });
+    const pack = packComment(3, taken);
+    const unreviewed = await assess({ root: treeRoot, subs: [sub(8), acceptance([pack])], merged: [8], pr: GREEN });
+    expect(unreviewed.res).toEqual({ kind: "needs_evidence_review", target, packUrl: pack.url, openPrHeads: `acme/app@${H1}` });
+    expect(unreviewed.judged).toEqual([]);
+
     const published = await assess({
       root: treeRoot,
-      subs: [sub(8), acceptance([packComment(3, taken)])],
+      subs: [sub(8), acceptance([pack, evidenceVerdict(4, pack, "pass")])],
       merged: [8],
       pr: GREEN,
     });
@@ -1102,9 +1154,10 @@ describe("assessTransit judges a transit from its items to the landing", () => {
     const outcome = outcomeOf(ACCEPTANCE, true);
     const proofs = proofsFor(outcome);
     const taken = checkOf(outcome, proofs.linked, { modeKind: "integration", heads: [{ repo, head: H2, patchId: P1 }] });
+    const pack = packComment(3, taken);
     const { res, judged } = await assess({
       root: issueData(7, { body: TREE_ROOT }),
-      subs: [sub(8), sub(9, { body: ACCEPTANCE, comments: [packComment(3, taken)] })],
+      subs: [sub(8), sub(9, { body: ACCEPTANCE, comments: [pack, evidenceVerdict(4, pack, "pass")] })],
       merged: [8],
       tipPatch: { patchId: P1, patchIdU0: U1 },
       pr: GREEN,
@@ -1697,7 +1750,7 @@ describe("assessTransit judges a transit from its items to the landing", () => {
         ],
       }),
     );
-    const multiAcceptance = sub(9, { body: multiAcceptanceBody, comments: [multiPack] });
+    const multiAcceptance = sub(9, { body: multiAcceptanceBody, comments: [multiPack, evidenceVerdict(4, multiPack, "pass")] });
     const multiTree = {
       root: issueData(7, { body: TREE_ROOT }),
       subs: [appSub, lib, multiAcceptance],

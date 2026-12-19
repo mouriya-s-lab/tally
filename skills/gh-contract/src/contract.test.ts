@@ -11,7 +11,7 @@ import { evReplay, replayEvidence, selectReplayCandidates } from "./evidence/rep
 import { packComplete, parsePack, renderPack, toPack } from "./evidence/render.ts";
 import { scanSecrets } from "./evidence/secrets.ts";
 import { clauseText } from "./fetch.ts";
-import { type GateHeader, gateEntries, headerFor, latestValid, parseHeader, renderHeader } from "./gate.ts";
+import { evidenceHeaderFor, type GateHeader, gateEntries, headerFor, latestValid, parseHeader, renderHeader } from "./gate.ts";
 import { BUG_LABEL, type Comment, GHC_LABEL, hasGhcLabel, type IssueData, KEEPALIVE_MARKER, MERGE_QUEUE_LABELS, type MergedPr, parseRollupChecks, type PrData, type PrQueueSnapshot, type PrState, repoHasLabelMergeQueue, repoMergeQueueMode, resetMergeQueueModeCache } from "./github.ts";
 import { treeOf } from "./git.ts";
 import { codeRepo, type IssueBody, outcomesDigest, parseIssue, parseRoot, type TypedOutcome } from "./issue.ts";
@@ -2277,10 +2277,34 @@ describe("transit status of a single issue root", () => {
     expect(status.treePrs).toHaveLength(1);
   });
 
+  const evidenceVerdict = (id: number, pack: Comment, kind: "pass" | "fail"): Comment =>
+    comment(id, "2026-11-03T03:00:00Z", `${evidenceHeaderFor([pack], "acme/app#90", { kind }).header}\n\n结果 1：看点与输出不符`);
+
+  test("a covering pack lands only with an evidence review PASS bound to it: none or FAIL blocks the merge", async () => {
+    const pack = await packComment(AGENT_CONFIG, { head: HEAD, patch: P1 });
+    const statusWith = async (comments: readonly Comment[]) => {
+      const s = setup({ text: AGENT_CONFIG, merged: [7], pr: { ...GREEN, comments }, records: true });
+      return treeStatus(s.root.ref, s.deps);
+    };
+
+    const unreviewed = await statusWith([pack]);
+    expect(messages(unreviewed.blocking)).toEqual([
+      `最新证据包 ${pack.url} 还没有证据审查结论：由独立只读审者按 review-pr 审查证据后运行 ghc gate header acme/app#90 --result PASS|FAIL 发布`,
+    ]);
+
+    const failed = await statusWith([pack, evidenceVerdict(10, pack, "fail")]);
+    expect(messages(failed.blocking)).toEqual([
+      "最新证据包的证据审查结论为 FAIL（u10）：按结论重采后重新 ghc ev publish acme/app#90 并重审",
+    ]);
+
+    const passed = await statusWith([pack, evidenceVerdict(10, pack, "fail"), evidenceVerdict(11, pack, "pass")]);
+    expect(passed.problems).toEqual([]);
+  });
+
   test("a pack covers the current patch by its head or by its patch id, so a rebase of the transit branch keeps it valid", async () => {
     for (const taken of [{ head: HEAD, patch: P1 }, { head: H2, patch: P1 }]) {
       const pack = await packComment(AGENT_CONFIG, taken);
-      const s = setup({ text: AGENT_CONFIG, merged: [7], pr: { ...GREEN, comments: [pack] }, records: true });
+      const s = setup({ text: AGENT_CONFIG, merged: [7], pr: { ...GREEN, comments: [pack, evidenceVerdict(10, pack, "pass")] }, records: true });
       const status = await treeStatus(s.root.ref, s.deps);
       expect(status.problems).toEqual([]);
       expect(status.treePrs).toEqual([{ repo, pr: { repo, number: 90 } }]);
@@ -2891,7 +2915,10 @@ describe("transit status of a single issue root", () => {
         { patch: P1, base: null },
       );
       const integPackComment = comment(99, "2026-11-03T02:00:00Z", renderPack(toPack(integCheck, "2026-11-03T02:00:00Z"), [], integCheck));
-      const integSub = subIssue(9, { body: integBodyText, comments: [integPackComment] });
+      const integSub = subIssue(9, {
+        body: integBodyText,
+        comments: [integPackComment, comment(100, "2026-11-03T03:00:00Z", evidenceHeaderFor([integPackComment], "acme/app#9", { kind: "pass" }).header)],
+      });
       const s = setup({ text: rootText("发现成组"), subs: [appSub, libSub, integSub], merged: [8, 10], pr: GREEN });
       const appPrRef: Ref = { repo, number: 90 };
       const libPrRef: Ref = { repo: lib, number: 91 };
@@ -3212,7 +3239,8 @@ describe("ghc cli", () => {
   test("ghc help lists no gate diff", () => {
     const r = run("help");
     expect(r.code).toBe(0);
-    expect(r.stdout).toContain("ghc gate header <PR>");
+    expect(r.stdout).toContain("ghc gate header <交付 PR>");
+    expect(r.stdout).toContain("ghc gate header <中转 PR|总体验收 issue>");
     expect(r.stdout).not.toContain("gate diff");
   });
 
@@ -3496,7 +3524,7 @@ describe("ghc cli", () => {
       [["ev", "help", "run"], "ghc ev run <issue>"],
       [["scene", "--help"], "ghc scene commit"],
       [["scene", "commit", "--help"], "ghc scene commit <name>"],
-      [["help", "gate", "header"], "ghc gate header <PR>"],
+      [["help", "gate", "header"], "ghc gate header <中转 PR|总体验收 issue>"],
       [["template", "--help"], "ghc template --shape"],
       [["land", "--help"], "ghc land <中转根> --tree"],
     ];

@@ -60,6 +60,12 @@ const TRANSIT_STAGES: Record<TransitStage["kind"], TransitStage> = {
 		nextActions: ["ghc ev run acme/app#4"],
 	},
 	publishing_evidence: { kind: "publishing_evidence", target: "acme/app#30", reason: "证据包缺失" },
+	reviewing_evidence: {
+		kind: "reviewing_evidence",
+		target: "acme/app#30",
+		packUrl: "https://github.com/acme/app/pull/30#issuecomment-5",
+		cycle: 2,
+	},
 	landing: { kind: "landing", treePrs: ["acme/app#30"] },
 	waiting_merge_queue: { kind: "waiting_merge_queue", prs: ["acme/app#30 (native:QUEUED)", "acme/lib#31 (label:processing)"] },
 	waiting_external_deps: { kind: "waiting_external_deps", waitingOn: ["acme/upstream#9", "acme/lib#4"], reason: "upstream open" },

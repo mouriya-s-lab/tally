@@ -151,13 +151,20 @@ const ALL_DEFINITIONS: Readonly<Record<SeatToolName, SeatToolDefinition>> = {
 	},
 	tally_verdict: {
 		name: "tally_verdict",
-		description: "Submit the independent review verdict; tally-conductor generates ghc gate header and posts the GitHub comment.",
+		description:
+			"Submit the independent review verdict (delivery PR diff review or transit evidence review); tally-conductor generates the ghc gate header and posts the GitHub comment.",
 		parameters: {
 			type: "object",
 			properties: {
-				result: { type: "string", description: "Verdict token: PASS, FAIL, or FAIL@Gate1..FAIL@Gate6." },
+				result: {
+					type: "string",
+					description: "Verdict token: PASS, FAIL, or FAIL@Gate1..FAIL@Gate6 for a delivery PR; PASS or FAIL for an evidence review.",
+				},
 				body: { type: "string", description: "Detailed review findings and rationale." },
-				design: { type: "string", description: "Optional design reference for the Gate header." },
+				design: {
+					type: "string",
+					description: "Optional design reference for a delivery PR Gate header; not accepted for an evidence review.",
+				},
 			},
 			required: ["result", "body"],
 			additionalProperties: false,

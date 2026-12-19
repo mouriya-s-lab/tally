@@ -2013,6 +2013,85 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 		): Promise<Result<SeatLaunchRequest, string>> => {
 			const s = state;
 			const seatHeldResources = heldResourcesForSeat(s, targetKey, role, revision, reason, extraHeldNames);
+			if (role === "review" && targetKey === s.transit.key) {
+				const reviewing = s.transit.stage;
+				if (reviewing.kind !== "reviewing_evidence") {
+					return { ok: false, error: `Transit stage ${reviewing.kind} has no evidence pack to review` };
+				}
+				const evidenceRef = parseRef(reviewing.target);
+				if (evidenceRef === null) return { ok: false, error: `Invalid evidence target ${reviewing.target}` };
+				const recordIssue = g.integrationNode ?? g.nodes.find((n) => n.key === g.rootKey);
+				if (recordIssue === undefined) return { ok: false, error: `No issue records evidence for ${g.rootKey}` };
+				const seatLaunchRes = await resolveLaunchForBody(recordIssue.body, targetKey);
+				if (!seatLaunchRes.ok) return seatLaunchRes;
+				const seatLaunch = seatLaunchRes.value;
+				const seatPolicy = policyWithLaunch(basePolicy, seatLaunch);
+				const template = await loadPromptTemplate("evidence_review", seatPolicy.routing.promptsDir);
+				const context = s.transit.lastError === null ? reason : `${reason}\n\n上一轮：${s.transit.lastError}`;
+				const items = deliveredItems(s);
+				let materialized: MaterializedIssueContext | null = null;
+				return {
+					ok: true,
+					value: {
+						agendaId,
+						agendaRootKey: rootKey,
+						targetKey,
+						role,
+						revision,
+						harness: harnessForRole(seatPolicy, role),
+						worktreeSpec: { kind: "base_readonly", repo: recordIssue.codeRepo, targetBase: g.transitBranch },
+						workspace: seatLaunch.workspace,
+						repos: seatLaunch.repos,
+						env: seatLaunch.env,
+						heldResources: [],
+						brief: async (worktree, companions) => {
+							const mat = await materializeForSeat(g, recordIssue, targetKey, worktree, companions);
+							materialized = mat.materialized;
+							return renderTemplate(template, {
+								rootKey: g.rootKey,
+								targetKey: reviewing.target,
+								packUrl: reviewing.packUrl,
+								recordIssueKey: recordIssue.key,
+								transitBranch: g.transitBranch,
+								cycle: String(reviewing.cycle),
+								items,
+								issueBody: mat.body,
+								context: `${context}${formatMaterialized(mat.materialized, mat.warning)}`,
+								worktree,
+							});
+						},
+						seatContext: async () =>
+							JSON.stringify({
+								role,
+								mode: "evidence",
+								targetKey,
+								rootKey: g.rootKey,
+								evidenceTarget: reviewing.target,
+								packUrl: reviewing.packUrl,
+								recordIssueKey: recordIssue.key,
+								transitBranch: g.transitBranch,
+								items,
+								...materializedSeatFields(materialized),
+								workspace: seatLaunch.workspace,
+								stage: state.transit.stage,
+							}),
+						onVerdict: async (input) => {
+							if (input.design !== null) return { ok: false, error: "Evidence review verdicts take no design reference" };
+							if (input.verdict.kind === "fail" && input.verdict.gate !== null) {
+								return { ok: false, error: "Evidence review verdict must be PASS or FAIL" };
+							}
+							try {
+								const verdict = input.verdict.kind === "pass" ? ({ kind: "pass" } as const) : ({ kind: "fail" } as const);
+								const posted = await contract.postEvidenceVerdict(evidenceRef, verdict, input.body);
+								return { ok: true, value: JSON.stringify(posted) };
+							} catch (error) {
+								return { ok: false, error: message(error) };
+							}
+						},
+						onRecordEvidence: refuse("Evidence review seat is read-only and does not record evidence"),
+					},
+				};
+			}
 			if (role === "ci_fix" || role === "conflict_fix" || role === "acceptance") {
 				const transit = s.transit;
 				if (targetKey !== transit.key) return { ok: false, error: `Unknown transit target ${targetKey}` };

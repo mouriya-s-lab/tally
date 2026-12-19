@@ -5,12 +5,16 @@ import type { SeatRole } from "./types.ts";
 
 const BUILTIN_PROMPTS_DIR = fileURLToPath(new URL("../../assets/prompts", import.meta.url));
 
-function promptFilename(role: SeatRole): string {
-	switch (role) {
+export type PromptKind = SeatRole | "evidence_review";
+
+function promptFilename(kind: PromptKind): string {
+	switch (kind) {
 		case "deliver":
 			return "deliver.md";
 		case "review":
 			return "review.md";
+		case "evidence_review":
+			return "review-evidence.md";
 		case "ci_fix":
 			return "ci-fix.md";
 		case "conflict_fix":
@@ -20,8 +24,8 @@ function promptFilename(role: SeatRole): string {
 	}
 }
 
-export async function loadPromptTemplate(role: SeatRole, customDir: string | null): Promise<string> {
-	const filename = promptFilename(role);
+export async function loadPromptTemplate(kind: PromptKind, customDir: string | null): Promise<string> {
+	const filename = promptFilename(kind);
 	if (customDir !== null) {
 		const custom = await readFile(join(customDir, filename), "utf8").catch(() => null);
 		if (custom !== null) return custom;

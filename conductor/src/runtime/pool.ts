@@ -744,7 +744,13 @@ function isPostAcceptanceStage(state: AgendaState | null): boolean {
 	if (state === null) return false;
 	if (Object.values(state.activeSeats).some((seat) => seat.role === "acceptance" || (seat.heldResources?.length ?? 0) > 0)) return false;
 	const kind = state.transit.stage.kind;
-	return kind === "publishing_evidence" || kind === "landing" || kind === "waiting_merge_queue" || kind === "done";
+	return (
+		kind === "publishing_evidence" ||
+		kind === "reviewing_evidence" ||
+		kind === "landing" ||
+		kind === "waiting_merge_queue" ||
+		kind === "done"
+	);
 }
 
 function isAcceptanceScopedSpec(spec: ResourceSpec): boolean {

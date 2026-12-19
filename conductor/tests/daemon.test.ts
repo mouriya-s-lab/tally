@@ -261,6 +261,35 @@ describe("agenda daemon with real git, store, seat host and an omp rpc peer", ()
 		}
 	}, 60_000);
 
+	test("a published evidence pack gets a read-only review seat on the transit branch whose verdict is posted on the evidence target", async () => {
+		const r = rig("evidence-review", "submit");
+		const transitSha = r.pushBranch(transitBranch, "transit.txt");
+		const packUrl = "https://github.com/acme/app/pull/30#issuecomment-5";
+		const posted: string[] = [];
+		const port = contract({
+			loadGraph: async () => graph,
+			assessItem: async () => merged(r),
+			assessTransit: async (): Promise<TransitAssessment> =>
+				posted.length === 0 ? { kind: "needs_evidence_review", target: ref(30), packUrl } : { kind: "closed" },
+			postEvidenceVerdict: async (target, verdict, body) => {
+				posted.push(`${refKey(target)} ${verdict.kind} ${body}`);
+				return {
+					header: "Gate 结论 · evidence · PASS",
+					url: "https://github.com/acme/app/pull/30#issuecomment-6",
+					pack: packUrl,
+					records: "0".repeat(12),
+				};
+			},
+		});
+		const result = await run(r, spec.ref, port);
+		expect(result.state.status).toBe("completed");
+		expect(posted).toEqual(["acme/app#30 pass Looks right"]);
+		const [review] = r.entries();
+		expect(review?.role).toBe("review");
+		expect(review?.brief).toContain(packUrl);
+		expect(review?.head).toBe(transitSha);
+	}, 60_000);
+
 	test("a deliver seat that never moves its issue forward is launched at most maxRunsWithoutProgress times", async () => {
 		const r = rig("bounded-relaunch", "submit");
 		const port = contract({

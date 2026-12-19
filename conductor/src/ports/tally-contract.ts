@@ -6,6 +6,7 @@ import {
 	createChildIssue,
 	createManagedIssue,
 	createPrLightProbeCache,
+	type EvidenceVerdict,
 	evAttach,
 	evRun,
 	getIssue,
@@ -25,11 +26,13 @@ import {
 	openDeliveryPr,
 	openHeldTransitPrs,
 	openMissingTreePrs,
+	type PostedEvidenceVerdict,
 	type PostedVerdict,
 	type PrData,
 	type PrLightProbeDelta,
 	type PrQueueWatch,
 	type PublishEvidenceResult,
+	postEvidenceVerdict,
 	postReviewVerdict,
 	prLabelsRest,
 	prMergeableRest,
@@ -77,6 +80,7 @@ export type TallyContractPort = {
 	replayEvidence(target: Ref, opts?: ReplayOptions): Promise<ReplayReport>;
 	publishEvidence(target: Ref): Promise<PublishEvidenceResult>;
 	postVerdict(prRef: Ref, verdict: Verdict, body: string, design?: string | null): Promise<PostedVerdict>;
+	postEvidenceVerdict(target: Ref, verdict: EvidenceVerdict, body: string): Promise<PostedEvidenceVerdict>;
 	landPr(
 		prRef: Ref,
 		issueRef: Ref,
@@ -116,6 +120,7 @@ export function createLiveTallyContractPort(): TallyContractPort {
 		replayEvidence: replayTargetEvidence,
 		publishEvidence: publishTargetEvidence,
 		postVerdict: postReviewVerdict,
+		postEvidenceVerdict,
 		landPr: landItemPr,
 		landTree: landIssueTree,
 		openTreePrs: openMissingTreePrs,

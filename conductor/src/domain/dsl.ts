@@ -22,6 +22,7 @@ export const TRANSIT_STAGE_KINDS: readonly TransitStage["kind"][] = [
 	"replaying_evidence",
 	"collecting_evidence",
 	"publishing_evidence",
+	"reviewing_evidence",
 	"landing",
 	"waiting_merge_queue",
 	"waiting_external_deps",

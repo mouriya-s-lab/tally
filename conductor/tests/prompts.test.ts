@@ -209,4 +209,23 @@ describe("built-in seat prompt contracts", () => {
 		expect(rendered).not.toContain("tally_acquire_resource");
 		expect(rendered).not.toContain("## Blocker & Escalation Rules");
 	});
+
+	test("evidence review prompt renders every variable the daemon supplies", async () => {
+		const template = await loadPromptTemplate("evidence_review", null);
+		const rendered = renderTemplate(template, {
+			rootKey: "acme/app#2",
+			targetKey: "acme/app#11",
+			packUrl: "https://github.com/acme/app/pull/11#issuecomment-5",
+			recordIssueKey: "acme/app#2",
+			transitBranch: "tree/acme-app-2",
+			cycle: "1",
+			items: "acme/app#2",
+			issueBody: "Evidence body",
+			context: "Evidence context",
+			worktree: "/tmp/wt-evidence-review",
+		});
+
+		expect(rendered).not.toMatch(/\{\{[A-Za-z0-9_]+\}\}/);
+		expect(rendered).toContain("https://github.com/acme/app/pull/11#issuecomment-5");
+	});
 });

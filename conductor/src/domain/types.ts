@@ -89,6 +89,7 @@ export type TransitStage =
 			readonly nextActions: readonly string[];
 	  }
 	| { readonly kind: "publishing_evidence"; readonly target: string; readonly reason: string }
+	| { readonly kind: "reviewing_evidence"; readonly target: string; readonly packUrl: string; readonly cycle: number }
 	| { readonly kind: "landing"; readonly treePrs: readonly string[] }
 	| { readonly kind: "waiting_merge_queue"; readonly prs: readonly string[] }
 	| { readonly kind: "waiting_external_deps"; readonly waitingOn: readonly string[]; readonly reason: string }
@@ -122,6 +123,8 @@ export type TransitRecord = {
 	readonly lastConflictHead?: string | null;
 	readonly openPrHeads?: string | null;
 	readonly acceptanceCycles: number;
+	readonly evidenceReviewCycles: number;
+	readonly lastEvidenceFailVerdict: string | null;
 	readonly dynamicFindings: number;
 	readonly dynamicFindingsByRepo: Readonly<Record<string, number>>;
 	readonly upstreamIssuesFiled: number;

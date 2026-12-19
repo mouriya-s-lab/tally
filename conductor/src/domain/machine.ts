@@ -79,6 +79,8 @@ export function newTransit(rootKey: string, now: Millis): TransitRecord {
 		lastConflictHead: null,
 		openPrHeads: null,
 		acceptanceCycles: 0,
+		evidenceReviewCycles: 0,
+		lastEvidenceFailVerdict: null,
 		dynamicFindings: 0,
 		dynamicFindingsByRepo: {},
 		upstreamIssuesFiled: 0,
@@ -276,6 +278,7 @@ function isTransitAction(stage: TransitStage): boolean {
 		case "fixing_ci":
 		case "collecting_evidence":
 		case "publishing_evidence":
+		case "reviewing_evidence":
 		case "landing":
 			return true;
 		case "waiting_items":
@@ -455,7 +458,7 @@ export function reconcileTransit(
 	if (assessment.kind === "closed") return withTransitStage(rec, { kind: "done" }, now);
 	if (rec.stage.kind === "blocked" || rec.stage.kind === "waiting_external_deps") return rec;
 
-	let { ciFixCycles, lastFailedHead } = rec;
+	let { ciFixCycles, lastFailedHead, evidenceReviewCycles, lastEvidenceFailVerdict } = rec;
 	let conflictFixCycles = rec.conflictFixCycles ?? 0;
 	let lastConflictHead = rec.lastConflictHead ?? null;
 	const openPrHeads = transitHeadFingerprint(assessment, rec.openPrHeads ?? null);
@@ -577,6 +580,35 @@ export function reconcileTransit(
 					};
 			break;
 		}
+		case "needs_evidence_review":
+			next = {
+				kind: "reviewing_evidence",
+				target: refKey(assessment.target),
+				packUrl: assessment.packUrl,
+				cycle: evidenceReviewCycles + 1,
+			};
+			break;
+		case "evidence_review_failed": {
+			if (assessment.verdictUrl !== lastEvidenceFailVerdict) {
+				evidenceReviewCycles += 1;
+				lastEvidenceFailVerdict = assessment.verdictUrl;
+			}
+			if (evidenceReviewCycles > policy.maxReviewCycles) {
+				const reason = `证据审查 FAIL ${evidenceReviewCycles} 轮，超过上限 ${policy.maxReviewCycles}：${assessment.verdictUrl}`;
+				next =
+					options?.releaseQueuePrs !== undefined && options.releaseQueuePrs.length > 0
+						? { kind: "releasing_queue_transaction", prs: options.releaseQueuePrs, reason }
+						: { kind: "awaiting_human", reason };
+				break;
+			}
+			next = {
+				kind: "collecting_evidence",
+				target: refKey(assessment.target),
+				reasons: [`证据审查 FAIL（${assessment.verdictUrl}）：${assessment.findings}`],
+				nextActions: [`按证据审查结论重采 ${refKey(assessment.target)} 上被指出的结果；结果本身不成立时按缺陷开 issue`],
+			};
+			break;
+		}
 		case "blocked": {
 			const reason = assessment.problems.map((p) => `${p.where}: ${p.message}`).join("；");
 			next =
@@ -608,6 +640,8 @@ export function reconcileTransit(
 		lastFailedHead,
 		conflictFixCycles,
 		lastConflictHead,
+		evidenceReviewCycles,
+		lastEvidenceFailVerdict,
 		openPrHeads,
 		runs: rec.runs,
 		lastError: queued ? null : rec.lastError,
@@ -910,6 +944,8 @@ export function retryAgenda(state: AgendaState, now: Millis): AgendaState {
 		lastConflictHead: null,
 		openPrHeads: null,
 		acceptanceCycles: 0,
+		evidenceReviewCycles: 0,
+		lastEvidenceFailVerdict: null,
 		dynamicFindings: 0,
 		dynamicFindingsByRepo: {},
 		upstreamIssuesFiled: 0,
@@ -1012,6 +1048,7 @@ export function planEffects(
 			case "resolving_conflicts":
 			case "fixing_ci":
 			case "collecting_evidence":
+			case "reviewing_evidence":
 			case "done":
 			case "awaiting_human":
 			case "blocked":
@@ -1099,6 +1136,16 @@ export function planEffects(
 					role: "acceptance",
 					revision: transit.revision,
 					reason: transit.stage.reasons.join("；"),
+					mark,
+				});
+				break;
+			case "reviewing_evidence":
+				effects.push({
+					kind: "launch_seat",
+					targetKey: transit.key,
+					role: "review",
+					revision: transit.revision,
+					reason: `evidence review (cycle ${transit.stage.cycle})：${transit.stage.packUrl}`,
 					mark,
 				});
 				break;

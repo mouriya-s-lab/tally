@@ -139,6 +139,7 @@ function transitStage(v: unknown, path: string): TransitStage {
 		"replaying_evidence",
 		"collecting_evidence",
 		"publishing_evidence",
+		"reviewing_evidence",
 		"landing",
 		"waiting_merge_queue",
 		"waiting_external_deps",
@@ -190,6 +191,13 @@ function transitStage(v: unknown, path: string): TransitStage {
 			};
 		case "publishing_evidence":
 			return { kind, target: str(r.target, `${path}.target`), reason: str(r.reason, `${path}.reason`) };
+		case "reviewing_evidence":
+			return {
+				kind,
+				target: str(r.target, `${path}.target`),
+				packUrl: str(r.packUrl, `${path}.packUrl`),
+				cycle: int(r.cycle, `${path}.cycle`),
+			};
 		case "landing":
 			return { kind, treePrs: strings(r.treePrs, `${path}.treePrs`) };
 		case "waiting_merge_queue":
@@ -235,6 +243,9 @@ function transit(v: unknown, path: string): TransitRecord {
 		lastConflictHead: r.lastConflictHead === undefined ? null : strOrNull(r.lastConflictHead, `${path}.lastConflictHead`),
 		openPrHeads: r.openPrHeads === undefined ? null : strOrNull(r.openPrHeads, `${path}.openPrHeads`),
 		acceptanceCycles: r.acceptanceCycles === undefined ? 0 : nonNegInt(r.acceptanceCycles, `${path}.acceptanceCycles`),
+		evidenceReviewCycles: r.evidenceReviewCycles === undefined ? 0 : nonNegInt(r.evidenceReviewCycles, `${path}.evidenceReviewCycles`),
+		lastEvidenceFailVerdict:
+			r.lastEvidenceFailVerdict === undefined ? null : strOrNull(r.lastEvidenceFailVerdict, `${path}.lastEvidenceFailVerdict`),
 		dynamicFindings: r.dynamicFindings === undefined ? 0 : nonNegInt(r.dynamicFindings, `${path}.dynamicFindings`),
 		dynamicFindingsByRepo:
 			r.dynamicFindingsByRepo === undefined ? {} : keyed(r.dynamicFindingsByRepo, `${path}.dynamicFindingsByRepo`, nonNegInt),

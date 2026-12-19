@@ -261,6 +261,46 @@ describe("transit closure", () => {
 		expect(deriveAgendaStatus(reopened, tree, DEFAULT_POLICY, none)).toBe("running");
 	});
 
+	test("a published pack goes to an evidence review seat; each distinct FAIL returns to acceptance until maxReviewCycles is exceeded", () => {
+		const policy = { ...DEFAULT_POLICY, maxReviewCycles: 2 };
+		const packUrl = "https://github.com/acme/app/issues/4#issuecomment-5";
+		const failed = (n: number): TransitAssessment => ({
+			kind: "evidence_review_failed",
+			target: ref(4),
+			packUrl,
+			verdictUrl: `https://github.com/acme/app/issues/4#issuecomment-${n}`,
+			findings: "结果 1：输出是 echo 打印的字面量",
+		});
+		let state = step(settleItems(initAgenda("t", tree, 0)), { kind: "needs_evidence_review", target: ref(4), packUrl }, 1, policy);
+		expect(state.transit.stage).toEqual({ kind: "reviewing_evidence", target: "acme/app#4", packUrl, cycle: 1 });
+		expect(seatsOf(planEffects(state, tree, policy, none))).toEqual([{ targetKey: treeKey, role: "review" }]);
+
+		state = step(state, failed(6), 2, policy);
+		expect(state.transit.stage).toEqual({
+			kind: "collecting_evidence",
+			target: "acme/app#4",
+			reasons: ["证据审查 FAIL（https://github.com/acme/app/issues/4#issuecomment-6）：结果 1：输出是 echo 打印的字面量"],
+			nextActions: ["按证据审查结论重采 acme/app#4 上被指出的结果；结果本身不成立时按缺陷开 issue"],
+		});
+		expect(seatsOf(planEffects(state, tree, policy, none))).toEqual([{ targetKey: treeKey, role: "acceptance" }]);
+		state = step(state, failed(6), 3, policy);
+		expect(state.transit.evidenceReviewCycles).toBe(1);
+
+		state = step(state, { kind: "needs_evidence_review", target: ref(4), packUrl }, 4, policy);
+		expect(state.transit.stage).toMatchObject({ kind: "reviewing_evidence", cycle: 2 });
+		state = step(state, failed(8), 5, policy);
+		expect(state.transit.stage.kind).toBe("collecting_evidence");
+		state = step(state, failed(9), 6, policy);
+		expect(state.transit.stage).toEqual({
+			kind: "awaiting_human",
+			reason: "证据审查 FAIL 3 轮，超过上限 2：https://github.com/acme/app/issues/4#issuecomment-9",
+		});
+
+		const reset = retryAgenda(state, 7);
+		expect(reset.transit.evidenceReviewCycles).toBe(0);
+		expect(reset.transit.lastEvidenceFailVerdict).toBeNull();
+	});
+
 	test("autoPublishEvidence=false and autoLand=false hold the transit for a human", () => {
 		const manual = { ...DEFAULT_POLICY, autoPublishEvidence: false, autoLand: false };
 		const base = settleItems(initAgenda("t", tree, 0));

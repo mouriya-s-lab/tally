@@ -7,6 +7,7 @@ import { isPatchId, type PatchId } from "../patch.ts";
 import { parseRepo, type Repo, refKey, repoKey } from "../ref.ts";
 import { isStep, type Step } from "../requirements.ts";
 import { type CheckResult, type OutcomeStatus, proves, type StepStatus, outcomeVerdict } from "./check.ts";
+import type { Comment } from "../github.ts";
 import type { EvidenceRecord } from "./record.ts";
 
 export const PACK_TITLE = "## 证据包";
@@ -49,6 +50,7 @@ export type Pack = {
   readonly generatedAt: string;
   readonly heads: readonly PackHead[];
   readonly rows: readonly PackRow[];
+  readonly records: readonly string[];
 };
 
 const STATUS_TEXT: Record<StepStatus["kind"], PackStatus> = { linked: "已记录", missing: "缺失", stale: "过期", invalid: "无效" };
@@ -74,6 +76,11 @@ function recordText(s: StepStatus): string {
 
 const linkedRecords = (check: CheckResult): EvidenceRecord[] =>
   check.outcomes.flatMap((x) => (x.proof.kind === "records" ? x.proof.steps.flatMap((s) => (s.status.kind === "linked" ? [s.status.record] : [])) : []));
+
+export const linkedRecordIds = (check: CheckResult): string[] => [...new Set(linkedRecords(check).map((r) => r.id))];
+
+export const recordsDigest = (ids: readonly string[]): string =>
+  new Bun.CryptoHasher("sha256").update([...new Set(ids)].sort().join("\n")).digest("hex").slice(0, 12);
 
 export function toPack(check: CheckResult, generatedAt: string): Pack {
   const rows: PackRow[] = [];
@@ -116,6 +123,7 @@ export function toPack(check: CheckResult, generatedAt: string): Pack {
     generatedAt,
     heads: check.heads.length > 0 ? check.heads : uniqueHeads(linkedRecords(check)),
     rows,
+    records: linkedRecordIds(check),
   };
 }
 
@@ -231,6 +239,7 @@ export function renderPack(pack: Pack, details: readonly RecordDetail[], check: 
 }
 
 const HEADER = /^> 由 `ghc` 生成 · issue (\S+) · 结果摘要 (\S+) · (\d+)\/(\d+) 条结果齐全 · 未观察的面 (\S+) · 生成于 (\S+)$/;
+const LINKED_RECORD = /^- \*\*[^*]+\*\*（`[^`]*`，记录 `([^`]+)`）看点：/;
 const STATUSES: readonly PackStatus[] = ["已记录", "缺失", "过期", "无效"];
 
 function testRowState(status: string, record: string): "success" | "deferred" | "pending" | "failure" | null {
@@ -304,6 +313,7 @@ export function parsePack(text: string): Pack | null {
       record: recordText,
     });
   }
+  const records = [...new Set(sec.lines.flatMap((l) => LINKED_RECORD.exec(l.text)?.[1] ?? []))];
   return {
     issue: header[1] as string,
     outcomesRev: header[2] as string,
@@ -313,7 +323,19 @@ export function parsePack(text: string): Pack | null {
     generatedAt: header[6] as string,
     heads,
     rows,
+    records,
   };
+}
+
+export function latestPack(comments: readonly Comment[]): { readonly pack: Pack; readonly url: string } | null {
+  return (
+    comments
+      .flatMap((c) => {
+        const pack = parsePack(c.body);
+        return pack === null ? [] : [{ pack, url: c.url }];
+      })
+      .at(-1) ?? null
+  );
 }
 
 export const packComplete = (p: Pack): boolean =>

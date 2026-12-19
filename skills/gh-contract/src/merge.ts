@@ -2,8 +2,8 @@
 
 import { type CheckResult, describe } from "./evidence/check.ts";
 import { integrationMerges, runCheck, type Target, transitMerge } from "./evidence/publish.ts";
-import { type PackHead, packComplete, parsePack } from "./evidence/render.ts";
-import { gateEntries, latestValid, verdictText } from "./gate.ts";
+import { latestPack, type PackHead, packComplete } from "./evidence/render.ts";
+import { evidenceReview, evidenceReviewProblem, gateEntries, latestValid, verdictText } from "./gate.ts";
 import {
   branchHead,
   compareDiff,
@@ -238,13 +238,8 @@ export function packCoverageProblem(coverage: PackCoverage, transit: string): Di
 
 export function transitPackProblems(pr: PrData, body: StandardBody, check: CheckResult): Diagnostic[] {
   const where = refKey(pr.ref);
-  const latest = pr.comments
-    .flatMap((c) => {
-      const pack = parsePack(c.body);
-      return pack === null ? [] : [{ pack, url: c.url }];
-    })
-    .at(-1);
-  if (latest === undefined) return [err(where, `中转 PR 上没有证据包：先 ghc ev publish ${where}`)];
+  const latest = latestPack(pr.comments);
+  if (latest === null) return [err(where, `中转 PR 上没有证据包：先 ghc ev publish ${where}`)];
   const d: Diagnostic[] = [];
   if (!packComplete(latest.pack)) d.push(err(where, `最新证据包不齐全：${latest.url}`));
   if (latest.pack.outcomesRev !== outcomesDigest(body.outcomes)) d.push(err(where, `最新证据包采集之后预期结果的文字改过：${latest.url}`));
@@ -277,7 +272,14 @@ async function transitAcceptanceProblems(pr: PrData, root: IssueData, body: Stan
     d.push(err(where, `${refKey(root.ref)} 的证据在中转 PR 上不齐全：\n${describe(check)}`));
     return d;
   }
-  if (check.outcomes.some((x) => x.proof.kind === "records")) d.push(...transitPackProblems(pr, body, check));
+  if (!check.outcomes.some((x) => x.proof.kind === "records")) return d;
+  const packProblems = transitPackProblems(pr, body, check);
+  d.push(...packProblems);
+  const latest = latestPack(pr.comments);
+  if (packProblems.length === 0 && latest !== null) {
+    const review = evidenceReviewProblem(evidenceReview(pr.comments, latest.url), latest.url, where);
+    if (review !== null) d.push(err(where, review));
+  }
   return d;
 }
 
@@ -404,16 +406,17 @@ export async function treeStatus(rootRef: Ref, deps: TreeDeps = TREE_DEPS, opts:
     }
     const { problems } = await deps.integrationMerges(p.value);
     d.push(...problems);
-    const packs = data.comments.flatMap((c) => {
-      const pack = parsePack(c.body);
-      return pack === null ? [] : [{ pack, url: c.url }];
-    });
-    const latest = packs.at(-1);
+    const latest = latestPack(data.comments);
     if (!opts.deferEvidence) {
-      if (latest === undefined) d.push(err(refKey(data.ref), "总体验收 issue 上没有证据包：先 ghc ev publish 该 issue"));
+      const where = refKey(data.ref);
+      if (latest === null) d.push(err(where, "总体验收 issue 上没有证据包：先 ghc ev publish 该 issue"));
       else {
-        if (!packComplete(latest.pack)) d.push(err(refKey(data.ref), `最新证据包不齐全：${latest.url}`));
-        if (latest.pack.outcomesRev !== outcomesDigest(p.value.outcomes)) d.push(err(refKey(data.ref), `最新证据包采集之后预期结果的文字改过：${latest.url}`));
+        const complete = packComplete(latest.pack);
+        const current = latest.pack.outcomesRev === outcomesDigest(p.value.outcomes);
+        if (!complete) d.push(err(where, `最新证据包不齐全：${latest.url}`));
+        if (!current) d.push(err(where, `最新证据包采集之后预期结果的文字改过：${latest.url}`));
+        const review = complete && current ? evidenceReviewProblem(evidenceReview(data.comments, latest.url), latest.url, where) : null;
+        if (review !== null) d.push(err(where, review));
       }
     }
     integration = { data, heads: latest?.pack.heads ?? null, composed: p.value.composed };

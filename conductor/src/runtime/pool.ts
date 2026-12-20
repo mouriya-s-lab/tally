@@ -71,6 +71,7 @@ export type PoolAction =
 			readonly logPath: string;
 	  }
 	| { readonly kind: "paused_for_resource"; readonly rootKey: string; readonly resource: string; readonly heldBy: string }
+	| { readonly kind: "dependency_cycle"; readonly rootKey: string; readonly cycle: readonly string[] }
 	| { readonly kind: "removed"; readonly rootKey: string; readonly reason: "completed_and_purged" | "completed" | "issue_closed" }
 	| { readonly kind: "error"; readonly rootKey: string; readonly detail: string };
 
@@ -753,7 +754,7 @@ function isPostAcceptanceStage(state: AgendaState | null): boolean {
 	);
 }
 
-function isAcceptanceScopedSpec(spec: ResourceSpec): boolean {
+export function isAcceptanceScopedSpec(spec: ResourceSpec): boolean {
 	return (
 		spec.mode === "acceptance" || (spec.mode === "stage" && (spec.stage === "collecting_evidence" || spec.stage === "replaying_evidence"))
 	);
@@ -876,6 +877,144 @@ async function collectActiveHolders(dataDir: string, pool: PoolState, excludeRoo
 		}
 	}
 	return holders;
+}
+
+export type ActiveResourceBlocker = {
+	readonly resourceRaw: string;
+	readonly resourceName: string;
+	readonly holder: string;
+};
+
+export async function peekActiveResourceBlocker(
+	dataDir: string,
+	rootKey: string,
+	resources: readonly string[],
+	modeFilter?: (spec: ResourceSpec) => boolean,
+	now: Millis = Date.now(),
+	reservationTtlMs: number = DEFAULT_RESERVATION_TTL_MS,
+): Promise<Result<ActiveResourceBlocker | null, string>> {
+	const ref = parseRef(rootKey);
+	if (ref === null) return { ok: false, error: `Invalid issue reference: ${rootKey}` };
+	const normalizedRootKey = refKey(ref);
+	const normalizedRes = normalizeResources(resources);
+	if (!normalizedRes.ok) return normalizedRes;
+	const specs: ResourceSpec[] = [];
+	const seenNames = new Set<string>();
+	for (const raw of normalizedRes.value) {
+		const parsed = parseResourceSpec(raw);
+		if (!parsed.ok) return parsed;
+		if (modeFilter !== undefined && !modeFilter(parsed.value)) continue;
+		if (!seenNames.has(parsed.value.name)) {
+			seenNames.add(parsed.value.name);
+			specs.push(parsed.value);
+		}
+	}
+	if (specs.length === 0) return { ok: true, value: null };
+	return withPoolLock(dataDir, async () => {
+		const loaded = await loadPoolState(dataDir, () => now);
+		if (!loaded.ok) return loaded;
+		const pool = loaded.value;
+		const activeHolders = await collectActiveHolders(dataDir, pool, normalizedRootKey);
+		const reservations = await pruneReservations(dataDir, pool.reservations, pool.entries, null, now, reservationTtlMs);
+		const selfLower = normalizedRootKey.toLowerCase();
+		for (const spec of specs) {
+			const activeHolder = activeHolders.get(spec.name);
+			if (activeHolder !== undefined && activeHolder.toLowerCase() !== selfLower) {
+				return {
+					ok: true,
+					value: {
+						resourceRaw: spec.raw,
+						resourceName: spec.name,
+						holder: activeHolder,
+					},
+				};
+			}
+			const reserved = reservations[spec.name];
+			if (reserved !== undefined && reserved.rootKey.toLowerCase() !== selfLower) {
+				return {
+					ok: true,
+					value: {
+						resourceRaw: spec.raw,
+						resourceName: spec.name,
+						holder: reserved.rootKey,
+					},
+				};
+			}
+		}
+		return { ok: true, value: null };
+	});
+}
+
+export const peekActiveResourceHolder = peekActiveResourceBlocker;
+
+export function detectPoolDependencyCycles(entries: readonly PoolEntry[]): ReadonlyMap<string, readonly string[]> {
+	const canonicalByLower = new Map<string, string>();
+	for (const entry of entries) {
+		canonicalByLower.set(entry.rootKey.toLowerCase(), entry.rootKey);
+	}
+	const edges = new Map<string, readonly string[]>();
+	for (const entry of entries) {
+		const fromLower = entry.rootKey.toLowerCase();
+		const nextSet = new Set<string>();
+		for (const dep of entry.after) {
+			const depLower = dep.toLowerCase();
+			if (canonicalByLower.has(depLower)) nextSet.add(depLower);
+		}
+		edges.set(
+			fromLower,
+			[...nextSet].sort((a, b) => a.localeCompare(b)),
+		);
+	}
+	const cycles = new Map<string, readonly string[]>();
+	for (const entry of entries) {
+		const startLower = entry.rootKey.toLowerCase();
+		const direct = edges.get(startLower);
+		if (direct === undefined || direct.length === 0) continue;
+		const parentOf = new Map<string, string>();
+		const visited = new Set<string>();
+		const queue: string[] = [];
+		let found = false;
+		for (const next of direct) {
+			if (next === startLower) {
+				cycles.set(entry.rootKey, [entry.rootKey, entry.rootKey]);
+				found = true;
+				break;
+			}
+			if (!visited.has(next)) {
+				visited.add(next);
+				parentOf.set(next, startLower);
+				queue.push(next);
+			}
+		}
+		if (found) continue;
+		let head = 0;
+		while (head < queue.length && !found) {
+			const cur = queue[head]!;
+			head += 1;
+			const neighbors = edges.get(cur);
+			if (neighbors === undefined) continue;
+			for (const next of neighbors) {
+				if (next === startLower) {
+					const path: string[] = [entry.rootKey];
+					let back: string | undefined = cur;
+					while (back !== undefined && back !== startLower) {
+						path.push(canonicalByLower.get(back) ?? back);
+						back = parentOf.get(back);
+					}
+					path.push(entry.rootKey);
+					cycles.set(entry.rootKey, path.reverse());
+					found = true;
+					break;
+				}
+				if (!visited.has(next)) {
+					visited.add(next);
+					parentOf.set(next, cur);
+					queue.push(next);
+				}
+			}
+		}
+	}
+	return cycles;
 }
 
 export async function activeReservedResourceSpecsForRoot(
@@ -1484,6 +1623,7 @@ export async function reconcilePool(options: PoolReconcileOptions): Promise<Resu
 		const loaded = await loadPoolState(options.dataDir, now);
 		if (!loaded.ok) return loaded;
 		const prevPool = loaded.value;
+		const prevEntryByRoot = new Map(prevPool.entries.map((e) => [e.rootKey, e]));
 		const ts = now();
 		const actions: PoolAction[] = [];
 		const emit = (action: PoolAction): void => {
@@ -1857,6 +1997,21 @@ export async function reconcilePool(options: PoolReconcileOptions): Promise<Resu
 			return heldResources.get(resourceName) ?? nextReservations[resourceName]?.rootKey ?? inFlightResourceGates.get(resourceName);
 		};
 
+		const dependencyCycles = detectPoolDependencyCycles(entries);
+		for (let i = 0; i < entries.length; i += 1) {
+			const entry = entries[i]!;
+			if (entry.status === "running") continue;
+			const cycle = dependencyCycles.get(entry.rootKey);
+			if (cycle === undefined) continue;
+			const cycleReason = `dependency cycle: ${cycle.join(" -> ")}`;
+			const prevEntry = prevEntryByRoot.get(entry.rootKey);
+			if ((prevEntry?.lastReason ?? null) !== cycleReason) {
+				emit({ kind: "dependency_cycle", rootKey: entry.rootKey, cycle });
+			}
+			const updated = updateEntry(entry, { lastReason: cycleReason }, ts);
+			entries[i] = prevEntry !== undefined && !entryDiffers(prevEntry, updated) ? prevEntry : updated;
+		}
+
 		const localActiveRootKeys = new Set(entries.map((e) => e.rootKey));
 		for (const tierPriority of [true, false]) {
 			const pausedCandidates = entries
@@ -1871,6 +2026,7 @@ export async function reconcilePool(options: PoolReconcileOptions): Promise<Resu
 
 			for (const { idx } of pausedCandidates) {
 				const entry = entries[idx]!;
+				if (dependencyCycles.has(entry.rootKey)) continue;
 				const ref = parseRef(entry.rootKey);
 				if (ref === null) continue;
 				const agendaId = agendaIdForRef(ref);
@@ -1955,6 +2111,7 @@ export async function reconcilePool(options: PoolReconcileOptions): Promise<Resu
 
 			for (const { idx } of launchCandidates) {
 				const entry = entries[idx]!;
+				if (dependencyCycles.has(entry.rootKey)) continue;
 				const ref = parseRef(entry.rootKey);
 				if (ref === null) continue;
 				const agendaId = agendaIdForRef(ref);

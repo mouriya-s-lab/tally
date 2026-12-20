@@ -8,6 +8,7 @@ import {
 	issueState,
 	loadTallyGraph,
 	parseRef,
+	parseRepo,
 	type Ref,
 	refKey,
 	repoKey,
@@ -30,6 +31,13 @@ import {
 	mergeRepoResources,
 } from "./config.ts";
 import { runAgendaDaemon } from "./daemon.ts";
+import {
+	formatConductorStatsText,
+	loadAgendaHistory,
+	parseSinceOption,
+	recordAgendaHistory,
+	summarizeConductorHistory,
+} from "./history.ts";
 import {
 	enqueuePoolEntry,
 	loadPoolState,
@@ -65,6 +73,7 @@ Usage:
   tally-conductor ls [--config PATH] [--json]
   tally-conductor stop [<owner/repo#N>] [--all] [--force] [--grace-ms N] [--config PATH] [--json]
   tally-conductor logs <owner/repo#N> [--tail N] [--config PATH]
+  tally-conductor stats [--since <Nd|Nh|ISO>] [--repo <owner/repo>] [--config PATH] [--json]
   tally-conductor config [--config PATH] [--workspace DIR] [--json]
   tally-conductor queue add <owner/repo#N> [--after <owner/repo#M>]... [--resource <tag>]... [--priority] [--harness ...] [--prompts-dir DIR] [--workspace DIR] [--auto-replay-evidence|--no-auto-replay-evidence] [--env K=V]... [--config PATH] [--json]
   tally-conductor queue ls [--config PATH] [--json]
@@ -76,6 +85,7 @@ Usage:
   resume         restart paused or interrupted agenda(s) from persisted per-tree state and launch config
   run --once     reconcile against GitHub once and save state (--json prints it); no seats or actions
   retry          clear blocked stages and retry budgets of a stopped/paused agenda, then start its daemon
+  stats          summarize archived terminal agenda history, durations, rework cycles, and seat token/cost usage
   queue          manage the persistent multi-tree scheduling pool (add, ls, rm, parallel, tick)`;
 
 const ENV_KEY = /^[A-Za-z_][A-Za-z0-9_]*$/;
@@ -89,7 +99,17 @@ type ParsedArgs = {
 };
 
 function parseArgs(argv: readonly string[]): ParsedArgs {
-	const valued = new Set(["--config", "--harness", "--prompts-dir", "--workspace", "--tail", "--grace-ms", "--max-parallel"]);
+	const valued = new Set([
+		"--config",
+		"--harness",
+		"--prompts-dir",
+		"--workspace",
+		"--tail",
+		"--grace-ms",
+		"--max-parallel",
+		"--since",
+		"--repo",
+	]);
 	const repeatable = new Set(["--after", "--resource"]);
 	const bools = new Set([
 		"--once",
@@ -377,10 +397,20 @@ export async function haltAgenda(options: {
 							? pauseAgenda(loaded.value, now)
 							: { ...loaded.value, status: "stopped", pausedForResource: null, activeSeats: {}, updatedAt: now };
 					await saveAgendaState(options.dataDir, next);
+					const stopDetail = forced ? `force-killed all processes and marked ${targetStatus}` : `marked ${targetStatus}`;
 					await appendAgendaEvent(options.dataDir, agendaId, {
 						kind: options.mode === "pause" ? "daemon_paused" : "daemon_stopped",
-						detail: forced ? `force-killed all processes and marked ${targetStatus}` : `marked ${targetStatus}`,
+						detail: stopDetail,
 					});
+					if (options.mode === "stop") {
+						await recordAgendaHistory({
+							dataDir: options.dataDir,
+							state: next,
+							outcome: "stopped",
+							reason: stopDetail,
+							finishedAt: next.updatedAt,
+						}).catch(() => {});
+					}
 				}
 			}
 		} finally {
@@ -790,6 +820,46 @@ async function main(): Promise<number> {
 			for (const ev of events) {
 				process.stdout.write(`[${ev.at}] ${ev.kind}${ev.target ? ` (${ev.target})` : ""}: ${ev.detail}\n`);
 			}
+			return 0;
+		}
+		case "stats": {
+			const sinceRaw = args.values.get("--since");
+			let sinceMs: number | null = null;
+			if (sinceRaw !== undefined) {
+				const parsedSince = parseSinceOption(sinceRaw);
+				if (!parsedSince.ok) {
+					process.stderr.write(`tally-conductor stats: ${parsedSince.error}\n`);
+					return 2;
+				}
+				sinceMs = parsedSince.value;
+			}
+			const repoRaw = args.values.get("--repo");
+			let repoFilter: string | null = null;
+			if (repoRaw !== undefined) {
+				const parsedRepo = parseRepo(repoRaw);
+				if (parsedRepo === null) {
+					process.stderr.write(`tally-conductor stats: invalid --repo "${repoRaw}", expected owner/repo\n`);
+					return 2;
+				}
+				repoFilter = repoKey(parsedRepo);
+			}
+			const records = await loadAgendaHistory(config.dataDir);
+			const summary = summarizeConductorHistory(records, { sinceMs, repo: repoFilter });
+			if (json) {
+				process.stdout.write(
+					`${JSON.stringify(
+						{
+							ok: true,
+							filter: { since: sinceRaw ?? null, sinceMs, repo: repoFilter },
+							...summary,
+						},
+						null,
+						2,
+					)}\n`,
+				);
+				return 0;
+			}
+			process.stdout.write(formatConductorStatsText(summary, { since: sinceRaw ?? null, repo: repoFilter }));
 			return 0;
 		}
 		case "pause":

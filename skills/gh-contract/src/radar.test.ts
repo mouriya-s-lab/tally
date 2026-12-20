@@ -22,7 +22,6 @@ import type { Repo } from "./ref.ts";
 const NOW = Date.parse("2026-12-20T12:00:00Z");
 const minsAgo = (m: number): string => new Date(NOW - m * 60_000).toISOString();
 const APP: Repo = { owner: "acme", name: "app" };
-const API: Repo = { owner: "acme", name: "api" };
 
 function baseIssue(overrides: Partial<RadarIssueSnapshot> = {}): RadarIssueSnapshot {
   return {

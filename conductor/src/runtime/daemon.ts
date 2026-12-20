@@ -92,6 +92,7 @@ import {
 	mergeRepoResources,
 	type WorkspaceConductorConfig,
 } from "./config.ts";
+import { type AgendaHistoryOutcome, classifyTerminalBlockedOutcome, recordAgendaHistory } from "./history.ts";
 import {
 	activeReservedResourceSpecsForRoot,
 	enqueuePoolEntry,
@@ -1063,6 +1064,8 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 		readonly sessionId: string | null;
 	} | null = null;
 	let exitedWaitingExternalDeps = false;
+	let terminalHistory: { readonly state: AgendaState; readonly outcome: AgendaHistoryOutcome; readonly reason: string | null } | null =
+		null;
 	let exitedForResource: {
 		readonly resourceRaw: string;
 		readonly holder: string | null;
@@ -1392,6 +1395,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 		}
 		await persist(state);
 		await emit("daemon_started", `root=${rootKey} pid=${process.pid}`);
+		let lastRecordedTransitStage = state.transit.stage.kind;
 
 		const recordEvidenceOn =
 			(issue: Ref, baseEnv: Readonly<Record<string, string>>) =>
@@ -2710,6 +2714,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 					void emit(`seat_${outcome.kind}`, outcome.kind === "handed_off" ? outcome.handoff.kind : outcome.reason, seat.targetKey, {
 						role: seat.role,
 						seatId: seat.seatId,
+						...(outcome.sessionId !== null ? { sessionId: outcome.sessionId } : {}),
 					});
 					report({
 						kind: "seat_finished",
@@ -2743,9 +2748,11 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 			}
 			const h = trackedSeat.harness;
 			await emit("seat_launched", `${effect.role} via ${h.kind === "omp" ? `omp:${h.profile}` : `oar:${h.runtime}`}`, effect.targetKey, {
+				role: effect.role,
 				seatId: trackedSeat.seatId,
 				pid: trackedSeat.pid,
 				worktree: trackedSeat.worktree,
+				...(trackedSeat.sessionId !== null ? { sessionId: trackedSeat.sessionId } : {}),
 			});
 		};
 
@@ -2871,6 +2878,9 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 			dynamicHeldByTarget.clear();
 			await persist(state);
 			await emit(isPause ? "daemon_paused" : "daemon_stopped", isPause ? "received pause signal" : "received signal");
+			if (!isPause) {
+				terminalHistory = { state, outcome: "stopped", reason: "received stop signal" };
+			}
 			return { ok: true, value: { state, exitCode: 0 } };
 		};
 
@@ -3551,6 +3561,14 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 				}
 
 				lastTickUnreadable = unreadable;
+				if (s.transit.stage.kind !== lastRecordedTransitStage) {
+					const prevStage = lastRecordedTransitStage;
+					lastRecordedTransitStage = s.transit.stage.kind;
+					await emit("transit_stage_changed", `${prevStage} -> ${s.transit.stage.kind}`, s.transit.key, {
+						from: prevStage,
+						to: s.transit.stage.kind,
+					});
+				}
 				s = { ...s, activeSeats: Object.fromEntries(seats), updatedAt: now() };
 				if (inflight.size === seats.size) {
 					const stillHeld = new Set<string>();
@@ -3647,6 +3665,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 							await releaseHeldTransitLocks(s, graph);
 							await persist(s);
 							await emit("daemon_blocked", `agenda ${rootKey} blocked after wait stall (${stall.stage})`);
+							terminalHistory = { state: s, outcome: "blocked", reason: stall.reason };
 							return { ok: true, value: { state: s, exitCode: 1 } };
 						}
 					}
@@ -3654,9 +3673,10 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 				state = s;
 				if (stopMode !== "none") return await handleStopOrPause();
 				if (s.status === "completed") {
-					completed = true;
 					currentlyHeldResourceNames.clear();
 					await emit("daemon_completed", `agenda ${rootKey} completed`);
+					completed = true;
+					terminalHistory = { state: s, outcome: "completed", reason: null };
 					return { ok: true, value: { state: s, exitCode: 0 } };
 				}
 				if (s.graphErrors.length > 0) await emit("graph_invalid", s.graphErrors.join("；"));
@@ -3691,6 +3711,9 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 					if (!options.once) await releaseHeldTransitLocks(s, graph);
 					await persist(s);
 					await emit("daemon_blocked", `agenda ${rootKey} blocked with no runnable work`);
+					if (!options.once) {
+						terminalHistory = { state: s, ...classifyTerminalBlockedOutcome(s) };
+					}
 					return { ok: true, value: { state: s, exitCode: 1 } };
 				}
 				if (options.once) {
@@ -3957,6 +3980,17 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 		process.off("SIGTERM", onStopSignal);
 		await options.seatHost.dispose().catch(() => {});
 		await saveChain.catch(() => {});
+		if (terminalHistory !== null) {
+			const knownRepos = graph !== null ? [...(graph.repos ?? []), ...(graph.plannedRepos ?? [])].map(repoKey) : undefined;
+			await recordAgendaHistory({
+				dataDir: options.dataDir,
+				state: terminalHistory.state,
+				outcome: terminalHistory.outcome,
+				reason: terminalHistory.reason,
+				finishedAt: terminalHistory.state.updatedAt,
+				...(knownRepos !== undefined ? { knownRepos } : {}),
+			}).catch(() => {});
+		}
 		if (completed) {
 			await purgeAgenda(options.dataDir, agendaId).catch(() => {});
 		}

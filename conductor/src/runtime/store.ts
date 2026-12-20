@@ -157,6 +157,14 @@ export function sessionAgendaDir(dataDir: string, agendaId: string): string {
 	return join(dataDir, "sessions", agendaId);
 }
 
+export function historyFilePath(dataDir: string): string {
+	return join(dataDir, "history.jsonl");
+}
+
+export function historyLockFilePath(dataDir: string): string {
+	return join(dataDir, "history.lock");
+}
+
 export async function purgeAgenda(dataDir: string, agendaId: string): Promise<void> {
 	await Promise.all([
 		rm(agendaDir(dataDir, agendaId), { recursive: true, force: true }),
@@ -265,20 +273,25 @@ export async function appendAgendaEvent(dataDir: string, agendaId: string, event
 	await appendFile(eventsFilePath(dataDir, agendaId), `${JSON.stringify(entry)}\n`, { mode: 0o600 });
 }
 
-export async function readAgendaEvents(dataDir: string, agendaId: string, tail = 50): Promise<readonly AgendaEvent[]> {
+export async function readAllAgendaEvents(dataDir: string, agendaId: string): Promise<readonly AgendaEvent[]> {
 	const raw = await readFile(eventsFilePath(dataDir, agendaId), "utf8").catch(() => null);
 	if (raw === null) return [];
 	const lines = raw
 		.split("\n")
 		.map((l) => l.trim())
 		.filter((l) => l !== "");
-	return lines.slice(-tail).flatMap((line) => {
+	return lines.flatMap((line) => {
 		try {
 			return [JSON.parse(line) as AgendaEvent];
 		} catch {
 			return [];
 		}
 	});
+}
+
+export async function readAgendaEvents(dataDir: string, agendaId: string, tail = 50): Promise<readonly AgendaEvent[]> {
+	const all = await readAllAgendaEvents(dataDir, agendaId);
+	return all.slice(-tail);
 }
 
 export type AgendaSummary = {

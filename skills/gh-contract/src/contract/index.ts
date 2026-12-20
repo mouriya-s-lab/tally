@@ -75,6 +75,24 @@ export { codeRepo, isRootText, parseIssue, parseRoot } from "../issue.ts";
 export type { LandOutcome, TreeLandOutcome } from "../land.ts";
 export { isDynamicFindingChild, plannedReposOfTree } from "../lint.ts";
 export {
+  type RadarAnomaly,
+  type RadarAnomalyKind,
+  type RadarOptions,
+  type RadarReport,
+  scanInFlightRadar,
+} from "../radar.ts";
+export {
+  collectDeliveryStats,
+  type ConductorHistorySummary,
+  type ConductorRoleName,
+  type ConductorRoleTokenSummary,
+  type CycleTimeStats,
+  type DeliveryStatsOptions,
+  type DeliveryStatsReport,
+  type RepoDeliveryStats,
+  type ReworkCounts,
+} from "../stats.ts";
+export {
   appendTreePrCloses,
   expectedTreePrCloses,
   missingTreePrCloses,

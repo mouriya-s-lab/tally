@@ -9,7 +9,7 @@
 本仓库统一维护这套工作流的三个部分：
 
 - **路由与场景 Skill（`skills/`）**：6 个流程路由 skill（`writing-issue`、`writing-complex-issues`、`delivering-issues`、`writing-pr`、`review-pr`、`landing-transit`）各自按交付步骤、模板路由与证明分层 1 跳导向 `references/` 下对应的单场景细则（5 种 `--scene`、4 种 `--shape`、多专题规划、4 类证明面等），避免无关规则进入上下文；另配 `gh-contract` 与 `gh-attachment` 两个工具 skill。
-- **确定性核验 CLI（`ghc`）**：按 `ghc` 标签准入——带 `ghc` 标签的受管 issue / PR 走完整程序化契约核验（模板解析、结构与依赖检查、现场包与漂移对比、证据采集/回放与 L0–L2 补丁等价校验、diff 审查结论绑定补丁与证据审查结论绑定证据包、交付 PR 与中转 PR 的合并前提与 `ghc land` 落盘）；未打 `ghc` 标签的 issue / PR 跳过全部契约检查，`ghc` 仅经 `ghc land <PR>` 托管合并，并提供无证据要求的普通 PR 模板 `ghc template --pr`。
+- **确定性核验 CLI（`ghc`）**：按 `ghc` 标签准入——带 `ghc` 标签的受管 issue / PR 走完整程序化契约核验（模板解析、结构与依赖检查、现场包与漂移对比、证据采集/回放与 L0–L2 补丁等价校验、diff 审查结论绑定补丁与证据审查结论绑定证据包、交付 PR 与中转 PR 的合并前提与 `ghc land` 落盘），并内置跨仓在途异常巡检 `ghc radar` 与双轨交付周期/返工统计 `ghc stats`；未打 `ghc` 标签的 issue / PR 跳过全部契约检查，`ghc` 仅经 `ghc land <PR>` 托管合并，并提供无证据要求的普通 PR 模板 `ghc template --pr`。
 - **专属状态机处理器（[`conductor/`](conductor/README.md)）**：面向 `tally` 工作流的独立 daemon issue 处理器，直接 import `ghc` 契约层，无 pane 依赖、无凭据托管，支持全默认 `omp --profile`（经 RPC）与原生 `agy acp`（经 `@botiverse/oar`）双 harness。
 
 ### Skill 清单
@@ -22,7 +22,7 @@
 | [`writing-pr`](skills/writing-pr/SKILL.md) | PR 路由 → `code`（带 `ghc` 标签的可执行场景代码 PR，可测试面随 PR 测试）、`no-code`（带 `ghc` 标签的无代码变更 PR）、`plain`（未打 `ghc` 标签的普通 PR，无证据要求，经 `ghc land` 托管合并） |
 | [`review-pr`](skills/review-pr/SKILL.md) | 只读审查路由（紧扣 issue 功能要求、禁止挑刺）→ 交付 PR 的 `code`（首次审查）、`no-code`、`delta`（增量复核、止损与合入中转分支），中转证据包的 `evidence`（内容齐全、伪造痕迹、目标达成，不核对来源真伪） |
 | [`landing-transit`](skills/landing-transit/SKILL.md) | 中转分支收口路由 → 开中转 PR 与事务入队、`ci`（锁内 CI 转绿）、`evidence`（锁内 `gui`/`iac`/`agent-config`/回退与总体验收采证）、证据审查（转 `review-pr` 的 `evidence`）、`ghc land --tree`（提交事务并落盘） |
-| [`gh-contract`](skills/gh-contract/SKILL.md) | 隐藏工具 skill：`ghc` CLI 抓取、issue 与普通 PR 模板、lint、证据采集/回放、diff 审查与证据审查结论首行、合并前提与落盘（带 `ghc` 标签全量校验，未打标签仅托管合并） |
+| [`gh-contract`](skills/gh-contract/SKILL.md) | 隐藏工具 skill：`ghc` CLI 抓取、issue 与普通 PR 模板、lint、证据采集/回放、diff 审查与证据审查结论首行、合并前提与落盘（带 `ghc` 标签全量校验，未打标签仅托管合并），以及跨仓在途巡检 `ghc radar` 与双轨交付统计 `ghc stats` |
 | [`gh-attachment`](skills/gh-attachment/SKILL.md) | 上传图片与视频为 GitHub 附件，`ghc ev` 经它上传证据截图 |
 
 ## 安装

@@ -22,11 +22,25 @@ export type LauncherConfig = {
 	readonly githubTriggerAssociations: readonly string[];
 };
 
+export type NotificationsConfig = {
+	readonly enabled: boolean;
+	readonly webhookUrl: string | null;
+	readonly secretEnv: string | null;
+	readonly headers: Readonly<Record<string, string>>;
+	readonly coalesceWindowSeconds: number;
+	readonly cooldownSeconds: number;
+	readonly radarIntervalSeconds: number | null;
+	readonly radarOwners: readonly string[];
+	readonly radarRepos: readonly string[];
+	readonly radarStaleMinutes: number;
+};
+
 export type ConductorConfig = {
 	readonly configPath: string;
 	readonly dataDir: string;
 	readonly policy: ConductorPolicy;
 	readonly launcher: LauncherConfig;
+	readonly notifications: NotificationsConfig;
 	readonly launchDefaults: AgendaLaunch;
 	readonly repoResources?: Readonly<Record<string, readonly string[]>>;
 };
@@ -43,6 +57,19 @@ export const DEFAULT_LAUNCHER_CONFIG: LauncherConfig = {
 	githubTrigger: "link",
 	githubTriggerLabels: [],
 	githubTriggerAssociations: ["OWNER", "MEMBER", "COLLABORATOR"],
+};
+
+export const DEFAULT_NOTIFICATIONS_CONFIG: NotificationsConfig = {
+	enabled: false,
+	webhookUrl: null,
+	secretEnv: null,
+	headers: {},
+	coalesceWindowSeconds: 15,
+	cooldownSeconds: 1800,
+	radarIntervalSeconds: null,
+	radarOwners: [],
+	radarRepos: [],
+	radarStaleMinutes: 60,
 };
 
 export function expandPath(raw: string, baseDir: string = process.cwd()): string {
@@ -117,9 +144,147 @@ export type WorkspaceConductorConfig = {
 
 export const WORKSPACE_CONFIG_REL_PATH = join(".tally", "conductor.yml");
 const WORKSPACE_ALLOWED_KEYS = new Set(["env", "repos", "promptsDir", "harness", "autoReplayEvidence", "repoResources"]);
-const HOST_ONLY_KEYS = new Set(["dataDir", "launcher"]);
+const HOST_ONLY_KEYS = new Set(["dataDir", "launcher", "notifications"]);
 
 const ENV_KEY = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const OWNER_NAME = /^[A-Za-z0-9_.-]+$/;
+
+function parseHttpUrl(raw: unknown, path: string): Result<string | null, string> {
+	if (raw === undefined || raw === null) return { ok: true, value: null };
+	if (typeof raw !== "string" || raw.trim() === "") {
+		return { ok: false, error: `${path} must be a valid http(s) URL` };
+	}
+	const trimmed = raw.trim();
+	let parsed: URL;
+	try {
+		parsed = new URL(trimmed);
+	} catch {
+		return { ok: false, error: `${path} must be a valid http(s) URL` };
+	}
+	if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+		return { ok: false, error: `${path} must use http:// or https://` };
+	}
+	return { ok: true, value: trimmed };
+}
+
+function parseHeadersMap(raw: unknown, path: string): Result<Readonly<Record<string, string>>, string> {
+	const headers: Record<string, string> = {};
+	if (raw === undefined || raw === null) return { ok: true, value: headers };
+	if (typeof raw !== "object" || Array.isArray(raw)) {
+		return { ok: false, error: `${path} must be a mapping of header name to string` };
+	}
+	for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+		const name = k.trim();
+		if (name === "" || /[\r\n]/.test(name)) {
+			return { ok: false, error: `${path}.${k}: invalid header name` };
+		}
+		if (typeof v !== "string" || /[\r\n]/.test(v)) {
+			return { ok: false, error: `${path}.${k} must be a single-line string` };
+		}
+		headers[name] = v;
+	}
+	return { ok: true, value: headers };
+}
+
+function parseNotificationsConfig(raw: unknown): Result<NotificationsConfig, string> {
+	if (raw === undefined || raw === null) return { ok: true, value: DEFAULT_NOTIFICATIONS_CONFIG };
+	if (typeof raw !== "object" || Array.isArray(raw)) return { ok: false, error: "notifications must be a mapping" };
+	const rec = raw as Record<string, unknown>;
+
+	const webhookUrl = parseHttpUrl(rec.webhookUrl, "notifications.webhookUrl");
+	if (!webhookUrl.ok) return webhookUrl;
+
+	let enabled: boolean;
+	if (rec.enabled === undefined || rec.enabled === null) {
+		enabled = webhookUrl.value !== null;
+	} else if (typeof rec.enabled === "boolean") {
+		enabled = rec.enabled;
+	} else {
+		return { ok: false, error: "notifications.enabled must be a boolean" };
+	}
+	if (enabled && webhookUrl.value === null) {
+		return { ok: false, error: "notifications.webhookUrl is required when notifications.enabled is true" };
+	}
+
+	let secretEnv: string | null = null;
+	if (rec.secretEnv !== undefined && rec.secretEnv !== null) {
+		if (typeof rec.secretEnv !== "string" || !ENV_KEY.test(rec.secretEnv.trim())) {
+			return { ok: false, error: "notifications.secretEnv must be a valid environment variable name" };
+		}
+		secretEnv = rec.secretEnv.trim();
+	}
+
+	const headers = parseHeadersMap(rec.headers, "notifications.headers");
+	if (!headers.ok) return headers;
+
+	const coalesceWindowSeconds =
+		rec.coalesceWindowSeconds === undefined || rec.coalesceWindowSeconds === null
+			? DEFAULT_NOTIFICATIONS_CONFIG.coalesceWindowSeconds
+			: rec.coalesceWindowSeconds;
+	if (typeof coalesceWindowSeconds !== "number" || !Number.isFinite(coalesceWindowSeconds) || coalesceWindowSeconds < 0) {
+		return { ok: false, error: "notifications.coalesceWindowSeconds must be a non-negative number" };
+	}
+
+	const cooldownSeconds =
+		rec.cooldownSeconds === undefined || rec.cooldownSeconds === null ? DEFAULT_NOTIFICATIONS_CONFIG.cooldownSeconds : rec.cooldownSeconds;
+	if (typeof cooldownSeconds !== "number" || !Number.isFinite(cooldownSeconds) || cooldownSeconds < 0) {
+		return { ok: false, error: "notifications.cooldownSeconds must be a non-negative number" };
+	}
+
+	let radarIntervalSeconds: number | null = null;
+	if (rec.radarIntervalSeconds !== undefined && rec.radarIntervalSeconds !== null) {
+		if (typeof rec.radarIntervalSeconds !== "number" || !Number.isInteger(rec.radarIntervalSeconds) || rec.radarIntervalSeconds <= 0) {
+			return { ok: false, error: "notifications.radarIntervalSeconds must be a positive integer" };
+		}
+		radarIntervalSeconds = rec.radarIntervalSeconds;
+	}
+
+	const radarOwnersRaw = stringList(rec.radarOwners, "notifications.radarOwners", []);
+	if (!radarOwnersRaw.ok) return radarOwnersRaw;
+	const radarOwners: string[] = [];
+	for (const owner of radarOwnersRaw.value) {
+		if (!OWNER_NAME.test(owner)) {
+			return { ok: false, error: `notifications.radarOwners: invalid owner "${owner}"` };
+		}
+		if (!radarOwners.includes(owner)) radarOwners.push(owner);
+	}
+
+	const radarReposRaw = stringList(rec.radarRepos, "notifications.radarRepos", []);
+	if (!radarReposRaw.ok) return radarReposRaw;
+	const radarRepos: string[] = [];
+	for (const entry of radarReposRaw.value) {
+		const parsed = parseRepo(entry);
+		if (parsed === null) {
+			return { ok: false, error: `notifications.radarRepos: expected owner/repo, got "${entry}"` };
+		}
+		const normalized = repoKey(parsed);
+		if (!radarRepos.includes(normalized)) radarRepos.push(normalized);
+	}
+
+	const radarStaleMinutes =
+		rec.radarStaleMinutes === undefined || rec.radarStaleMinutes === null
+			? DEFAULT_NOTIFICATIONS_CONFIG.radarStaleMinutes
+			: rec.radarStaleMinutes;
+	if (typeof radarStaleMinutes !== "number" || !Number.isInteger(radarStaleMinutes) || radarStaleMinutes <= 0) {
+		return { ok: false, error: "notifications.radarStaleMinutes must be a positive integer" };
+	}
+
+	return {
+		ok: true,
+		value: {
+			enabled,
+			webhookUrl: webhookUrl.value,
+			secretEnv,
+			headers: headers.value,
+			coalesceWindowSeconds,
+			cooldownSeconds,
+			radarIntervalSeconds,
+			radarOwners,
+			radarRepos,
+			radarStaleMinutes,
+		},
+	};
+}
 
 function parseReposMap(raw: unknown, baseDir: string = process.cwd()): Result<Readonly<Record<string, string>>, string> {
 	const repos: Record<string, string> = {};
@@ -365,6 +530,8 @@ export async function loadConductorConfig(overridePath?: string | null): Promise
 	const resolvedPromptsDir = policy.value.routing.promptsDir !== null ? expandPath(policy.value.routing.promptsDir) : null;
 	const launcher = parseLauncherConfig(rec.launcher);
 	if (!launcher.ok) return { ok: false, error: `${configPath}: ${launcher.error}` };
+	const notifications = parseNotificationsConfig(rec.notifications);
+	if (!notifications.ok) return { ok: false, error: `${configPath}: ${notifications.error}` };
 	const launchDefaults = parseLaunchDefaults(rec, configPath);
 	if (!launchDefaults.ok) return { ok: false, error: `${configPath}: ${launchDefaults.error}` };
 	const repoResources = parseRepoResources(rec.repoResources);
@@ -376,6 +543,7 @@ export async function loadConductorConfig(overridePath?: string | null): Promise
 			dataDir,
 			policy: { ...policy.value, routing: { ...policy.value.routing, promptsDir: resolvedPromptsDir } },
 			launcher: launcher.value,
+			notifications: notifications.value,
 			launchDefaults: launchDefaults.value,
 			repoResources: repoResources.value,
 		},

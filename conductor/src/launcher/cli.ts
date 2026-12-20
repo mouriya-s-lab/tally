@@ -110,6 +110,7 @@ async function main(): Promise<number> {
 				...(configOverride ? { configPath: configOverride } : {}),
 				launch: linkLaunch,
 				log,
+				notifications: config.notifications,
 			});
 			const webhook = await serveWebhook({
 				host: config.launcher.webhookHost,

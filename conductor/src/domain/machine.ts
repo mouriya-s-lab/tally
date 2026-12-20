@@ -136,12 +136,25 @@ export function initAgenda(
 }
 
 export function pauseAgenda(state: AgendaState, now: Millis, pausedForResource: string | null = null): AgendaState {
+	const resetRuns = pausedForResource !== null;
+	const items = resetRuns
+		? Object.fromEntries(Object.entries(state.items).map(([key, item]) => [key, item.runs !== null ? { ...item, runs: null } : item]))
+		: state.items;
+	const transit =
+		state.transit.resourceHeldSince !== null || (resetRuns && state.transit.runs !== null)
+			? {
+					...state.transit,
+					resourceHeldSince: null,
+					...(resetRuns ? { runs: null } : {}),
+				}
+			: state.transit;
 	return {
 		...state,
 		status: "paused",
 		pausedAt: state.pausedAt ?? now,
 		pausedForResource,
-		transit: state.transit.resourceHeldSince !== null ? { ...state.transit, resourceHeldSince: null } : state.transit,
+		items,
+		transit,
 		activeSeats: {},
 		updatedAt: now,
 	};

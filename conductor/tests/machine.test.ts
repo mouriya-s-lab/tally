@@ -1444,3 +1444,95 @@ describe("dynamic findings observability and acceptance circuit breaker", () => 
 		expect(reconcileTransit(retried.transit, needsEvidence, policy, 21, { isStandaloneBug: true }).stage.kind).toBe("collecting_evidence");
 	});
 });
+
+describe("resource deferral pause resets runs without relaxing real no-progress blocking", () => {
+	test("pauseAgenda clears transit.runs and items[*].runs only when pausedForResource is non-null", () => {
+		const policy: ConductorPolicy = { ...DEFAULT_POLICY, maxRunsWithoutProgress: 3 };
+		let state = fresh();
+		state = withItem(
+			state,
+			reconcileItem(state.items[spec.key]!, assessed({ kind: "needs_implementation", pr: prSnap(12, H1), reason: "fix" }), policy, 1),
+		);
+		const itemMark = stageMark(state.items[spec.key]!.stage, H1);
+		state = applyResult(state, { kind: "action_finished", targetKey: spec.key, mark: itemMark, note: "retry", action: "land_pr" }, 2);
+		const beginAssessment: TransitAssessment = { kind: "needs_queue_begin", prs: [ref(30)], openPrHeads: H1 };
+		state = step(state, beginAssessment, 3, policy);
+		const transitMark = stageMark(state.transit.stage, H1);
+		state = applyResult(
+			state,
+			{ kind: "action_finished", targetKey: state.transit.key, mark: transitMark, note: null, action: "begin_queue_transaction" },
+			4,
+		);
+		state = {
+			...state,
+			transit: { ...state.transit, resourceHeldSince: 4 },
+		};
+		expect(state.items[spec.key]!.runs).toEqual({ mark: itemMark, count: 1 });
+		expect(state.transit.runs).toEqual({ mark: transitMark, count: 1 });
+
+		const manualPause = pauseAgenda(state, 5);
+		expect(manualPause.status).toBe("paused");
+		expect(manualPause.pausedForResource).toBeNull();
+		expect(manualPause.transit.resourceHeldSince).toBeNull();
+		expect(manualPause.items[spec.key]!.runs).toEqual({ mark: itemMark, count: 1 });
+		expect(manualPause.transit.runs).toEqual({ mark: transitMark, count: 1 });
+
+		const resourcePause = pauseAgenda(state, 6, "testbed:acceptance");
+		expect(resourcePause.status).toBe("paused");
+		expect(resourcePause.pausedForResource).toBe("testbed:acceptance");
+		expect(resourcePause.transit.resourceHeldSince).toBeNull();
+		expect(resourcePause.items[spec.key]!.runs).toBeNull();
+		expect(resourcePause.transit.runs).toBeNull();
+	});
+
+	test("repeated pausedForResource deferrals on unchanged HEAD never hit maxRunsWithoutProgress while true no-progress still blocks", () => {
+		const policy: ConductorPolicy = { ...DEFAULT_POLICY, maxRunsWithoutProgress: 3 };
+		const beginAssessment: TransitAssessment = { kind: "needs_queue_begin", prs: [ref(30)], openPrHeads: H1 };
+		let deferredState = settleItems(fresh());
+
+		for (let round = 1; round <= 5; round += 1) {
+			deferredState = step(deferredState, beginAssessment, round * 10, policy);
+			expect(deferredState.transit.stage.kind).toBe("beginning_queue_transaction");
+			const [effect] = planEffects(deferredState, graph, policy, none);
+			expect(effect?.kind).toBe("begin_queue_transaction");
+			deferredState = applyResult(
+				deferredState,
+				{
+					kind: "action_finished",
+					targetKey: deferredState.transit.key,
+					mark: effect!.mark,
+					note: null,
+					action: "begin_queue_transaction",
+				},
+				round * 10 + 1,
+			);
+			expect(deferredState.transit.runs?.count).toBe(1);
+			deferredState = pauseAgenda(deferredState, round * 10 + 2, "testbed:acceptance");
+			expect(deferredState.transit.runs).toBeNull();
+			deferredState = { ...deferredState, status: "running", pausedAt: null, pausedForResource: null };
+		}
+		deferredState = step(deferredState, beginAssessment, 100, policy);
+		expect(deferredState.transit.stage.kind).toBe("beginning_queue_transaction");
+
+		let stuckState = settleItems(fresh());
+		for (let round = 1; round <= 3; round += 1) {
+			stuckState = step(stuckState, beginAssessment, round * 10, policy);
+			expect(stuckState.transit.stage.kind).toBe("beginning_queue_transaction");
+			const [effect] = planEffects(stuckState, graph, policy, none);
+			stuckState = applyResult(
+				stuckState,
+				{
+					kind: "action_finished",
+					targetKey: stuckState.transit.key,
+					mark: effect!.mark,
+					note: null,
+					action: "begin_queue_transaction",
+				},
+				round * 10 + 1,
+			);
+		}
+		stuckState = step(stuckState, beginAssessment, 50, policy);
+		expect(stuckState.transit.stage.kind).toBe("blocked");
+		expect(deriveAgendaStatus(stuckState, graph, policy, none)).toBe("blocked");
+	});
+});

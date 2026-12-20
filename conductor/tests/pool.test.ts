@@ -7,16 +7,20 @@ import { AGENDA_STATE_VERSION, type AgendaState, EMPTY_LAUNCH, type TransitStage
 import { serveLauncher } from "../src/launcher/server.ts";
 import { haltAgenda, preflightQueueAdd } from "../src/runtime/cli.ts";
 import {
+	detectPoolDependencyCycles,
 	enqueuePoolEntry,
 	hasResourceWaiters,
+	isAcceptanceScopedSpec,
 	isHoldingResource,
 	loadPoolState,
 	POOL_STATE_VERSION,
 	type PoolAction,
+	type PoolEntry,
 	type PoolReconcileOptions,
 	type PoolSpawnOptions,
 	parsePoolState,
 	parseResourceSpec,
+	peekActiveResourceHolder,
 	poolFilePath,
 	reconcilePool,
 	removePoolEntry,
@@ -2718,5 +2722,182 @@ for (;;) {
 		expect(tick.ok).toBe(true);
 		expect(spawnedByRef.get("acme/app#1")).toEqual([]);
 		expect(spawnedByRef.get("acme/app#2")).toEqual(["--no-auto-replay-evidence", "--env", "CLI_VAR=yes"]);
+	});
+});
+
+describe("pool dependency cycle detection and read-only resource peek", () => {
+	function makeEntry(rootKey: string, after: readonly string[] = []): PoolEntry {
+		return {
+			rootKey,
+			priority: false,
+			after,
+			resources: [],
+			launch: EMPTY_LAUNCH,
+			enqueuedAt: 10,
+			status: "queued",
+			startedAt: null,
+			pausedForResource: null,
+			pausedForResourceAt: null,
+			lastReason: null,
+			updatedAt: 10,
+		};
+	}
+
+	test("detectPoolDependencyCycles detects 2-node and k-node cycles case-insensitively and ignores acyclic nodes", () => {
+		const acyclic = detectPoolDependencyCycles([
+			makeEntry("acme/app#1", ["acme/app#2"]),
+			makeEntry("acme/app#2", ["acme/app#3"]),
+			makeEntry("acme/app#3", []),
+		]);
+		expect(acyclic.size).toBe(0);
+
+		const pair = detectPoolDependencyCycles([makeEntry("Acme/App#1", ["acme/app#2"]), makeEntry("acme/app#2", ["ACME/APP#1"])]);
+		expect(pair.get("Acme/App#1")).toEqual(["Acme/App#1", "acme/app#2", "Acme/App#1"]);
+		expect(pair.get("acme/app#2")).toEqual(["acme/app#2", "Acme/App#1", "acme/app#2"]);
+
+		const triadWithTail = detectPoolDependencyCycles([
+			makeEntry("acme/app#1", ["acme/app#2"]),
+			makeEntry("acme/app#2", ["acme/app#3"]),
+			makeEntry("acme/app#3", ["acme/app#1"]),
+			makeEntry("acme/app#4", ["acme/app#1"]),
+			makeEntry("acme/app#5", ["acme/app#999"]),
+		]);
+		expect(triadWithTail.get("acme/app#1")).toEqual(["acme/app#1", "acme/app#2", "acme/app#3", "acme/app#1"]);
+		expect(triadWithTail.get("acme/app#2")).toEqual(["acme/app#2", "acme/app#3", "acme/app#1", "acme/app#2"]);
+		expect(triadWithTail.get("acme/app#3")).toEqual(["acme/app#3", "acme/app#1", "acme/app#2", "acme/app#3"]);
+		expect(triadWithTail.has("acme/app#4")).toBe(false);
+		expect(triadWithTail.has("acme/app#5")).toBe(false);
+	});
+
+	test("reconcilePool emits dependency_cycle once per unchanged cycle, updates lastReason, spares acyclic peers, and recovers when broken", async () => {
+		const dataDir = dir("dependency-cycle-reconcile");
+		const rig = createFakeDaemonRig(dataDir);
+		try {
+			await setPoolMaxParallel({ dataDir, maxParallel: 4, now: () => 10 });
+			await enqueuePoolEntry({ dataDir, reference: "acme/app#1", after: ["acme/app#2"], now: () => 20 });
+			await enqueuePoolEntry({ dataDir, reference: "acme/app#2", after: ["acme/app#3"], now: () => 21 });
+			await enqueuePoolEntry({ dataDir, reference: "acme/app#3", after: ["acme/app#1"], now: () => 22 });
+			await enqueuePoolEntry({ dataDir, reference: "acme/app#4", after: ["acme/app#1"], now: () => 23 });
+			await enqueuePoolEntry({ dataDir, reference: "acme/app#5", now: () => 24 });
+
+			const waiting1 = parkAgendaForExternalDeps(makeState(1), ["acme/app#2"], "waiting", 25);
+			await saveAgendaState(dataDir, waiting1);
+
+			const closedSet = new Set<string>();
+			const isIssueClosed = async (r: Ref): Promise<boolean> => closedSet.has(refKey(r));
+
+			const tick1 = await reconcilePool({
+				dataDir,
+				now: () => 30,
+				isIssueClosed,
+				spawn: rig.spawn,
+				pause: rig.pause,
+			});
+			expect(tick1.ok).toBe(true);
+			if (!tick1.ok) throw new Error(tick1.error);
+
+			const cycleActions1 = tick1.value.actions.filter((a) => a.kind === "dependency_cycle");
+			expect(cycleActions1).toEqual([
+				{ kind: "dependency_cycle", rootKey: "acme/app#1", cycle: ["acme/app#1", "acme/app#2", "acme/app#3", "acme/app#1"] },
+				{ kind: "dependency_cycle", rootKey: "acme/app#2", cycle: ["acme/app#2", "acme/app#3", "acme/app#1", "acme/app#2"] },
+				{ kind: "dependency_cycle", rootKey: "acme/app#3", cycle: ["acme/app#3", "acme/app#1", "acme/app#2", "acme/app#3"] },
+			]);
+			expect(rig.spawned).toEqual(["acme/app#5"]);
+
+			const byKey1 = new Map(tick1.value.state.entries.map((e) => [e.rootKey, e]));
+			expect(byKey1.get("acme/app#1")?.lastReason).toBe("dependency cycle: acme/app#1 -> acme/app#2 -> acme/app#3 -> acme/app#1");
+			expect(byKey1.get("acme/app#2")?.lastReason).toBe("dependency cycle: acme/app#2 -> acme/app#3 -> acme/app#1 -> acme/app#2");
+			expect(byKey1.get("acme/app#3")?.lastReason).toBe("dependency cycle: acme/app#3 -> acme/app#1 -> acme/app#2 -> acme/app#3");
+			expect(byKey1.get("acme/app#4")?.lastReason).toBe("waiting on after: acme/app#1");
+
+			const tick2 = await reconcilePool({
+				dataDir,
+				now: () => 60,
+				isIssueClosed,
+				spawn: rig.spawn,
+				pause: rig.pause,
+			});
+			expect(tick2.ok).toBe(true);
+			if (!tick2.ok) throw new Error(tick2.error);
+			expect(tick2.value.actions.filter((a) => a.kind === "dependency_cycle")).toEqual([]);
+			const byKey2 = new Map(tick2.value.state.entries.map((e) => [e.rootKey, e]));
+			expect(byKey2.get("acme/app#1")?.lastReason).toBe("dependency cycle: acme/app#1 -> acme/app#2 -> acme/app#3 -> acme/app#1");
+			expect(byKey2.get("acme/app#2")?.lastReason).toBe("dependency cycle: acme/app#2 -> acme/app#3 -> acme/app#1 -> acme/app#2");
+			expect(byKey2.get("acme/app#3")?.lastReason).toBe("dependency cycle: acme/app#3 -> acme/app#1 -> acme/app#2 -> acme/app#3");
+
+			closedSet.add("acme/app#3");
+			const tick3 = await reconcilePool({
+				dataDir,
+				now: () => 90,
+				isIssueClosed,
+				spawn: rig.spawn,
+				pause: rig.pause,
+				checkClosedRoots: true,
+			});
+			expect(tick3.ok).toBe(true);
+			if (!tick3.ok) throw new Error(tick3.error);
+			expect(tick3.value.actions.filter((a) => a.kind === "dependency_cycle")).toEqual([]);
+			expect(tick3.value.actions.some((a) => a.kind === "started" && a.rootKey === "acme/app#2")).toBe(true);
+			const byKey3 = new Map(tick3.value.state.entries.map((e) => [e.rootKey, e]));
+			expect(byKey3.get("acme/app#1")?.lastReason).toBe("waiting on after: acme/app#2");
+		} finally {
+			await rig.cleanup();
+		}
+	});
+
+	test("peekActiveResourceHolder reports active holders and reservations without mutating pool.json", async () => {
+		const dataDir = dir("peek-active-resource");
+		await setPoolMaxParallel({ dataDir, maxParallel: 3, now: () => 10 });
+		await enqueuePoolEntry({ dataDir, reference: "acme/app#10", resources: ["testbed:acceptance", "gpu"], now: () => 20 });
+		await enqueuePoolEntry({ dataDir, reference: "acme/app#11", resources: ["testbed:acceptance", "gpu"], now: () => 25 });
+
+		const holderRef = makeRef(10);
+		const holderId = agendaIdForRef(holderRef);
+		const holderLock = await acquireAgendaLock(dataDir, holderId, "acme/app#10");
+		expect(holderLock.ok).toBe(true);
+		if (!holderLock.ok) throw new Error("lock failed");
+		try {
+			await saveAgendaState(
+				dataDir,
+				withTransit(
+					makeState(10, { resources: ["testbed:acceptance", "gpu"] }),
+					{ kind: "collecting_evidence", target: "acme/app#10", reasons: ["busy"], nextActions: [] },
+					30,
+				),
+			);
+
+			const beforeRaw = await Bun.file(poolFilePath(dataDir)).text();
+
+			const peekAcc = await peekActiveResourceHolder(dataDir, "acme/app#11", ["gpu", "testbed:acceptance"], isAcceptanceScopedSpec, 40);
+			expect(peekAcc).toEqual({
+				ok: true,
+				value: { resourceRaw: "testbed:acceptance", resourceName: "testbed", holder: "acme/app#10" },
+			});
+
+			const peekSelf = await peekActiveResourceHolder(dataDir, "acme/app#10", ["testbed:acceptance"], isAcceptanceScopedSpec, 40);
+			expect(peekSelf).toEqual({ ok: true, value: null });
+
+			const afterRaw = await Bun.file(poolFilePath(dataDir)).text();
+			expect(afterRaw).toBe(beforeRaw);
+
+			await saveAgendaState(
+				dataDir,
+				withTransit(
+					makeState(10, { resources: ["testbed:acceptance", "gpu"] }),
+					{ kind: "publishing_evidence", target: "acme/app#10", reason: "done" },
+					50,
+				),
+			);
+			const peekPostAcc = await peekActiveResourceHolder(dataDir, "acme/app#11", ["testbed:acceptance"], isAcceptanceScopedSpec, 60);
+			expect(peekPostAcc).toEqual({ ok: true, value: null });
+
+			const peekWhole = await peekActiveResourceHolder(dataDir, "acme/app#11", ["gpu"], undefined, 60);
+			expect(peekWhole).toEqual({
+				ok: true,
+				value: { resourceRaw: "gpu", resourceName: "gpu", holder: "acme/app#10" },
+			});
+		} finally {
+			await holderLock.value.release();
+		}
 	});
 });

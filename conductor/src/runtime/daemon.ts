@@ -95,11 +95,13 @@ import {
 import {
 	activeReservedResourceSpecsForRoot,
 	enqueuePoolEntry,
+	isAcceptanceScopedSpec,
 	isHoldingResource,
 	loadPoolState,
 	markPoolEntryPausedForResource,
 	notifyLauncherPoolTick,
 	type PoolEntry,
+	peekActiveResourceHolder,
 	resourceWaiters,
 	tryAcquireDynamicResources,
 	tryClaimOrDeferResources,
@@ -3170,7 +3172,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 				if (pendingDeferredWait !== null) {
 					const deferredInfo = deferredResourceByTarget.get(pendingDeferredWait.targetKey) ?? null;
 					deferredResourceByTarget.delete(pendingDeferredWait.targetKey);
-					const pausedForResourceSpec = deferredInfo?.resourceRaw ?? pendingDeferredWait.resources[0] ?? null;
+					const pausedForResourceSpec = deferredInfo?.resourceRaw ?? pendingDeferredWait.resources[0] ?? "resource";
 					await options.seatHost.cancelAll("paused for resource");
 					await releaseHeldTransitLocks(s, graph);
 					currentlyHeldResourceNames.clear();
@@ -3179,7 +3181,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 					state = s;
 					await persist(s);
 					exitedForResource = {
-						resourceRaw: pausedForResourceSpec ?? "resource",
+						resourceRaw: pausedForResourceSpec,
 						holder: deferredInfo?.holder ?? null,
 						resources: s.resources,
 						priority: hasBugLabel(graph.rootLabels),
@@ -3699,10 +3701,52 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 				const plannedEffects = rateLimitHitThisTick
 					? []
 					: planEffects(s, graph, activePolicy, inflight).filter((e) => !stale.has(e.targetKey));
+				const hasBeginQueueTx = plannedEffects.some((e) => e.kind === "begin_queue_transaction");
+				let peekFailed = false;
+				if (
+					hasBeginQueueTx &&
+					Object.values(s.items).length > 0 &&
+					unsettledItems(s).length === 0 &&
+					parseResourcesSilent(s.resources).some(isAcceptanceScopedSpec)
+				) {
+					const peek = await peekActiveResourceHolder(options.dataDir, rootKey, s.resources, isAcceptanceScopedSpec, now());
+					if (!peek.ok) {
+						peekFailed = true;
+						await emit("resource_claim_error", peek.error, s.transit.key, {
+							resources: s.resources,
+						});
+						lastTickUnreadable += 1;
+					} else if (peek.value !== null) {
+						if (seats.size > 0) await options.seatHost.cancelAll("paused for resource");
+						currentlyHeldResourceNames.clear();
+						dynamicHeldByTarget.clear();
+						s = pauseAgenda(s, now(), peek.value.resourceRaw);
+						state = s;
+						await persist(s);
+						await emit(
+							"resource_deferred",
+							`deferred before queue transaction for resource ${peek.value.resourceRaw} (held by ${peek.value.holder})`,
+							s.transit.key,
+							{
+								resource: peek.value.resourceRaw,
+								resourceName: peek.value.resourceName,
+								holder: peek.value.holder,
+							},
+						);
+						exitedForResource = {
+							resourceRaw: peek.value.resourceRaw,
+							holder: peek.value.holder,
+							resources: s.resources,
+							priority: hasBugLabel(graph.rootLabels),
+						};
+						return { ok: true, value: { state: s, exitCode: 0 } };
+					}
+				}
 				const neededSpecs: ResourceSpec[] = [];
 				const seenNeeded = new Set<string>();
 				const resourceGatedEffects = new Set<ConductorEffect>();
 				for (const effect of plannedEffects) {
+					if (peekFailed && effect.kind === "begin_queue_transaction") resourceGatedEffects.add(effect);
 					const matchedSpecs = matchingResourceSpecsForEffect(s.resources, s, effect);
 					if (matchedSpecs.length > 0) resourceGatedEffects.add(effect);
 					for (const spec of matchedSpecs) {
@@ -3714,7 +3758,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 				}
 				const nonReviewSeatEffects = plannedEffects.filter((e) => e.kind === "launch_seat" && e.role !== "review");
 				const reservedNamesForNonReview: string[] = [];
-				let claimFailed = false;
+				let claimFailed = peekFailed;
 				if (nonReviewSeatEffects.length > 0) {
 					const reservedRes = await activeReservedResourceSpecsForRoot(options.dataDir, rootKey, s.resources, now());
 					if (!reservedRes.ok) {

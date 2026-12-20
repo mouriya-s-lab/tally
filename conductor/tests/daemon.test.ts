@@ -24,7 +24,7 @@ import {
 	type TallyNodeSpec,
 	type TransitAssessment,
 } from "../../skills/gh-contract/src/contract/index.ts";
-import { DEFAULT_POLICY } from "../src/domain/dsl.ts";
+import { DEFAULT_POLICY, validateResourceScopesAcrossPool } from "../src/domain/dsl.ts";
 import { parseIssueConductorMeta } from "../src/domain/issue-meta.ts";
 import { initAgenda, initPendingAgenda, parkAgendaForExternalDeps, pauseAgenda, retryAgenda } from "../src/domain/machine.ts";
 import { type ActiveSeat, type ConductorPolicy, EMPTY_LAUNCH } from "../src/domain/types.ts";
@@ -5457,6 +5457,206 @@ for await (const chunk of Bun.stdin.stream()) {
 			const poolEntry = poolAfter.ok ? poolAfter.value.entries.find((e) => e.rootKey === "acme/app#86") : undefined;
 			expect(poolEntry?.status).toBe("paused_for_resource");
 			expect(poolEntry?.pausedForResource).toBe("testbed:acceptance");
+		} finally {
+			await holderLock.value.release();
+		}
+	}, 60_000);
+
+	test("pre-queue-transaction peek defers to paused_for_resource without calling beginTransitTransaction while acceptance resource is held, and proceeds once released", async () => {
+		const rPeek = rig("pre-queue-peek", "push");
+		const holderRef = ref(90);
+		const holderId = agendaIdForRef(holderRef);
+		const holderLock = await acquireAgendaLock(rPeek.dataDir, holderId, refKey(holderRef));
+		expect(holderLock.ok).toBe(true);
+		if (!holderLock.ok) throw new Error("failed to acquire holder lock");
+		try {
+			await enqueuePoolEntry({ dataDir: rPeek.dataDir, reference: refKey(holderRef), resources: ["testbed:acceptance"], now: () => 10 });
+			const holderBase = initPendingAgenda(holderId, refKey(holderRef), 10, EMPTY_LAUNCH, ["testbed:acceptance"]);
+			await saveAgendaState(rPeek.dataDir, {
+				...holderBase,
+				transit: {
+					...holderBase.transit,
+					stage: { kind: "collecting_evidence", target: refKey(holderRef), reasons: ["busy"], nextActions: [] },
+					updatedAt: 10,
+				},
+			});
+
+			const waiterSpec = node(91, { key: "acme/app#91", targetBase: "tree/acme-app-91" });
+			const waiterGraph = standaloneGraph(waiterSpec);
+			let beginCalls = 0;
+			let begun = false;
+			const events1: AgendaEvent[] = [];
+			const port1 = contract({
+				loadGraph: async () => waiterGraph,
+				assessItem: async () => merged(rPeek),
+				assessTransit: async (): Promise<TransitAssessment> =>
+					begun ? { kind: "closed" } : { kind: "needs_queue_begin", prs: [ref(910)], openPrHeads: rPeek.mainSha },
+				beginTransitTransaction: async () => {
+					beginCalls += 1;
+					begun = true;
+				},
+			});
+
+			const run1 = await runAgendaDaemon({
+				rootRef: waiterGraph.root,
+				dataDir: rPeek.dataDir,
+				policy,
+				contract: port1,
+				seatHost: rPeek.seatHost(),
+				resources: ["testbed:acceptance"],
+				log: () => {},
+				onEvent: (ev) => events1.push(ev),
+			});
+			expect(run1.ok).toBe(true);
+			if (!run1.ok) throw new Error(run1.error);
+			expect(run1.value.exitCode).toBe(0);
+			expect(run1.value.state.status).toBe("paused");
+			expect(run1.value.state.pausedForResource).toBe("testbed:acceptance");
+			expect(run1.value.state.transit.runs).toBeNull();
+			expect(beginCalls).toBe(0);
+			expect(
+				events1.some(
+					(e) => e.kind === "resource_deferred" && e.data?.holder === "acme/app#90" && e.data?.resource === "testbed:acceptance",
+				),
+			).toBe(true);
+
+			const poolMid = await loadPoolState(rPeek.dataDir);
+			expect(poolMid.ok).toBe(true);
+			if (!poolMid.ok) throw new Error(poolMid.error);
+			const entry91 = poolMid.value.entries.find((e) => e.rootKey === "acme/app#91");
+			expect(entry91?.status).toBe("paused_for_resource");
+			expect(entry91?.pausedForResource).toBe("testbed:acceptance");
+
+			await saveAgendaState(rPeek.dataDir, {
+				...holderBase,
+				transit: {
+					...holderBase.transit,
+					stage: { kind: "publishing_evidence", target: refKey(holderRef), reason: "ready" },
+					updatedAt: 20,
+				},
+			});
+
+			const run2 = await runAgendaDaemon({
+				rootRef: waiterGraph.root,
+				dataDir: rPeek.dataDir,
+				policy,
+				contract: port1,
+				seatHost: rPeek.seatHost(),
+				resources: ["testbed:acceptance"],
+				log: () => {},
+			});
+			expect(run2.ok).toBe(true);
+			if (!run2.ok) throw new Error(run2.error);
+			expect(run2.value.exitCode).toBe(0);
+			expect(run2.value.state.status).toBe("completed");
+			expect(beginCalls).toBe(1);
+		} finally {
+			await holderLock.value.release();
+		}
+	}, 60_000);
+
+	test("repeated resource deferrals after begin_queue_transaction reset transit.runs and never trigger maxRunsWithoutProgress blocking", async () => {
+		expect(validateResourceScopesAcrossPool(["testbed:acceptance", "testbed:transit"]).ok).toBe(false);
+		const rBackoff = rig("resource-backoff-runs", "push");
+		const holderRef = ref(92);
+		const holderId = agendaIdForRef(holderRef);
+		const holderLock = await acquireAgendaLock(rBackoff.dataDir, holderId, refKey(holderRef));
+		expect(holderLock.ok).toBe(true);
+		if (!holderLock.ok) throw new Error("failed to acquire holder lock");
+		try {
+			await enqueuePoolEntry({ dataDir: rBackoff.dataDir, reference: refKey(holderRef), resources: ["testbed:acceptance"], now: () => 10 });
+			const holderBase = initPendingAgenda(holderId, refKey(holderRef), 10, EMPTY_LAUNCH, ["testbed:acceptance"]);
+			const setHolderBusy = async (busy: boolean, at: number): Promise<void> => {
+				await saveAgendaState(rBackoff.dataDir, {
+					...holderBase,
+					transit: {
+						...holderBase.transit,
+						stage: busy
+							? { kind: "collecting_evidence", target: refKey(holderRef), reasons: ["busy"], nextActions: [] }
+							: { kind: "waiting_items", unmerged: ["acme/app#92"] },
+						updatedAt: at,
+					},
+				});
+			};
+
+			const targetSpec = node(93, { key: "acme/app#93", targetBase: "tree/acme-app-93" });
+			const targetGraph = standaloneGraph(targetSpec);
+			const strictPolicy: ConductorPolicy = { ...policy, maxRunsWithoutProgress: 2 };
+			let totalBegins = 0;
+			let totalReleases = 0;
+
+			for (let round = 1; round <= 4; round += 1) {
+				await setHolderBusy(false, round * 10);
+				let queueBegunThisRound = false;
+				const roundPort = contract({
+					loadGraph: async () => targetGraph,
+					assessItem: async () => merged(rBackoff),
+					assessTransit: async (): Promise<TransitAssessment> =>
+						queueBegunThisRound
+							? {
+									kind: "needs_evidence",
+									target: targetSpec.ref,
+									reasons: ["need evidence"],
+									nextActions: [],
+									check: check(false),
+									openPrHeads: rBackoff.mainSha,
+								}
+							: { kind: "needs_queue_begin", prs: [ref(930)], openPrHeads: rBackoff.mainSha },
+					beginTransitTransaction: async () => {
+						totalBegins += 1;
+						queueBegunThisRound = true;
+						await setHolderBusy(true, round * 10 + 1);
+					},
+					openHeldTransitPrs: async () => (queueBegunThisRound ? [ref(930)] : []),
+					releaseTransitTransaction: async () => {
+						totalReleases += 1;
+						queueBegunThisRound = false;
+					},
+				});
+
+				const res = await runAgendaDaemon({
+					rootRef: targetGraph.root,
+					dataDir: rBackoff.dataDir,
+					policy: strictPolicy,
+					contract: roundPort,
+					seatHost: rBackoff.seatHost(),
+					resources: ["testbed:acceptance"],
+					log: () => {},
+				});
+				expect(res.ok).toBe(true);
+				if (!res.ok) throw new Error(res.error);
+				expect(res.value.exitCode).toBe(0);
+				expect(res.value.state.status).toBe("paused");
+				expect(res.value.state.pausedForResource).toBe("testbed:acceptance");
+				expect(res.value.state.transit.runs).toBeNull();
+			}
+			expect(totalBegins).toBe(4);
+			expect(totalReleases).toBe(4);
+
+			await setHolderBusy(false, 100);
+			let finalBegun = false;
+			const finalPort = contract({
+				loadGraph: async () => targetGraph,
+				assessItem: async () => merged(rBackoff),
+				assessTransit: async (): Promise<TransitAssessment> =>
+					finalBegun ? { kind: "closed" } : { kind: "needs_queue_begin", prs: [ref(930)], openPrHeads: rBackoff.mainSha },
+				beginTransitTransaction: async () => {
+					finalBegun = true;
+				},
+			});
+			const finalRes = await runAgendaDaemon({
+				rootRef: targetGraph.root,
+				dataDir: rBackoff.dataDir,
+				policy: strictPolicy,
+				contract: finalPort,
+				seatHost: rBackoff.seatHost(),
+				resources: ["testbed:acceptance"],
+				log: () => {},
+			});
+			expect(finalRes.ok).toBe(true);
+			if (!finalRes.ok) throw new Error(finalRes.error);
+			expect(finalRes.value.exitCode).toBe(0);
+			expect(finalRes.value.state.status).toBe("completed");
 		} finally {
 			await holderLock.value.release();
 		}

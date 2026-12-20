@@ -788,7 +788,7 @@ export async function scanInFlightRadar(
     }
 
     if (hasLabel(pr.labels, MERGE_QUEUE_LABELS.preparing) && hasLabel(pr.labels, MERGE_QUEUE_LABELS.processing)) {
-      const leaseActivityMs = maxTimestamp(pr.headCommittedAt, pr.latestKeepaliveAt, pr.updatedAt);
+      const leaseActivityMs = maxTimestamp(pr.headCommittedAt, pr.latestKeepaliveAt) ?? parseTimestamp(pr.updatedAt);
       const leaseAge = minutesSince(leaseActivityMs, nowMs);
       if (leaseAge !== null && leaseAge >= leaseMinutes) {
         anomalies.push({

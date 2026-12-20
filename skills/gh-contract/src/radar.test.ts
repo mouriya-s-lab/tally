@@ -128,7 +128,7 @@ describe("ghc radar", () => {
           body: "Tree acme/app#5\n\n## 摘要\nx",
           headRefName: "tree/acme-app-5",
           labels: ["ghc", MERGE_QUEUE_LABELS.preparing, MERGE_QUEUE_LABELS.processing],
-          updatedAt: minsAgo(90),
+          updatedAt: minsAgo(5),
           headCommittedAt: minsAgo(95),
           latestKeepaliveAt: minsAgo(80),
         }),

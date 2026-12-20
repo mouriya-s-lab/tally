@@ -101,7 +101,7 @@ import {
 	markPoolEntryPausedForResource,
 	notifyLauncherPoolTick,
 	type PoolEntry,
-	peekActiveResourceBlocker,
+	peekActiveResourceHolder,
 	resourceWaiters,
 	tryAcquireDynamicResources,
 	tryClaimOrDeferResources,
@@ -3709,7 +3709,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 					unsettledItems(s).length === 0 &&
 					parseResourcesSilent(s.resources).some(isAcceptanceScopedSpec)
 				) {
-					const peek = await peekActiveResourceBlocker(options.dataDir, rootKey, s.resources, isAcceptanceScopedSpec, now());
+					const peek = await peekActiveResourceHolder(options.dataDir, rootKey, s.resources, isAcceptanceScopedSpec, now());
 					if (!peek.ok) {
 						peekFailed = true;
 						await emit("resource_claim_error", peek.error, s.transit.key, {

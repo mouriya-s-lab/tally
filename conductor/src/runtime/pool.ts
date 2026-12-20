@@ -885,7 +885,7 @@ export type ActiveResourceBlocker = {
 	readonly holder: string;
 };
 
-export async function peekActiveResourceBlocker(
+export async function peekActiveResourceHolder(
 	dataDir: string,
 	rootKey: string,
 	resources: readonly string[],
@@ -944,8 +944,6 @@ export async function peekActiveResourceBlocker(
 		return { ok: true, value: null };
 	});
 }
-
-export const peekActiveResourceHolder = peekActiveResourceBlocker;
 
 export function detectPoolDependencyCycles(entries: readonly PoolEntry[]): ReadonlyMap<string, readonly string[]> {
 	const canonicalByLower = new Map<string, string>();

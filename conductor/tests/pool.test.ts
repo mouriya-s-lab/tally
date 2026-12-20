@@ -20,7 +20,6 @@ import {
 	type PoolSpawnOptions,
 	parsePoolState,
 	parseResourceSpec,
-	peekActiveResourceBlocker,
 	peekActiveResourceHolder,
 	poolFilePath,
 	reconcilePool,
@@ -2846,9 +2845,8 @@ describe("pool dependency cycle detection and read-only resource peek", () => {
 		}
 	});
 
-	test("peekActiveResourceBlocker reports active holders and reservations without mutating pool.json", async () => {
+	test("peekActiveResourceHolder reports active holders and reservations without mutating pool.json", async () => {
 		const dataDir = dir("peek-active-resource");
-		expect(peekActiveResourceHolder).toBe(peekActiveResourceBlocker);
 		await setPoolMaxParallel({ dataDir, maxParallel: 3, now: () => 10 });
 		await enqueuePoolEntry({ dataDir, reference: "acme/app#10", resources: ["testbed:acceptance", "gpu"], now: () => 20 });
 		await enqueuePoolEntry({ dataDir, reference: "acme/app#11", resources: ["testbed:acceptance", "gpu"], now: () => 25 });
@@ -2870,13 +2868,13 @@ describe("pool dependency cycle detection and read-only resource peek", () => {
 
 			const beforeRaw = await Bun.file(poolFilePath(dataDir)).text();
 
-			const peekAcc = await peekActiveResourceBlocker(dataDir, "acme/app#11", ["gpu", "testbed:acceptance"], isAcceptanceScopedSpec, 40);
+			const peekAcc = await peekActiveResourceHolder(dataDir, "acme/app#11", ["gpu", "testbed:acceptance"], isAcceptanceScopedSpec, 40);
 			expect(peekAcc).toEqual({
 				ok: true,
 				value: { resourceRaw: "testbed:acceptance", resourceName: "testbed", holder: "acme/app#10" },
 			});
 
-			const peekSelf = await peekActiveResourceBlocker(dataDir, "acme/app#10", ["testbed:acceptance"], isAcceptanceScopedSpec, 40);
+			const peekSelf = await peekActiveResourceHolder(dataDir, "acme/app#10", ["testbed:acceptance"], isAcceptanceScopedSpec, 40);
 			expect(peekSelf).toEqual({ ok: true, value: null });
 
 			const afterRaw = await Bun.file(poolFilePath(dataDir)).text();
@@ -2890,10 +2888,10 @@ describe("pool dependency cycle detection and read-only resource peek", () => {
 					50,
 				),
 			);
-			const peekPostAcc = await peekActiveResourceBlocker(dataDir, "acme/app#11", ["testbed:acceptance"], isAcceptanceScopedSpec, 60);
+			const peekPostAcc = await peekActiveResourceHolder(dataDir, "acme/app#11", ["testbed:acceptance"], isAcceptanceScopedSpec, 60);
 			expect(peekPostAcc).toEqual({ ok: true, value: null });
 
-			const peekWhole = await peekActiveResourceBlocker(dataDir, "acme/app#11", ["gpu"], undefined, 60);
+			const peekWhole = await peekActiveResourceHolder(dataDir, "acme/app#11", ["gpu"], undefined, 60);
 			expect(peekWhole).toEqual({
 				ok: true,
 				value: { resourceRaw: "gpu", resourceName: "gpu", holder: "acme/app#10" },

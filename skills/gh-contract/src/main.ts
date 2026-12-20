@@ -29,7 +29,9 @@ import { EnvError, UsageError } from "./proc.ts";
 import { createManagedIssue } from "./contract/probe.ts";
 import { parseRefArg, parseRepo, refKey } from "./ref.ts";
 import { ROLES, type Role, SCENES, type Scene, SHAPES, type Shape } from "./model.ts";
+import { DEFAULT_LEASE_MINUTES, DEFAULT_STALE_MINUTES, type RadarReport, scanInFlightRadar } from "./radar.ts";
 import { commitCommand, createCommand, publishCommand, sessionFromEnv } from "./scene.ts";
+import { collectDeliveryStats, DEFAULT_STATS_SINCE, type DeliveryStatsReport } from "./stats.ts";
 import { renderTemplate, type TemplateSpec } from "./template.ts";
 
 const HELP = `ghc — GitHub issue/PR 内容契约
@@ -74,6 +76,10 @@ const HELP = `ghc — GitHub issue/PR 内容契约
                                               带 ghc 标签的交付 PR 需要 --issue <ref> 并合入中转分支；未打 ghc 标签的 PR 跳过契约检查，仅托管合并（默认分支按队列或直合）
   ghc land <中转根> --tree [--timeout SEC] [--json]
                                               核对中转根合并前提后，交由仓库 merge queue（原生 / 标签队列）或直接末步 rebase+等检查+squash 合入默认分支，读回中转根与全部 sub-issue CLOSED
+  ghc radar [--owner <o>]... [--repo <o/r>]... [--stale-minutes N] [--lease-minutes N] [--conductor-dir DIR] [--fail-on-stall] [--json]
+                                              跨仓扫描开放的 ghc issue 与 ghc / tree/* PR，检出孤儿中转 PR、冲突、失败/排队检查、退队、租约临近过期与悬空根单
+  ghc stats [--owner <o>]... [--repo <o/r>]... [--since <Nd|Nh|ISO>] [--conductor-dir DIR] [--json]
+                                              汇总时间窗内的双轨交付吞吐、周期分位数、返工计数及可选本地 conductor 历史台账
 
 <ref> 写 owner/repo#N 或 github.com 链接。退出码：0 通过，1 检查未通过，2 用法或环境错误（--json 输出统一 JSON 到 stdout）。`;
 
@@ -231,6 +237,14 @@ issue 的 --checkout 是现场包对比用的已有检出（可多个）；PR �
 带 ghc 标签的交付 PR：需要 --issue <ref>，rebase 到中转分支、不等检查、squash 合入中转分支，读回 MERGED。
 未打 ghc 标签的 PR：不需要 --issue，跳过全部契约检查，仅托管合并（指向默认分支时按仓库 merge queue 或 rebase+等检查+squash 落盘；非默认分支直接 rebase+squash）。
 --tree：核对合并前提与验收证据后，交由仓库 merge queue（原生 merge queue / merge-queue 标签队列）入队等待合入，无队列时执行末步 rebase（u0 不变时不重采证据）、等检查与 squash 合入默认分支，最后读回中转根与全部 sub-issue CLOSED。`,
+  radar: `用法：
+  ghc radar [--owner <o>]... [--repo <o/r>]... [--stale-minutes <N>] [--lease-minutes <N>] [--conductor-dir <DIR>] [--fail-on-stall] [--json]
+跨指定 --owner / --repo（均省略时默认当前 git 仓库 origin）扫描开放的 ghc issue 与 ghc / tree/* PR，识别 7 类停滞/悬空异常：orphan_transit_pr、conflicting_pr、failed_or_cancelled_checks、queued_check_stalled、queue_action_required、queue_lease_expiring、dangling_open_issue。
+可选只读参考 --conductor-dir（默认 \${XDG_STATE_HOME:-~/.local/state}/tally-conductor）判断本地是否有活跃 conductor 守护进程；GitHub 开关状态始终以 GitHub 为权威源。默认阈值 --stale-minutes 60、--lease-minutes 75。默认退出 0；传 --fail-on-stall 且检出异常时退出 1。`,
+  stats: `用法：
+  ghc stats [--owner <o>]... [--repo <o/r>]... [--since <Nd|Nh|ISO>] [--conductor-dir <DIR>] [--json]
+按 --since 时间窗（默认 14d，支持 Nd / Nh / Nm / Nw 或 ISO-8601 时间）从 GitHub 权威源汇总目标仓库/组织下的受管根单关闭数、交付 PR 合并数、中转 PR 合并数、当前在途积压数、根单与中转 PR 周期中位数/P90，以及 diff 审查 FAIL、证据审查 FAIL、merge-queue:conflict 与 merge-queue:evicted 返工计数。
+当 --conductor-dir（默认 \${XDG_STATE_HOME:-~/.local/state}/tally-conductor）下的 history.jsonl 存在时，按时间窗与仓库范围去重汇总本地 conductor 终态、阶段耗时与席位 token/cost。`,
 };
 
 function helpTextFor(argv: readonly string[]): string | null {
@@ -799,9 +813,129 @@ async function main(argv: readonly string[], json: boolean): Promise<number> {
         json,
       });
     }
+    case "radar": {
+      const f = parseFlags(
+        tailArgs(sub, rest),
+        ["--owner", "--repo", "--stale-minutes", "--lease-minutes", "--conductor-dir"],
+        ["--fail-on-stall"],
+      );
+      ensureMaxPositional(f, 0, "radar");
+      const rawStale = one(f, "--stale-minutes");
+      const staleMinutes = rawStale === null ? DEFAULT_STALE_MINUTES : Number(rawStale);
+      if (!Number.isFinite(staleMinutes) || staleMinutes <= 0) throw new UsageError("--stale-minutes 必须是正数分钟");
+      const rawLease = one(f, "--lease-minutes");
+      const leaseMinutes = rawLease === null ? DEFAULT_LEASE_MINUTES : Number(rawLease);
+      if (!Number.isFinite(leaseMinutes) || leaseMinutes <= 0) throw new UsageError("--lease-minutes 必须是正数分钟");
+      const failOnStall = f.bools.has("--fail-on-stall");
+      const conductorDir = one(f, "--conductor-dir");
+      const report = await scanInFlightRadar({
+        owners: f.values.get("--owner") ?? [],
+        repos: f.values.get("--repo") ?? [],
+        staleMinutes,
+        leaseMinutes,
+        ...(conductorDir !== null ? { conductorDir } : {}),
+      });
+      return emitRadarOutput(report, failOnStall, json);
+    }
+    case "stats": {
+      const f = parseFlags(
+        tailArgs(sub, rest),
+        ["--owner", "--repo", "--since", "--conductor-dir"],
+        [],
+      );
+      ensureMaxPositional(f, 0, "stats");
+      const conductorDir = one(f, "--conductor-dir");
+      const report = await collectDeliveryStats({
+        owners: f.values.get("--owner") ?? [],
+        repos: f.values.get("--repo") ?? [],
+        since: one(f, "--since") ?? DEFAULT_STATS_SINCE,
+        ...(conductorDir !== null ? { conductorDir } : {}),
+      });
+      return emitStatsOutput(report, json);
+    }
     default:
       throw new UsageError(`未知命令 ${cmd}；运行 ghc help 查看用法`);
   }
+}
+
+function emitRadarOutput(report: RadarReport, failOnStall: boolean, json: boolean): number {
+  const hasAnomalies = report.anomalies.length > 0;
+  const failed = failOnStall && hasAnomalies;
+  const status: CommandStatus = !hasAnomalies ? "pass" : failed ? "fail" : "warn";
+  const summary = hasAnomalies
+    ? `扫描 ${report.repos.length} 个仓库（open 受管 issue ${report.openManagedIssues}，PR ${report.openManagedPrs}）：检出 ${report.anomalies.length} 条在途异常`
+    : `扫描 ${report.repos.length} 个仓库（open 受管 issue ${report.openManagedIssues}，PR ${report.openManagedPrs}）：无停滞或悬空异常`;
+  const anomalyLines = report.anomalies.map((a) => `[${a.kind}] ${a.ref}: ${a.summary}`);
+  const nextSteps = hasAnomalies
+    ? ["按异常条目排查对应 PR/issue（冲突、失败检查、队列退队、租约续期或清理孤儿中转 PR）"]
+    : [];
+  if (json) {
+    writeJson({
+      ok: !failed,
+      command: "radar",
+      status,
+      summary,
+      reasons: failed ? anomalyLines : [],
+      warnings: !failed && hasAnomalies ? anomalyLines : [],
+      nextSteps,
+      data: report,
+    });
+    return failed ? 1 : 0;
+  }
+  process.stdout.write(`${summary}\n`);
+  if (report.activeConductorRoots.length > 0) {
+    process.stdout.write(`活跃本地 conductor：${report.activeConductorRoots.join(", ")}\n`);
+  }
+  for (const a of report.anomalies) {
+    const age = a.ageMinutes === null ? "-" : `${a.ageMinutes}m`;
+    process.stdout.write(`[${a.kind}]\t${a.ref}\t${age}\t${a.summary}\t${a.url}\n`);
+  }
+  for (const step of nextSteps) process.stdout.write(`下一步：${step}\n`);
+  return failed ? 1 : 0;
+}
+
+function formatMinutesPair(median: number | null, p90: number | null): string {
+  if (median === null && p90 === null) return "-";
+  return `median ${median ?? "-"}m / p90 ${p90 ?? "-"}m`;
+}
+
+function emitStatsOutput(report: DeliveryStatsReport, json: boolean): number {
+  const t = report.totals;
+  const summary = `统计 ${report.repos.length} 个仓库（自 ${report.since}）：关闭根单 ${t.rootsClosed}，合入交付 PR ${t.deliveryPrsMerged}，合入中转 PR ${t.transitPrsMerged}，在途积压根单 ${t.openBacklogRoots} / PR ${t.openInFlightPrs}`;
+  if (json) {
+    writeJson({
+      ok: true,
+      command: "stats",
+      status: "pass",
+      summary,
+      reasons: [],
+      warnings: [],
+      nextSteps: [],
+      data: report,
+    });
+    return 0;
+  }
+  process.stdout.write(`${summary}\n`);
+  process.stdout.write(
+    `周期：根单 ${formatMinutesPair(t.rootLeadTime.medianMinutes, t.rootLeadTime.p90Minutes)}（n=${t.rootLeadTime.count}）；中转 PR ${formatMinutesPair(t.transitCycleTime.medianMinutes, t.transitCycleTime.p90Minutes)}（n=${t.transitCycleTime.count}）\n`,
+  );
+  process.stdout.write(
+    `返工：diff FAIL ${t.rework.diffReviewFails}，evidence FAIL ${t.rework.evidenceReviewFails}，队列冲突 ${t.rework.queueConflicts}，队列退队 ${t.rework.queueEvictions}\n`,
+  );
+  for (const r of report.byRepo) {
+    process.stdout.write(
+      `  ${r.repo}\trootsClosed=${r.rootsClosed}\tdeliveryMerged=${r.deliveryPrsMerged}\ttransitMerged=${r.transitPrsMerged}\topenRoots=${r.openBacklogRoots}\topenPrs=${r.openInFlightPrs}\tdiffFail=${r.rework.diffReviewFails}\tevFail=${r.rework.evidenceReviewFails}\tconflict=${r.rework.queueConflicts}\tevict=${r.rework.queueEvictions}\n`,
+    );
+  }
+  if (report.conductorTelemetry.available) {
+    const c = report.conductorTelemetry;
+    process.stdout.write(
+      `本地 conductor 台账：${c.records} 条（completed=${c.outcomes.completed}, blocked=${c.outcomes.blocked}, awaiting_human=${c.outcomes.awaiting_human}, stopped=${c.outcomes.stopped}），tokens=${c.tokens.totalTokens}，cost=$${c.tokens.costUsd}\n`,
+    );
+  } else {
+    process.stdout.write("本地 conductor 台账：未发现 history.jsonl（仅输出 GitHub 权威统计）\n");
+  }
+  return 0;
 }
 
 const rawArgs = process.argv.slice(2);

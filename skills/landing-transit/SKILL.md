@@ -11,8 +11,8 @@ description: 中转分支收口路由：中转根（单个 issue 或 Issue 树�
 |---|---|---|
 | 1. 开中转 PR 并按全序取锁对齐 | 每个涉及的 repo 有一个带 `ghc` 的 open 中转 PR，`ghc lint <中转 PR>` 退出 0；常规标签队列仓库已按规范小写名升序依次拿到 `merge-queue: processing` + `merge-queue: preparing` 事务锁、完成自动 rebase 或锁内解冲突，且 `behind_by == 0`、可合并缓存已稳定；单仓独立 `bug` 根跳过 `preparing` 取锁，直接无锁进入步骤 2 | 下节模板与队列事务 |
 | 2. 锁内 CI 转绿 | 全部中转 PR 在当前 HEAD 上的非 `evidence/` 检查全部 success | [ci.md](references/ci.md) |
-| 3. 锁内采证 | 验收目标 `ghc ev check` 退出 0 且已 `ghc ev publish`（无需证据包的情形见细则） | [evidence.md](references/evidence.md) |
-| 4. 锁内证据审查 | 不继承采证上下文的只读审者审查最新证据包，`ghc gate list <中转 PR\|总体验收 issue>` 显示绑定它的结论为 `PASS`；`FAIL` 回步骤 3 按结论重采重发；未发证据包时跳过 | `../review-pr/references/evidence.md` |
+| 3. 锁内采证 | 每条记录带提出者的真实操作自证，验收目标 `ghc ev check` 退出 0 且已 `ghc ev publish`（无需证据包的情形见细则） | [evidence.md](references/evidence.md) |
+| 4. 锁内证据审查 | 发布证据包的会话在同一任务内派出未参与实现与采证的只读审者（采证者与布置采证的会话不得自己下结论）审查最新证据包，`ghc gate list <中转 PR\|总体验收 issue>` 显示绑定它的结论为 `PASS`；`FAIL` 回步骤 3 按结论重采重发；未发证据包时跳过 | `../review-pr/references/evidence.md` |
 | 5. 续期并突发提交落盘 | `ghc land <中转根> --tree` 先落盘 `direct` 仓、续期临近过期租约、突发提交全部标签仓事务（或入原生队列）并读回中转根与全部 sub-issue `CLOSED` | 末节 |
 
 ## 中转 PR 模板与队列事务

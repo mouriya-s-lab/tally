@@ -131,7 +131,14 @@ describe("seat tool dispatch", () => {
 		});
 		expect((await dispatchSeatTool("tally_verdict", { result: "PASS", body: "x" }, "deliver", handlers)).ok).toBe(false);
 		expect(
-			(await dispatchSeatTool("tally_record_evidence", { results: [1], shows: "s", quotes: ["q"], command: "c" }, "review", handlers)).ok,
+			(
+				await dispatchSeatTool(
+					"tally_record_evidence",
+					{ results: [1], shows: "s", operated: "o", quotes: ["q"], command: "c" },
+					"review",
+					handlers,
+				)
+			).ok,
 		).toBe(false);
 		expect((await dispatchSeatTool("tally_open_pr", { title: "t", body: "b" }, "review", handlers)).ok).toBe(false);
 		expect((await dispatchSeatTool("tally_open_pr", { title: "t", body: "b" }, "ci_fix", handlers)).ok).toBe(false);
@@ -188,8 +195,18 @@ describe("seat tool dispatch", () => {
 		expect((await dispatchSeatTool("tally_verdict", { result: "MAYBE", body: "x" }, "review", handlers)).ok).toBe(false);
 		expect((await dispatchSeatTool("tally_submit", { summary: "x", pr: "not-a-ref" }, "deliver", handlers)).ok).toBe(false);
 		expect(
-			(await dispatchSeatTool("tally_record_evidence", { results: [1], shows: "s", quotes: [], command: "c" }, "acceptance", handlers)).ok,
+			(
+				await dispatchSeatTool(
+					"tally_record_evidence",
+					{ results: [1], shows: "s", operated: "o", quotes: [], command: "c" },
+					"acceptance",
+					handlers,
+				)
+			).ok,
 		).toBe(false);
+		expect(
+			await dispatchSeatTool("tally_record_evidence", { results: [1], shows: "s", quotes: ["q"], command: "c" }, "acceptance", handlers),
+		).toMatchObject({ ok: false, error: expect.stringContaining("operated") });
 		expect((await dispatchSeatTool("tally_open_pr", { title: "", body: "b" }, "deliver", handlers)).ok).toBe(false);
 		expect((await dispatchSeatTool("tally_file_issue", { title: "t", body: "b", repo: "invalid" }, "ci_fix", handlers)).ok).toBe(false);
 		expect((await dispatchSeatTool("tally_file_upstream_issue", { title: "t", body: "b", resources: [] }, "deliver", handlers)).ok).toBe(

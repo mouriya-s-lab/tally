@@ -149,7 +149,16 @@ function plan(scenario: FakeScenario, role: FakeRole, cwd: string, argv: readonl
 			return {
 				kind: "calls",
 				calls: [
-					{ tool: "tally_record_evidence", args: { results: [1], shows: "transit head", quotes: ["a"], command: "git rev-parse HEAD" } },
+					{
+						tool: "tally_record_evidence",
+						args: {
+							results: [1],
+							shows: "transit head",
+							operated: "ran git in the seat shell",
+							quotes: ["a"],
+							command: "git rev-parse HEAD",
+						},
+					},
 					{ tool: "tally_submit", args: { summary: "accepted" } },
 				],
 			};

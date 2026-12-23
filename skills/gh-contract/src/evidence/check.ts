@@ -243,6 +243,9 @@ async function judge(
       reason: r.capture.completion.kind === "timeout" ? `命令超时（${r.capture.completion.seconds}s）` : `命令被信号 ${r.capture.completion.signal} 终止`,
     };
   }
+  if (r.operated === null) {
+    return { kind: "invalid", reason: "记录没有真实操作自证：真实操作后用 --operated 写明自证重新采集" };
+  }
   if (r.capture.kind === "run" && r.capture.quotes.length === 0) {
     return { kind: "invalid", reason: "记录没有引文：用 --quote 引用输出里能看出结果的原文重新采集" };
   }
@@ -435,7 +438,7 @@ function testStateOf(checks: readonly Check[]): TestState {
 function captureHint(issueRef: string, outcomeId: number, face: Face, kind: Kind, rule: StepRule, totalFaces: number, totalSteps: number): string {
   const faceFlag = totalFaces > 1 ? ` --face ${face}` : "";
   const stepFlag = totalSteps > 1 ? ` --step ${rule.step}` : "";
-  const flags = `--result ${outcomeId}${faceFlag} --kind ${kind}${stepFlag} --shows "<reviewer 能看出什么>"`;
+  const flags = `--result ${outcomeId}${faceFlag} --kind ${kind}${stepFlag} --shows "<reviewer 能看出什么>" --operated "<谁在哪个真实入口亲手做了什么、看到什么，记录里哪处能证明>"`;
   return rule.needsImage
     ? `ghc ev attach ${issueRef} ${flags} <真实会话截图>`
     : `ghc ev run ${issueRef} ${flags} --quote "<输出里能看出结果的原文>" -- <经真实入口的观察>`;

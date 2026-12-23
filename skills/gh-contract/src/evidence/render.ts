@@ -195,6 +195,7 @@ function renderOutcome(x: OutcomeStatus): string[] {
         if (st.kind === "linked") {
           const head = st.record.checkouts[0]?.head.slice(0, 7) ?? "?";
           out.push(`- **${s.rule.step}**（\`${head}\`，记录 \`${st.record.id}\`）看点：${st.record.shows.replace(/\n/g, " ")}`);
+          if (st.record.operated !== null) out.push(`  - 真实操作自证：${st.record.operated.replace(/\n/g, " ")}`);
           if (st.record.capture.kind === "run") {
             for (const q of st.record.capture.quotes) out.push(...q.split("\n").map((line) => `  > ${line}`), "");
           }

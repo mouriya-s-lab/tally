@@ -52,6 +52,7 @@ export type EvidenceRecord = {
   readonly step: Step;
   /** What a reviewer can read off this record, in the collector's words. */
   readonly shows: string;
+  readonly operated: string | null;
   readonly capture: Capture;
   readonly startedAt: string;
   readonly endedAt: string;
@@ -156,6 +157,7 @@ export function parseRecord(v: unknown): EvidenceRecord {
   if (!isFace(face)) throw new Error(`record: unknown face ${face}`);
   const kind = str(field(o, "kind"), "record.kind");
   if (!isKind(kind)) throw new Error(`record: unknown kind ${kind}`);
+  const operated = field(o, "operated");
   return {
     id: str(field(o, "id"), "record.id"),
     issue: str(field(o, "issue"), "record.issue"),
@@ -167,6 +169,7 @@ export function parseRecord(v: unknown): EvidenceRecord {
     kind,
     step,
     shows: str(field(o, "shows"), "record.shows"),
+    operated: operated === undefined ? null : strOrNull(operated, "record.operated"),
     capture: parseCapture(obj(field(o, "capture"), "capture")),
     startedAt: str(field(o, "startedAt"), "record.startedAt"),
     endedAt: str(field(o, "endedAt"), "record.endedAt"),

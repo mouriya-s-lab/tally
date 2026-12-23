@@ -53,9 +53,9 @@ const HELP = `ghc — GitHub issue/PR 内容契约
   ghc lint --dir <草稿目录> [--repo owner/repo] [--json]
                                               发布前离线检查一棵树：root.md + 每个 child 一个 <名字>.md，用 {名字} 互相引用
   ghc ev plan <issue> [--json]                列出该 issue 要采集的证据
-  ghc ev run <issue> --result N[,M] --shows "<看点>" --quote "<输出原文>"... [--face F] [--kind 改|新|删|保持] [--step S]
+  ghc ev run <issue> --result N[,M] --shows "<看点>" --operated "<真实操作自证>" --quote "<输出原文>"... [--face F] [--kind 改|新|删|保持] [--step S]
              [--artifacts DIR] [--checkout PATH]... [--timeout SEC] [--json] -- <command>
-  ghc ev attach <issue> --result N[,M] --shows "<看点>" [--face F] [--kind 改|新|删|保持] [--step S] [--checkout PATH]... [--json] <image|dir>...
+  ghc ev attach <issue> --result N[,M] --shows "<看点>" --operated "<真实操作自证>" [--face F] [--kind 改|新|删|保持] [--step S] [--checkout PATH]... [--json] <image|dir>...
   ghc ev check <issue|中转 PR> [--checkout PATH] [--json]
                                               证据是否齐全（issue：对当前检出 HEAD；中转 PR：对其 HEAD）
   ghc ev replay <issue|中转 PR> [--stale-only] [--checkout PATH] [--timeout SEC] [--json]
@@ -125,7 +125,7 @@ function resultsOf(f: Flags): number[] {
   });
 }
 
-const CAPTURE_FLAGS = ["--result", "--face", "--kind", "--step", "--shows", "--quote", "--checkout"];
+const CAPTURE_FLAGS = ["--result", "--face", "--kind", "--step", "--shows", "--operated", "--quote", "--checkout"];
 
 function captureOptions(f: Flags) {
   return {
@@ -135,6 +135,7 @@ function captureOptions(f: Flags) {
     kind: one(f, "--kind"),
     step: one(f, "--step"),
     shows: one(f, "--shows"),
+    operated: one(f, "--operated"),
     quotes: f.values.get("--quote") ?? [],
     checkouts: f.values.get("--checkout") ?? [],
   };
@@ -197,17 +198,17 @@ issue 的 --checkout 是现场包对比用的已有检出（可多个）；PR �
   ghc lint --dir <草稿目录> [--repo owner/repo] [--json]`,
   ev: `用法：
   ghc ev plan <issue> [--json]
-  ghc ev run <issue> --result N[,M] --shows "<看点>" --quote "<输出原文>"... [--face F] [--kind 改|新|删|保持] [--step S] [--artifacts DIR] [--checkout PATH]... [--timeout SEC] [--json] -- <command>
-  ghc ev attach <issue> --result N[,M] --shows "<看点>" [--face F] [--kind 改|新|删|保持] [--step S] [--checkout PATH]... [--json] <image|dir>...
+  ghc ev run <issue> --result N[,M] --shows "<看点>" --operated "<真实操作自证>" --quote "<输出原文>"... [--face F] [--kind 改|新|删|保持] [--step S] [--artifacts DIR] [--checkout PATH]... [--timeout SEC] [--json] -- <command>
+  ghc ev attach <issue> --result N[,M] --shows "<看点>" --operated "<真实操作自证>" [--face F] [--kind 改|新|删|保持] [--step S] [--checkout PATH]... [--json] <image|dir>...
   ghc ev check <issue|中转 PR> [--checkout PATH] [--json]
   ghc ev replay <issue|中转 PR> [--stale-only] [--checkout PATH] [--timeout SEC] [--json]
   ghc ev publish <中转 PR|总体验收 issue> [--json]`,
   "ev plan": `用法：ghc ev plan <issue> [--json]
 列出每条预期结果的类型、证明面、模板与步骤。`,
-  "ev run": `用法：ghc ev run <issue> --result N[,M] --shows "<看点>" --quote "<输出原文>"... [--face F] [--kind 改|新|删|保持] [--step S] [--artifacts DIR] [--checkout PATH]... [--timeout SEC] [--json] -- <command>
-执行命令并保存证据记录；--quote 必须原样出现在输出里，多结果类型不同时分开采集或显式 --kind。`,
-  "ev attach": `用法：ghc ev attach <issue> --result N[,M] --shows "<看点>" [--face F] [--kind 改|新|删|保持] [--step S] [--checkout PATH]... [--json] <image|dir>...
-把截图或媒体目录作为证据记录保存（gui 面常用 --step after）。`,
+  "ev run": `用法：ghc ev run <issue> --result N[,M] --shows "<看点>" --operated "<真实操作自证>" --quote "<输出原文>"... [--face F] [--kind 改|新|删|保持] [--step S] [--artifacts DIR] [--checkout PATH]... [--timeout SEC] [--json] -- <command>
+执行命令并保存证据记录；--operated 写明谁在哪个真实入口亲手做了什么、看到什么，以及这条记录里哪处能证明；--quote 必须原样出现在输出里，多结果类型不同时分开采集或显式 --kind。`,
+  "ev attach": `用法：ghc ev attach <issue> --result N[,M] --shows "<看点>" --operated "<真实操作自证>" [--face F] [--kind 改|新|删|保持] [--step S] [--checkout PATH]... [--json] <image|dir>...
+把截图或媒体目录作为证据记录保存（gui 面常用 --step after）；--operated 写明谁在哪个真实入口亲手做了什么、看到什么，以及截图里哪处能证明。`,
   "ev check": `用法：ghc ev check <issue|中转 PR> [--checkout PATH] [--json]
 检查证据是否齐全（issue 对当前检出 HEAD；中转 PR 对其 HEAD），逐条报告 linked / stale / invalid / missing。`,
   "ev replay": `用法：ghc ev replay <issue|中转 PR> [--stale-only] [--checkout PATH] [--timeout SEC] [--json]
@@ -508,7 +509,7 @@ async function main(argv: readonly string[], json: boolean): Promise<number> {
           const f = parseFlags(rest, [...CAPTURE_FLAGS, "--artifacts", "--timeout"], []);
           if (f.positional.length > 1) {
             throw new UsageError(`多余的位置参数「${f.positional.slice(1).join(" ")}」：要执行的命令必须放在 -- 之后`, {
-              nextSteps: ['用法：ghc ev run <issue> --result N --shows "<看点>" --quote "<输出原文>" -- <command>'],
+              nextSteps: ['用法：ghc ev run <issue> --result N --shows "<看点>" --operated "<真实操作自证>" --quote "<输出原文>" -- <command>'],
             });
           }
           const t = one(f, "--timeout");

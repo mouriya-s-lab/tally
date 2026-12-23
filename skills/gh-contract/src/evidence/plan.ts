@@ -103,7 +103,7 @@ export async function evPlan(
         ordered: req.ordered,
         steps: req.steps.map((s) => {
           const where = integration ? "在包含全部 child 合并提交的检出上" : "在当前 HEAD 的干净检出上";
-          const flags = `--result ${o.id}${faceFlag ? ` --face ${face}` : ""}${req.steps.length > 1 ? ` --step ${s.step}` : ""} --shows "<reviewer 能看出什么>"`;
+          const flags = `--result ${o.id}${faceFlag ? ` --face ${face}` : ""}${req.steps.length > 1 ? ` --step ${s.step}` : ""} --shows "<reviewer 能看出什么>" --operated "<谁在哪个真实入口亲手做了什么、看到什么，记录里哪处能证明>"`;
           const commandHint = s.needsImage
             ? `ghc ev attach ${refKey(ref)} ${flags} <真实会话里截的图>`
             : `ghc ev run ${refKey(ref)} ${flags} --quote "<输出里能看出结果的原文>" -- <经真实入口的观察>`;

@@ -24,6 +24,7 @@ export type CaptureOptions = {
   readonly kind: string | null;
   readonly step: string | null;
   readonly shows: string | null;
+  readonly operated: string | null;
   readonly quotes: readonly string[];
   readonly checkouts: readonly string[];
 };
@@ -35,6 +36,7 @@ type Target = {
   readonly kind: Kind;
   readonly step: Step;
   readonly shows: string;
+  readonly operated: string;
   /** The transit root whose transit branch is the target base; null for an independent or integration issue. */
   readonly root: Ref | null;
   readonly expectedRepo: Repo | null;
@@ -66,6 +68,10 @@ async function resolveTarget(o: CaptureOptions, issueData: IssueData): Promise<T
   });
   const shows = o.shows?.trim() ?? "";
   if (shows === "") throw new UsageError("缺少 --shows：用一句话写明 reviewer 能从这条证据里看出什么");
+  const operated = o.operated?.trim() ?? "";
+  if (operated === "") {
+    throw new UsageError("缺少 --operated：提出者自证这是真实操作，写明谁在哪个真实入口亲手做了什么、看到什么，以及这条记录里哪一处能证明");
+  }
   if (body.scope.faces.length === 0) {
     throw new UsageError(`${refKey(o.issue)} 的「## 影响范围」没有声明任何有效面`, {
       nextSteps: [`修复 issue 正文后运行 ghc lint ${refKey(o.issue)}`],
@@ -106,7 +112,7 @@ async function resolveTarget(o: CaptureOptions, issueData: IssueData): Promise<T
   }
   const root = body.kind === "integration" ? null : issueData.parent;
   const expectedRepo = body.kind === "integration" ? null : codeRepo(issueData.body, o.issue.repo);
-  return { body, outcomes, face, kind, step, shows, root, expectedRepo };
+  return { body, outcomes, face, kind, step, shows, operated, root, expectedRepo };
 }
 
 type Opened = { readonly co: Checkout; readonly head: string };
@@ -383,10 +389,10 @@ export type RunOptions = CaptureOptions & {
 export async function evRun(o: RunOptions, deps: CaptureDeps = LIVE_CAPTURE): Promise<number> {
   const issueData = await deps.getIssue(o.issue);
   if (!hasGhcLabel(issueData.labels)) return reportUnlabeledEvidenceSkip("ev run", o.issue, "Issue", o.json === true);
-  if (o.argv.length === 0) throw new UsageError('缺少要执行的命令：ghc ev run <issue> --result N --shows "<看点>" --quote "<输出原文>" [--step S] -- <command>');
+  if (o.argv.length === 0) throw new UsageError('缺少要执行的命令：ghc ev run <issue> --result N --shows "<看点>" --operated "<真实操作自证>" --quote "<输出原文>" [--step S] -- <command>');
   if (o.quotes.length === 0) {
     throw new UsageError('缺少 --quote：从命令输出里原样引用能看出结果的那一段（可重复），ghc 会核对它确实出现在输出里', {
-      nextSteps: ['用法：ghc ev run <issue> --result N --shows "<看点>" --quote "<输出原文>" -- <command>'],
+      nextSteps: ['用法：ghc ev run <issue> --result N --shows "<看点>" --operated "<真实操作自证>" --quote "<输出原文>" -- <command>'],
     });
   }
   const t = await resolveTarget(o, issueData);
@@ -447,6 +453,7 @@ export async function evRun(o: RunOptions, deps: CaptureDeps = LIVE_CAPTURE): Pr
   const secretHits = [
     ...scanSecrets("command", command),
     ...scanSecrets("shows", t.shows),
+    ...scanSecrets("operated", t.operated),
     ...scanSecrets("quotes", o.quotes.join("\n")),
     ...scanSecrets("stdout", stdoutText),
     ...scanSecrets("stderr", stderrText),
@@ -526,6 +533,7 @@ export async function evRun(o: RunOptions, deps: CaptureDeps = LIVE_CAPTURE): Pr
     kind: t.kind,
     step: t.step,
     shows: t.shows,
+    operated: t.operated,
     capture: { kind: "run", command, shell, cwd, completion, stdoutLines, stderrLines, quotes: o.quotes },
     startedAt,
     endedAt,
@@ -579,11 +587,11 @@ export async function evAttach(o: AttachOptions, deps: CaptureDeps = LIVE_CAPTUR
   if (!hasGhcLabel(issueData.labels)) return reportUnlabeledEvidenceSkip("ev attach", o.issue, "Issue", o.json === true);
   if (o.quotes.length > 0) throw new UsageError("ghc ev attach 登记截图，不写 --quote：图里能看出什么写在 --shows");
   const t = await resolveTarget(o, issueData);
-  const attachSecrets = scanSecrets("shows", t.shows);
+  const attachSecrets = [...scanSecrets("shows", t.shows), ...scanSecrets("operated", t.operated)];
   if (attachSecrets.length > 0) {
     throw new UsageError(`发现 ${attachSecrets.length} 处疑似凭据，已拒绝登记附件`, {
       diagnostics: attachSecrets.map((h) => `疑似凭据（${h.kind}）在 ${h.where} 第 ${h.line} 行`),
-      nextSteps: ["改写 --shows 去除凭据后重新运行 ghc ev attach"],
+      nextSteps: ["改写 --shows 与 --operated 去除凭据后重新运行 ghc ev attach"],
     });
   }
   const cos = await openCheckouts(o.checkouts);
@@ -609,6 +617,7 @@ export async function evAttach(o: AttachOptions, deps: CaptureDeps = LIVE_CAPTUR
     kind: t.kind,
     step: t.step,
     shows: t.shows,
+    operated: t.operated,
     capture: { kind: "attach" },
     startedAt,
     endedAt: new Date().toISOString(),

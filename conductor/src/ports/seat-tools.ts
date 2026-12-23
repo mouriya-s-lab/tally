@@ -51,6 +51,7 @@ export type SeatToolHandlers = {
 	recordEvidence(input: {
 		readonly results: readonly number[];
 		readonly shows: string;
+		readonly operated: string;
 		readonly quotes: readonly string[];
 		readonly command: string;
 		readonly face: string | null;
@@ -178,6 +179,11 @@ const ALL_DEFINITIONS: Readonly<Record<SeatToolName, SeatToolDefinition>> = {
 			properties: {
 				results: { type: "array", items: { type: "integer" }, description: "Result numbers covered by this command." },
 				shows: { type: "string", description: "One sentence explaining what a reviewer can read from the output." },
+				operated: {
+					type: "string",
+					description:
+						"Your proof that this is real operation: who did what through which real user entry of the running system, what was observed, and where this record shows it.",
+				},
 				quotes: { type: "array", items: { type: "string" }, description: "Verbatim quotes expected in command output." },
 				command: { type: "string", description: "Shell command to execute and observe." },
 				face: { type: "string", description: "Optional scope face when the issue declares multiple faces." },
@@ -185,7 +191,7 @@ const ALL_DEFINITIONS: Readonly<Record<SeatToolName, SeatToolDefinition>> = {
 				step: { type: "string", description: "Optional step name when the face requires multiple steps." },
 				timeoutSeconds: { type: "number", description: "Optional timeout in seconds." },
 			},
-			required: ["results", "shows", "quotes", "command"],
+			required: ["results", "shows", "operated", "quotes", "command"],
 			additionalProperties: false,
 		},
 	},
@@ -430,6 +436,8 @@ export async function dispatchSeatTool(
 			}
 			const shows = asString(args.shows, "shows");
 			if (!shows.ok) return shows;
+			const operated = asString(args.operated, "operated");
+			if (!operated.ok) return operated;
 			if (!Array.isArray(args.quotes) || args.quotes.length === 0 || !args.quotes.every((q) => typeof q === "string" && q.trim() !== "")) {
 				return { ok: false, error: "quotes must be a nonempty array of nonempty strings" };
 			}
@@ -450,6 +458,7 @@ export async function dispatchSeatTool(
 			return handlers.recordEvidence({
 				results: args.results as number[],
 				shows: shows.value,
+				operated: operated.value,
 				quotes: args.quotes as string[],
 				command: command.value,
 				face: face.value,

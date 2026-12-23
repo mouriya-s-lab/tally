@@ -5258,7 +5258,7 @@ for await (const chunk of Bun.stdin.stream()) {
 			write({ id: msg.id, type: "response", command: "prompt", success: true });
 			write({ type: "host_tool_call", id: "acq-1", toolCallId: "acq-1", toolName: "tally_acquire_resource", arguments: { resources: ["testbed:acceptance"], reason: "live e2e" } });
 		} else if (msg.type === "host_tool_result" && msg.id === "acq-1") {
-			write({ type: "host_tool_call", id: "rec-1", toolCallId: "rec-1", toolName: "tally_record_evidence", arguments: { results: [1], shows: "verified live", quotes: ["ok"], command: "echo ok" } });
+			write({ type: "host_tool_call", id: "rec-1", toolCallId: "rec-1", toolName: "tally_record_evidence", arguments: { results: [1], shows: "verified live", operated: "ran echo in the seat shell", quotes: ["ok"], command: "echo ok" } });
 		} else if (msg.type === "host_tool_result" && msg.id === "rec-1") {
 			write({ type: "host_tool_call", id: "sub-1", toolCallId: "sub-1", toolName: "tally_submit", arguments: { summary: "recorded" } });
 		} else if (msg.type === "host_tool_result" && msg.id === "sub-1") {

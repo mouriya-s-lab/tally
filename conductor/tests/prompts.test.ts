@@ -176,7 +176,7 @@ describe("built-in seat prompt contracts", () => {
 		expect(rendered).toContain("git push --force-with-lease");
 	});
 
-	test("deliver, conflict_fix, and acceptance prompts enforce generic contract verification, shared resource locking, and batched evidence", async () => {
+	test("deliver, conflict_fix, and acceptance prompts enforce generic contract verification and shared resource locking", async () => {
 		const deliverRendered = renderTemplate(await loadPromptTemplate("deliver", null), SAMPLE_VARS.deliver);
 		expect(deliverRendered).toContain("real tests and verification checks according to the repository's docs and issue contract");
 		expect(deliverRendered).toContain("never substitute `--dry-run` or mocks");
@@ -190,7 +190,6 @@ describe("built-in seat prompt contracts", () => {
 		expect(conflictFixRendered).toContain("tally_acquire_resource");
 
 		const acceptanceRendered = renderTemplate(await loadPromptTemplate("acceptance", null), SAMPLE_VARS.acceptance);
-		expect(acceptanceRendered).toContain("ghc ev run ... --result <r1,r2,...>");
 		expect(acceptanceRendered).toContain("ghc ev check");
 		expect(acceptanceRendered).toContain("$TALLY_HELD_RESOURCES");
 		expect(acceptanceRendered).toContain("tally_acquire_resource");

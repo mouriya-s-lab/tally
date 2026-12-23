@@ -1420,6 +1420,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 						kind: input.kind,
 						step: input.step,
 						shows: input.shows,
+						operated: input.operated,
 						quotes: input.quotes,
 						checkouts,
 						artifacts: null,

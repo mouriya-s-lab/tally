@@ -58,6 +58,10 @@ export function selectReplayCandidates(check: CheckResult, opts: { readonly stal
         unpushed.push({ localHead: st.staleReason.localHead, prHead: st.staleReason.prHead });
         continue;
       }
+      if (st.record.operated === null) {
+        manual.push({ outcomeId: x.outcome.id, step: s.rule.step, recordId: st.record.id, reason: "记录没有真实操作自证，需真实操作后重新采集" });
+        continue;
+      }
       if (st.record.capture.kind !== "run") {
         manual.push({ outcomeId: x.outcome.id, step: s.rule.step, recordId: st.record.id, reason: "attach 截图记录需重新采集" });
         continue;
@@ -141,6 +145,7 @@ export async function replayEvidence(
         kind: record.kind,
         step: record.step,
         shows: record.shows,
+        operated: record.operated,
         quotes: record.capture.quotes,
         checkouts,
         artifacts: null,

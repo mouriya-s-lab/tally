@@ -833,6 +833,7 @@ function recordFor(o: TypedOutcome, over: Partial<EvidenceRecord> = {}): Evidenc
     kind: o.kind,
     step: "run",
     shows: "输出第二行出现 `new_field`",
+    operated: "采证者在终端运行 app run，输出里的 new_field: 3 即本次操作的结果",
     capture: { kind: "run", command: "app run | grep `x`", shell: "/bin/zsh", cwd: "/w", completion: { kind: "exited", code: 0 }, stdoutLines: 1, stderrLines: 0, quotes: ["new_field: 3"] },
     startedAt: "2026-11-03T00:00:00.000Z",
     endedAt: "2026-11-03T00:00:01.500Z",
@@ -864,6 +865,12 @@ describe("evidence check", () => {
     });
     expect(r.complete).toBe(false);
     expect(describeCheck(r)).toContain("记录没有引文：用 --quote 引用输出里能看出结果的原文重新采集");
+  });
+
+  test("a record whose collector did not prove a real operation proves nothing", async () => {
+    const r = await check(standard({ outcomes: ["- 结果 1 [新]：a"] }), (b) => [recordFor(firstOutcome(b), { operated: null })]);
+    expect(r.complete).toBe(false);
+    expect(describeCheck(r)).toContain("记录没有真实操作自证");
   });
 
   test("a quote matches the output verbatim up to whitespace and colour codes, nothing looser", () => {
@@ -1474,7 +1481,9 @@ describe("evidence pack", () => {
     expect(pack.unseenFaces).toEqual(["gui"]);
     expect(packComplete(pack)).toBe(false);
     expect(rendered).toContain("### 结果 1 · 新功能 · cli");
-    expect(rendered).toContain("看点：输出第二行出现 `new_field`\n  > new_field: 3");
+    expect(rendered).toContain(
+      "看点：输出第二行出现 `new_field`\n  - 真实操作自证：采证者在终端运行 app run，输出里的 new_field: 3 即本次操作的结果\n  > new_field: 3",
+    );
     expect(rendered).toContain("### 结果 2 · 删功能 · cli");
   });
 
@@ -3324,14 +3333,21 @@ describe("ghc cli", () => {
     const env = { ...process.env, PATH: `${fakeBin}:${process.env.PATH}`, XDG_STATE_HOME: state };
 
     const jsonRun = Bun.spawnSync(
-      [process.execPath, join(import.meta.dir, "main.ts"), "ev", "run", "acme/app#7", "--result", "1", "--shows", "打印 ok", "--quote", "child-stdout", "--json", "--", "echo", "child-stdout"],
+      [process.execPath, join(import.meta.dir, "main.ts"), "ev", "run", "acme/app#7", "--result", "1", "--shows", "打印 ok", "--operated", "在终端运行 echo，见输出首行", "--quote", "child-stdout", "--json", "--", "echo", "child-stdout"],
       { cwd: dir, env },
     );
     expect(jsonRun.exitCode).toBe(0);
     const storeDir = join(state, "ghc", "acme", "app", "7");
     const before = readdirSync(storeDir).length;
+    const unproven = Bun.spawnSync(
+      [process.execPath, join(import.meta.dir, "main.ts"), "ev", "run", "acme/app#7", "--result", "1", "--shows", "打印 ok", "--quote", "child-stdout", "--", "echo", "child-stdout"],
+      { cwd: dir, env },
+    );
+    expect(unproven.exitCode).toBe(2);
+    expect(unproven.stderr.toString()).toContain("缺少 --operated");
+    expect(readdirSync(storeDir).length).toBe(before);
     const wrongQuote = Bun.spawnSync(
-      [process.execPath, join(import.meta.dir, "main.ts"), "ev", "run", "acme/app#7", "--result", "1", "--shows", "打印 ok", "--quote", "child-stderr", "--", "echo", "child-stdout"],
+      [process.execPath, join(import.meta.dir, "main.ts"), "ev", "run", "acme/app#7", "--result", "1", "--shows", "打印 ok", "--operated", "在终端运行 echo，见输出首行", "--quote", "child-stderr", "--", "echo", "child-stdout"],
       { cwd: dir, env },
     );
     expect(wrongQuote.exitCode).toBe(2);
@@ -3348,7 +3364,7 @@ describe("ghc cli", () => {
     expect(parsed.data.recordValid).toBe(true);
 
     const timeoutRun = Bun.spawnSync(
-      [process.execPath, join(import.meta.dir, "main.ts"), "ev", "run", "acme/app#7", "--result", "1", "--shows", "超时测试", "--quote", "done", "--timeout", "0.1", "--", "sleep", "2"],
+      [process.execPath, join(import.meta.dir, "main.ts"), "ev", "run", "acme/app#7", "--result", "1", "--shows", "超时测试", "--operated", "在终端运行 sleep", "--quote", "done", "--timeout", "0.1", "--", "sleep", "2"],
       { cwd: dir, env },
     );
     expect(timeoutRun.exitCode).toBe(124);
@@ -3402,6 +3418,8 @@ describe("ghc cli", () => {
         "1",
         "--shows",
         "运行失败诊断",
+        "--operated",
+        "在终端运行该命令",
         "--quote",
         "NEVER_PRINTED",
         "--json",
@@ -3457,6 +3475,8 @@ describe("ghc cli", () => {
         "1",
         "--shows",
         "非零文本模式",
+        "--operated",
+        "在终端运行该命令",
         "--quote",
         "EXPECTED_SUCCESS",
         "--",
@@ -3485,6 +3505,8 @@ describe("ghc cli", () => {
         "1",
         "--shows",
         "缺引文带摘录",
+        "--operated",
+        "在终端运行该命令",
         "--quote",
         "expected-missing-token",
         "--",
@@ -3775,7 +3797,7 @@ describe("evidence equivalence, secret shift-left and replay", () => {
     const env = { ...process.env, PATH: `${fakeBin}:${process.env.PATH}`, XDG_STATE_HOME: state };
     const secretToken = `ghp_${"A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"}`;
     const res = Bun.spawnSync(
-      [process.execPath, join(import.meta.dir, "main.ts"), "ev", "run", "acme/app#8", "--result", "1", "--shows", "输出检查", "--quote", "ok", "--", "sh", "-c", `echo ok ${secretToken}`],
+      [process.execPath, join(import.meta.dir, "main.ts"), "ev", "run", "acme/app#8", "--result", "1", "--shows", "输出检查", "--operated", "在终端运行该命令", "--quote", "ok", "--", "sh", "-c", `echo ok ${secretToken}`],
       { cwd: dir, env },
     );
     expect(res.exitCode).toBe(2);
@@ -3816,6 +3838,14 @@ describe("evidence equivalence, secret shift-left and replay", () => {
     expect(sel.runnable.map((r) => r.id)).toEqual(["r1"]);
     expect(sel.manual.map((m) => m.recordId)).toEqual(["r2"]);
     expect(sel.unpushed).toEqual([]);
+    const unproven = await checkEvidence(issueData(text), body, [{ ...runRec, operated: null }, attachRec], {
+      kind: "local",
+      checkout: { path: dir, repo },
+      baseRef: first,
+    });
+    const all = selectReplayCandidates(unproven, { staleOnly: false });
+    expect(all.runnable).toEqual([]);
+    expect(all.manual.map((m) => m.recordId)).toEqual(["r1", "r2"]);
   });
 
   test("replayEvidence forces cwd to checkouts[0], passes multi-repo checkouts and env, and falls back to capture.cwd only when omitted", async () => {

@@ -704,6 +704,7 @@ describe("assessTransit judges a transit from its items to the landing", () => {
       kind: "新",
       step: "run",
       shows: "ok",
+      operated: "在终端运行 echo，输出第一行为 ok",
       capture: { kind: "run", command: "echo ok", shell: "/bin/sh", cwd: "/tmp", completion: { kind: "exited", code: 0 }, stdoutLines: 1, stderrLines: 0, quotes: ["ok"] },
       startedAt: "2026-11-02T00:00:00Z",
       endedAt: "2026-11-02T00:00:01Z",

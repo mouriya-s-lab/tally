@@ -1424,6 +1424,7 @@ export async function publishTargetEvidence(target: Ref): Promise<PublishEvidenc
   const hits = det.flatMap((x) => [
     ...(x.record.capture.kind === "run" ? scanSecrets(`${x.record.id} command`, x.record.capture.command) : []),
     ...scanSecrets(`${x.record.id} shows`, x.record.shows),
+    ...scanSecrets(`${x.record.id} operated`, x.record.operated ?? ""),
     ...(x.record.capture.kind === "run" ? scanSecrets(`${x.record.id} quotes`, x.record.capture.quotes.join("\n")) : []),
     ...scanSecrets(`${x.record.id} stdout`, x.stdout.text),
     ...scanSecrets(`${x.record.id} stderr`, x.stderr.text),

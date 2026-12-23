@@ -23,7 +23,7 @@ disable-model-invocation: true
 | `ghc lint --file / --dir` | 发布前离线检查草稿或整棵树草稿 |
 | `ghc lint <ref> [--tree]` | 发布或修改带 `ghc` 标签的 issue、PR、树之后校验契约；未打 `ghc` 标签的对象直接跳过并退出 0 |
 | `ghc ev plan <issue>` | 中转阶段采证前定证据计划（未打 `ghc` 标签跳过并退出 0） |
-| `ghc ev run / attach <issue> …` | 在中转分支 HEAD 检出上采集一条记录：命令输出带 `--shows` 与 `--quote`，截图带 `--shows`（未打 `ghc` 标签跳过并退出 0） |
+| `ghc ev run / attach <issue> …` | 在中转分支 HEAD 检出上采集一条记录：命令输出带 `--shows`、`--operated`（真实操作自证）与 `--quote`，截图带 `--shows` 与 `--operated`（未打 `ghc` 标签跳过并退出 0） |
 | `ghc ev check <issue\|中转 PR>` | 发布前：逐条报告 linked / stale / invalid / missing 与下一步（未打 `ghc` 标签跳过并退出 0） |
 | `ghc ev replay <issue\|中转 PR> [--stale-only]` | 按原序自动回放已过期且可重跑的 `run` 证据记录；`attach` 与改写措辞的项留待人工重采（未打 `ghc` 标签跳过并退出 0） |
 | `ghc ev publish <中转 PR\|总体验收 issue>` | 发布证据包 comment（单个 issue 发在中转 PR，树发在总体验收 issue；未打 `ghc` 标签跳过并退出 0） |

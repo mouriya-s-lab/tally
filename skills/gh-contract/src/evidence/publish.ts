@@ -365,13 +365,14 @@ export async function evPublish(
   const hits = det.flatMap((x) => [
     ...(x.record.capture.kind === "run" ? scanSecrets(`${x.record.id} command`, x.record.capture.command) : []),
     ...scanSecrets(`${x.record.id} shows`, x.record.shows),
+    ...scanSecrets(`${x.record.id} operated`, x.record.operated ?? ""),
     ...(x.record.capture.kind === "run" ? scanSecrets(`${x.record.id} quotes`, x.record.capture.quotes.join("\n")) : []),
     ...scanSecrets(`${x.record.id} stdout`, x.stdout.text),
     ...scanSecrets(`${x.record.id} stderr`, x.stderr.text),
   ]);
   if (hits.length > 0) {
     const hitReasons = hits.map((h) => `疑似凭据（${h.kind}）在 ${h.where} 第 ${h.line} 行`);
-    const hitNext = ["改用不打印凭据的命令重新采集（ghc ev run），或重新采集时改写 --shows 与 --quote，再发布"];
+    const hitNext = ["改用不打印凭据的命令重新采集（ghc ev run），或重新采集时改写 --shows、--operated 与 --quote，再发布"];
     if (opts.json) {
       writeJson({
         ok: false,
@@ -386,12 +387,15 @@ export async function evPublish(
       });
     } else {
       for (const r of hitReasons) process.stderr.write(`ghc: ${r}\n`);
-      process.stderr.write("ghc: 拒绝发布。改用不打印凭据的命令重新采集（ghc ev run），或重新采集时改写 --shows 与 --quote，再发布。\n");
+      process.stderr.write("ghc: 拒绝发布。改用不打印凭据的命令重新采集（ghc ev run），或重新采集时改写 --shows、--operated 与 --quote，再发布。\n");
     }
     return 1;
   }
   const pack = toPack(check, generatedAt);
   const target = t.kind === "pr" ? t.pr.ref : t.issue.ref;
+  const publishedNextSteps = ok
+    ? [`在本任务内派出未参与实现与采证的只读审者，按 review-pr 审查这份证据包，并以 ghc gate header ${refKey(target)} --result PASS|FAIL 发布结论`]
+    : nextSteps;
   const url = await postComment(target, renderPack(pack, det, check));
   const pubSummary = ok
     ? `已发布证据包（通过，${pack.linked}/${pack.total} 条结果齐全）：${url}`
@@ -405,7 +409,7 @@ export async function evPublish(
       summary: pubSummary,
       reasons,
       warnings,
-      nextSteps,
+      nextSteps: publishedNextSteps,
       data: { published: true, skipped: false, url, pack, problems },
     });
     return ok ? 0 : 1;
@@ -416,10 +420,10 @@ export async function evPublish(
   if (!ok) {
     process.stderr.write("  未通过原因：\n");
     for (const r of reasons) process.stderr.write(`    - ${r}\n`);
-    if (nextSteps.length > 0) {
-      process.stderr.write("  下一步：\n");
-      for (const s of nextSteps) process.stderr.write(`    - ${s}\n`);
-    }
+  }
+  if (publishedNextSteps.length > 0) {
+    process.stderr.write("  下一步：\n");
+    for (const s of publishedNextSteps) process.stderr.write(`    - ${s}\n`);
   }
   return ok ? 0 : 1;
 }

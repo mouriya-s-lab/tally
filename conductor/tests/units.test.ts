@@ -111,7 +111,6 @@ describe("seat tool dispatch", () => {
 			return { ok: true, value: "ok" };
 		},
 		recordEvidence: async () => ({ ok: true, value: "ok" }),
-		ask: async () => ({ ok: true, value: "ok" }),
 		waitUpstream: async (input) => {
 			const resPart = input.resources !== undefined ? ` [${input.resources.join(",")}]` : "";
 			calls.push(`waitUpstream ${input.issues.map(refKey).join(",")} ${input.reason}${resPart}`);

@@ -221,7 +221,6 @@ if (args[0] === "new") {
 				submit: refuse,
 				verdict: refuse,
 				recordEvidence: refuse,
-				ask: refuse,
 				waitUpstream: refuse,
 				escalate: refuse,
 			};

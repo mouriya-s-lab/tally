@@ -187,7 +187,7 @@ export function createSeatHost(options: SeatHostOptions): SeatHost {
 	const now = options.now ?? Date.now;
 	const recovery = options.recovery ?? DEFAULT_RECOVERY;
 	const abortGraceMs = options.abortGraceMs ?? 10_000;
-	const toolTimeoutMs = Math.max(options.idleTimeoutMs, options.toolTimeoutMs ?? options.idleTimeoutMs);
+	const toolTimeoutMs = Math.max(options.idleTimeoutMs, options.toolTimeoutMs ?? options.idleTimeoutMs * 3);
 	const maxRuntimeMs = options.maxRuntimeMs;
 	const watchMs = Math.max(20, Math.min(10_000, Math.floor(options.idleTimeoutMs / 4)));
 	const live = new Map<string, { readonly abort: AbortController; done: Promise<void> }>();
@@ -495,12 +495,6 @@ export function createSeatHost(options: SeatHostOptions): SeatHost {
 					resolvedCheckouts === null
 						? Promise.resolve({ ok: false, error: "Worktree has not been initialized" })
 						: req.onRecordEvidence(input, resolvedCheckouts, seatEnv()),
-				async ask(input) {
-					return {
-						ok: true,
-						value: `Running in unattended daemon mode. Resolve "${input.question}" from repository facts and issue contract; if genuinely ambiguous or blocked, call tally_escalate.`,
-					};
-				},
 				async waitUpstream(input) {
 					if (handoff !== null) return { ok: false, error: "Seat has already handed off" };
 					if (req.onWaitUpstream === undefined) {

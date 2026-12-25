@@ -3,10 +3,11 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { utcInstantFromDate } from "@botiverse/oar";
 import { refKey } from "../../skills/gh-contract/src/contract/index.ts";
-import { DEFAULT_POLICY, normalizeResources, parsePolicyYaml, validateResourceScopesAcrossPool } from "../src/domain/dsl.ts";
+import { DEFAULT_POLICY, parsePolicyYaml } from "../src/domain/dsl.ts";
 import { applyMetaToLaunch, mergeAgendaLaunch, parseIssueConductorMeta } from "../src/domain/issue-meta.ts";
 import { applyResult, initAgenda, lastProgressAt, reconcileItem } from "../src/domain/machine.ts";
 import { DEFAULT_RECOVERY, planRecovery, ZERO_COUNTS } from "../src/domain/recovery.ts";
+import { normalizeResources, validateResourceScopesAcrossPool } from "../src/domain/resources.ts";
 import { type AgendaState, EMPTY_LAUNCH, type TransitStage } from "../src/domain/types.ts";
 import { decideIssuesEvent } from "../src/launcher/trigger.ts";
 import { mapOarFailure } from "../src/ports/oar-host.ts";
@@ -15,7 +16,7 @@ import { dispatchSeatTool, type SeatToolHandlers, seatToolDefinitions } from "..
 import { defaultResourcesForRepo, loadConductorConfig } from "../src/runtime/config.ts";
 import { formatConductorMetaYaml, formatYamlScalar, isGitHubRateLimitError } from "../src/runtime/daemon.ts";
 import { parseAgendaState } from "../src/runtime/state-codec.ts";
-import { child, node, prSnap, repo, treeGraph } from "./fixtures.ts";
+import { child, conversation, node, prSnap, repo, treeGraph } from "./fixtures.ts";
 
 const configTmpRoot = mkdtempSync("/tmp/tally-conductor-units-");
 afterAll(() => rmSync(configTmpRoot, { recursive: true, force: true }));
@@ -480,6 +481,8 @@ describe("state.json codec", () => {
 					targetKey: c2.key,
 					role: "deliver",
 					harness: { kind: "omp", profile: "tally", effort: "high" },
+					repo: "acme/app",
+					folder: "/",
 					worktree: "/w",
 					sessionId: null,
 					pid: 101,
@@ -490,7 +493,9 @@ describe("state.json codec", () => {
 					seatId: "s2",
 					targetKey: state.transit.key,
 					role: "ci_fix",
-					harness: { kind: "oar", runtime: "antigravity" },
+					harness: { kind: "agy" },
+					repo: "acme/app",
+					folder: "/",
 					worktree: "/w2",
 					sessionId: "sess",
 					pid: null,
@@ -502,6 +507,8 @@ describe("state.json codec", () => {
 					targetKey: state.transit.key,
 					role: "acceptance",
 					harness: { kind: "omp", profile: "tally" },
+					repo: "acme/app",
+					folder: "/",
 					worktree: "/w3",
 					sessionId: null,
 					pid: 103,
@@ -536,7 +543,7 @@ describe("state.json codec", () => {
 					lastFailedHead: "acme/app@h",
 					runs: { mark: "m", count: 1 },
 					lastError: "e",
-					lastSessionId: "sess",
+					conversations: { acceptance: conversation("sess") },
 				},
 			};
 			expect(parseAgendaState(JSON.parse(JSON.stringify(withStage)))).toEqual({ ok: true, value: withStage });

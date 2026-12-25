@@ -11,5 +11,5 @@
 		"noEmit": true,
 		"types": ["bun"]
 	},
-	"include": ["src/**/*.ts", "tests/**/*.ts", "e2e/**/*.ts"]
+	"include": ["src/**/*.ts", "tests/**/*.ts", "e2e/**/*.ts", "assets/**/*.ts"]
 }

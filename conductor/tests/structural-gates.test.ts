@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { join, resolve } from "node:path";
+import { join, relative, resolve } from "node:path";
+import { HARNESSES } from "../src/harness/index.ts";
 import { checkGates, type GateConfig, type GateViolation, overlayFileSystem, type SpawnHome } from "./structural-gates.ts";
 
 const CONDUCTOR = resolve(import.meta.dir, "..");
@@ -25,6 +26,9 @@ const FIXTURES: Record<string, string> = {
 	"spawn-shell.ts": `export const out = await Bun.$\`omp --version\`;\n`,
 	"spawn-type-only.ts": `import type { ChildProcess } from "node:child_process";\nexport type P = ChildProcess;\n`,
 	"orphan-home.ts": `export const nothing = 1;\n`,
+	"one-harness.ts": `export const port = 1;\n`,
+	"neutral.ts": `import { port } from "./one-harness.ts";\nexport const isDim = (kind: string): boolean => kind === "dim" && port === 1;\n`,
+	"not-neutral.ts": `import { port } from "./one-harness.ts";\nexport const own = { kind: "dim", port };\n`,
 };
 
 const FIXTURE_TSCONFIG = JSON.stringify({ extends: "../tsconfig.json", files: Object.keys(FIXTURES), include: [] });
@@ -53,12 +57,71 @@ describe("structural gates", () => {
 					join(CONDUCTOR, "src/ports/worktrees.ts"),
 					{ kind: "reviewed", purpose: "git, gh, omp worktree and ovnfs for the primary repo cache and worktree isolation" },
 				],
+				[join(CONDUCTOR, "src/ports/published-work.ts"), { kind: "reviewed", purpose: "committing and pushing a seat's own branch" }],
 				[join(CONDUCTOR, "src/launcher/launch-agent.ts"), { kind: "reviewed", purpose: "LaunchAgent install and the bun probe" }],
+				[join(CONDUCTOR, "src/ports/dim-app-server.ts"), { kind: "reviewed", purpose: "starting and stopping a seat's dim App Server" }],
 				[join(CONDUCTOR, "src/runtime/cli.ts"), { kind: "reviewed", purpose: "detached daemon start" }],
 			]),
+			harnessNeutral: {
+				files: [
+					"domain/dsl.ts",
+					"domain/issue-meta.ts",
+					"domain/machine.ts",
+					"ports/seat-host.ts",
+					"ports/seat-workspace.ts",
+					"ports/kept-seats.ts",
+					"ports/oar-host.ts",
+					"ports/gateway.ts",
+					"runtime/daemon.ts",
+					"runtime/cli.ts",
+					"runtime/pool.ts",
+					"runtime/store.ts",
+					"runtime/state-codec.ts",
+					"runtime/config.ts",
+				].map((file) => join(CONDUCTOR, "src", file)),
+				names: Object.keys(HARNESSES),
+				modules: [
+					"harness/omp.ts",
+					"harness/agy.ts",
+					"harness/dim.ts",
+					"ports/dim-app-server.ts",
+					"ports/omp-rpc-host.ts",
+					"ports/omp-gateway.ts",
+				].map((file) => join(CONDUCTOR, "src", file)),
+			},
 		};
 		expect(await checkGates(config)).toEqual([]);
 	}, 60_000);
+
+	test("source modules have no runtime import cycle, so the domain can read the harness table", async () => {
+		const src = join(CONDUCTOR, "src");
+		const transpiler = new Bun.Transpiler({ loader: "ts" });
+		const imports = new Map<string, readonly string[]>();
+		for (const file of new Bun.Glob("**/*.ts").scanSync(src)) {
+			const path = join(src, file);
+			const found = transpiler
+				.scanImports((await Bun.file(path).text()).replace(/^#!.*/, ""))
+				.filter((entry) => entry.path.startsWith("."));
+			imports.set(
+				path,
+				found.map((entry) => resolve(path, "..", entry.path)),
+			);
+		}
+		expect(imports.get(join(src, "domain/dsl.ts"))).toContain(join(src, "harness/index.ts"));
+		const cycles: string[] = [];
+		const done = new Set<string>();
+		const visit = (path: string, trail: readonly string[]): void => {
+			if (trail.includes(path)) {
+				cycles.push([...trail.slice(trail.indexOf(path)), path].map((entry) => relative(src, entry)).join(" -> "));
+				return;
+			}
+			if (done.has(path)) return;
+			for (const next of imports.get(path) ?? []) visit(next, [...trail, path]);
+			done.add(path);
+		};
+		for (const path of imports.keys()) visit(path, []);
+		expect(cycles).toEqual([]);
+	});
 
 	test("the gates catch direct, renamed, destructured, dynamic, re-exported and promisified bypasses without flagging type-only use", async () => {
 		const config: GateConfig = {
@@ -70,6 +133,7 @@ describe("structural gates", () => {
 				[join(FIXTURE_DIR, "omp-home.ts"), { kind: "omp_argv", builder: "buildOmpRpcArgv" }],
 				[join(FIXTURE_DIR, "orphan-home.ts"), { kind: "reviewed", purpose: "nothing" }],
 			]),
+			harnessNeutral: { files: [join(FIXTURE_DIR, "neutral.ts")], names: ["dim"], modules: [join(FIXTURE_DIR, "one-harness.ts")] },
 			fs: overlayFileSystem(FIXTURE_DIR, { ...FIXTURES, "tsconfig.json": FIXTURE_TSCONFIG }),
 		};
 		expect(byFile(await checkGates(config))).toEqual({
@@ -87,6 +151,7 @@ describe("structural gates", () => {
 			"spawn-promisify.ts": ["process_spawn:1", "process_spawn:3"],
 			"spawn-shell.ts": ["process_spawn:1"],
 			"orphan-home.ts": ["process_spawn:1"],
+			"neutral.ts": ["harness_neutrality:1", "harness_neutrality:2"],
 		});
 	}, 60_000);
 });

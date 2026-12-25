@@ -1,6 +1,7 @@
-import { afterAll, describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { repoKey } from "../../skills/gh-contract/src/contract/index.ts";
 import { DEFAULT_POLICY } from "../src/domain/dsl.ts";
 import { initPendingAgenda } from "../src/domain/machine.ts";
 import { type ActiveSeat, type AgendaState, type ConductorPolicy, EMPTY_LAUNCH } from "../src/domain/types.ts";
@@ -22,6 +23,8 @@ import {
 import { type AgendaEvent, agendaDir, agendaIdForRef, saveAgendaState, sessionAgendaDir, worktreeAgendaDir } from "../src/runtime/store.ts";
 import { contract, node, prSnap, ref, standaloneGraph } from "./fixtures.ts";
 
+setDefaultTimeout(60_000);
+
 const root = realpathSync(mkdtempSync("/tmp/tally-conductor-history-"));
 afterAll(() => rmSync(root, { recursive: true, force: true }));
 
@@ -39,6 +42,7 @@ function runCli(args: readonly string[]): { readonly exitCode: number; readonly 
 	const proc = Bun.spawnSync([process.execPath, CLI_PATH, ...args], {
 		stdout: "pipe",
 		stderr: "pipe",
+		env: process.env,
 	});
 	return {
 		exitCode: proc.exitCode,
@@ -64,16 +68,23 @@ function makeFakeSeatHost(
 				targetKey: req.targetKey,
 				role: req.role,
 				harness: req.harness,
+				repo: repoKey(req.worktreeSpec.repo),
+				folder: worktreeAgendaDir(dataDir, req.agendaId),
 				worktree: join(worktreeAgendaDir(dataDir, req.agendaId), seatId),
 				sessionId: outcome.sessionId,
 				pid: null,
 				revision: req.revision,
 				startedAt: Date.now(),
 			};
-			setTimeout(() => onDone(seat, outcome), 15);
+			setTimeout(() => onDone(seat, outcome), 250);
 			return { ok: true, value: seat };
 		},
-		async discardStale() {},
+		async reclaim() {
+			return { unpublished: [], failures: [] };
+		},
+		async discardAgenda() {
+			return { unpublished: [], failures: [] };
+		},
 		async cancelAll() {},
 		async dispose() {},
 	};
@@ -214,7 +225,7 @@ describe("conductor history ledger & stats", () => {
 			dataDir,
 			policy: fastPolicy,
 			contract: port,
-			seatHost,
+			seatHost: { ...seatHost, discardAgenda: async () => ({ unpublished: [], failures: ["App Server of seat 1 left running"] }) },
 			now: tickNow,
 		});
 		expect(res.ok).toBe(true);
@@ -248,6 +259,8 @@ describe("conductor history ledger & stats", () => {
 		expect(rec.tokens.costUsd).toBe(0.085);
 		expect(rec.tokens.byRole.deliver).toEqual({ seatRuns: 1, turns: 2, totalTokens: 3500, costUsd: 0.07 });
 		expect(rec.tokens.byRole.review).toEqual({ seatRuns: 1, turns: 1, totalTokens: 1050, costUsd: 0.015 });
+		expect(rec.stopFailures).toEqual(["App Server of seat 1 left running"]);
+		expect(formatConductorStatsText(summarizeConductorHistory(history))).toContain("  acme/app#11: App Server of seat 1 left running\n");
 	});
 
 	test("terminal blocked, awaiting_human, and stopped outcomes archive while non-terminal paused and waiting_external_deps do not", async () => {
@@ -351,6 +364,8 @@ describe("conductor history ledger & stats", () => {
 						targetKey: req.targetKey,
 						role: req.role,
 						harness: req.harness,
+						repo: repoKey(req.worktreeSpec.repo),
+						folder: worktreeAgendaDir(dataDir, req.agendaId),
 						worktree: join(worktreeAgendaDir(dataDir, req.agendaId), "seat-pause"),
 						sessionId: null,
 						pid: null,
@@ -359,7 +374,12 @@ describe("conductor history ledger & stats", () => {
 					},
 				};
 			},
-			async discardStale() {},
+			async reclaim() {
+				return { unpublished: [], failures: [] };
+			},
+			async discardAgenda() {
+				return { unpublished: [], failures: [] };
+			},
 			async cancelAll() {},
 			async dispose() {},
 		};
@@ -379,6 +399,8 @@ describe("conductor history ledger & stats", () => {
 
 		const stopRef = ref(27);
 		const stopGraph = standaloneGraph(node(27));
+		const events: string[] = [];
+		let discards = 0;
 		const stopSeatHost: SeatHost = {
 			async launch(req) {
 				setTimeout(() => process.emit("SIGTERM"), 20);
@@ -389,15 +411,22 @@ describe("conductor history ledger & stats", () => {
 						targetKey: req.targetKey,
 						role: req.role,
 						harness: req.harness,
+						repo: repoKey(req.worktreeSpec.repo),
+						folder: worktreeAgendaDir(dataDir, req.agendaId),
 						worktree: join(worktreeAgendaDir(dataDir, req.agendaId), "seat-stop"),
-						sessionId: null,
+						sessionId: "sess-stop",
 						pid: null,
 						revision: req.revision,
 						startedAt: Date.now(),
 					},
 				};
 			},
-			async discardStale() {},
+			async reclaim() {
+				return { unpublished: [], failures: [] };
+			},
+			async discardAgenda() {
+				return { unpublished: [], failures: [] };
+			},
 			async cancelAll() {},
 			async dispose() {},
 		};
@@ -405,14 +434,28 @@ describe("conductor history ledger & stats", () => {
 			rootRef: stopRef,
 			dataDir,
 			policy: fastPolicy,
+			launch: { ...EMPTY_LAUNCH, harness: { kind: "dim" } },
 			contract: contract({
 				loadGraph: async () => stopGraph,
 				assessItem: async () => ({ kind: "needs_implementation", pr: null, reason: "no PR" }),
 			}),
-			seatHost: stopSeatHost,
+			seatHost: {
+				...stopSeatHost,
+				reclaim: async () => ({ unpublished: [], failures: ["App Server left running"] }),
+				discardAgenda: async () => {
+					discards += 1;
+					return { unpublished: [], failures: [] };
+				},
+			},
+			onEvent: (ev) => events.push(`${ev.kind}: ${ev.detail}`),
 		});
 		expect(stopRes.ok).toBe(true);
-		if (stopRes.ok) expect(stopRes.value.state.status).toBe("stopped");
+		if (stopRes.ok) {
+			expect(stopRes.value.state.status).toBe("stopped");
+			expect(stopRes.value.state.items["acme/app#27"]?.conversations.deliver?.sessionId).toBe("sess-stop");
+		}
+		expect(discards).toBe(0);
+		expect(events).toContain("harness_stop_failed: App Server left running");
 		const history = await loadAgendaHistory(dataDir);
 		expect(history).toHaveLength(1);
 		expect(history[0]?.rootKey).toBe("acme/app#27");

@@ -173,7 +173,8 @@ describe("built-in seat prompt contracts", () => {
 		expect(rendered).toContain("do NOT require");
 		expect(rendered).toContain("NEVER abort");
 		expect(rendered).toContain("merge-queue: action-required");
-		expect(rendered).toContain("git push --force-with-lease");
+		expect(rendered).not.toContain("git push");
+		expect(rendered).toContain("The tally tools commit and push your work");
 	});
 
 	test("deliver, conflict_fix, and acceptance prompts enforce generic contract verification and shared resource locking", async () => {

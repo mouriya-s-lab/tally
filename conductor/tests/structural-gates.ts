@@ -20,7 +20,7 @@ import {
 import { API, type Project, SymbolFlags, type Symbol as TsSymbol } from "typescript/unstable/async";
 import type { FileSystem } from "typescript/unstable/fs";
 
-export type GateName = "contract_boundary" | "process_spawn";
+export type GateName = "contract_boundary" | "process_spawn" | "harness_neutrality";
 export type GateViolation = { readonly gate: GateName; readonly file: string; readonly line: number; readonly message: string };
 export type SpawnHome = { readonly kind: "omp_argv"; readonly builder: string } | { readonly kind: "reviewed"; readonly purpose: string };
 export type GateConfig = {
@@ -29,6 +29,7 @@ export type GateConfig = {
 	readonly contractRoot: string;
 	readonly contractEntry: string;
 	readonly spawnHomes: ReadonlyMap<string, SpawnHome>;
+	readonly harnessNeutral: { readonly files: readonly string[]; readonly names: readonly string[]; readonly modules: readonly string[] };
 	readonly fs?: FileSystem;
 };
 
@@ -102,6 +103,9 @@ export async function checkGates(config: GateConfig): Promise<readonly GateViola
 		if (project === undefined) throw new Error(`no TypeScript project for ${config.tsconfig}`);
 		const homes = new Map([...config.spawnHomes].map(([file, home]) => [norm(file), home]));
 		const usedHomes = new Set<string>();
+		const neutralFiles = new Set(config.harnessNeutral.files.map(norm));
+		const harnessModules = new Set(config.harnessNeutral.modules.map(norm));
+		const uncheckedNeutral = new Set(neutralFiles);
 		const violations: GateViolation[] = [];
 		const seen = new Set<string>();
 		const report = (sf: SourceFile, gate: GateName, node: Node, message: string): void => {
@@ -119,10 +123,15 @@ export async function checkGates(config: GateConfig): Promise<readonly GateViola
 			const home = homes.get(norm(sf.fileName));
 			const specifiers: Node[] = [];
 			const identifiers: Identifier[] = [];
+			const neutral = neutralFiles.has(norm(sf.fileName));
+			uncheckedNeutral.delete(norm(sf.fileName));
 			const visit = (node: Node): void => {
 				const specifier = moduleSpecifier(node);
 				if (specifier !== null) specifiers.push(specifier);
 				if (isIdentifier(node)) identifiers.push(node);
+				if (neutral && isStringLiteral(node) && config.harnessNeutral.names.includes(node.text)) {
+					report(sf, "harness_neutrality", node, `names the harness "${node.text}"; read its strategy instead`);
+				}
 				node.forEachChild(visit);
 			};
 			visit(sf);
@@ -137,6 +146,8 @@ export async function checkGates(config: GateConfig): Promise<readonly GateViola
 					}
 				} else if (isUnder(target, config.contractRoot) && norm(target) !== norm(config.contractEntry)) {
 					report(sf, "contract_boundary", specifier, `imports gh-contract internals ${target}; use ${config.contractEntry}`);
+				} else if (neutral && harnessModules.has(norm(target))) {
+					report(sf, "harness_neutrality", specifier, `imports ${target}, which belongs to one harness`);
 				}
 			}
 
@@ -163,6 +174,7 @@ export async function checkGates(config: GateConfig): Promise<readonly GateViola
 			if (!usedHomes.has(norm(file)))
 				violations.push({ gate: "process_spawn", file, line: 1, message: "spawn home without any process spawn" });
 		}
+		for (const file of uncheckedNeutral) violations.push({ gate: "harness_neutrality", file, line: 1, message: "no such source file" });
 		return violations;
 	} finally {
 		await api.close();

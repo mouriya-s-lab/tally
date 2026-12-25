@@ -28,17 +28,13 @@ import {
 	type TransitAssessment,
 	type TreeLandOutcome,
 } from "../../../skills/gh-contract/src/contract/index.ts";
-import {
-	harnessForRole,
-	normalizeResources,
-	parseResourceSpec,
-	type ResourceSpec,
-	validateResourceScopesAcrossPool,
-} from "../domain/dsl.ts";
+import { continuableConversation, harnessForRole, slugifyBranch } from "../domain/dsl.ts";
 import { applyMetaToLaunch, type IssueConductorMeta, mergeAgendaLaunch, parseIssueConductorMeta } from "../domain/issue-meta.ts";
 import {
 	acceptanceCircuitBreakReason,
 	applyResult,
+	applyUnpublishedFolders,
+	continuesIn,
 	deriveAgendaStatus,
 	detectWaitStall,
 	escalateWaitStall,
@@ -56,10 +52,14 @@ import {
 	recordDynamicFinding,
 	recordUpstreamFiled,
 	resumeWaitTimestamps,
+	seatConversation,
+	stopAgenda,
 	syncGraph,
 	unsettledItems,
+	withActiveSeats,
 } from "../domain/machine.ts";
 import { loadPromptTemplate, renderTemplate } from "../domain/prompts.ts";
+import { normalizeResources, parseResourceSpec, type ResourceSpec, validateResourceScopesAcrossPool } from "../domain/resources.ts";
 import {
 	type ActiveSeat,
 	type AgendaLaunch,
@@ -74,16 +74,19 @@ import {
 	type Result,
 	type SeatRole,
 } from "../domain/types.ts";
+import { DEFAULT_HARNESS, harnessOf } from "../harness/index.ts";
+import { describeBlocked, describeReport, describeUnpublished, type FolderReport } from "../ports/kept-seats.ts";
 import type {
 	AcquireResourceOutcome,
 	EvidenceInput,
 	SeatHost,
 	SeatLaunchRequest,
+	SeatLaunchResult,
 	SeatOutcome,
 	WaitUpstreamCallbackResult,
 } from "../ports/seat-host.ts";
 import type { TallyContractPort } from "../ports/tally-contract.ts";
-import type { PreparedWorktree, WorktreeManager, WorktreeSpec } from "../ports/worktrees.ts";
+import { type BranchCheckout, type PreparedWorktree, repoLower, type WorktreeManager, type WorktreeSpec } from "../ports/worktrees.ts";
 import {
 	applyWorkspaceConfigToLaunch,
 	defaultResourcesForRepo,
@@ -157,13 +160,6 @@ const MERGEABLE_UNSETTLED_REASON_RE = /^([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+#\d+):\
 const PENDING_CHECK_REASON_RE = /^([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+#\d+)(?::\s*|\s+)(.+?)：pending(?:\b|（|$)/;
 const DEPENDS_ON_LINE_RE = /^\s*(?:[-*]\s*)?Depends on\s*[：:]\s*(.*)$/i;
 const INLINE_REF_RE = /(?:[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)?#\d+/g;
-
-function slugifyBranch(key: string): string {
-	return `tally/${key
-		.replace(/[^A-Za-z0-9]+/g, "-")
-		.replace(/^-|-$/g, "")
-		.toLowerCase()}`;
-}
 
 function message(error: unknown): string {
 	return error instanceof Error ? error.message : String(error);
@@ -550,25 +546,21 @@ function seatResult(outcome: SeatOutcome): Extract<EffectResult, { readonly kind
 					kind: "waiting_external_deps",
 					waitingOn: outcome.handoff.issues.map(refKey),
 					reason: outcome.handoff.reason,
-					sessionId: outcome.sessionId,
 				};
 			}
 			if (outcome.handoff.kind === "acquire_resource_wait") {
-				return {
-					kind: "aborted",
-					reason: "",
-					sessionId: outcome.sessionId,
-				};
+				return { kind: "aborted", reason: "" };
 			}
 			return {
 				kind: "handed_off",
 				submittedPr: outcome.handoff.kind === "submit" ? outcome.handoff.prRef : null,
-				sessionId: outcome.sessionId,
 			};
 		case "escalated":
-			return { kind: "escalated", reason: outcome.reason, sessionId: outcome.sessionId };
+			return { kind: "escalated", reason: outcome.reason };
+		case "unpublished":
+			return { kind: "unpublished", reason: outcome.reason };
 		case "aborted":
-			return { kind: "aborted", reason: outcome.reason, sessionId: outcome.sessionId };
+			return { kind: "aborted", reason: outcome.reason };
 	}
 }
 
@@ -626,7 +618,9 @@ function projectStateForEffect(currentState: AgendaState, effect: ConductorEffec
 				seatId: "__projected__",
 				targetKey: effect.targetKey,
 				role: effect.role,
-				harness: { kind: "omp", profile: "tally" },
+				harness: DEFAULT_HARNESS,
+				repo: "",
+				folder: "",
 				worktree: "",
 				sessionId: null,
 				pid: null,
@@ -998,6 +992,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 	let wakeup = Promise.withResolvers<void>();
 	let stopMode: "none" | "pause" | "stop" = "none";
 	let completed = false;
+	let purging = false;
 	const triggerWake = (): void => {
 		wakeup.resolve();
 	};
@@ -1016,7 +1011,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 	let saveChain = Promise.resolve();
 	const persist = (next: AgendaState): Promise<void> => {
 		saveChain = saveChain.then(async () => {
-			if (!completed) await saveAgendaState(options.dataDir, next);
+			if (!purging) await saveAgendaState(options.dataDir, next);
 		});
 		return saveChain;
 	};
@@ -1032,12 +1027,15 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 		options.onEvent?.(entry);
 		log(`[${entry.at}] ${kind}${target ? ` (${target})` : ""}: ${detail}`);
 		const write = saveChain.then(async () => {
-			if (!completed) {
+			if (!purging) {
 				await appendAgendaEvent(options.dataDir, agendaId, { kind, detail, ...(target ? { target } : {}), ...(data ? { data } : {}) });
 			}
 		});
 		saveChain = write.catch(() => {});
 		await write;
+	};
+	const reportStopFailures = async (failures: readonly string[], target?: string): Promise<void> => {
+		for (const failure of failures) await emit("harness_stop_failed", failure, target);
 	};
 
 	const results: EffectResult[] = [];
@@ -1342,7 +1340,8 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 	};
 
 	try {
-		await options.seatHost.discardStale(agendaId);
+		const leftovers = await options.seatHost.reclaim(agendaId);
+		await reportStopFailures(leftovers.failures);
 		const loaded = await loadAgendaState(options.dataDir, agendaId);
 		const initialPool = await loadPoolState(options.dataDir, now).catch(() => null);
 		const initialPoolEntry = initialPool?.ok
@@ -1393,8 +1392,24 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 			const initialResources = mergeNormalizedResources(options.resources, initialPoolEntry?.resources);
 			state = initPendingAgenda(agendaId, rootKey, now(), rootEffectiveLaunch, initialResources, effectiveCliLaunch);
 		}
+		const items = Object.values(state.items);
+		const ownsBranch = (item: ItemRecord, { repo, branch }: BranchCheckout): boolean =>
+			[item.prBranch, slugifyBranch(item.key)].includes(branch) && (item.prRef === null || repoLower(item.prRef.repo) === repo);
+		const unpublished = applyUnpublishedFolders(
+			state,
+			(items.length === 0 ? [] : leftovers.unpublished).map((kept) => {
+				const owner =
+					items.find((item) => continuesIn(state, item.key, kept.folder)) ??
+					(continuesIn(state, state.transit.key, kept.folder) ? null : items.find((item) => ownsBranch(item, kept)));
+				const targetKey = owner?.key ?? state.transit.key;
+				return { targetKey, folder: kept.folder, reason: describeBlocked(kept, continuesIn(state, targetKey, kept.folder)) };
+			}),
+			now(),
+		);
+		state = unpublished.state;
 		await persist(state);
 		await emit("daemon_started", `root=${rootKey} pid=${process.pid}`);
+		for (const { targetKey, reason } of unpublished.blocked) await emit("seat_unpublished", reason, targetKey);
 		let lastRecordedTransitStage = state.transit.stage.kind;
 
 		const recordEvidenceOn =
@@ -1829,6 +1844,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 			async (input: {
 				readonly resources: readonly string[];
 				readonly reason: string;
+				readonly mayPause: boolean;
 			}): Promise<Result<AcquireResourceOutcome, string>> => {
 				const at = now();
 				const currentGraph = graph ?? g;
@@ -1837,6 +1853,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 					existingResources: state.resources,
 					cliLaunch: effectiveCliLaunch,
 					priority: hasBugLabel(currentGraph.rootLabels),
+					mayDefer: input.mayPause,
 					onGranted: async (effectiveResources) => {
 						for (const name of requestedNames) currentlyHeldResourceNames.add(name);
 						const mergedTargetHeld = mergeResourceNames(dynamicHeldByTarget.get(seatTargetKey), requestedNames);
@@ -1862,6 +1879,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 					},
 				});
 				if (!acquired.ok) return acquired;
+				if (acquired.value.kind === "would_defer") return { ok: true, value: { kind: "would_pause" } };
 				if (acquired.value.kind === "granted") {
 					for (const name of acquired.value.heldResourceNames) currentlyHeldResourceNames.add(name);
 					const heldResources = [...currentlyHeldResourceNames];
@@ -2033,6 +2051,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 				if (!seatLaunchRes.ok) return seatLaunchRes;
 				const seatLaunch = seatLaunchRes.value;
 				const seatPolicy = policyWithLaunch(basePolicy, seatLaunch);
+				const harness = harnessForRole(seatPolicy, role);
 				const template = await loadPromptTemplate("evidence_review", seatPolicy.routing.promptsDir);
 				const context = s.transit.lastError === null ? reason : `${reason}\n\n上一轮：${s.transit.lastError}`;
 				const items = deliveredItems(s);
@@ -2045,7 +2064,8 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 						targetKey,
 						role,
 						revision,
-						harness: harnessForRole(seatPolicy, role),
+						harness,
+						priorConversation: continuableConversation(s.transit.conversations, role, harness, repoKey(recordIssue.codeRepo)),
 						worktreeSpec: { kind: "base_readonly", repo: recordIssue.codeRepo, targetBase: g.transitBranch },
 						workspace: seatLaunch.workspace,
 						repos: seatLaunch.repos,
@@ -2159,7 +2179,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 									context: `${context}${formatCompanions(companions)}`,
 									worktree,
 								}),
-							priorSessionId: null,
+							priorConversation: continuableConversation(transit.conversations, role, harness, repoKey(resolving.repo)),
 							seatContext: async () =>
 								JSON.stringify({
 									role,
@@ -2222,7 +2242,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 									context: `${context}${formatCompanions(companions)}`,
 									worktree,
 								}),
-							priorSessionId: transit.lastSessionId,
+							priorConversation: continuableConversation(transit.conversations, role, harness, repoKey(failingRepo)),
 							seatContext: async () =>
 								JSON.stringify({
 									role,
@@ -2284,7 +2304,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 								worktree,
 							});
 						},
-						priorSessionId: transit.lastSessionId,
+						priorConversation: continuableConversation(transit.conversations, role, harness, repoKey(primaryRepo)),
 						seatContext: async () =>
 							JSON.stringify({
 								role,
@@ -2338,6 +2358,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 						role,
 						revision,
 						harness,
+						priorConversation: continuableConversation(item.conversations, role, harness, repoKey(spec.codeRepo)),
 						worktreeSpec: { kind: "pr_readonly", repo: spec.codeRepo, targetBase: spec.targetBase, prNumber: prRef.number },
 						workspace: seatLaunch.workspace,
 						repos: seatLaunch.repos,
@@ -2421,7 +2442,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 							worktree,
 						});
 					},
-					priorSessionId: item.lastSessionId,
+					priorConversation: continuableConversation(item.conversations, role, harness, repoKey(spec.codeRepo)),
 					seatContext: async () => {
 						const livePr = knownPrByTarget.get(targetKey);
 						const currentItem = state.items[targetKey];
@@ -2686,11 +2707,12 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 				report(result);
 				return;
 			}
-			const failed = (error: string): void => {
+			const notLaunched = (result: EffectResult): void => {
 				inflight.delete(effect.targetKey);
 				dynamicHeldByTarget.delete(effect.targetKey);
-				report({ kind: "launch_failed", targetKey: effect.targetKey, mark: effect.mark, error });
+				report(result);
 			};
+			const failed = (error: string): void => notLaunched({ kind: "launch_failed", targetKey: effect.targetKey, mark: effect.mark, error });
 			const built = await buildLaunchRequest(g, effect.targetKey, effect.role, effect.revision, effect.reason, extraHeldNames).catch(
 				(error): Result<SeatLaunchRequest, string> => ({ ok: false, error: message(error) }),
 			);
@@ -2700,7 +2722,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 				return;
 			}
 			const launched = await options.seatHost
-				.launch(built.value, (seat, outcome) => {
+				.launch(built.value, (seat, outcome, stopFailures = []) => {
 					seats.delete(seat.seatId);
 					dynamicHeldByTarget.delete(effect.targetKey);
 					inflight.delete(effect.targetKey);
@@ -2717,16 +2739,23 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 						seatId: seat.seatId,
 						...(outcome.sessionId !== null ? { sessionId: outcome.sessionId } : {}),
 					});
+					void reportStopFailures(stopFailures, seat.targetKey);
 					report({
 						kind: "seat_finished",
 						targetKey: effect.targetKey,
 						seatId: seat.seatId,
 						mark: effect.mark,
 						role: seat.role,
+						conversation: seatConversation(seat, outcome.sessionId),
 						result: seatResult(outcome),
 					});
 				})
-				.catch((error): Result<ActiveSeat, string> => ({ ok: false, error: message(error) }));
+				.catch((error): SeatLaunchResult => ({ ok: false, error: message(error) }));
+			if ("unpublished" in launched) {
+				await emit("seat_unpublished", launched.error, effect.targetKey, { role: effect.role });
+				notLaunched({ kind: "action_blocked", targetKey: effect.targetKey, reason: launched.error });
+				return;
+			}
 			if (!launched.ok) {
 				await emit("seat_launch_failed", launched.error, effect.targetKey, { role: effect.role });
 				failed(launched.error);
@@ -2740,15 +2769,10 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 			const trackedSeat: ActiveSeat = initialHeld.length > 0 ? { ...launched.value, heldResources: initialHeld } : launched.value;
 			seats.set(trackedSeat.seatId, trackedSeat);
 			if (stopMode === "none") {
-				state = {
-					...state,
-					activeSeats: Object.fromEntries(seats),
-					updatedAt: now(),
-				};
+				state = withActiveSeats(state, seats, now());
 				await persist(state);
 			}
-			const h = trackedSeat.harness;
-			await emit("seat_launched", `${effect.role} via ${h.kind === "omp" ? `omp:${h.profile}` : `oar:${h.runtime}`}`, effect.targetKey, {
+			await emit("seat_launched", `${effect.role} via ${harnessOf(trackedSeat.harness).label(trackedSeat.harness)}`, effect.targetKey, {
 				role: effect.role,
 				seatId: trackedSeat.seatId,
 				pid: trackedSeat.pid,
@@ -2865,16 +2889,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 			if (graph !== null) {
 				await releaseHeldTransitLocks(state, graph);
 			}
-			state = isPause
-				? pauseAgenda(state, now())
-				: {
-						...state,
-						status: "stopped",
-						pausedForResource: null,
-						transit: state.transit.resourceHeldSince !== null ? { ...state.transit, resourceHeldSince: null } : state.transit,
-						activeSeats: {},
-						updatedAt: now(),
-					};
+			state = isPause ? pauseAgenda(state, now()) : stopAgenda(state, now());
 			currentlyHeldResourceNames.clear();
 			dynamicHeldByTarget.clear();
 			await persist(state);
@@ -3570,7 +3585,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 						to: s.transit.stage.kind,
 					});
 				}
-				s = { ...s, activeSeats: Object.fromEntries(seats), updatedAt: now() };
+				s = withActiveSeats(s, seats, now());
 				if (inflight.size === seats.size) {
 					const stillHeld = new Set<string>();
 					for (const sp of holdingResourceSpecs(s.resources, s)) stillHeld.add(sp.name);
@@ -3981,6 +3996,13 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 		process.off("SIGTERM", onStopSignal);
 		await options.seatHost.dispose().catch(() => {});
 		await saveChain.catch(() => {});
+		const left: FolderReport = completed
+			? await options.seatHost.discardAgenda(agendaId).catch((error) => ({ unpublished: [], failures: [message(error)] }))
+			: { unpublished: [], failures: [] };
+		purging = completed && left.unpublished.length === 0;
+		if (completed && terminalHistory !== null) await persist(terminalHistory.state);
+		await reportStopFailures(left.failures);
+		for (const kept of left.unpublished) await emit("seat_unpublished", describeUnpublished(kept));
 		if (terminalHistory !== null) {
 			const knownRepos = graph !== null ? [...(graph.repos ?? []), ...(graph.plannedRepos ?? [])].map(repoKey) : undefined;
 			await recordAgendaHistory({
@@ -3990,11 +4012,10 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 				reason: terminalHistory.reason,
 				finishedAt: terminalHistory.state.updatedAt,
 				...(knownRepos !== undefined ? { knownRepos } : {}),
+				stopFailures: describeReport(left),
 			}).catch(() => {});
 		}
-		if (completed) {
-			await purgeAgenda(options.dataDir, agendaId).catch(() => {});
-		}
+		if (purging) await purgeAgenda(options.dataDir, agendaId).catch(() => {});
 		await lock.value.release().catch(() => {});
 		if (exitedForResource !== null) {
 			await markPoolEntryPausedForResource(

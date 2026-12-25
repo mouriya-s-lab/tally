@@ -8,7 +8,23 @@ export type SeatRole = "deliver" | "review" | "ci_fix" | "conflict_fix" | "accep
 
 export type HarnessSpec =
 	| { readonly kind: "omp"; readonly profile: string; readonly model?: string; readonly effort?: string }
-	| { readonly kind: "oar"; readonly runtime: string };
+	| { readonly kind: "agy" }
+	| { readonly kind: "dim"; readonly model?: string; readonly effort?: string };
+
+export type GatewayConfig = {
+	readonly url: string;
+	readonly tokenFile: string;
+};
+
+export type SeatConversation = {
+	readonly harness: HarnessSpec;
+	readonly sessionId: string;
+	readonly repo: string;
+	readonly folder: string;
+	readonly worktree: string;
+};
+
+export type SeatConversations = Readonly<Partial<Record<SeatRole, SeatConversation>>>;
 
 export type RoutingConfig = {
 	readonly defaultHarness: HarnessSpec;
@@ -100,6 +116,7 @@ export type TransitStage =
 export type ItemRecord = {
 	readonly key: string;
 	readonly stage: ItemStage;
+	readonly unpublished?: string;
 	readonly prRef: Ref | null;
 	readonly prUrl: string | null;
 	readonly prHead: string | null;
@@ -109,13 +126,14 @@ export type ItemRecord = {
 	readonly lastFailVerdict: string | null;
 	readonly runs: RunMark | null;
 	readonly lastError: string | null;
-	readonly lastSessionId: string | null;
+	readonly conversations: SeatConversations;
 	readonly updatedAt: Millis;
 };
 
 export type TransitRecord = {
 	readonly key: string;
 	readonly stage: TransitStage;
+	readonly unpublished?: string;
 	readonly revision: number;
 	readonly ciFixCycles: number;
 	readonly lastFailedHead: string | null;
@@ -131,7 +149,7 @@ export type TransitRecord = {
 	readonly resourceHeldSince: Millis | null;
 	readonly runs: RunMark | null;
 	readonly lastError: string | null;
-	readonly lastSessionId: string | null;
+	readonly conversations: SeatConversations;
 	readonly updatedAt: Millis;
 };
 
@@ -161,6 +179,8 @@ export type ActiveSeat = {
 	readonly targetKey: string;
 	readonly role: SeatRole;
 	readonly harness: HarnessSpec;
+	readonly repo: string;
+	readonly folder: string;
 	readonly worktree: string;
 	readonly sessionId: string | null;
 	readonly pid: number | null;
@@ -252,17 +272,16 @@ export type SeatResult =
 	| {
 			readonly kind: "handed_off";
 			readonly submittedPr: Ref | null;
-			readonly sessionId: string | null;
 			readonly filedUpstream?: readonly string[];
 	  }
 	| {
 			readonly kind: "waiting_external_deps";
 			readonly waitingOn: readonly string[];
 			readonly reason: string;
-			readonly sessionId: string | null;
 	  }
-	| { readonly kind: "escalated"; readonly reason: string; readonly sessionId: string | null }
-	| { readonly kind: "aborted"; readonly reason: string; readonly sessionId: string | null };
+	| { readonly kind: "escalated"; readonly reason: string }
+	| { readonly kind: "unpublished"; readonly reason: string }
+	| { readonly kind: "aborted"; readonly reason: string };
 
 export type EffectResult =
 	| {
@@ -270,7 +289,8 @@ export type EffectResult =
 			readonly targetKey: string;
 			readonly seatId: string;
 			readonly mark: string;
-			readonly role?: SeatRole;
+			readonly role: SeatRole;
+			readonly conversation: SeatConversation | null;
 			readonly result: SeatResult;
 	  }
 	| { readonly kind: "launch_failed"; readonly targetKey: string; readonly mark: string; readonly error: string }

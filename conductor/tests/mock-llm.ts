@@ -1,95 +1,98 @@
-import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import type { GatewayConfig } from "../src/domain/types.ts";
+import { startFakeGateway, writeOmpProfile } from "./fake-gateway.ts";
 
 export type LlmStep =
 	{ readonly kind: "tool"; readonly name: string; readonly args: Readonly<Record<string, unknown>> } | { readonly kind: "silent" };
 
 export type LlmTurn = {
 	readonly at: number;
+	readonly model: string;
 	readonly tools: readonly string[];
 	readonly messages: string;
 };
 
 export type MockLlm = {
+	readonly gateway: GatewayConfig;
 	readonly model: string;
 	readonly env: Readonly<Record<string, string>>;
 	readonly turns: readonly LlmTurn[];
-	stop(): Promise<void>;
+	stop(): void;
 };
 
-type ChatRequest = {
+type MessagesRequest = {
+	readonly model: string;
 	readonly messages: readonly unknown[];
-	readonly tools?: ReadonlyArray<{ readonly function: { readonly name: string } }>;
+	readonly tools?: ReadonlyArray<{ readonly name: string }>;
 };
 
-function completion(delta: Readonly<Record<string, unknown>>, finishReason: "tool_calls" | "stop"): Response {
-	const base = { id: "mock", object: "chat.completion.chunk", created: 0, model: "seat" };
-	const frames = [
-		{ ...base, choices: [{ index: 0, delta: { role: "assistant", ...delta }, finish_reason: null }] },
-		{ ...base, choices: [{ index: 0, delta: {}, finish_reason: finishReason }] },
+type Block =
+	| { readonly kind: "text"; readonly text: string }
+	| { readonly kind: "tool"; readonly id: string; readonly name: string; readonly args: Readonly<Record<string, unknown>> };
+
+const MODEL = "anthropic/claude-sonnet-5-6";
+
+export function completion(model: string, block: Block): Response {
+	const [contentBlock, delta] =
+		block.kind === "text"
+			? [
+					{ type: "text", text: "" },
+					{ type: "text_delta", text: block.text },
+				]
+			: [
+					{ type: "tool_use", id: block.id, name: block.name, input: {} },
+					{ type: "input_json_delta", partial_json: JSON.stringify(block.args) },
+				];
+	const usage = { input_tokens: 1, output_tokens: 1 };
+	const events = [
+		{
+			type: "message_start",
+			message: { id: "msg_mock", type: "message", role: "assistant", model, content: [], stop_reason: null, usage },
+		},
+		{ type: "content_block_start", index: 0, content_block: contentBlock },
+		{ type: "content_block_delta", index: 0, delta },
+		{ type: "content_block_stop", index: 0 },
+		{ type: "message_delta", delta: { stop_reason: block.kind === "text" ? "end_turn" : "tool_use" }, usage: { output_tokens: 1 } },
+		{ type: "message_stop" },
 	];
-	return new Response(`${frames.map((frame) => `data: ${JSON.stringify(frame)}\n\n`).join("")}data: [DONE]\n\n`, {
+	return new Response(events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""), {
 		headers: { "content-type": "text/event-stream" },
 	});
 }
 
 export function startMockLlm(dir: string, steps: readonly LlmStep[]): MockLlm {
 	const turns: LlmTurn[] = [];
-	const server = Bun.serve({
-		port: 0,
-		hostname: "127.0.0.1",
-		idleTimeout: 0,
-		async fetch(req) {
-			if (req.method !== "POST") return new Response("not found", { status: 404 });
-			const body = (await req.json()) as ChatRequest;
-			const tools = (body.tools ?? []).map((tool) => tool.function.name);
-			if (!tools.includes("tally_escalate")) return completion({ content: "ok" }, "stop");
-			const step = steps[turns.length] ?? { kind: "silent" };
-			turns.push({ at: Date.now(), tools, messages: JSON.stringify(body.messages) });
-			switch (step.kind) {
-				case "tool":
-					return completion(
-						{
-							tool_calls: [
-								{
-									index: 0,
-									id: `call_${turns.length}`,
-									type: "function",
-									function: { name: step.name, arguments: JSON.stringify(step.args) },
-								},
-							],
-						},
-						"tool_calls",
-					);
-				case "silent":
-					return new Response(new ReadableStream(), { headers: { "content-type": "text/event-stream" } });
-			}
+	const fake = startFakeGateway({
+		answers: {
+			"/v1/messages": (raw) => {
+				const body = raw as MessagesRequest;
+				const wireNames = new Map((body.tools ?? []).map((tool) => [tool.name.replace(/^_/, ""), tool.name]));
+				const tools = [...wireNames.keys()];
+				if (!tools.includes("tally_escalate")) return completion(body.model, { kind: "text", text: "ok" });
+				const step = steps[turns.length] ?? { kind: "silent" };
+				turns.push({ at: Date.now(), model: body.model, tools, messages: JSON.stringify(body.messages) });
+				switch (step.kind) {
+					case "tool":
+						return completion(body.model, {
+							kind: "tool",
+							id: `toolu_${turns.length}`,
+							name: wireNames.get(step.name) ?? step.name,
+							args: step.args,
+						});
+					case "silent":
+						return new Response(new ReadableStream(), { headers: { "content-type": "text/event-stream" } });
+				}
+			},
 		},
 	});
 
 	const home = join(dir, "home");
-	const agentDir = join(home, ".omp", "profiles", "tally", "agent");
-	mkdirSync(agentDir, { recursive: true });
-	writeFileSync(
-		join(agentDir, "models.yml"),
-		`providers:
-  mock:
-    baseUrl: http://127.0.0.1:${server.port}/v1
-    api: openai-completions
-    auth: none
-    models:
-      - id: seat
-        name: Seat
-        reasoning: false
-        input: [text]
-        contextWindow: 128000
-        maxTokens: 8192
-`,
-	);
+	writeOmpProfile(join(home, ".omp"), "tally", { config: "modelRoles:\n  default: anthropic/claude-haiku-5-5:high\n" });
 	return {
-		model: "mock/seat",
-		env: { HOME: home, PI_NO_TITLE: "1" },
+		gateway: fake.config,
+		model: MODEL,
+		env: { HOME: home, PI_CONFIG_DIR: ".omp", PI_NO_TITLE: "1" },
 		turns,
-		stop: () => server.stop(true),
+		stop: fake.stop,
 	};
 }

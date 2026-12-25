@@ -1,7 +1,8 @@
 import { appendFile, mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import type { SeatFailure } from "../domain/recovery.ts";
-import type { HarnessSpec, Millis, Result, SeatRole } from "../domain/types.ts";
+import type { GatewayConfig, HarnessSpec, Millis, Result, SeatRole } from "../domain/types.ts";
+import { type OmpGatewayAccess, prepareOmpGatewayAccess, reportsGatewayModel } from "./omp-gateway.ts";
 import { dispatchSeatTool, type SeatToolHandlers, seatToolDefinitions } from "./seat-tools.ts";
 
 export type OmpHarnessSpec = Extract<HarnessSpec, { readonly kind: "omp" }>;
@@ -29,6 +30,7 @@ export type OmpRpcSession = {
 
 export type OmpRpcOpenOptions = {
 	readonly harness: OmpHarnessSpec;
+	readonly gateway: GatewayConfig;
 	readonly role: SeatRole;
 	readonly cwd: string;
 	readonly sessionDir: string;
@@ -45,6 +47,7 @@ export type OmpRpcOpenOptions = {
 
 export function buildOmpRpcArgv(opts: {
 	readonly harness: OmpHarnessSpec;
+	readonly access: Pick<OmpGatewayAccess, "extensionPath" | "overlayPath" | "model">;
 	readonly sessionDir: string;
 	readonly ompBin?: string;
 	readonly resume?: string | null;
@@ -61,8 +64,15 @@ export function buildOmpRpcArgv(opts: {
 		"yolo",
 		"--session-dir",
 		opts.sessionDir,
+		"-e",
+		opts.access.extensionPath,
+		"--config",
+		opts.access.overlayPath,
+		"--smol=",
+		"--slow=",
+		"--plan=",
 	];
-	if (opts.harness.model !== undefined) argv.push("--model", opts.harness.model);
+	if (opts.access.model !== null) argv.push("--model", opts.access.model);
 	if (opts.harness.effort !== undefined) argv.push("--thinking", opts.harness.effort);
 	if (opts.resume !== undefined && opts.resume !== null) argv.push("--resume", opts.resume);
 	return argv;
@@ -120,8 +130,19 @@ export async function openOmpRpcSession(options: OmpRpcOpenOptions): Promise<Res
 	}
 	const now = options.now ?? Date.now;
 	const resume = options.resume ?? null;
+	const seatEnv = { ...process.env, ...(options.env ?? {}) };
+	const access = await prepareOmpGatewayAccess({
+		gateway: options.gateway,
+		harness: options.harness,
+		cwd: options.cwd,
+		sessionDir: options.sessionDir,
+		seatId: rawSeatId,
+		env: seatEnv,
+	});
+	if (!access.ok) return access;
 	const argv = buildOmpRpcArgv({
 		harness: options.harness,
+		access: access.value,
 		sessionDir: options.sessionDir,
 		ompBin: options.ompBin,
 		resume,
@@ -133,9 +154,9 @@ export async function openOmpRpcSession(options: OmpRpcOpenOptions): Promise<Res
 		proc = Bun.spawn(argv, {
 			cwd: options.cwd,
 			env: {
-				...process.env,
-				...(options.env ?? {}),
+				...seatEnv,
 				...(options.worktreeDir !== undefined ? { OMP_WORKTREE_DIR: options.worktreeDir } : {}),
+				...access.value.env,
 			},
 			stdin: "pipe",
 			stdout: "pipe",
@@ -352,10 +373,11 @@ export async function openOmpRpcSession(options: OmpRpcOpenOptions): Promise<Res
 		await raceTimeout(Promise.allSettled([readStdout, readStderr]), 300);
 	};
 
-	void proc.exited.then((code) => {
+	void proc.exited.then(async (code) => {
 		exitedCode = code;
 		activeToolCalls.clear();
 		activeHostTools = 0;
+		if (pendingResponses.size > 0) await raceTimeout(readStderr, 500);
 		for (const waiter of pendingResponses.values()) {
 			waiter.reject(new Error(`omp rpc exited with code ${code}: ${stderrTail.trim()}`));
 		}
@@ -383,11 +405,18 @@ export async function openOmpRpcSession(options: OmpRpcOpenOptions): Promise<Res
 			throw new Error(`set_host_tools failed: ${String(reg.error ?? "unknown")}`);
 		}
 		const state = await request({ type: "get_state" }, startupTimeout);
-		if (state.success === true && typeof state.data === "object" && state.data !== null) {
-			const data = state.data as Record<string, unknown>;
-			sessionId = typeof data.sessionId === "string" ? data.sessionId : null;
-			sessionFile = typeof data.sessionFile === "string" ? data.sessionFile : null;
+		if (state.success !== true || typeof state.data !== "object" || state.data === null) {
+			throw new Error(`get_state failed: ${String(state.error ?? "unknown")}`);
 		}
+		const data = state.data as Record<string, unknown>;
+		const model = reportsGatewayModel(data, access.value);
+		if (!model.ok) {
+			await shutdownProc();
+			const said = stderrTail.trim();
+			return { ok: false, error: said === "" ? model.error : `${model.error}: ${said}` };
+		}
+		sessionId = typeof data.sessionId === "string" ? data.sessionId : null;
+		sessionFile = typeof data.sessionFile === "string" ? data.sessionFile : null;
 	} catch (error) {
 		await shutdownProc();
 		return { ok: false, error: error instanceof Error ? error.message : String(error) };

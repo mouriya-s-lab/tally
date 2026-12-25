@@ -14,11 +14,13 @@ import {
 	repoKey,
 	type TallyGraph,
 } from "../../../skills/gh-contract/src/contract/index.ts";
-import { normalizeResources, parseHarnessSpec, validateResourceScopesAcrossPool } from "../domain/dsl.ts";
-import { applyMetaToLaunch, mergeAgendaLaunch, parseIssueConductorMeta } from "../domain/issue-meta.ts";
-import { lastProgressAt, pauseAgenda, retryAgenda } from "../domain/machine.ts";
+import { applyMetaToLaunch, launchToCliArgs, mergeAgendaLaunch, parseIssueConductorMeta } from "../domain/issue-meta.ts";
+import { forgetConversations, lastProgressAt, pauseAgenda, retryAgenda, stopAgenda } from "../domain/machine.ts";
+import { normalizeResources, validateResourceScopesAcrossPool } from "../domain/resources.ts";
 import { type AgendaLaunch, type AgendaState, type ConductorPolicy, EMPTY_LAUNCH, type HarnessSpec, type Result } from "../domain/types.ts";
+import { HARNESS_FORMS, parseHarnessSpec } from "../harness/index.ts";
 import { isProcessAlive, killProcessTree, signalProcess } from "../ports/flock.ts";
+import { describeReport, describeUnpublished, discardAgendaFolders, reclaimAgendaFolders } from "../ports/kept-seats.ts";
 import { createSeatHost } from "../ports/seat-host.ts";
 import { createLiveTallyContractPort, type TallyContractPort } from "../ports/tally-contract.ts";
 import { createWorktreeManager } from "../ports/worktrees.ts";
@@ -58,14 +60,13 @@ import {
 	loadAgendaState,
 	readAgendaEvents,
 	saveAgendaState,
-	worktreeAgendaDir,
 } from "./store.ts";
 
 const HELP = `tally-conductor — standalone daemon issue processor for tally
 
 Usage:
-  tally-conductor run <owner/repo#N> [--config PATH] [--harness omp|omp:<profile>|agy|oar:<rt>] [--prompts-dir DIR] [--workspace DIR] [--auto-replay-evidence|--no-auto-replay-evidence] [--env K=V] [--once] [--json]
-  tally-conductor start <owner/repo#N> [--config PATH] [--harness omp|omp:<profile>|agy|oar:<rt>] [--prompts-dir DIR] [--workspace DIR] [--auto-replay-evidence|--no-auto-replay-evidence] [--env K=V] [--json]
+  tally-conductor run <owner/repo#N> [--config PATH] [--harness ${HARNESS_FORMS.join("|")}] [--prompts-dir DIR] [--workspace DIR] [--auto-replay-evidence|--no-auto-replay-evidence] [--env K=V] [--once] [--json]
+  tally-conductor start <owner/repo#N> [--config PATH] [--harness ${HARNESS_FORMS.join("|")}] [--prompts-dir DIR] [--workspace DIR] [--auto-replay-evidence|--no-auto-replay-evidence] [--env K=V] [--json]
   tally-conductor pause [<owner/repo#N>] [--all] [--force] [--grace-ms N] [--config PATH] [--json]
   tally-conductor resume [<owner/repo#N>] [--all] [--max-parallel N] [--config PATH] [--json]
   tally-conductor retry <owner/repo#N> [--config PATH] [--json]
@@ -86,7 +87,9 @@ Usage:
   run --once     reconcile against GitHub once and save state (--json prints it); no seats or actions
   retry          clear blocked stages and retry budgets of a stopped/paused agenda, then start its daemon
   stats          summarize archived terminal agenda history, durations, rework cycles, and seat token/cost usage
-  queue          manage the persistent multi-tree scheduling pool (add, ls, rm, parallel, tick)`;
+  queue          manage the persistent multi-tree scheduling pool (add, ls, rm, parallel, tick)
+
+  --harness      also accepts a JSON object to set a model and effort, where the harness has them: '{"kind":"<harness>","model":"<provider/id>","effort":"low"}'`;
 
 const ENV_KEY = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
@@ -155,21 +158,6 @@ function parseArgs(argv: readonly string[]): ParsedArgs {
 		}
 	}
 	return out;
-}
-
-function formatHarnessArg(spec: HarnessSpec): string {
-	return spec.kind === "omp" ? `omp:${spec.profile}` : `oar:${spec.runtime}`;
-}
-
-export function launchToCliArgs(launch: AgendaLaunch): readonly string[] {
-	const args: string[] = [];
-	if (launch.harness !== null) args.push("--harness", formatHarnessArg(launch.harness));
-	if (launch.promptsDir !== null) args.push("--prompts-dir", launch.promptsDir);
-	if (launch.workspace !== null) args.push("--workspace", launch.workspace);
-	if (launch.autoReplayEvidence === true) args.push("--auto-replay-evidence");
-	else if (launch.autoReplayEvidence === false) args.push("--no-auto-replay-evidence");
-	for (const [k, v] of Object.entries(launch.env)) args.push("--env", `${k}=${v}`);
-	return args;
 }
 
 function extractCliLaunch(args: ParsedArgs): AgendaLaunch {
@@ -267,7 +255,7 @@ export async function spawnDetachedConductor(options: {
 		const deadline = Date.now() + waitMs;
 		while (Date.now() < deadline) {
 			const holder = await agendaLockHolder(options.dataDir, agendaId);
-			if (holder !== null) {
+			if (holder !== null && holder.pid > 0) {
 				return { kind: "started", pid: holder.pid, logPath: holder.logPath };
 			}
 			if (child.exitCode !== null) {
@@ -283,8 +271,19 @@ export async function spawnDetachedConductor(options: {
 }
 
 export type HaltOutcome =
-	| { readonly kind: "paused" | "stopped"; readonly rootKey: string; readonly pid: number | null; readonly forced: boolean }
-	| { readonly kind: "already"; readonly status: "paused" | "stopped"; readonly rootKey: string }
+	| {
+			readonly kind: "paused" | "stopped";
+			readonly rootKey: string;
+			readonly pid: number | null;
+			readonly forced: boolean;
+			readonly stopFailures: readonly string[];
+	  }
+	| {
+			readonly kind: "already";
+			readonly status: "paused" | "stopped";
+			readonly rootKey: string;
+			readonly stopFailures: readonly string[];
+	  }
 	| { readonly kind: "not_found"; readonly rootKey: string };
 
 async function waitProcessesDead(dataDir: string, agendaId: string, pids: readonly number[], timeoutMs: number): Promise<boolean> {
@@ -317,8 +316,27 @@ export async function haltAgenda(options: {
 		return { kind: "not_found", rootKey };
 	}
 	const targetStatus = options.mode === "pause" ? "paused" : "stopped";
+	const stopSeats = async (): Promise<readonly string[]> => {
+		const worktrees = createWorktreeManager(`${options.dataDir}/repos`);
+		const scope = { dataDir: options.dataDir, agendaId };
+		const report = await (options.mode === "stop" ? discardAgendaFolders : reclaimAgendaFolders)(scope, worktrees);
+		const events = [
+			...report.failures.map((detail) => ({ kind: "harness_stop_failed", detail })),
+			...report.unpublished.map((kept) => ({ kind: "seat_unpublished", detail: describeUnpublished(kept) })),
+		];
+		for (const event of events) await appendAgendaEvent(options.dataDir, agendaId, event);
+		return describeReport(report);
+	};
 	if (holder === null && beforeState !== null && beforeState.status === targetStatus && options.releaseLocks !== true) {
-		return { kind: "already", status: targetStatus, rootKey };
+		const lock = await acquireAgendaLock(options.dataDir, agendaId, rootKey);
+		if (!lock.ok) return { kind: "already", status: targetStatus, rootKey, stopFailures: [] };
+		try {
+			const stopFailures = await stopSeats();
+			if (options.mode === "stop") await saveAgendaState(options.dataDir, forgetConversations(beforeState));
+			return { kind: "already", status: targetStatus, rootKey, stopFailures };
+		} finally {
+			await lock.value.release();
+		}
 	}
 
 	const childPids =
@@ -358,11 +376,11 @@ export async function haltAgenda(options: {
 		await waitProcessesDead(options.dataDir, agendaId, childPids, 3_000);
 	}
 
+	let stopFailures: readonly string[] = [];
 	const lock = await acquireAgendaLock(options.dataDir, agendaId, rootKey);
 	if (lock.ok) {
 		try {
-			const worktrees = createWorktreeManager(`${options.dataDir}/repos`);
-			await worktrees.discardStale(worktreeAgendaDir(options.dataDir, agendaId));
+			stopFailures = await stopSeats();
 			const loaded = await loadAgendaState(options.dataDir, agendaId);
 			if (loaded.ok && loaded.value !== null) {
 				const releaseLocks = options.releaseLocks ?? true;
@@ -393,9 +411,7 @@ export async function haltAgenda(options: {
 				if (loaded.value.status !== targetStatus) {
 					const now = Date.now();
 					const next: AgendaState =
-						options.mode === "pause"
-							? pauseAgenda(loaded.value, now)
-							: { ...loaded.value, status: "stopped", pausedForResource: null, activeSeats: {}, updatedAt: now };
+						options.mode === "pause" ? pauseAgenda(loaded.value, now) : forgetConversations(stopAgenda(loaded.value, now));
 					await saveAgendaState(options.dataDir, next);
 					const stopDetail = forced ? `force-killed all processes and marked ${targetStatus}` : `marked ${targetStatus}`;
 					await appendAgendaEvent(options.dataDir, agendaId, {
@@ -411,6 +427,8 @@ export async function haltAgenda(options: {
 							finishedAt: next.updatedAt,
 						}).catch(() => {});
 					}
+				} else if (options.mode === "stop") {
+					await saveAgendaState(options.dataDir, forgetConversations(loaded.value));
 				}
 			}
 		} finally {
@@ -418,7 +436,7 @@ export async function haltAgenda(options: {
 		}
 	}
 
-	return { kind: targetStatus, rootKey, pid: holder?.pid ?? null, forced };
+	return { kind: targetStatus, rootKey, pid: holder?.pid ?? null, forced, stopFailures };
 }
 
 export type ResumeOutcome =
@@ -690,6 +708,7 @@ async function main(): Promise<number> {
 			} else {
 				process.stdout.write(`configPath: ${config.configPath}\n`);
 				process.stdout.write(`dataDir: ${config.dataDir}\n`);
+				process.stdout.write(`gateway: ${config.gateway.url} (token file ${config.gateway.tokenFile})\n`);
 				process.stdout.write(`defaultHarness: ${JSON.stringify(policy.routing.defaultHarness)}\n`);
 				process.stdout.write(`promptsDir: ${policy.routing.promptsDir ?? "(built-in)"}\n`);
 				process.stdout.write(`autoReplayEvidence: ${policy.autoReplayEvidence}\n`);
@@ -896,13 +915,17 @@ async function main(): Promise<number> {
 				return 0;
 			}
 			for (const o of outcomes) {
-				if (o.kind === "not_found") process.stdout.write(`${o.rootKey}: not found.\n`);
-				else if (o.kind === "already") process.stdout.write(`${o.rootKey}: already ${o.status}.\n`);
+				if (o.kind === "not_found") {
+					process.stdout.write(`${o.rootKey}: not found.\n`);
+					continue;
+				}
+				if (o.kind === "already") process.stdout.write(`${o.rootKey}: already ${o.status}.\n`);
 				else {
 					process.stdout.write(
 						`${o.rootKey}: ${o.kind}${o.pid !== null ? ` (was PID ${o.pid})` : ""}${o.forced ? " [force-killed]" : ""}.\n`,
 					);
 				}
+				for (const failure of o.stopFailures) process.stdout.write(`${o.rootKey}: ${failure}\n`);
 			}
 			return 0;
 		}
@@ -1015,6 +1038,7 @@ async function main(): Promise<number> {
 			const seatHost = createSeatHost({
 				dataDir: config.dataDir,
 				worktrees,
+				gateway: config.gateway,
 				idleTimeoutMs: config.policy.seatIdleTimeoutSeconds * 1000,
 				toolTimeoutMs: (config.policy.seatToolTimeoutSeconds ?? 1800) * 1000,
 				maxRuntimeMs: (config.policy.seatMaxRuntimeSeconds ?? 7200) * 1000,

@@ -13,7 +13,8 @@ import {
 	type TallyNodeSpec,
 	type TransitAssessment,
 } from "../../skills/gh-contract/src/contract/index.ts";
-import { DEFAULT_POLICY, parseResourceSpec } from "../src/domain/dsl.ts";
+import { DEFAULT_POLICY } from "../src/domain/dsl.ts";
+import { launchToCliArgs } from "../src/domain/issue-meta.ts";
 import {
 	applyResult,
 	initAgenda,
@@ -24,12 +25,13 @@ import {
 	retryAgenda,
 	stageMark,
 } from "../src/domain/machine.ts";
+import { parseResourceSpec } from "../src/domain/resources.ts";
 import { type AgendaState, type ConductorPolicy, EMPTY_LAUNCH, type ItemRecord, type TransitStage } from "../src/domain/types.ts";
 import { openOmpRpcSession } from "../src/ports/omp-rpc-host.ts";
 import { createSeatHost, type SeatHost, type SeatLaunchRequest, type SeatOutcome } from "../src/ports/seat-host.ts";
 import type { TallyContractPort } from "../src/ports/tally-contract.ts";
 import { createWorktreeManager } from "../src/ports/worktrees.ts";
-import { haltAgenda, launchToCliArgs, preflightQueueAdd, resumeAgendas } from "../src/runtime/cli.ts";
+import { haltAgenda, preflightQueueAdd, resumeAgendas } from "../src/runtime/cli.ts";
 import { loadWorkspaceConductorConfig, mergeRepoResources } from "../src/runtime/config.ts";
 import {
 	classifyWaitingCiReasons,
@@ -51,7 +53,7 @@ import {
 	tryClaimOrDeferResources,
 } from "../src/runtime/pool.ts";
 import { type AgendaEvent, acquireAgendaLock, agendaIdForRef, loadAgendaState, saveAgendaState } from "../src/runtime/store.ts";
-import { check, issueData, contract as makeContractPort, prSnap } from "./fixtures.ts";
+import { check, gateway, issueData, contract as makeContractPort, prSnap, withOmp } from "./fixtures.ts";
 
 const rootTmp = mkdtempSync(join(tmpdir(), "tally-runtime-hardening-"));
 afterAll(() => {
@@ -131,7 +133,7 @@ function makeItem(key: string, stage: ItemRecord["stage"], updatedAt = 100): Ite
 		lastFailVerdict: null,
 		runs: null,
 		lastError: null,
-		lastSessionId: null,
+		conversations: {},
 		updatedAt,
 	};
 }
@@ -219,7 +221,8 @@ describe("P0-1b: autoReplayEvidence is orthogonal to shared resources and respec
 				launchedRequests.push(req);
 				return { ok: false, error: "acceptance seat should not launch when replay succeeds" };
 			},
-			discardStale: async () => {},
+			reclaim: async () => ({ unpublished: [], failures: [] }),
+			discardAgenda: async () => ({ unpublished: [], failures: [] }),
 			cancelAll: async () => {},
 			dispose: async () => {},
 		};
@@ -318,7 +321,8 @@ describe("P0-1b: autoReplayEvidence is orthogonal to shared resources and respec
 				contract: port,
 				seatHost: {
 					launch: async () => ({ ok: false, error: "unused" }),
-					discardStale: async () => {},
+					reclaim: async () => ({ unpublished: [], failures: [] }),
+					discardAgenda: async () => ({ unpublished: [], failures: [] }),
 					cancelAll: async () => {},
 					dispose: async () => {},
 				},
@@ -370,6 +374,8 @@ describe("P0-1b: autoReplayEvidence is orthogonal to shared resources and respec
 						targetKey: req.targetKey,
 						role: req.role,
 						harness: req.harness,
+						repo: "acme/app",
+						folder: "/tmp",
 						worktree: "/tmp/wt",
 						sessionId: `sess-${name}`,
 						pid: null,
@@ -386,7 +392,8 @@ describe("P0-1b: autoReplayEvidence is orthogonal to shared resources and respec
 					});
 					return { ok: true, value: seat };
 				},
-				discardStale: async () => {},
+				reclaim: async () => ({ unpublished: [], failures: [] }),
+				discardAgenda: async () => ({ unpublished: [], failures: [] }),
 				cancelAll: async () => {},
 				dispose: async () => {},
 			};
@@ -444,7 +451,8 @@ describe("P0-2a: SIGUSR1 pause and default haltAgenda pause release held transit
 		let pausedSent = false;
 		const noopSeatHost: SeatHost = {
 			launch: async () => ({ ok: false, error: "unused" }),
-			discardStale: async () => {},
+			reclaim: async () => ({ unpublished: [], failures: [] }),
+			discardAgenda: async () => ({ unpublished: [], failures: [] }),
 			cancelAll: async () => {},
 			dispose: async () => {},
 		};
@@ -769,6 +777,8 @@ describe("P0-3: waitUpstreamFor resolves child issues to rootOwner and rejects c
 					targetKey: req.targetKey,
 					role: req.role,
 					harness: req.harness,
+					repo: "acme/app",
+					folder: "/tmp",
 					worktree: "/tmp/wt",
 					sessionId: "sess-up",
 					pid: null,
@@ -788,7 +798,8 @@ describe("P0-3: waitUpstreamFor resolves child issues to rootOwner and rejects c
 				});
 				return { ok: true, value: seat };
 			},
-			discardStale: async () => {},
+			reclaim: async () => ({ unpublished: [], failures: [] }),
+			discardAgenda: async () => ({ unpublished: [], failures: [] }),
 			cancelAll: async () => {},
 			dispose: async () => {},
 		};
@@ -871,7 +882,8 @@ describe("P1-2b: rate-limit backoff in actions, low remaining throttling, and li
 		const events: AgendaEvent[] = [];
 		const noopSeatHost: SeatHost = {
 			launch: async () => ({ ok: false, error: "unused" }),
-			discardStale: async () => {},
+			reclaim: async () => ({ unpublished: [], failures: [] }),
+			discardAgenda: async () => ({ unpublished: [], failures: [] }),
 			cancelAll: async () => {},
 			dispose: async () => {},
 		};
@@ -922,7 +934,8 @@ describe("P1-2b: rate-limit backoff in actions, low remaining throttling, and li
 		const events: AgendaEvent[] = [];
 		const noopSeatHost: SeatHost = {
 			launch: async () => ({ ok: false, error: "unused" }),
-			discardStale: async () => {},
+			reclaim: async () => ({ unpublished: [], failures: [] }),
+			discardAgenda: async () => ({ unpublished: [], failures: [] }),
 			cancelAll: async () => {},
 			dispose: async () => {},
 		};
@@ -1001,7 +1014,8 @@ describe("P2-2a/b: wait_stalled active-holder awareness and multi-repo 2PL fast 
 			const events: AgendaEvent[] = [];
 			const noopSeatHost: SeatHost = {
 				launch: async () => ({ ok: false, error: "unused" }),
-				discardStale: async () => {},
+				reclaim: async () => ({ unpublished: [], failures: [] }),
+				discardAgenda: async () => ({ unpublished: [], failures: [] }),
 				cancelAll: async () => {},
 				dispose: async () => {},
 			};
@@ -1066,7 +1080,8 @@ describe("P2-2a/b: wait_stalled active-holder awareness and multi-repo 2PL fast 
 		const events: AgendaEvent[] = [];
 		const noopSeatHost: SeatHost = {
 			launch: async () => ({ ok: false, error: "unused" }),
-			discardStale: async () => {},
+			reclaim: async () => ({ unpublished: [], failures: [] }),
+			discardAgenda: async () => ({ unpublished: [], failures: [] }),
 			cancelAll: async () => {},
 			dispose: async () => {},
 		};
@@ -1117,7 +1132,8 @@ describe("P2-2a/b: wait_stalled active-holder awareness and multi-repo 2PL fast 
 		const promoted = new Set<string>();
 		const noopSeatHost: SeatHost = {
 			launch: async () => ({ ok: false, error: "unused" }),
-			discardStale: async () => {},
+			reclaim: async () => ({ unpublished: [], failures: [] }),
+			discardAgenda: async () => ({ unpublished: [], failures: [] }),
 			cancelAll: async () => {},
 			dispose: async () => {},
 		};
@@ -1187,7 +1203,8 @@ describe("R2 hardening regressions (P0 #1-#2, P1 #3-#4, P2 path safety)", () => 
 		let lightProbes = 0;
 		const noopSeatHost: SeatHost = {
 			launch: async () => ({ ok: false, error: "unused" }),
-			discardStale: async () => {},
+			reclaim: async () => ({ unpublished: [], failures: [] }),
+			discardAgenda: async () => ({ unpublished: [], failures: [] }),
 			cancelAll: async () => {},
 			dispose: async () => {},
 		};
@@ -1535,6 +1552,8 @@ describe("R2 hardening regressions (P0 #1-#2, P1 #3-#4, P2 path safety)", () => 
 					targetKey: req.targetKey,
 					role: req.role,
 					harness: req.harness,
+					repo: "acme/app",
+					folder: "/tmp",
 					worktree: "/tmp/wt",
 					sessionId: "sess-p1-3",
 					pid: null,
@@ -1575,7 +1594,8 @@ describe("R2 hardening regressions (P0 #1-#2, P1 #3-#4, P2 path safety)", () => 
 				});
 				return { ok: true, value: seat };
 			},
-			discardStale: async () => {},
+			reclaim: async () => ({ unpublished: [], failures: [] }),
+			discardAgenda: async () => ({ unpublished: [], failures: [] }),
 			cancelAll: async () => {},
 			dispose: async () => {},
 		};
@@ -1672,7 +1692,7 @@ for await (const chunk of Bun.stdin.stream()) {
 		if (msg.type === "set_host_tools") {
 			write({ id: msg.id, type: "response", command: "set_host_tools", success: true });
 		} else if (msg.type === "get_state") {
-			write({ id: msg.id, type: "response", command: "get_state", success: true, data: { sessionId: "sess-norm", sessionFile: "/tmp/s.jsonl" } });
+			write({ id: msg.id, type: "response", command: "get_state", success: true, data: { sessionId: "sess-norm", sessionFile: "/tmp/s.jsonl", model: { provider: "tally-gateway", id: "anthropic/claude-sonnet-5-6" } } });
 		} else if (msg.type === "prompt") {
 			promptId = msg.id;
 			write({ id: msg.id, type: "response", command: "prompt", success: true });
@@ -1712,11 +1732,13 @@ for await (const chunk of Bun.stdin.stream()) {
 					};
 				},
 				linkWorkspaceSiblings: async () => [],
+				publish: async () => null,
 				release: async () => ({ ok: true, value: null }),
-				discardStale: async () => {},
+				discardStale: async () => [],
 			},
+			gateway,
 			idleTimeoutMs: 5_000,
-			ompBin: fakeOmp,
+			harnesses: withOmp(fakeOmp),
 			abortGraceMs: 500,
 		});
 		const done = Promise.withResolvers<SeatOutcome>();
@@ -1787,6 +1809,8 @@ for await (const chunk of Bun.stdin.stream()) {
 					targetKey: req.targetKey,
 					role: req.role,
 					harness: req.harness,
+					repo: "acme/app",
+					folder: "/tmp",
 					worktree: "/tmp/wt",
 					sessionId: "sess-rl",
 					pid: null,
@@ -1803,7 +1827,8 @@ for await (const chunk of Bun.stdin.stream()) {
 				}, 20);
 				return { ok: true, value: seat };
 			},
-			discardStale: async () => {},
+			reclaim: async () => ({ unpublished: [], failures: [] }),
+			discardAgenda: async () => ({ unpublished: [], failures: [] }),
 			cancelAll: async () => {},
 			dispose: async () => {},
 		};
@@ -1855,6 +1880,7 @@ for await (const chunk of Bun.stdin.stream()) {
 		for (const badSeatId of ["../escape", "a/b", "a\\b", "..", "."]) {
 			const res = await openOmpRpcSession({
 				harness: { kind: "omp", profile: "tally" },
+				gateway,
 				role: "deliver",
 				cwd: sessionDir,
 				sessionDir,
@@ -1914,7 +1940,8 @@ for await (const chunk of Bun.stdin.stream()) {
 			contract: port,
 			seatHost: {
 				launch: async () => ({ ok: false, error: "unused" }),
-				discardStale: async () => {},
+				reclaim: async () => ({ unpublished: [], failures: [] }),
+				discardAgenda: async () => ({ unpublished: [], failures: [] }),
 				cancelAll: async () => {},
 				dispose: async () => {},
 			},
@@ -2025,6 +2052,8 @@ describe("workspace .tally/conductor.yml config, host-key rejection, and precede
 						targetKey: req.targetKey,
 						role: req.role,
 						harness: req.harness,
+						repo: "acme/app",
+						folder: "/tmp",
 						worktree: "/tmp/wt",
 						sessionId: `sess-${tag}`,
 						pid: null,
@@ -2041,7 +2070,8 @@ describe("workspace .tally/conductor.yml config, host-key rejection, and precede
 					});
 					return { ok: true, value: seat };
 				},
-				discardStale: async () => {},
+				reclaim: async () => ({ unpublished: [], failures: [] }),
+				discardAgenda: async () => ({ unpublished: [], failures: [] }),
 				cancelAll: async () => {},
 				dispose: async () => {},
 			};
@@ -2123,6 +2153,7 @@ describe("workspace .tally/conductor.yml config, host-key rejection, and precede
 		const cfgProc = Bun.spawnSync([process.execPath, cliEntry, "config", "--config", globalCfg, "--workspace", wsDir, "--json"], {
 			stdout: "pipe",
 			stderr: "pipe",
+			env: process.env,
 		});
 		expect(cfgProc.exitCode).toBe(0);
 		const cfgJson = JSON.parse(cfgProc.stdout.toString()) as {
@@ -2135,7 +2166,7 @@ describe("workspace .tally/conductor.yml config, host-key rejection, and precede
 
 		const cliFlagProc = Bun.spawnSync(
 			[process.execPath, cliEntry, "config", "--config", globalCfg, "--workspace", wsDir, "--auto-replay-evidence", "--json"],
-			{ stdout: "pipe", stderr: "pipe" },
+			{ stdout: "pipe", stderr: "pipe", env: process.env },
 		);
 		expect(cliFlagProc.exitCode).toBe(0);
 		const cliFlagJson = JSON.parse(cliFlagProc.stdout.toString()) as { readonly policy: { readonly autoReplayEvidence: boolean } };
@@ -2147,6 +2178,7 @@ describe("workspace .tally/conductor.yml config, host-key rejection, and precede
 		const badProc = Bun.spawnSync([process.execPath, cliEntry, "config", "--config", globalCfg, "--workspace", badWs, "--json"], {
 			stdout: "pipe",
 			stderr: "pipe",
+			env: process.env,
 		});
 		expect(badProc.exitCode).toBe(2);
 		expect(badProc.stderr.toString()).toContain("launcher");
@@ -2283,6 +2315,8 @@ describe("workspace .tally/conductor.yml config, host-key rejection, and precede
 					targetKey: req.targetKey,
 					role: req.role,
 					harness: req.harness,
+					repo: "acme/app",
+					folder: "/tmp",
 					worktree: "/tmp/wt",
 					sessionId: `sess-${sink.length}`,
 					pid: null,
@@ -2308,7 +2342,8 @@ describe("workspace .tally/conductor.yml config, host-key rejection, and precede
 				}, 5);
 				return { ok: true, value: seat };
 			},
-			discardStale: async () => {},
+			reclaim: async () => ({ unpublished: [], failures: [] }),
+			discardAgenda: async () => ({ unpublished: [], failures: [] }),
 			cancelAll: async () => {},
 			dispose: async () => {},
 		});
@@ -2501,7 +2536,8 @@ describe("workspace .tally/conductor.yml config, host-key rejection, and precede
 						seatLaunches += 1;
 						throw new Error("seatHost.launch must not execute when fail-closed");
 					},
-					discardStale: async () => {},
+					reclaim: async () => ({ unpublished: [], failures: [] }),
+					discardAgenda: async () => ({ unpublished: [], failures: [] }),
 					cancelAll: async () => {},
 					dispose: async () => {},
 				},
@@ -2589,7 +2625,8 @@ describe("workspace .tally/conductor.yml config, host-key rejection, and precede
 					childSeatLaunches += 1;
 					throw new Error("child seat must not launch when child workspace config is broken");
 				},
-				discardStale: async () => {},
+				reclaim: async () => ({ unpublished: [], failures: [] }),
+				discardAgenda: async () => ({ unpublished: [], failures: [] }),
 				cancelAll: async () => {},
 				dispose: async () => {},
 			},
@@ -2633,7 +2670,8 @@ describe("workspace .tally/conductor.yml config, host-key rejection, and precede
 			}),
 			seatHost: {
 				launch: async () => ({ ok: false, error: "unused" }),
-				discardStale: async () => {},
+				reclaim: async () => ({ unpublished: [], failures: [] }),
+				discardAgenda: async () => ({ unpublished: [], failures: [] }),
 				cancelAll: async () => {},
 				dispose: async () => {},
 			},
@@ -2705,6 +2743,8 @@ describe("workspace .tally/conductor.yml config, host-key rejection, and precede
 					targetKey: req.targetKey,
 					role: req.role,
 					harness: req.harness,
+					repo: "acme/app",
+					folder: "/tmp",
 					worktree: "/tmp/wt",
 					sessionId: "sess-upstream-iso",
 					pid: null,
@@ -2743,7 +2783,8 @@ describe("workspace .tally/conductor.yml config, host-key rejection, and precede
 				});
 				return { ok: true, value: seat };
 			},
-			discardStale: async () => {},
+			reclaim: async () => ({ unpublished: [], failures: [] }),
+			discardAgenda: async () => ({ unpublished: [], failures: [] }),
 			cancelAll: async () => {},
 			dispose: async () => {},
 		};

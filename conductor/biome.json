@@ -11,6 +11,6 @@
 		}
 	},
 	"files": {
-		"includes": ["src/**/*.ts", "tests/**/*.ts", "biome.json", "package.json", "tsconfig.json"]
+		"includes": ["src/**/*.ts", "tests/**/*.ts", "assets/**/*.ts", "biome.json", "package.json", "tsconfig.json"]
 	}
 }

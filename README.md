@@ -10,7 +10,7 @@
 
 - **路由与场景 Skill（`skills/`）**：6 个流程路由 skill（`writing-issue`、`writing-complex-issues`、`delivering-issues`、`writing-pr`、`review-pr`、`landing-transit`）各自按交付步骤、模板路由与证明分层 1 跳导向 `references/` 下对应的单场景细则（5 种 `--scene`、4 种 `--shape`、多专题规划、4 类证明面等），避免无关规则进入上下文；另配 `gh-contract` 与 `gh-attachment` 两个工具 skill。
 - **确定性核验 CLI（`ghc`）**：按 `ghc` 标签准入——带 `ghc` 标签的受管 issue / PR 走完整程序化契约核验（模板解析、结构与依赖检查、现场包与漂移对比、证据采集/回放与 L0–L2 补丁等价校验、diff 审查结论绑定补丁与证据审查结论绑定证据包、交付 PR 与中转 PR 的合并前提与 `ghc land` 落盘），并内置跨仓在途异常巡检 `ghc radar` 与双轨交付周期/返工统计 `ghc stats`；未打 `ghc` 标签的 issue / PR 跳过全部契约检查，`ghc` 仅经 `ghc land <PR>` 托管合并，并提供无证据要求的普通 PR 模板 `ghc template --pr`。
-- **专属状态机处理器（[`conductor/`](conductor/README.md)）**：面向 `tally` 工作流的独立 daemon issue 处理器，直接 import `ghc` 契约层，无 pane 依赖、无凭据托管，支持全默认 `omp --profile`（经 RPC）与原生 `agy acp`（经 `@botiverse/oar`）双 harness。
+- **专属状态机处理器（[`conductor/`](conductor/README.md)）**：面向 `tally` 工作流的独立 daemon issue 处理器，直接 import `ghc` 契约层，无 pane 依赖、无凭据托管，席位可使用 `omp`、`agy` 或 `dim`；除 `agy` 外，模型请求都经本机 omp auth gateway。
 
 ### Skill 清单
 
@@ -50,8 +50,10 @@ cd conductor && bun install && bun src/launcher/cli.ts install
 
 `conductor` 自身作为独立 daemon 运行（不在终端 pane 中启动），配置位于 `~/.config/tally/conductor.yml`：
 
-- 使用 `omp` harness 时调用独立的 `omp --profile tally`（保持全默认原生 `omp` 形态，不装重插件、不接管凭据，便于后期自行在 profile 内定制）。
-- 使用 `agy` harness 时经 `@botiverse/oar` 连接本机 `agy acp`，不改动本机默认设置与凭据。
+- 使用 `omp` harness（默认）时调用独立的 `omp --profile tally`，沿用 profile 的模型选择，可自行在 profile 内定制；`conductor` 不修改 `~/.omp` 下的配置文件。
+- 使用 `agy` harness 时连接本机 `agy acp`，使用 `agy` 自己的登录，不改动本机默认设置与凭据。
+- 使用 `dim` harness 时连接本机安装的 `dim`，不使用 `~/.dimcode` 中的登录与设置。
+- `omp` 与 `dim` harness 需要本机运行 omp auth gateway，默认地址 `http://127.0.0.1:4000`、token 文件 `~/.omp/auth-gateway.token`，可在配置的 `gateway` 中修改。
 - 启动器 LaunchAgent 监听 `127.0.0.1:47591` 与可选 GitHub App webhook，直接以 detached daemon 拉起 `tally-conductor`。
 
 详细配置、语义 DSL 与命令见 [conductor/README.md](conductor/README.md)。
@@ -64,7 +66,7 @@ cd conductor && bun run check && bun run test
 cd conductor && bun run e2e:omp
 ```
 
-根目录的 `bunfig.toml` 把根目录的 `bun test` 限定在 `skills/`；`conductor/` 是独立的 bun 包，有自己的 `bun.lock`。`.github/workflows/test.yml` 在 PR（`main` 与 `tree/**`）、合并队列和推送 `main` 时依次运行前两组命令，检查名为 `test`。`bun run e2e:omp` 用本机 `omp --profile tally` 跑一次真实 RPC 席位（打开会话、模型调用 host tool、`--resume` 恢复），会调用模型，不进 CI，改动 `omp` 接入或升级 `omp` 后手动运行。
+根目录的 `bunfig.toml` 把根目录的 `bun test` 限定在 `skills/`；`conductor/` 是独立的 bun 包，有自己的 `bun.lock`。`.github/workflows/test.yml` 在 PR（`main` 与 `tree/**`）、合并队列和推送 `main` 时依次运行前两组命令，检查名为 `test`。`bun run e2e:omp` 用本机 `omp --profile tally` 跑一次真实 RPC 席位（打开会话、模型调用 host tool、`--resume` 恢复），经默认地址的 omp auth gateway 调用模型，不进 CI，改动 `omp` 接入或升级 `omp` 后手动运行。
 
 ## Q&A
 

@@ -1,114 +1,6 @@
-import type { ConductorPolicy, HarnessSpec, Result, RoutingConfig, SeatRole, TransitStage } from "./types.ts";
-
-export const DEFAULT_OMP_PROFILE = "tally";
-
-export type ResourceSpec =
-	| { readonly raw: string; readonly name: string; readonly mode: "whole" }
-	| { readonly raw: string; readonly name: string; readonly mode: "acceptance" }
-	| { readonly raw: string; readonly name: string; readonly mode: "transit" }
-	| { readonly raw: string; readonly name: string; readonly mode: "stage"; readonly stage: TransitStage["kind"] };
-
-const RESOURCE_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
-
-export const TRANSIT_STAGE_KINDS: readonly TransitStage["kind"][] = [
-	"waiting_items",
-	"opening_transit_prs",
-	"syncing_transit_prs",
-	"beginning_queue_transaction",
-	"releasing_queue_transaction",
-	"resolving_conflicts",
-	"waiting_ci",
-	"fixing_ci",
-	"replaying_evidence",
-	"collecting_evidence",
-	"publishing_evidence",
-	"reviewing_evidence",
-	"landing",
-	"waiting_merge_queue",
-	"waiting_external_deps",
-	"done",
-	"awaiting_human",
-	"blocked",
-];
-
-export function parseResourceSpec(raw: string): Result<ResourceSpec, string> {
-	const trimmed = raw.trim();
-	if (trimmed === "") return { ok: false, error: "resource tag must be non-empty" };
-	const colon = trimmed.indexOf(":");
-	if (colon < 0) {
-		if (!RESOURCE_NAME.test(trimmed)) {
-			return { ok: false, error: `invalid resource tag "${raw}": expected <name> or <name>:<stage>` };
-		}
-		return { ok: true, value: { raw: trimmed, name: trimmed, mode: "whole" } };
-	}
-	const name = trimmed.slice(0, colon);
-	const scope = trimmed.slice(colon + 1);
-	if (!RESOURCE_NAME.test(name) || scope === "" || scope.includes(":")) {
-		return { ok: false, error: `invalid resource tag "${raw}": expected <name> or <name>:<stage>` };
-	}
-	if (scope === "acceptance") {
-		return { ok: true, value: { raw: `${name}:acceptance`, name, mode: "acceptance" } };
-	}
-	if (scope === "transit") {
-		return { ok: true, value: { raw: `${name}:transit`, name, mode: "transit" } };
-	}
-	const stage = TRANSIT_STAGE_KINDS.find((k) => k === scope);
-	if (stage !== undefined) {
-		return { ok: true, value: { raw: `${name}:${stage}`, name, mode: "stage", stage } };
-	}
-	return {
-		ok: false,
-		error: `invalid resource stage "${scope}" in "${raw}": expected acceptance, transit, or a valid transit stage`,
-	};
-}
-
-export function normalizeResources(resources: readonly string[]): Result<readonly string[], string> {
-	const out: string[] = [];
-	const seen = new Set<string>();
-	for (const raw of resources) {
-		const parsed = parseResourceSpec(raw);
-		if (!parsed.ok) return parsed;
-		if (!seen.has(parsed.value.raw)) {
-			seen.add(parsed.value.raw);
-			out.push(parsed.value.raw);
-		}
-	}
-	return { ok: true, value: out };
-}
-
-function isAcceptanceScoped(spec: ResourceSpec): boolean {
-	return (
-		spec.mode === "acceptance" || (spec.mode === "stage" && (spec.stage === "collecting_evidence" || spec.stage === "replaying_evidence"))
-	);
-}
-
-function isBroadScoped(spec: ResourceSpec): boolean {
-	return (
-		spec.mode === "transit" ||
-		spec.mode === "whole" ||
-		(spec.mode === "stage" && spec.stage !== "collecting_evidence" && spec.stage !== "replaying_evidence")
-	);
-}
-
-export function validateResourceScopesAcrossPool(allResources: readonly string[]): Result<void, string> {
-	const scopesByName = new Map<string, { acceptanceRaw: string | null; broadRaw: string | null }>();
-	for (const raw of allResources) {
-		const parsed = parseResourceSpec(raw);
-		if (!parsed.ok) return parsed;
-		const spec = parsed.value;
-		const entry = scopesByName.get(spec.name) ?? { acceptanceRaw: null, broadRaw: null };
-		if (isAcceptanceScoped(spec) && entry.acceptanceRaw === null) entry.acceptanceRaw = spec.raw;
-		if (isBroadScoped(spec) && entry.broadRaw === null) entry.broadRaw = spec.raw;
-		scopesByName.set(spec.name, entry);
-		if (entry.acceptanceRaw !== null && entry.broadRaw !== null) {
-			return {
-				ok: false,
-				error: `conflicting resource scopes for "${spec.name}": "${entry.acceptanceRaw}" cannot be mixed with "${entry.broadRaw}" (mixing :acceptance with :transit, non-acceptance :stage, or whole-agenda scope inverts 2PL < Resource lock order and risks deadlock)`,
-			};
-		}
-	}
-	return { ok: true, value: undefined };
-}
+import { DEFAULT_HARNESS, harnessOf, parseHarnessSpec } from "../harness/index.ts";
+import { asRecord, optionalString } from "./fields.ts";
+import type { ConductorPolicy, HarnessSpec, Result, RoutingConfig, SeatConversation, SeatConversations, SeatRole } from "./types.ts";
 
 export const DEFAULT_POLICY: ConductorPolicy = {
 	maxConcurrentSeats: 3,
@@ -133,20 +25,11 @@ export const DEFAULT_POLICY: ConductorPolicy = {
 	autoPublishEvidence: true,
 	autoLand: true,
 	routing: {
-		defaultHarness: { kind: "omp", profile: DEFAULT_OMP_PROFILE },
+		defaultHarness: DEFAULT_HARNESS,
 		roleOverrides: {},
 		promptsDir: null,
 	},
 };
-
-type RawRecord = Readonly<Record<string, unknown>>;
-
-function asRecord(value: unknown, path: string): Result<RawRecord, string> {
-	if (typeof value !== "object" || value === null || Array.isArray(value)) {
-		return { ok: false, error: `${path} must be a mapping` };
-	}
-	return { ok: true, value: value as RawRecord };
-}
 
 function positiveInt(value: unknown, path: string, fallback: number): Result<number, string> {
 	if (value === undefined) return { ok: true, value: fallback };
@@ -162,70 +45,23 @@ function boolField(value: unknown, path: string, fallback: boolean): Result<bool
 	return { ok: true, value };
 }
 
-function optionalString(value: unknown, path: string): Result<string | undefined, string> {
-	if (value === undefined || value === null || value === "") return { ok: true, value: undefined };
-	if (typeof value !== "string" || value.trim() === "") return { ok: false, error: `${path} must be a nonempty string` };
-	return { ok: true, value: value.trim() };
+export function slugifyBranch(key: string): string {
+	return `tally/${key
+		.replace(/[^A-Za-z0-9]+/g, "-")
+		.replace(/^-|-$/g, "")
+		.toLowerCase()}`;
 }
 
-const PROFILE_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
-const RUNTIME_NAME = /^[a-z0-9][a-z0-9_-]*$/;
-
-export function parseHarnessSpec(value: unknown, path: string): Result<HarnessSpec, string> {
-	if (typeof value === "string") {
-		const trimmed = value.trim();
-		if (trimmed === "omp") return { ok: true, value: { kind: "omp", profile: DEFAULT_OMP_PROFILE } };
-		if (trimmed.startsWith("omp:")) {
-			const profile = trimmed.slice("omp:".length).trim();
-			if (!PROFILE_NAME.test(profile)) return { ok: false, error: `${path}: invalid omp profile name ${profile}` };
-			return { ok: true, value: { kind: "omp", profile } };
-		}
-		if (trimmed === "agy" || trimmed === "antigravity" || trimmed === "oar:antigravity") {
-			return { ok: true, value: { kind: "oar", runtime: "antigravity" } };
-		}
-		if (trimmed.startsWith("oar:")) {
-			const runtime = trimmed.slice("oar:".length).trim();
-			if (!RUNTIME_NAME.test(runtime)) return { ok: false, error: `${path}: invalid oar runtime ${runtime}` };
-			return { ok: true, value: { kind: "oar", runtime } };
-		}
-		return { ok: false, error: `${path}: unknown harness "${trimmed}" (use omp, omp:<profile>, agy, or oar:<runtime>)` };
-	}
-	const rec = asRecord(value, path);
-	if (!rec.ok) return rec;
-	const kind = rec.value.kind;
-	if (kind === "omp") {
-		const rawProfile = rec.value.profile ?? DEFAULT_OMP_PROFILE;
-		if (typeof rawProfile !== "string" || !PROFILE_NAME.test(rawProfile)) {
-			return { ok: false, error: `${path}.profile must be a valid omp profile name` };
-		}
-		const model = optionalString(rec.value.model, `${path}.model`);
-		if (!model.ok) return model;
-		const effort = optionalString(rec.value.effort, `${path}.effort`);
-		if (!effort.ok) return effort;
-		return {
-			ok: true,
-			value: {
-				kind: "omp",
-				profile: rawProfile,
-				...(model.value !== undefined ? { model: model.value } : {}),
-				...(effort.value !== undefined ? { effort: effort.value } : {}),
-			},
-		};
-	}
-	if (kind === "oar") {
-		const runtime = rec.value.runtime;
-		if (typeof runtime !== "string" || !RUNTIME_NAME.test(runtime)) {
-			return { ok: false, error: `${path}.runtime must be a valid oar runtime name` };
-		}
-		if ("model" in rec.value || "effort" in rec.value || "systemPrompt" in rec.value) {
-			return {
-				ok: false,
-				error: `${path}: oar harness uses local CLI defaults and does not accept model, effort, or systemPrompt overrides`,
-			};
-		}
-		return { ok: true, value: { kind: "oar", runtime } };
-	}
-	return { ok: false, error: `${path}.kind must be "omp" or "oar"` };
+export function continuableConversation(
+	conversations: SeatConversations,
+	role: SeatRole,
+	harness: HarnessSpec,
+	repo: string,
+): SeatConversation | null {
+	const prior = conversations[role];
+	const strategy = harnessOf(harness);
+	if (prior === undefined || prior.repo !== repo || strategy.seatFolder !== "kept") return null;
+	return strategy.sameConversation(harness, prior.harness) ? prior : null;
 }
 
 const SEAT_ROLES: readonly SeatRole[] = ["deliver", "review", "ci_fix", "conflict_fix", "acceptance"];

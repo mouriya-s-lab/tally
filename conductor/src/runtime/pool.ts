@@ -2,18 +2,21 @@ import { type FSWatcher, watch } from "node:fs";
 import { mkdir, open, readFile, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { issueState, parseRef, parseRepo, type Ref, refKey, repoKey } from "../../../skills/gh-contract/src/contract/index.ts";
+import { launchToCliArgs, mergeAgendaLaunch } from "../domain/issue-meta.ts";
+import { clearAgendaExternalWait, parkAgendaForExternalDeps } from "../domain/machine.ts";
 import {
 	normalizeResources,
 	parseResourceSpec,
 	type ResourceSpec,
 	TRANSIT_STAGE_KINDS,
 	validateResourceScopesAcrossPool,
-} from "../domain/dsl.ts";
-import { mergeAgendaLaunch } from "../domain/issue-meta.ts";
-import { clearAgendaExternalWait, parkAgendaForExternalDeps } from "../domain/machine.ts";
+} from "../domain/resources.ts";
 import { type AgendaLaunch, type AgendaState, EMPTY_LAUNCH, type HarnessSpec, type Millis, type Result } from "../domain/types.ts";
 import { isProcessAlive, lockExclusive } from "../ports/flock.ts";
+import { agendaHoldsUnpublishedWork, describeReport, discardAgendaFolders } from "../ports/kept-seats.ts";
+import { createWorktreeManager } from "../ports/worktrees.ts";
 import { applyWorkspaceConfigToLaunch, defaultResourcesForRepo, loadWorkspaceConductorConfig, mergeRepoResources } from "./config.ts";
+import { decodeHarnessSpec } from "./harness-codec.ts";
 import {
 	acquireAgendaLock,
 	agendaIdForRef,
@@ -183,17 +186,9 @@ function oneOf<T extends string>(v: unknown, path: string, options: readonly T[]
 
 function parseHarness(v: unknown, path: string): HarnessSpec | null {
 	if (v === null) return null;
-	const r = rec(v, path);
-	const kind = oneOf(r.kind, `${path}.kind`, ["omp", "oar"]);
-	if (kind === "omp") {
-		return {
-			kind,
-			profile: str(r.profile, `${path}.profile`),
-			...(r.model !== undefined ? { model: str(r.model, `${path}.model`) } : {}),
-			...(r.effort !== undefined ? { effort: str(r.effort, `${path}.effort`) } : {}),
-		};
-	}
-	return { kind, runtime: str(r.runtime, `${path}.runtime`) };
+	const decoded = decodeHarnessSpec(v, path);
+	if (!decoded.ok) throw new PoolCodecError(decoded.error);
+	return decoded.value;
 }
 
 function parseStringRecord(v: unknown, path: string): Readonly<Record<string, string>> {
@@ -393,21 +388,6 @@ export async function savePoolState(dataDir: string, state: PoolState): Promise<
 	const tmp = `${target}.${process.pid}.${Math.random().toString(36).slice(2, 8)}.tmp`;
 	await writeFile(tmp, `${JSON.stringify(state, null, 2)}\n`, { mode: 0o600 });
 	await rename(tmp, target);
-}
-
-function formatHarness(spec: HarnessSpec): string {
-	return spec.kind === "omp" ? `omp:${spec.profile}` : `oar:${spec.runtime}`;
-}
-
-function poolLaunchToCliArgs(launch: AgendaLaunch): readonly string[] {
-	const args: string[] = [];
-	if (launch.harness !== null) args.push("--harness", formatHarness(launch.harness));
-	if (launch.promptsDir !== null) args.push("--prompts-dir", launch.promptsDir);
-	if (launch.workspace !== null) args.push("--workspace", launch.workspace);
-	if (launch.autoReplayEvidence === true) args.push("--auto-replay-evidence");
-	else if (launch.autoReplayEvidence === false) args.push("--no-auto-replay-evidence");
-	for (const [k, v] of Object.entries(launch.env)) args.push("--env", `${k}=${v}`);
-	return args;
 }
 
 export async function notifyLauncherPoolTick(
@@ -1310,7 +1290,8 @@ export type DynamicResourceAcquireOutcome =
 			readonly resourceRaw: string;
 			readonly holder: string;
 			readonly effectiveResources: readonly string[];
-	  };
+	  }
+	| { readonly kind: "would_defer" };
 
 export async function tryAcquireDynamicResources(
 	dataDir: string,
@@ -1323,6 +1304,7 @@ export async function tryAcquireDynamicResources(
 		readonly cliLaunch?: AgendaLaunch;
 		readonly priority?: boolean;
 		readonly reservationTtlMs?: number;
+		readonly mayDefer?: boolean;
 		readonly onGranted?: (effectiveResources: readonly string[]) => Promise<void>;
 	},
 ): Promise<Result<DynamicResourceAcquireOutcome, string>> {
@@ -1397,6 +1379,7 @@ export async function tryAcquireDynamicResources(
 
 		const entries = [...prevPool.entries];
 		if (blocker !== null) {
+			if (opts?.mayDefer === false) return { ok: true, value: { kind: "would_defer" } };
 			const reason = `paused for resource ${blocker.spec.raw} (held by ${blocker.holder})`;
 			if (existingIdx >= 0) {
 				const prev = entries[existingIdx]!;
@@ -1672,6 +1655,12 @@ export async function reconcilePool(options: PoolReconcileOptions): Promise<Resu
 			readonly alive: boolean;
 			readonly agendaState: AgendaState | null;
 		}[] = [];
+		const discardFolders = async (agendaId: string, rootKey: string): Promise<{ readonly workRemains: boolean }> => {
+			const worktrees = createWorktreeManager(join(options.dataDir, "repos"));
+			const report = await discardAgendaFolders({ dataDir: options.dataDir, agendaId }, worktrees);
+			for (const detail of describeReport(report)) emit({ kind: "error", rootKey, detail });
+			return { workRemains: report.unpublished.length > 0 };
+		};
 		for (const entry of prevPool.entries) {
 			const ref = parseRef(entry.rootKey);
 			if (ref === null) continue;
@@ -1680,6 +1669,7 @@ export async function reconcilePool(options: PoolReconcileOptions): Promise<Resu
 			const agendaState = agendaStates.get(agendaId) ?? null;
 
 			if (!alive && agendaState === null && (entry.status === "running" || entry.startedAt !== null)) {
+				await discardFolders(agendaId, entry.rootKey);
 				emit({ kind: "removed", rootKey: entry.rootKey, reason: "completed_and_purged" });
 				continue;
 			}
@@ -1691,13 +1681,19 @@ export async function reconcilePool(options: PoolReconcileOptions): Promise<Resu
 				const closed = await checkClosed(ref);
 				if (closed === true) {
 					if ((await agendaLockHolder(options.dataDir, agendaId).catch(() => null)) === null) {
-						await purgeAgenda(options.dataDir, agendaId).catch(() => {});
+						const { workRemains } = await discardFolders(agendaId, entry.rootKey);
+						if (workRemains && agendaState !== null) await saveAgendaState(options.dataDir, { ...agendaState, status: "completed" });
+						else await purgeAgenda(options.dataDir, agendaId).catch(() => {});
 					}
 					emit({ kind: "removed", rootKey: entry.rootKey, reason: "issue_closed" });
 					continue;
 				}
 			}
 			kept.push({ entry, ref, agendaId, alive, agendaState });
+		}
+		for (const { agendaId, rootKey, status, daemonAlive } of summaries) {
+			if (status !== "completed" || daemonAlive || (await agendaHoldsUnpublishedWork({ dataDir: options.dataDir, agendaId }))) continue;
+			if (!(await discardFolders(agendaId, rootKey)).workRemains) await purgeAgenda(options.dataDir, agendaId).catch(() => {});
 		}
 
 		const localSurvivingRootKeys = new Set(kept.map((item) => item.entry.rootKey));
@@ -2060,7 +2056,7 @@ export async function reconcilePool(options: PoolReconcileOptions): Promise<Resu
 						reference: entry.rootKey,
 						dataDir: options.dataDir,
 						configPath: spawnConfigPath,
-						extraArgs: poolLaunchToCliArgs(spawnCliLaunch),
+						extraArgs: launchToCliArgs(spawnCliLaunch),
 					});
 					liveAgendaIds.add(agendaId);
 					for (const spec of specs) {
@@ -2185,7 +2181,7 @@ export async function reconcilePool(options: PoolReconcileOptions): Promise<Resu
 						reference: entry.rootKey,
 						dataDir: options.dataDir,
 						configPath: spawnConfigPath,
-						extraArgs: poolLaunchToCliArgs(spawnCliLaunch),
+						extraArgs: launchToCliArgs(spawnCliLaunch),
 					});
 					liveAgendaIds.add(agendaId);
 					for (const spec of specs) {

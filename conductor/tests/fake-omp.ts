@@ -1,5 +1,5 @@
 #!/usr/bin/env bun
-import { appendFileSync, mkdirSync, readdirSync, realpathSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
 export type FakeRole = "deliver" | "review" | "ci_fix" | "conflict_fix" | "acceptance";
@@ -14,6 +14,7 @@ export type FakeLogEntry = {
 	readonly prompt: string;
 	readonly plan: "calls" | "stall";
 	readonly env?: Readonly<Record<string, string | null>>;
+	readonly envHoldingToken?: readonly string[];
 	readonly siblings?: readonly string[];
 };
 export type FakeScenario =
@@ -87,6 +88,22 @@ function runWorktreeAddCli(argv: readonly string[]): number {
 		);
 	}
 	return 0;
+}
+
+function startedModel(argv: readonly string[]): { readonly provider: string; readonly id: string } {
+	const overlay = Bun.YAML.parse(readFileSync(argv[argv.indexOf("--config") + 1]!, "utf8")) as {
+		readonly modelRoles: Readonly<Record<string, string>>;
+	};
+	const selector =
+		process.env.FAKE_OMP_MODEL ?? (argv.includes("--model") ? argv[argv.indexOf("--model") + 1]! : overlay.modelRoles.default!);
+	const slash = selector.indexOf("/");
+	return { provider: selector.slice(0, slash), id: selector.slice(slash + 1).replace(/:[a-z]+$/, "") };
+}
+
+function envHolding(tokenFile: string | undefined): readonly string[] {
+	if (tokenFile === undefined) return [];
+	const token = readFileSync(tokenFile, "utf8").trim();
+	return Object.keys(process.env).filter((name) => process.env[name]?.includes(token));
 }
 
 function plan(scenario: FakeScenario, role: FakeRole, cwd: string, argv: readonly string[]): FakePlan {
@@ -203,6 +220,7 @@ if (import.meta.main) {
 	const sessionDir = argv[argv.indexOf("--session-dir") + 1] ?? process.cwd();
 	const sessionFile = join(sessionDir, `fake-${process.pid}.jsonl`);
 	writeFileSync(sessionFile, "");
+	if (process.env.FAKE_OMP_STDERR !== undefined) process.stderr.write(`${process.env.FAKE_OMP_STDERR}\n`);
 	const write = (frame: unknown): void => {
 		process.stdout.write(`${JSON.stringify(frame)}\n`);
 	};
@@ -276,7 +294,14 @@ if (import.meta.main) {
 			env: {
 				ACME_DESIGN_DIR: process.env.ACME_DESIGN_DIR ?? null,
 				ACME_LAB_DIR: process.env.ACME_LAB_DIR ?? null,
+				CLAUDE_CODE_USE_FOUNDRY: process.env.CLAUDE_CODE_USE_FOUNDRY ?? null,
+				PI_CONFIG_FILES: process.env.PI_CONFIG_FILES ?? null,
+				TALLY_GATEWAY_URL: process.env.TALLY_GATEWAY_URL ?? null,
+				TALLY_GATEWAY_TOKEN_FILE: process.env.TALLY_GATEWAY_TOKEN_FILE ?? null,
+				ANTHROPIC_BASE_URL: process.env.ANTHROPIC_BASE_URL ?? null,
+				OMP_AUTH_BROKER_ACCOUNT_POOL_FILE: process.env.OMP_AUTH_BROKER_ACCOUNT_POOL_FILE ?? null,
 			},
+			envHoldingToken: envHolding(process.env.TALLY_GATEWAY_TOKEN_FILE),
 			siblings: parentEntries,
 		};
 		appendFileSync(logPath, `${JSON.stringify(entry)}\n`);
@@ -323,7 +348,13 @@ if (import.meta.main) {
 					}
 					break;
 				case "get_state":
-					write({ id, type: "response", command: "get_state", success: true, data: { sessionId: `fake-${process.pid}`, sessionFile } });
+					write({
+						id,
+						type: "response",
+						command: "get_state",
+						success: true,
+						data: { sessionId: `fake-${process.pid}`, sessionFile, model: startedModel(argv) },
+					});
 					break;
 				case "prompt": {
 					const text = String(msg.message ?? "");

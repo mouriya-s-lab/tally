@@ -1,8 +1,10 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { open } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { initAgenda, newItem } from "../src/domain/machine.ts";
 import type { AgendaState, ItemStage, SeatRole, TransitStage } from "../src/domain/types.ts";
+import { tryLockExclusive } from "../src/ports/flock.ts";
 import { parseAgendaState } from "../src/runtime/state-codec.ts";
 import {
 	acquireAgendaLock,
@@ -14,7 +16,7 @@ import {
 	saveAgendaState,
 	stateFilePath,
 } from "../src/runtime/store.ts";
-import { child, repo, treeGraph } from "./fixtures.ts";
+import { child, conversation, repo, treeGraph } from "./fixtures.ts";
 
 const root = mkdtempSync("/tmp/tally-conductor-codec-");
 afterAll(() => rmSync(root, { recursive: true, force: true }));
@@ -99,6 +101,8 @@ describe("state.json through the store", () => {
 					targetKey: role === "ci_fix" || role === "conflict_fix" || role === "acceptance" ? "transit:acme/app#1" : "acme/app#2",
 					role: role as SeatRole,
 					harness: { kind: "omp" as const, profile: "tally" },
+					repo: "acme/app",
+					folder: "/w",
 					worktree: `/w/${role}`,
 					sessionId: null,
 					pid: 1234 + i,
@@ -143,7 +147,10 @@ describe("state.json through the store", () => {
 					resourceHeldSince: stage.kind === "collecting_evidence" ? 1700000000000 : null,
 					runs: { mark: "m", count: 2 },
 					lastError: "e",
-					lastSessionId: "sess",
+					conversations: {
+						review: conversation("sess-r", { harness: { kind: "dim", model: "anthropic/m", effort: "low" } }),
+						acceptance: conversation("sess-a"),
+					},
 				},
 			};
 			await saveAgendaState(dataDir, state);
@@ -320,6 +327,70 @@ describe("state.json through the store", () => {
 		expect(parsedBadSeatHeld.ok).toBe(false);
 		if (!parsedBadSeatHeld.ok) expect(parsedBadSeatHeld.error).toContain("state.activeSeats.s1.heldResources[0]");
 	});
+
+	test("a version-3 file written before per-role conversations loads without its role-blind session ids", () => {
+		const old = JSON.parse(JSON.stringify(base()));
+		for (const record of [...Object.values(old.items as Record<string, Record<string, unknown>>), old.transit]) {
+			delete record.conversations;
+			record.lastSessionId = "sess-of-some-role";
+		}
+		old.launch.harness = { kind: "oar", runtime: "antigravity" };
+		old.activeSeats = {
+			s1: {
+				seatId: "s1",
+				targetKey: "acme/app#2",
+				role: "deliver",
+				harness: { kind: "oar", runtime: "antigravity" },
+				worktree: "/data/worktrees/a/seat-1/app",
+				sessionId: "sess",
+				pid: null,
+				revision: 1,
+				startedAt: 1,
+			},
+		};
+		const parsed = parseAgendaState(old);
+		expect(parsed.ok).toBe(true);
+		if (!parsed.ok) return;
+		expect(parsed.value.items["acme/app#2"]?.conversations).toEqual({});
+		expect(parsed.value.transit.conversations).toEqual({});
+		expect(JSON.stringify(parsed.value)).not.toContain("sess-of-some-role");
+		expect(parsed.value.launch.harness).toEqual({ kind: "agy" });
+		expect(parsed.value.activeSeats.s1).toMatchObject({ harness: { kind: "agy" }, repo: "", folder: "/data/worktrees/a/seat-1" });
+	});
+
+	test("a persisted harness that no longer exists is refused with its path and the usable ones", () => {
+		const old = JSON.parse(JSON.stringify(base()));
+		old.launch.harness = { kind: "oar", runtime: "cursor" };
+		const parsed = parseAgendaState(old);
+		expect(parsed).toEqual({
+			ok: false,
+			error: 'state.launch.harness: unknown harness "oar:cursor" (use omp, omp:<profile>, agy, dim)',
+		});
+	});
+
+	test("a conversation under an unknown role is refused with its path", () => {
+		const bad = JSON.parse(JSON.stringify(base()));
+		bad.transit.conversations = { integration: conversation("s") };
+		const parsed = parseAgendaState(bad);
+		expect(parsed.ok).toBe(false);
+		if (!parsed.ok) expect(parsed.error).toContain("state.transit.conversations");
+	});
+
+	test("a daemon still gets its lock when another process holds it only for the moment of a probe", async () => {
+		const dataDir = join(root, "probe-race");
+		mkdirSync(join(dataDir, "agendas", "a"), { recursive: true });
+		const probe = await open(join(dataDir, "agendas", "a", "daemon.lock"), "a");
+		expect(tryLockExclusive(probe.fd, "probe")).toBe(true);
+		const acquiring = acquireAgendaLock(dataDir, "a", "acme/app#1");
+		await Bun.sleep(1);
+		await probe.close();
+		const acquired = await acquiring;
+		expect(acquired.ok).toBe(true);
+		const second = await acquireAgendaLock(dataDir, "a", "acme/app#1");
+		expect(second.ok).toBe(false);
+		if (acquired.ok) await acquired.value.release();
+	});
+
 	test("listAgendas surfaces resources and transit observability counters", async () => {
 		const dataDir = join(root, "summary-observability");
 		const b = base();

@@ -62,6 +62,7 @@ export type AgendaHistoryRecord = {
 	readonly cycles: AgendaHistoryCycles;
 	readonly durationsMs: AgendaHistoryDurationsMs;
 	readonly tokens: AgendaHistoryTokens;
+	readonly stopFailures?: readonly string[];
 };
 
 export type RecordAgendaHistoryOptions = {
@@ -71,6 +72,7 @@ export type RecordAgendaHistoryOptions = {
 	readonly reason: string | null;
 	readonly finishedAt: Millis;
 	readonly knownRepos?: readonly string[];
+	readonly stopFailures?: readonly string[];
 	readonly recordedAt?: string;
 };
 
@@ -113,6 +115,7 @@ const TERMINAL_OR_PAUSE_EVENTS = new Set<string>([
 	"resource_deferred",
 	"wait_stalled",
 ]);
+const SEAT_END_EVENTS = new Set<string>(["seat_handed_off", "seat_aborted", "seat_escalated", "seat_unpublished"]);
 const RELATIVE_SINCE_RE = /^(\d+(?:\.\d+)?)([smhdw])$/i;
 const UNIT_MS: Readonly<Record<string, number>> = {
 	s: 1_000,
@@ -305,7 +308,7 @@ export function computeDurationsFromEvents(events: readonly AgendaEvent[], finis
 			}
 			continue;
 		}
-		if (event.kind === "seat_handed_off" || event.kind === "seat_aborted" || event.kind === "seat_escalated") {
+		if (SEAT_END_EVENTS.has(event.kind) && (event.kind !== "seat_unpublished" || seatId !== null)) {
 			if (seatId !== null) {
 				closedSeatIds.add(seatId);
 			}
@@ -670,7 +673,7 @@ export async function extractAgendaTokens(dataDir: string, agendaId: string, eve
 }
 
 export async function buildAgendaHistoryRecord(options: RecordAgendaHistoryOptions): Promise<AgendaHistoryRecord> {
-	const { dataDir, state, outcome, reason, finishedAt, knownRepos } = options;
+	const { dataDir, state, outcome, reason, finishedAt, knownRepos, stopFailures = [] } = options;
 	const events = await readAllAgendaEvents(dataDir, state.agendaId);
 	const durationsMs = computeDurationsFromEvents(events, finishedAt);
 	const tokens = await extractAgendaTokens(dataDir, state.agendaId, events);
@@ -699,6 +702,7 @@ export async function buildAgendaHistoryRecord(options: RecordAgendaHistoryOptio
 		},
 		durationsMs,
 		tokens,
+		...(stopFailures.length > 0 ? { stopFailures } : {}),
 	};
 }
 
@@ -713,6 +717,7 @@ function parseHistoryRecord(raw: unknown): AgendaHistoryRecord | null {
 	if (!Array.isArray(raw.repos) || !raw.repos.every((r) => typeof r === "string")) return null;
 	if (!isRecord(raw.cycles) || !isRecord(raw.durationsMs) || !isRecord(raw.tokens)) return null;
 
+	const stopFailures = Array.isArray(raw.stopFailures) ? raw.stopFailures.filter((entry) => typeof entry === "string") : [];
 	const rawByRole = isRecord(raw.tokens.byRole) ? raw.tokens.byRole : {};
 	const byRole: Partial<Record<SeatRole, SeatRoleTokenStats>> = {};
 	for (const role of SEAT_ROLES) {
@@ -764,6 +769,7 @@ function parseHistoryRecord(raw: unknown): AgendaHistoryRecord | null {
 			costUsd: roundCost(nonNegNumber(raw.tokens.costUsd)),
 			byRole,
 		},
+		...(stopFailures.length > 0 ? { stopFailures } : {}),
 	};
 }
 
@@ -1043,5 +1049,9 @@ export function formatConductorStatsText(
 		lines.push("By role:");
 		lines.push(...roleLines);
 	}
+	const stopFailureLines = summary.records.flatMap((record) =>
+		(record.stopFailures ?? []).map((failure) => `  ${record.rootKey}: ${failure}`),
+	);
+	if (stopFailureLines.length > 0) lines.push("Left running after completion:", ...stopFailureLines);
 	return `${lines.join("\n")}\n`;
 }

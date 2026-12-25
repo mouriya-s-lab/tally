@@ -472,6 +472,11 @@ describe("serveLauncher resident alert monitor", () => {
 				target: "acme/app#3",
 				detail: "LIVE acceptance circuit broken",
 			});
+			await appendAgendaEvent(dataDir, "acme__app__4", {
+				kind: "seat_unpublished",
+				target: "acme/app#4",
+				detail: "LIVE work kept in a folder",
+			});
 			await appendAgendaEvent(dataDir, "acme__app__3", {
 				kind: "daemon_completed",
 				target: "acme/app#3",
@@ -484,6 +489,7 @@ describe("serveLauncher resident alert monitor", () => {
 				"wait_stalled",
 				"resource_hold_warning",
 				"acceptance_circuit_broken",
+				"seat_unpublished",
 			]);
 			await waitFor(() => {
 				const seen = new Set(receiver.requests.map((r) => r.payload.event));
@@ -509,6 +515,7 @@ describe("serveLauncher resident alert monitor", () => {
 			expect(byEvent.get("wait_stalled")?.payload.severity).toBe("warning");
 			expect(byEvent.get("resource_hold_warning")?.payload.severity).toBe("warning");
 			expect(byEvent.get("acceptance_circuit_broken")?.payload.severity).toBe("critical");
+			expect(byEvent.get("seat_unpublished")?.payload.severity).toBe("critical");
 
 			for (const req of receiver.requests) {
 				const ts = req.headers["x-webhook-timestamp"];

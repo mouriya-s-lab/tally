@@ -6,11 +6,15 @@ import type { Ref } from "../../../skills/gh-contract/src/contract/index.ts";
 import { lastProgressAt } from "../domain/machine.ts";
 import type { AgendaEventKind, AgendaState, Millis, Result } from "../domain/types.ts";
 import { currentProcessGroup, tryLockExclusive } from "../ports/flock.ts";
+import { discardLeftovers, keptSeatsAgendaDir, worktreeAgendaDir } from "../ports/kept-seats.ts";
+import { listBranchCheckouts } from "../ports/worktrees.ts";
 import { parseAgendaState } from "./state-codec.ts";
 
 export type { AgendaEventKind };
+export { keptSeatsAgendaDir, worktreeAgendaDir };
 
 const COMMIT_SHA = /^[0-9a-f]{40,64}$/i;
+const LOCK_RETRY_MS = [5, 20, 80];
 
 function readTextSync(path: string): string | null {
 	try {
@@ -149,10 +153,6 @@ export function daemonLogPath(dataDir: string, agendaId: string): string {
 	return join(agendaDir(dataDir, agendaId), "daemon.log");
 }
 
-export function worktreeAgendaDir(dataDir: string, agendaId: string): string {
-	return join(dataDir, "worktrees", agendaId);
-}
-
 export function sessionAgendaDir(dataDir: string, agendaId: string): string {
 	return join(dataDir, "sessions", agendaId);
 }
@@ -165,12 +165,18 @@ export function historyLockFilePath(dataDir: string): string {
 	return join(dataDir, "history.lock");
 }
 
-export async function purgeAgenda(dataDir: string, agendaId: string): Promise<void> {
+export async function purgeAgenda(dataDir: string, agendaId: string): Promise<readonly string[]> {
+	const stopFailures = await discardLeftovers({ dataDir, agendaId, folderId: null });
+	const removeUnlessWorkRemains = async (dir: string): Promise<void> => {
+		if ((await listBranchCheckouts(dir)).length === 0) await rm(dir, { recursive: true, force: true });
+	};
 	await Promise.all([
 		rm(agendaDir(dataDir, agendaId), { recursive: true, force: true }),
-		rm(worktreeAgendaDir(dataDir, agendaId), { recursive: true, force: true }),
+		removeUnlessWorkRemains(worktreeAgendaDir(dataDir, agendaId)),
+		removeUnlessWorkRemains(keptSeatsAgendaDir(dataDir, agendaId)),
 		rm(sessionAgendaDir(dataDir, agendaId), { recursive: true, force: true }),
 	]);
+	return stopFailures;
 }
 
 export async function readPidLock(dataDir: string, agendaId: string): Promise<PidLock | null> {
@@ -203,7 +209,13 @@ export async function acquireAgendaLock(dataDir: string, agendaId: string, rootK
 	await mkdir(agendaDir(dataDir, agendaId), { recursive: true, mode: 0o700 });
 	const path = lockFilePath(dataDir, agendaId);
 	const handle = await open(path, "a", 0o600);
-	if (!tryLockExclusive(handle.fd, path)) {
+	let locked = tryLockExclusive(handle.fd, path);
+	for (const delay of LOCK_RETRY_MS) {
+		if (locked) break;
+		await Bun.sleep(delay);
+		locked = tryLockExclusive(handle.fd, path);
+	}
+	if (!locked) {
 		await handle.close();
 		return { ok: false, error: { kind: "held", holder: await readPidLock(dataDir, agendaId) } };
 	}

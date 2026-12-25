@@ -118,6 +118,7 @@ const EVENT_SCAN_DEBOUNCE_MS = 50;
 
 const AGENDA_ALERT_EVENTS: Readonly<Record<string, AlertSeverity>> = {
 	daemon_blocked: "critical",
+	seat_unpublished: "critical",
 	acceptance_circuit_broken: "critical",
 	wait_stalled: "warning",
 	resource_hold_warning: "warning",

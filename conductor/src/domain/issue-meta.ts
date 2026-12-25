@@ -1,5 +1,6 @@
 import { parseRepo, repoKey } from "../../../skills/gh-contract/src/contract/index.ts";
-import { parseHarnessSpec, parseResourceSpec } from "./dsl.ts";
+import { harnessOf, parseHarnessSpec } from "../harness/index.ts";
+import { parseResourceSpec } from "./resources.ts";
 import type { AgendaLaunch, HarnessSpec, Result } from "./types.ts";
 
 export type IssueConductorMeta = {
@@ -193,6 +194,17 @@ export function mergeAgendaLaunch(base: AgendaLaunch, override: Partial<AgendaLa
 		env: override.env !== undefined ? { ...base.env, ...override.env } : base.env,
 		...(autoReplayEvidence !== undefined ? { autoReplayEvidence } : {}),
 	};
+}
+
+export function launchToCliArgs(launch: AgendaLaunch): readonly string[] {
+	const args: string[] = [];
+	if (launch.harness !== null) args.push("--harness", harnessOf(launch.harness).format(launch.harness));
+	if (launch.promptsDir !== null) args.push("--prompts-dir", launch.promptsDir);
+	if (launch.workspace !== null) args.push("--workspace", launch.workspace);
+	if (launch.autoReplayEvidence === true) args.push("--auto-replay-evidence");
+	else if (launch.autoReplayEvidence === false) args.push("--no-auto-replay-evidence");
+	for (const [k, v] of Object.entries(launch.env)) args.push("--env", `${k}=${v}`);
+	return args;
 }
 
 export function applyMetaToLaunch(base: AgendaLaunch, meta: IssueConductorMeta | null): AgendaLaunch {

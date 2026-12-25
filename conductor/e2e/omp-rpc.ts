@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync
 import { join } from "node:path";
 import { type OmpHarnessSpec, type OmpRpcSession, type OmpTurnOutcome, openOmpRpcSession } from "../src/ports/omp-rpc-host.ts";
 import type { SeatToolHandlers } from "../src/ports/seat-tools.ts";
+import { DEFAULT_GATEWAY_CONFIG } from "../src/runtime/config.ts";
 
 type Step = { readonly step: string; readonly ok: boolean; readonly detail: string };
 
@@ -66,6 +67,7 @@ async function main(): Promise<boolean> {
 	git(repo, "worktree", "add", "-B", "tally/e2e-wt", "--quiet", wtPath, "HEAD");
 	const opened = await openOmpRpcSession({
 		harness,
+		gateway: DEFAULT_GATEWAY_CONFIG,
 		role: "deliver",
 		cwd: wtPath,
 		sessionDir,
@@ -99,6 +101,7 @@ async function main(): Promise<boolean> {
 		await first.dispose();
 		const resumed = await openOmpRpcSession({
 			harness,
+			gateway: DEFAULT_GATEWAY_CONFIG,
 			role: "deliver",
 			cwd: wtPath,
 			sessionDir,

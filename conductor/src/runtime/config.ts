@@ -2,16 +2,18 @@ import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { parseRepo, repoKey } from "../../../skills/gh-contract/src/contract/index.ts";
-import {
-	DEFAULT_POLICY,
-	normalizeResources,
-	parseHarnessSpec,
-	parsePolicyObject,
-	parseResourceSpec,
-	validateResourceScopesAcrossPool,
-} from "../domain/dsl.ts";
+import { DEFAULT_POLICY, parsePolicyObject } from "../domain/dsl.ts";
 import { mergeAgendaLaunch } from "../domain/issue-meta.ts";
-import { type AgendaLaunch, type ConductorPolicy, EMPTY_LAUNCH, type HarnessSpec, type Result } from "../domain/types.ts";
+import { normalizeResources, parseResourceSpec, validateResourceScopesAcrossPool } from "../domain/resources.ts";
+import {
+	type AgendaLaunch,
+	type ConductorPolicy,
+	EMPTY_LAUNCH,
+	type GatewayConfig,
+	type HarnessSpec,
+	type Result,
+} from "../domain/types.ts";
+import { parseHarnessSpec } from "../harness/index.ts";
 
 export type LauncherConfig = {
 	readonly linkPort: number;
@@ -41,6 +43,7 @@ export type ConductorConfig = {
 	readonly policy: ConductorPolicy;
 	readonly launcher: LauncherConfig;
 	readonly notifications: NotificationsConfig;
+	readonly gateway: GatewayConfig;
 	readonly launchDefaults: AgendaLaunch;
 	readonly repoResources?: Readonly<Record<string, readonly string[]>>;
 };
@@ -70,6 +73,11 @@ export const DEFAULT_NOTIFICATIONS_CONFIG: NotificationsConfig = {
 	radarOwners: [],
 	radarRepos: [],
 	radarStaleMinutes: 60,
+};
+
+export const DEFAULT_GATEWAY_CONFIG: GatewayConfig = {
+	url: "http://127.0.0.1:4000",
+	tokenFile: join(homedir(), ".omp", "auth-gateway.token"),
 };
 
 export function expandPath(raw: string, baseDir: string = process.cwd()): string {
@@ -144,7 +152,7 @@ export type WorkspaceConductorConfig = {
 
 export const WORKSPACE_CONFIG_REL_PATH = join(".tally", "conductor.yml");
 const WORKSPACE_ALLOWED_KEYS = new Set(["env", "repos", "promptsDir", "harness", "autoReplayEvidence", "repoResources"]);
-const HOST_ONLY_KEYS = new Set(["dataDir", "launcher", "notifications"]);
+const HOST_ONLY_KEYS = new Set(["dataDir", "launcher", "notifications", "gateway"]);
 
 const ENV_KEY = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const OWNER_NAME = /^[A-Za-z0-9_.-]+$/;
@@ -165,6 +173,39 @@ function parseHttpUrl(raw: unknown, path: string): Result<string | null, string>
 		return { ok: false, error: `${path} must use http:// or https://` };
 	}
 	return { ok: true, value: trimmed };
+}
+
+function parseGatewayConfig(raw: unknown): Result<GatewayConfig, string> {
+	if (raw === undefined || raw === null) return { ok: true, value: DEFAULT_GATEWAY_CONFIG };
+	if (typeof raw !== "object" || Array.isArray(raw)) return { ok: false, error: "gateway must be a mapping of url and tokenFile" };
+	const rec = raw as Readonly<Record<string, unknown>>;
+	for (const key of Object.keys(rec)) {
+		if (key !== "url" && key !== "tokenFile") {
+			return {
+				ok: false,
+				error: `gateway.${key}: unsupported key (allowed: url, tokenFile; the bearer token is read from the file named by gateway.tokenFile)`,
+			};
+		}
+	}
+	const url = parseHttpUrl(rec.url, "gateway.url");
+	if (!url.ok) return url;
+	if (url.value !== null) {
+		const parsed = new URL(url.value);
+		if (parsed.username !== "" || parsed.password !== "" || parsed.search !== "" || parsed.hash !== "") {
+			return { ok: false, error: "gateway.url must not contain credentials, a query, or a fragment" };
+		}
+	}
+	let tokenFile = DEFAULT_GATEWAY_CONFIG.tokenFile;
+	if (rec.tokenFile !== undefined && rec.tokenFile !== null) {
+		if (typeof rec.tokenFile !== "string" || rec.tokenFile.trim() === "") {
+			return { ok: false, error: "gateway.tokenFile must be a nonempty path" };
+		}
+		tokenFile = expandPath(rec.tokenFile.trim());
+	}
+	return {
+		ok: true,
+		value: { url: url.value === null ? DEFAULT_GATEWAY_CONFIG.url : url.value.replace(/\/+$/, ""), tokenFile },
+	};
 }
 
 function parseHeadersMap(raw: unknown, path: string): Result<Readonly<Record<string, string>>, string> {
@@ -532,6 +573,8 @@ export async function loadConductorConfig(overridePath?: string | null): Promise
 	if (!launcher.ok) return { ok: false, error: `${configPath}: ${launcher.error}` };
 	const notifications = parseNotificationsConfig(rec.notifications);
 	if (!notifications.ok) return { ok: false, error: `${configPath}: ${notifications.error}` };
+	const gateway = parseGatewayConfig(rec.gateway);
+	if (!gateway.ok) return { ok: false, error: `${configPath}: ${gateway.error}` };
 	const launchDefaults = parseLaunchDefaults(rec, configPath);
 	if (!launchDefaults.ok) return { ok: false, error: `${configPath}: ${launchDefaults.error}` };
 	const repoResources = parseRepoResources(rec.repoResources);
@@ -544,6 +587,7 @@ export async function loadConductorConfig(overridePath?: string | null): Promise
 			policy: { ...policy.value, routing: { ...policy.value.routing, promptsDir: resolvedPromptsDir } },
 			launcher: launcher.value,
 			notifications: notifications.value,
+			gateway: gateway.value,
 			launchDefaults: launchDefaults.value,
 			repoResources: repoResources.value,
 		},

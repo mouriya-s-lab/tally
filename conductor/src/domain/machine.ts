@@ -7,6 +7,7 @@ import {
 	type TallyNodeSpec,
 	type TransitAssessment,
 } from "../../../skills/gh-contract/src/contract/index.ts";
+import { harnessOf } from "../harness/index.ts";
 import {
 	type ActiveSeat,
 	AGENDA_STATE_VERSION,
@@ -21,6 +22,8 @@ import {
 	type ItemStage,
 	type Millis,
 	type RunMark,
+	type SeatConversation,
+	type SeatRole,
 	type TransitRecord,
 	type TransitStage,
 } from "./types.ts";
@@ -59,7 +62,7 @@ export function newItem(key: string, now: Millis): ItemRecord {
 		lastFailVerdict: null,
 		runs: null,
 		lastError: null,
-		lastSessionId: null,
+		conversations: {},
 		updatedAt: now,
 	};
 }
@@ -87,7 +90,7 @@ export function newTransit(rootKey: string, now: Millis): TransitRecord {
 		resourceHeldSince: null,
 		runs: null,
 		lastError: null,
-		lastSessionId: null,
+		conversations: {},
 		updatedAt: now,
 	};
 }
@@ -157,6 +160,25 @@ export function pauseAgenda(state: AgendaState, now: Millis, pausedForResource: 
 		transit,
 		activeSeats: {},
 		updatedAt: now,
+	};
+}
+
+export function stopAgenda(state: AgendaState, now: Millis): AgendaState {
+	return {
+		...state,
+		status: "stopped",
+		pausedForResource: null,
+		transit: { ...state.transit, resourceHeldSince: null },
+		activeSeats: {},
+		updatedAt: now,
+	};
+}
+
+export function forgetConversations(state: AgendaState): AgendaState {
+	return {
+		...state,
+		items: Object.fromEntries(Object.entries(state.items).map(([key, item]) => [key, { ...item, conversations: {} }])),
+		transit: { ...state.transit, conversations: {} },
 	};
 }
 
@@ -369,6 +391,13 @@ export function reconcileItem(item: ItemRecord, input: ItemInput, policy: Conduc
 				? { kind: "landing", prKey: assessment.pr.key }
 				: { kind: "awaiting_human", reason: `PR ${assessment.pr.key} 已就绪，等待人工落盘（autoLand=false）` };
 			break;
+	}
+	if (item.unpublished !== undefined) {
+		next = {
+			kind: "implementing",
+			prKey: pr?.key ?? null,
+			reason: "工作目录中有未能提交或推送的改动，先修正原因，再经 tally 工具提交并推送",
+		};
 	}
 
 	if (isItemAction(next)) {
@@ -634,6 +663,7 @@ export function reconcileTransit(
 			next = policy.autoLand
 				? { kind: "landing", treePrs: assessment.treePrs.map((t) => refKey(t.pr)) }
 				: { kind: "awaiting_human", reason: "中转 PR 已满足落盘前提，等待人工落盘（autoLand=false）" };
+			if (rec.unpublished !== undefined) next = { kind: "blocked", reason: rec.unpublished };
 			break;
 	}
 
@@ -675,6 +705,25 @@ function updateTarget(state: AgendaState, targetKey: string, update: TargetUpdat
 	return state;
 }
 
+export function seatConversation(seat: ActiveSeat, sessionId: string | null = seat.sessionId): SeatConversation | null {
+	if (sessionId === null || harnessOf(seat.harness).seatFolder !== "kept") return null;
+	return { harness: seat.harness, sessionId, repo: seat.repo, folder: seat.folder, worktree: seat.worktree };
+}
+
+function recordConversation(state: AgendaState, targetKey: string, role: SeatRole, conversation: SeatConversation | null): AgendaState {
+	if (conversation === null) return state;
+	return updateTarget(state, targetKey, {
+		item: (i) => ({ ...i, conversations: { ...i.conversations, [role]: conversation } }),
+		transit: (t) => ({ ...t, conversations: { ...t.conversations, [role]: conversation } }),
+	});
+}
+
+export function withActiveSeats(state: AgendaState, seats: ReadonlyMap<string, ActiveSeat>, now: Millis): AgendaState {
+	let next: AgendaState = { ...state, activeSeats: Object.fromEntries(seats), updatedAt: now };
+	for (const seat of seats.values()) next = recordConversation(next, seat.targetKey, seat.role, seatConversation(seat));
+	return next;
+}
+
 function recordRun(state: AgendaState, targetKey: string, mark: string, note: string | null, now: Millis): AgendaState {
 	return updateTarget(state, targetKey, {
 		item: (i) => ({ ...i, runs: bumpRuns(i.runs, mark), lastError: note, updatedAt: now }),
@@ -687,6 +736,41 @@ function blockTarget(state: AgendaState, targetKey: string, reason: string, now:
 		item: (i) => ({ ...i, stage: { kind: "blocked", reason }, lastError: reason, revision: i.revision + 1, updatedAt: now }),
 		transit: (t) => ({ ...t, stage: { kind: "blocked", reason }, lastError: reason, revision: t.revision + 1, updatedAt: now }),
 	});
+}
+
+function markUnpublished(state: AgendaState, targetKey: string, reason: string | null): AgendaState {
+	const mark = <R extends ItemRecord | TransitRecord>({ unpublished: _, ...rest }: R) =>
+		reason === null ? rest : { ...rest, unpublished: reason };
+	return updateTarget(state, targetKey, { item: (i) => mark(i), transit: (t) => mark(t) });
+}
+
+function blockUnpublished(state: AgendaState, targetKey: string, reason: string, now: Millis): AgendaState {
+	return markUnpublished(blockTarget(state, targetKey, reason, now), targetKey, reason);
+}
+
+export type UnpublishedFolder = { readonly targetKey: string; readonly folder: string; readonly reason: string };
+
+export function continuesIn(state: AgendaState, targetKey: string, folder: string): boolean {
+	const target = state.items[targetKey] ?? state.transit;
+	return [target.conversations.deliver, target.conversations.conflict_fix].some((conversation) => conversation?.folder === folder);
+}
+
+export function applyUnpublishedFolders(
+	state: AgendaState,
+	left: readonly UnpublishedFolder[],
+	now: Millis,
+): { readonly state: AgendaState; readonly blocked: readonly UnpublishedFolder[] } {
+	const retried = (key: string): boolean => {
+		const target = state.items[key] ?? state.transit;
+		return target.unpublished !== undefined && target.stage.kind !== "blocked";
+	};
+	const blocked = left.filter(({ targetKey, folder }) => !(retried(targetKey) && continuesIn(state, targetKey, folder)));
+	let next = state;
+	for (const key of [...Object.keys(state.items), state.transit.key]) {
+		if (!left.some(({ targetKey }) => targetKey === key)) next = markUnpublished(next, key, null);
+	}
+	for (const { targetKey, reason } of blocked) next = blockUnpublished(next, targetKey, reason, now);
+	return { state: next, blocked };
 }
 
 function mergeWaitingOn(a: readonly string[], b: readonly string[]): readonly string[] {
@@ -710,8 +794,10 @@ function withoutActiveSeat(activeSeats: Readonly<Record<string, ActiveSeat>>, se
 }
 
 function applySeatResult(state: AgendaState, result: Extract<EffectResult, { readonly kind: "seat_finished" }>, now: Millis): AgendaState {
-	const base: AgendaState = { ...state, updatedAt: now };
 	const seat = result.result;
+	const recorded = recordConversation({ ...state, updatedAt: now }, result.targetKey, result.role, result.conversation);
+	const publishes = result.role === "deliver" || result.role === "conflict_fix";
+	const base = publishes ? markUnpublished(recorded, result.targetKey, null) : recorded;
 	switch (seat.kind) {
 		case "handed_off": {
 			const nextBase: AgendaState =
@@ -719,8 +805,8 @@ function applySeatResult(state: AgendaState, result: Extract<EffectResult, { rea
 					? { ...base, waitingOn: mergeWaitingOn(base.waitingOn, seat.filedUpstream) }
 					: base;
 			return updateTarget(recordRun(nextBase, result.targetKey, result.mark, null, now), result.targetKey, {
-				item: (i) => ({ ...i, prRef: seat.submittedPr ?? i.prRef, lastSessionId: seat.sessionId ?? i.lastSessionId }),
-				transit: (t) => ({ ...t, lastSessionId: seat.sessionId ?? t.lastSessionId }),
+				item: (i) => ({ ...i, prRef: seat.submittedPr ?? i.prRef }),
+				transit: (t) => t,
 			});
 		}
 		case "waiting_external_deps": {
@@ -738,7 +824,6 @@ function applySeatResult(state: AgendaState, result: Extract<EffectResult, { rea
 						...i,
 						stage,
 						lastError: null,
-						lastSessionId: seat.sessionId ?? i.lastSessionId,
 						revision: i.revision + 1,
 						updatedAt: now,
 					}),
@@ -746,7 +831,6 @@ function applySeatResult(state: AgendaState, result: Extract<EffectResult, { rea
 						...t,
 						stage,
 						lastError: null,
-						lastSessionId: seat.sessionId ?? t.lastSessionId,
 						revision: t.revision + 1,
 						updatedAt: now,
 					}),
@@ -755,18 +839,12 @@ function applySeatResult(state: AgendaState, result: Extract<EffectResult, { rea
 		}
 		case "escalated":
 			return blockTarget(base, result.targetKey, `席位升级：${seat.reason}`, now);
+		case "unpublished":
+			return blockUnpublished(base, result.targetKey, seat.reason, now);
 		case "aborted":
 			return updateTarget(base, result.targetKey, {
-				item: (i) => ({
-					...i,
-					lastError: seat.reason === "" ? i.lastError : seat.reason,
-					lastSessionId: seat.sessionId ?? i.lastSessionId,
-				}),
-				transit: (t) => ({
-					...t,
-					lastError: seat.reason === "" ? t.lastError : seat.reason,
-					lastSessionId: seat.sessionId ?? t.lastSessionId,
-				}),
+				item: (i) => ({ ...i, lastError: seat.reason === "" ? i.lastError : seat.reason }),
+				transit: (t) => ({ ...t, lastError: seat.reason === "" ? t.lastError : seat.reason }),
 			});
 	}
 }

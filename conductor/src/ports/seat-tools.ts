@@ -7,7 +7,7 @@ import {
 	refKey,
 	type Verdict,
 } from "../../../skills/gh-contract/src/contract/index.ts";
-import { parseResourceSpec } from "../domain/dsl.ts";
+import { parseResourceSpec } from "../domain/resources.ts";
 import type { Result, SeatRole } from "../domain/types.ts";
 
 export type SeatToolName =
@@ -76,7 +76,7 @@ const ALL_DEFINITIONS: Readonly<Record<SeatToolName, SeatToolDefinition>> = {
 	tally_open_pr: {
 		name: "tally_open_pr",
 		description:
-			"Create or update the managed delivery PR for this issue via ghc (validates Closes line and body sections, applies ghc label, targets the transit branch).",
+			"Commit and push all work in the seat worktree, then create or update the managed delivery PR for this issue via ghc (validates Closes line and body sections, applies ghc label, targets the transit branch). Refused with the reason when the work cannot be committed or pushed.",
 		parameters: {
 			type: "object",
 			properties: {
@@ -137,7 +137,8 @@ const ALL_DEFINITIONS: Readonly<Record<SeatToolName, SeatToolDefinition>> = {
 	},
 	tally_submit: {
 		name: "tally_submit",
-		description: "Hand off completed implementation, fixes, or evidence collection back to tally-conductor for verification/review.",
+		description:
+			"Hand off completed implementation, fixes, or evidence collection back to tally-conductor for verification/review. On a seat that works on a branch it first commits everything left in the worktree (with the summary as commit message) and pushes the branch; when that fails the call is refused with the reason: fix it and call again.",
 		parameters: {
 			type: "object",
 			properties: {
@@ -196,7 +197,7 @@ const ALL_DEFINITIONS: Readonly<Record<SeatToolName, SeatToolDefinition>> = {
 	tally_wait_upstream: {
 		name: "tally_wait_upstream",
 		description:
-			"Park this seat cleanly and release held locks when blocked on one or more already-open external GitHub issues outside the current issue tree. Optionally pass resources to monotonically union shared resource requirements onto the waited external issue(s).",
+			"Park this seat cleanly and release held locks when blocked on one or more already-open external GitHub issues outside the current issue tree. On a seat that works on a branch it first commits and pushes the work and is refused with the reason when that fails. Optionally pass resources to monotonically union shared resource requirements onto the waited external issue(s).",
 		parameters: {
 			type: "object",
 			properties: {
@@ -220,7 +221,7 @@ const ALL_DEFINITIONS: Readonly<Record<SeatToolName, SeatToolDefinition>> = {
 	tally_acquire_resource: {
 		name: "tally_acquire_resource",
 		description:
-			'Dynamically claim one or more shared resources (such as ["<resource>:acceptance"]) before touching a shared testbed or execution resource when this seat does not already hold them in $TALLY_HELD_RESOURCES. If free, conductor grants ownership and this seat may continue; if held by another agenda, conductor cleanly parks this seat in paused_for_resource until the resource is free.',
+			'Dynamically claim one or more shared resources (such as ["<resource>:acceptance"]) before touching a shared testbed or execution resource when this seat does not already hold them in $TALLY_HELD_RESOURCES. If free, conductor grants ownership and this seat may continue; if held by another agenda, conductor commits and pushes the work of a seat that works on a branch (refusing the call with the reason when that fails) and cleanly parks this seat in paused_for_resource until the resource is free.',
 		parameters: {
 			type: "object",
 			properties: {

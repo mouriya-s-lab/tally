@@ -1,3 +1,4 @@
+import { dirname } from "node:path";
 import type { Ref, Repo } from "../../../skills/gh-contract/src/contract/index.ts";
 import {
 	type ActiveSeat,
@@ -10,10 +11,13 @@ import {
 	type ItemStage,
 	type Result,
 	type RunMark,
+	type SeatConversation,
+	type SeatConversations,
 	type SeatRole,
 	type TransitRecord,
 	type TransitStage,
 } from "../domain/types.ts";
+import { decodeHarnessSpec } from "./harness-codec.ts";
 
 class CodecError extends Error {}
 
@@ -217,6 +221,7 @@ function item(v: unknown, path: string): ItemRecord {
 	return {
 		key: str(r.key, `${path}.key`),
 		stage: itemStage(r.stage, `${path}.stage`),
+		...(r.unpublished === undefined ? {} : { unpublished: str(r.unpublished, `${path}.unpublished`) }),
 		prRef: r.prRef === null ? null : ref(r.prRef, `${path}.prRef`),
 		prUrl: strOrNull(r.prUrl, `${path}.prUrl`),
 		prHead: strOrNull(r.prHead, `${path}.prHead`),
@@ -226,7 +231,7 @@ function item(v: unknown, path: string): ItemRecord {
 		lastFailVerdict: strOrNull(r.lastFailVerdict, `${path}.lastFailVerdict`),
 		runs: runs(r.runs, `${path}.runs`),
 		lastError: strOrNull(r.lastError, `${path}.lastError`),
-		lastSessionId: strOrNull(r.lastSessionId, `${path}.lastSessionId`),
+		conversations: conversations(r.conversations, `${path}.conversations`),
 		updatedAt: int(r.updatedAt, `${path}.updatedAt`),
 	};
 }
@@ -236,6 +241,7 @@ function transit(v: unknown, path: string): TransitRecord {
 	return {
 		key: str(r.key, `${path}.key`),
 		stage: transitStage(r.stage, `${path}.stage`),
+		...(r.unpublished === undefined ? {} : { unpublished: str(r.unpublished, `${path}.unpublished`) }),
 		revision: int(r.revision, `${path}.revision`),
 		ciFixCycles: int(r.ciFixCycles, `${path}.ciFixCycles`),
 		lastFailedHead: strOrNull(r.lastFailedHead, `${path}.lastFailedHead`),
@@ -253,31 +259,51 @@ function transit(v: unknown, path: string): TransitRecord {
 		resourceHeldSince: r.resourceHeldSince === undefined ? null : intOrNull(r.resourceHeldSince, `${path}.resourceHeldSince`),
 		runs: runs(r.runs, `${path}.runs`),
 		lastError: strOrNull(r.lastError, `${path}.lastError`),
-		lastSessionId: strOrNull(r.lastSessionId, `${path}.lastSessionId`),
+		conversations: conversations(r.conversations, `${path}.conversations`),
 		updatedAt: int(r.updatedAt, `${path}.updatedAt`),
 	};
 }
 
 function harness(v: unknown, path: string): HarnessSpec {
+	const decoded = decodeHarnessSpec(v, path);
+	if (!decoded.ok) throw new CodecError(decoded.error);
+	return decoded.value;
+}
+
+const SEAT_ROLES: readonly SeatRole[] = ["deliver", "review", "ci_fix", "conflict_fix", "acceptance"];
+
+function conversation(v: unknown, path: string): SeatConversation {
 	const r = rec(v, path);
-	const kind = oneOf(r.kind, `${path}.kind`, ["omp", "oar"]);
-	if (kind === "oar") return { kind, runtime: str(r.runtime, `${path}.runtime`) };
 	return {
-		kind,
-		profile: str(r.profile, `${path}.profile`),
-		...(r.model === undefined ? {} : { model: str(r.model, `${path}.model`) }),
-		...(r.effort === undefined ? {} : { effort: str(r.effort, `${path}.effort`) }),
+		harness: harness(r.harness, `${path}.harness`),
+		sessionId: str(r.sessionId, `${path}.sessionId`),
+		repo: str(r.repo, `${path}.repo`),
+		folder: str(r.folder, `${path}.folder`),
+		worktree: str(r.worktree, `${path}.worktree`),
 	};
+}
+
+function conversations(v: unknown, path: string): SeatConversations {
+	if (v === undefined) return {};
+	const out: Partial<Record<SeatRole, SeatConversation>> = {};
+	for (const [key, value] of Object.entries(rec(v, path))) {
+		const role = oneOf<SeatRole>(key, path, SEAT_ROLES);
+		out[role] = conversation(value, `${path}.${role}`);
+	}
+	return out;
 }
 
 function seat(v: unknown, path: string): ActiveSeat {
 	const r = rec(v, path);
+	const worktree = str(r.worktree, `${path}.worktree`);
 	return {
 		seatId: str(r.seatId, `${path}.seatId`),
 		targetKey: str(r.targetKey, `${path}.targetKey`),
-		role: oneOf<SeatRole>(r.role, `${path}.role`, ["deliver", "review", "ci_fix", "conflict_fix", "acceptance"]),
+		role: oneOf<SeatRole>(r.role, `${path}.role`, SEAT_ROLES),
 		harness: harness(r.harness, `${path}.harness`),
-		worktree: str(r.worktree, `${path}.worktree`),
+		repo: r.repo === undefined ? "" : str(r.repo, `${path}.repo`),
+		folder: r.folder === undefined ? dirname(worktree) : str(r.folder, `${path}.folder`),
+		worktree,
 		sessionId: strOrNull(r.sessionId, `${path}.sessionId`),
 		pid: intOrNull(r.pid, `${path}.pid`),
 		revision: int(r.revision, `${path}.revision`),

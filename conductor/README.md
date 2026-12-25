@@ -5,22 +5,38 @@
 ## 能力边界
 
 - **直接绑定 `ghc` 契约**：通过同仓 TypeScript 直接 import 读取 DAG、检查证据与 review 结论、执行 `ev replay` / `ev publish`、发布 `gate header` 与执行 `land`，不重复实现规则。
-- **两类状态机**：每个交付 issue 一个 `Item`（实现 → diff 审查 → 合入中转分支，不等 CI、不采证据；合入遇 rebase 冲突自动回退 `deliver` 席位解冲突），每个中转根（单 issue 或树根）一个 `Transit`（按全序建中转 PR → 严格有序 2PL 逐仓取锁与锁内自动 rebase/冲突解决 → 全仓锁齐后锁内 CI 转绿 → 锁内采证 → 锁内证据审查 → `ghc land --tree` 租约续期并突发提交事务落盘默认分支）。在标签队列（`mouriya-devops/merge-queue`）仓库，daemon 先按仓库规范小写名升序创建仅带 `ghc` 的中转 PR（`openTreePrs`），再严格按同一全序每次仅为首个未就绪仓库调用 `beginTransitTransaction`（清除残留 `merge-queue: action-required` 并原子打上 `merge-queue: preparing` + `merge-queue: ready`），等该仓获得 `merge-queue: processing`、完成自动 rebase 且 `behind_by == 0`、可合并缓存稳定后再推进下一仓（若动态新增低序仓导致逆序持锁，自动先释放高序未提交锁再按全序重取）。若持锁仓自动 rebase 冲突，队列保留 `processing + preparing` 事务锁，daemon 直接在锁内派 `conflict_fix` 席位 rebase、校验持锁标签未丢失后 `--force-with-lease` 推送；可恢复退队（`conflict`、`stale-transaction`、`checks_failed`、`patch_changed`、`checks_cancelled`、`stale`、`update_failed`，同 HEAD 上限 3 次）按全序自动重取锁，不可恢复退队释放未提交 `preparing` 锁后阻塞。全仓持锁对齐后，daemon 在锁内依次推进 `ci_fix`、`acceptance` 与发布证据包后的 `review` 证据审查（`FAIL` 带结论回 `acceptance` 重采），证据审查 `PASS` 后执行 `ghc land --tree`：先落盘无队列 `direct` 仓，再对临近租约上限（≥75 分钟无提交或 keepalive）的持锁标签仓发送 `<!-- merge-queue:keepalive -->` 续期，随后同一次调用突发移除全部标签仓的 `merge-queue: preparing` 提交事务并进入 `waiting_merge_queue` 等待队列校验、squash 落盘与推进下一个排队 PR（原生 Merge Queue 仓在 `ghc land --tree` 阶段入队）。全部确定性操作（生成 diff 审查与证据审查结论首行、合入中转分支、开中转 PR、有序开启/释放队列事务、回放过期 `run` 证据、发布证据包、`ghc land --tree` 提交事务/落盘）由 daemon 直接执行，不消耗模型上下文。
-- **席位**：`deliver` 实现交付 PR（含交付 PR 冲突解决），`review` 对交付 PR 只审 diff 并紧扣原 issue 功能要求（不查 diff 外既有代码、不提非功能挑刺），对中转阶段发布的最新证据包只读审查提出者的真实操作自证是否成立、内容是否齐全、能否体现目标达成（不核对来源真伪），`conflict_fix` 在持有的 `processing + preparing` 事务锁内于冲突中转分支执行 `git rebase origin/<base>`、保留双方改动、跑本地验证、推送前复核持锁标签未丢失再 `--force-with-lease` 推送，`ci_fix` 读中转 PR 的失败日志、为每个独立失败写修复 issue 并挂到中转根下（修复再走 `deliver`/`review` 合入中转分支），`acceptance` 在中转分支 HEAD 的只读检出上采证。
-- **有界收敛、资源互斥与外部前置等待**：同一中转 HEAD 指纹上的同一步（席位、回放、发布、开关事务、落盘）连续 `maxRunsWithoutProgress` 次没有推进即标记阻塞；交付 PR 的 review 与证据审查各按不同的 FAIL 结论计数、超过 `maxReviewCycles` 交给人工，CI 修复按中转分支不同的失败 HEAD 计数，达到 `maxCiFixCycles` 交给人工；验收返工按 `maxAcceptanceCycles`（默认 `4`）、独立 `bug` 根按 `maxBugAcceptanceCycles`（默认 `3`）、同仓动态发现返工按 `maxDynamicFindingsPerRepo`（默认 `3`）硬熔断，触发 `acceptance_circuit_broken` 自动释放未提交 2PL 锁并转 `awaiting_human`（`retry` 可清零续跑），并按阈值发射 `dynamic_findings_warning`、`repeated_repo_rework_warning`、`resource_hold_warning`（默认 `warnResourceHoldSeconds: 3600`）软告警。共享资源锁支持 `repoResources` 默认映射、跨池作用域一致性校验（禁止同资源名混用 `:acceptance` 与 `:transit`/`:whole`）、进入持锁阶段前在 `pool.lock` 下 0ms 同步租约预检、`paused_for_resource` 放锁与唤醒 `reservations` 软预留防截胡、`$TALLY_SEAT_ID`/`$TALLY_AGENDA_ROOT`/`$TALLY_HELD_RESOURCES` 围栏注入以及 `tally_acquire_resource` 运行时补锁逃生门。席位空闲超过 `seatIdleTimeoutSeconds` 时中止并从会话文件恢复，活跃工具执行期采用 `seatToolTimeoutSeconds`（默认 `1800` 秒），单席位总墙钟上限为 `seatMaxRuntimeSeconds`（默认 `7200` 秒）；`waiting_ci`/`waiting_mergeable` 停滞超时为 `waitStallTimeoutSeconds`（默认 `1200` 秒），`waiting_merge_queue` 停滞超时为 `queueWaitStallTimeoutSeconds`（默认 `7200` 秒）。跨树前置依赖由 issue `## 依赖关系`（`- Depends on: ...`）声明、`queue add` 预检并校验 `ghc` 标签与未入队开放依赖；执行期间或席位发现开放的外部上游 issue 时经 `tally_file_upstream_issue`（可选 `resources` 自动写回正文 `<!-- tally-conductor -->`）与 `tally_wait_upstream` 校验并进入一等 `waiting_external_deps` 状态（释放未提交事务锁、`exit 0` 挂起），待上游在池内关闭、收到 `issues.closed` webhook 或执行 `queue tick` 时由 `pool` 自动清除等待并恢复执行（零稳态 GitHub 轮询）。`stop`、阻塞退出与资源让出（`paused_for_resource`）会释放所有未提交（带 `merge-queue: preparing`）的事务锁而不中止已提交事务；人工 `pause` 保留锁以便 `resume` 继续；`autoLand`、`autoPublishEvidence` 关闭时对应步骤等人工处理。
-- **独立 daemon 与暂停恢复**：通过 `tally-conductor` 前台运行或后台常驻，按 issue 树为单位在 `<dataDir>/agendas/<agendaId>/` 独立持久化启动参数与状态机进度；`pause`（单树或 `--all`）优雅暂停并可在超时或 `--force` 下强杀 daemon 及全部席位子进程树，清理临时 worktree 后保存 `paused` 状态；`resume`（单树或 `--all --max-parallel N`）从持久化状态机进度恢复；一棵树完成后（`completed`）永久删除该树的全部持久化记录、worktree 与 session 目录。`tally-launcher` 提供本机启动链接（`http://127.0.0.1:47591/<owner>/<repo>/issues/<N>`）与 GitHub App webhook（webhook 不会唤醒已 `paused` 的树）。
-- **跨仓库工作目录、工作区配置与隐藏元信息**：除 CLI 参数（`--workspace`、`--env`、`--harness`、`--prompts-dir`、`--resource`）与全局 `~/.config/tally/conductor.yml` 默认值外，支持工作区级 `<workspace>/.tally/conductor.yml`（仅允许工作区级字段：`env`、`repos`、`promptsDir`、`harness`、`autoReplayEvidence`、`repoResources`，显式拒绝 `dataDir` / `launcher` / `notifications` 等宿主机字段）以及在 issue 正文中用隐藏 HTML 注释 `<!-- tally-conductor ... -->` 声明 `workspace`、`repos`、`env`、`harness`、`promptsDir`、`autoReplayEvidence` 与执行期资源锁 `resources`（`ghc lint` 自动忽略；行为前置依赖只写在 `## 依赖关系` 的 `- Depends on:` 中，隐藏元信息显式拒绝 `after`）。配置优先级固定为 `DEFAULT_POLICY < ~/.config/tally/conductor.yml < <workspace>/.tally/conductor.yml < issue <!-- tally-conductor --> < CLI 参数`。其中 `autoReplayEvidence` 与 `resources` 资源锁完全正交：开启时 daemon 在持锁前提下自动回放过期的 `ghc ev run` 记录，关闭（`autoReplayEvidence: false`）时跳过裸回放直接交由 `acceptance` 席位执行。指定 `workspace` 后，每个席位在独立 worktree 父目录内安全软链兄弟仓库与根级 `AGENTS.md`；多仓树 `ci_fix` 自动切入失败 PR 所在仓库，`acceptance` 与 `replay_evidence` 自动准备全部中转分支 companion checkout 并绑定 worktree 路径与环境。`tally-conductor ls`/`status` 与 `tally-launcher status` 通过零子进程 `codeRev` 检查运行中进程与磁盘检出的版本漂移。
-- **离屏 Webhook 告警推送**：在宿主机 `~/.config/tally/conductor.yml` 配置 `notifications` 后，驻留 `tally-launcher` 以零子进程方式增量监听 `<dataDir>/agendas/*/events.jsonl`（启动时游标定位至既有文件末尾，不重放历史事件；捕获 `daemon_blocked`、`acceptance_circuit_broken`、`wait_stalled`、`resource_hold_warning`）、池调度 `dependency_cycle` / `error` 动作以及可选定时 `scanInFlightRadar` 在途异常，在 `coalesceWindowSeconds` 窗口内合并同类突发告警、在 `cooldownSeconds` 冷却期内去重，并附带 `X-Request-ID` 与可选 HMAC-SHA256 V2 签名头（`X-Webhook-Timestamp`、`X-Webhook-Signature-V2`，密钥从 `secretEnv` 指定的环境变量读取）向 `webhookUrl` 发送 HTTP POST JSON。
-- **双 Harness（零凭据介入与统一 `worktrees.prepare` 隔离）**：
-  - 无论使用 `omp` 还是 `agy`，所有席位的隔离工作树均统一由 `conductor` 在启动前经 `worktrees.prepare` 预建（检测到 `ovnfs` 时优先 `ovnfs new/rm`，否则调用 `omp worktree add` 执行 copy-on-write 克隆与 `post-checkout` 钩子，并安全软链工作区兄弟仓库与根级 `AGENTS.md`）。
-  - `omp`（默认 `omp --profile tally`）：通过 `omp --profile <name> --mode rpc` 直接在预建隔离工作树内启动，固定使用 `--session-dir <dataDir>/sessions/<agendaId>` 保存会话（`reopen` 直接通过 `--resume <sessionFile>` 恢复，不泄漏到全局 `~/.omp` 会话目录），进程 stderr 落盘至 `<dataDir>/sessions/<agendaId>/<seatId>.stderr.log`；使用原生全默认 profile，不安装重插件、不读写凭据，便于后期自行在 profile 内定制。
-  - `agy` / `oar:antigravity`：在预建隔离工作树内经 `@botiverse/oar` 连接本机 `agy acp`，零改动 `~/.gemini` 与本机默认设置，仅附加无凭据 loopback MCP URL。
+- **两类状态机**：每个交付 issue 一个 `Item`（实现 → diff 审查 → 合入中转分支，不等 CI、不采证据；合入遇 rebase 冲突自动回退 `deliver` 席位解冲突），每个中转根（单 issue 或树根）一个 `Transit`（按全序建中转 PR → 严格有序 2PL 逐仓取锁与锁内自动 rebase/冲突解决 → 全仓锁齐后锁内 CI 转绿 → 锁内采证 → 锁内证据审查 → `ghc land --tree` 租约续期并突发提交事务落盘默认分支）。在标签队列（`mouriya-devops/merge-queue`）仓库，daemon 先按仓库规范小写名升序创建仅带 `ghc` 的中转 PR（`openTreePrs`），再严格按同一全序每次仅为首个未就绪仓库调用 `beginTransitTransaction`（清除残留 `merge-queue: action-required` 并原子打上 `merge-queue: preparing` + `merge-queue: ready`），等该仓获得 `merge-queue: processing`、完成自动 rebase 且 `behind_by == 0`、可合并缓存稳定后再推进下一仓（若动态新增低序仓导致逆序持锁，自动先释放高序未提交锁再按全序重取）。若持锁仓自动 rebase 冲突，队列保留 `processing + preparing` 事务锁，daemon 直接在锁内派 `conflict_fix` 席位 rebase 并推送；可恢复退队（`conflict`、`stale-transaction`、`checks_failed`、`patch_changed`、`checks_cancelled`、`stale`、`update_failed`，同 HEAD 上限 3 次）按全序自动重取锁，不可恢复退队释放未提交 `preparing` 锁后阻塞。全仓持锁对齐后，daemon 在锁内依次推进 `ci_fix`、`acceptance` 与发布证据包后的 `review` 证据审查（`FAIL` 带结论回 `acceptance` 重采），证据审查 `PASS` 后执行 `ghc land --tree`：先落盘无队列 `direct` 仓，再对临近租约上限（≥75 分钟无提交或 keepalive）的持锁标签仓发送 `<!-- merge-queue:keepalive -->` 续期，随后同一次调用突发移除全部标签仓的 `merge-queue: preparing` 提交事务并进入 `waiting_merge_queue` 等待队列校验、squash 落盘与推进下一个排队 PR（原生 Merge Queue 仓在 `ghc land --tree` 阶段入队）。全部确定性操作（生成 diff 审查与证据审查结论首行、合入中转分支、开中转 PR、有序开启/释放队列事务、回放过期 `run` 证据、发布证据包、`ghc land --tree` 提交事务/落盘）由 daemon 直接执行，不消耗模型上下文。
+- **席位**：`deliver` 实现交付 PR（含交付 PR 冲突解决），`review` 对交付 PR 只审 diff 并紧扣原 issue 功能要求（不查 diff 外既有代码、不提非功能挑刺），对中转阶段发布的最新证据包只读审查提出者的真实操作自证是否成立、内容是否齐全、能否体现目标达成（不核对来源真伪），`conflict_fix` 在持有的 `processing + preparing` 事务锁内于冲突中转分支执行 `git rebase origin/<base>`、保留双方改动、跑本地验证、交接前复核持锁标签并报告是否丢失，`ci_fix` 读中转 PR 的失败日志、为每个独立失败写修复 issue 并挂到中转根下（修复再走 `deliver`/`review` 合入中转分支），`acceptance` 在中转分支 HEAD 的只读检出上采证。
+- **有界收敛、资源互斥与外部前置等待**：同一中转 HEAD 指纹上的同一步（席位、回放、发布、开关事务、落盘）连续 `maxRunsWithoutProgress` 次没有推进即标记阻塞；交付 PR 的 review 与证据审查各按不同的 FAIL 结论计数、超过 `maxReviewCycles` 交给人工，CI 修复按中转分支不同的失败 HEAD 计数，达到 `maxCiFixCycles` 交给人工；验收返工按 `maxAcceptanceCycles`（默认 `4`）、独立 `bug` 根按 `maxBugAcceptanceCycles`（默认 `3`）、同仓动态发现返工按 `maxDynamicFindingsPerRepo`（默认 `3`）硬熔断，触发 `acceptance_circuit_broken` 自动释放未提交 2PL 锁并转 `awaiting_human`（`retry` 可清零续跑），并按阈值发射 `dynamic_findings_warning`、`repeated_repo_rework_warning`、`resource_hold_warning`（默认 `warnResourceHoldSeconds: 3600`）软告警。共享资源锁支持 `repoResources` 默认映射、跨池作用域一致性校验（禁止同资源名混用 `:acceptance` 与 `:transit`/`:whole`）、进入持锁阶段前在 `pool.lock` 下 0ms 同步租约预检、`paused_for_resource` 放锁与唤醒 `reservations` 软预留防截胡、`$TALLY_SEAT_ID`/`$TALLY_AGENDA_ROOT`/`$TALLY_HELD_RESOURCES` 围栏注入以及 `tally_acquire_resource` 运行时补锁逃生门。席位空闲超过 `seatIdleTimeoutSeconds` 时中止并恢复原会话，活跃工具执行期采用 `seatToolTimeoutSeconds`（默认 `1800` 秒），单席位总墙钟上限为 `seatMaxRuntimeSeconds`（默认 `7200` 秒）；`waiting_ci`/`waiting_mergeable` 停滞超时为 `waitStallTimeoutSeconds`（默认 `1200` 秒），`waiting_merge_queue` 停滞超时为 `queueWaitStallTimeoutSeconds`（默认 `7200` 秒）。跨树前置依赖由 issue `## 依赖关系`（`- Depends on: ...`）声明、`queue add` 预检并校验 `ghc` 标签与未入队开放依赖；执行期间或席位发现开放的外部上游 issue 时经 `tally_file_upstream_issue`（可选 `resources` 自动写回正文 `<!-- tally-conductor -->`）与 `tally_wait_upstream` 校验并进入一等 `waiting_external_deps` 状态（释放未提交事务锁、`exit 0` 挂起），待上游在池内关闭、收到 `issues.closed` webhook 或执行 `queue tick` 时由 `pool` 自动清除等待并恢复执行（零稳态 GitHub 轮询）。`stop`、阻塞退出与资源让出（`paused_for_resource`）会释放所有未提交（带 `merge-queue: preparing`）的事务锁而不中止已提交事务；人工 `pause` 保留锁以便 `resume` 继续；`autoLand`、`autoPublishEvidence` 关闭时对应步骤等人工处理。
+- **独立 daemon 与暂停恢复**：通过 `tally-conductor` 前台运行或后台常驻，按 issue 树为单位在 `<dataDir>/agendas/<agendaId>/` 独立持久化启动参数与状态机进度；`pause`（单树或 `--all`）优雅暂停并可在超时或 `--force` 下强杀 daemon 及全部席位子进程树，清理 `omp` 席位的临时 worktree、停止遗留的 dim App Server 后保存 `paused` 状态（保留的席位目录不动，见下文）；`resume`（单树或 `--all --max-parallel N`）从持久化状态机进度恢复；一棵树完成后（`completed`）永久删除该树的全部持久化记录、worktree、保留的席位目录与 session 目录。`tally-launcher` 提供本机启动链接（`http://127.0.0.1:47591/<owner>/<repo>/issues/<N>`）与 GitHub App webhook（webhook 不会唤醒已 `paused` 的树）。
+- **跨仓库工作目录、工作区配置与隐藏元信息**：除 CLI 参数（`--workspace`、`--env`、`--harness`、`--prompts-dir`、`--resource`）与全局 `~/.config/tally/conductor.yml` 默认值外，支持工作区级 `<workspace>/.tally/conductor.yml`（仅允许工作区级字段：`env`、`repos`、`promptsDir`、`harness`、`autoReplayEvidence`、`repoResources`，显式拒绝 `dataDir` / `launcher` / `notifications` / `gateway` 等宿主机字段）以及在 issue 正文中用隐藏 HTML 注释 `<!-- tally-conductor ... -->` 声明 `workspace`、`repos`、`env`、`harness`、`promptsDir`、`autoReplayEvidence` 与执行期资源锁 `resources`（`ghc lint` 自动忽略；行为前置依赖只写在 `## 依赖关系` 的 `- Depends on:` 中，隐藏元信息显式拒绝 `after`）。配置优先级固定为 `DEFAULT_POLICY < ~/.config/tally/conductor.yml < <workspace>/.tally/conductor.yml < issue <!-- tally-conductor --> < CLI 参数`。其中 `autoReplayEvidence` 与 `resources` 资源锁完全正交：开启时 daemon 在持锁前提下自动回放过期的 `ghc ev run` 记录，关闭（`autoReplayEvidence: false`）时跳过裸回放直接交由 `acceptance` 席位执行。指定 `workspace` 后，每个席位在独立 worktree 父目录内安全软链兄弟仓库与根级 `AGENTS.md`；多仓树 `ci_fix` 自动切入失败 PR 所在仓库，`acceptance` 与 `replay_evidence` 自动准备全部中转分支 companion checkout 并绑定 worktree 路径与环境。`tally-conductor ls`/`status` 与 `tally-launcher status` 通过零子进程 `codeRev` 检查运行中进程与磁盘检出的版本漂移。
+- **离屏 Webhook 告警推送**：在宿主机 `~/.config/tally/conductor.yml` 配置 `notifications` 后，驻留 `tally-launcher` 以零子进程方式增量监听 `<dataDir>/agendas/*/events.jsonl`（启动时游标定位至既有文件末尾，不重放历史事件；捕获 `daemon_blocked`、`seat_unpublished`、`acceptance_circuit_broken`、`wait_stalled`、`resource_hold_warning`）、池调度 `dependency_cycle` / `error` 动作以及可选定时 `scanInFlightRadar` 在途异常，在 `coalesceWindowSeconds` 窗口内合并同类突发告警、在 `cooldownSeconds` 冷却期内去重，并附带 `X-Request-ID` 与可选 HMAC-SHA256 V2 签名头（`X-Webhook-Timestamp`、`X-Webhook-Signature-V2`，密钥从 `secretEnv` 指定的环境变量读取）向 `webhookUrl` 发送 HTTP POST JSON。
+- **席位 Harness**：支持 `omp`、`agy`、`dim`，五个席位角色都可以使用其中任一个，写其他名称时配置报错并列出这三个。新增 harness 时，在 `HarnessSpec` 中加一种配置，在 `conductor/src/harness/` 下加一个模块，并在该目录的登记表中加一项。隔离工作树统一由 `conductor` 经 `worktrees.prepare` 预建（检测到 `ovnfs` 时优先 `ovnfs new/rm`，否则调用 `omp worktree add` 执行 copy-on-write 克隆与 `post-checkout` 钩子，并安全软链工作区兄弟仓库与根级 `AGENTS.md`）。
+  - `omp` / `omp:<profile>`（默认 `omp:tally`）：通过 `omp --profile <name> --mode rpc` 直接在预建隔离工作树内启动，固定使用 `--session-dir <dataDir>/sessions/<agendaId>` 保存会话（`reopen` 直接通过 `--resume <sessionFile>` 恢复，不泄漏到全局 `~/.omp` 会话目录），进程 stderr 落盘至 `<dataDir>/sessions/<agendaId>/<seatId>.stderr.log`；其余行为由 profile 决定，可自行在 profile 内定制。`omp` 自身启动时还会访问 `catalog.stencil.so`（模型目录）与 `registry.npmjs.org`（版本查询），请求不带凭据。
+  - `agy`：连接本机 `agy acp`，使用 `agy` 自己的登录与默认设置，零改动 `~/.gemini`，不接受 `model` 与 `effort`。
+  - `dim`：连接本机 `dim` 命令（可用环境变量 `OAR_DIM_BIN` 指定其他路径）。每个席位目录在 `<dataDir>/dim/` 下有自己的 dim home，不读写 `~/.dimcode`；`dataDir` 过长、使其中的套接字路径超出系统上限时拒绝启动；席位命令能看到席位环境变量，看不到网关 token。
+  - 所有 harness 的席位都收到配置中的 `env` 以及 `TALLY_SEAT_ID`、`TALLY_AGENDA_ROOT`、`TALLY_HELD_RESOURCES`，会话重开时按当时持有的资源重新取值。
+- **模型接入（omp auth gateway）**：`omp` 与 `dim` 的模型请求都经全局配置 `gateway` 指定的本机 omp auth gateway，不使用各自的登录；只有 `agy` 使用自己的登录。`conductor` 每次打开会话时从 `gateway.tokenFile` 读取 token，不把它写进命令行、配置文件、日志、状态或事件。网关不可达、拒绝 token，或席位所需的模型不在网关清单中时，拒绝启动该席位并给出原因。
+  - `omp`：启动时附加 `conductor` 自带的席位扩展与一份写在 session 目录、不含 token 的覆盖配置，不修改 `~/.omp` 下的配置文件。模型和 effort 仍由 omp 配置决定：profile 与目标仓库 `.omp/` 中的 `modelRoles`（含所选模型预设，仓库的设置优先）、`task.agentModelOverrides`，以及 agent 文件里写明的模型，都改经网关请求，可用模型是网关提供的 `anthropic/<model>`；任何一项指向网关未提供的模型，或既没有 `default` 角色又没有在 harness 上指定 `model`，都拒绝启动，并指出是哪个文件里的哪个模型。其他模型供应商在席位内全部关闭，已登录的账号、自带 key、本机模型和备用模型链都不使用，网页搜索引擎不受影响；omp 用同一个开关控制 `cursor` 供应商与仓库的 Cursor 文件，所以 `omp` 席位不加载 `.cursor/` 与 `.cursorrules`。席位扩展用到 omp 的内部模块，omp 升级后可能拒绝启动 `omp` 席位，此时需要先适配 `conductor`。
+  - `dim`：以网关为唯一模型供应商，`model` 填网关模型清单中的 id，默认 `anthropic/claude-sonnet-5-6`；`effort` 默认 `low`，可取 `none`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`。
+- **可写席位必须提交并推送**：`deliver` 与 `conflict_fix` 在自己的分支上工作，成果只经远端分支交接。
+  - `tally_submit`、`tally_open_pr`、`tally_wait_upstream` 以及会让席位让出的 `tally_acquire_resource`，在生效前由 `conductor` 提交 worktree 内剩余的全部改动（仓库 git 钩子照常运行，提交说明取 `summary`）并推送到该分支，历史改写后同样推送；远端有该席位尚未纳入的提交时拒绝推送；曾推送过的远端分支已不存在（通常是 PR 已落盘或关闭）时不重新创建，还有新改动则返回失败；仓库默认分支从不直接推送。失败时工具返回原因且不产生其他效果，席位修正后重新调用。`tally_escalate` 同样先尝试，失败也接受升级。
+  - 席位因暂停、停止、超时、崩溃或升级而结束后，daemon 立即提交并推送剩余改动；daemon 启动、`pause`、`stop`、树完成以及从池中移除已关闭的 issue 时，对遗留目录同样先推送再清理；向同一仓库的同一分支派工前也先推送各目录中的遗留改动，任务改用另一分支时先把旧改动推送到原分支。该分支上已有运行中的席位时拒绝再启动一个。
+  - 推送不了时（例如钩子失败、未完成的 rebase、远端拒绝、网络不可用）保留该目录，任务标记阻塞并记录 `seat_unpublished` 事件，内容含目录、分支、原因与处理办法；推送成功之前，该分支不派给其他 harness 或其他目录。目录与对话都保留的席位（`agy`、`dim`）执行 `tally-conductor retry` 后在原目录继续原对话，首条提示说明推送不了的原因，修正后照常经 `tally` 工具提交并推送。`omp` 席位以及目录或会话已不存在的席位不能继续，仍推送不了时 `retry` 后再次阻塞：先在该目录内修正原因，或自行提交并推送，或确认不要后删除其中的改动，再执行 `tally-conductor retry`。
+- **保留的席位目录与继续对话**：`agy` 与 `dim` 席位结束后保留 `<dataDir>/seats/<agendaId>/` 下的工作目录。同一目标的同一角色在同一仓库以同一 harness 再次派工时，在原目录继续原对话（只改 `model` 或 `effort` 不影响继续）；不同角色之间不共用对话。`omp` 席位每次派工都新建 worktree 和对话，席位结束且成果已推送即删除 worktree；角色中途换用 `omp` 不影响之前保留的目录与对话，换回后继续使用。
+  - 再次派工时，只读席位的检出移到所需提交并丢弃其中的改动；可写席位自己目录中的遗留改动先提交并推送，再移到所需提交；推送不了时原样保留，差异与原因写进首条提示。目录或会话已不存在时，在新目录开始新对话。目录无法更新时拒绝启动，目录与对话记录不变。
+  - 目录在暂停、daemon 重启、阻塞退出、资源让出以及 daemon 收到 `SIGTERM` / `SIGINT` 时保留，在树完成或执行 `stop` 时删除；`stop` 同时清除对话记录。工作无法推送到远端分支的检出不删除，`pause` / `stop` 的输出给出路径与原因；树完成时仍有这样的检出，则记录 `seat_unpublished` 事件，保留该树的状态与事件且不再启动它，在该目录内自行推送后由池调度清理。
+  - dim 的 App Server 随席位结束而停止；daemon 启动、`pause` 与 `stop` 也会停止遗留的 App Server。停止失败时保留对应的 dim home；停止成功之前，同一目录的再次派工会被拒绝。
+  - 席位进程或 App Server 停止失败、保留的席位目录或 dim home 删除失败时，记录 `harness_stop_failed` 事件，`pause` / `stop` 的输出（含 `--json`）给出原因，App Server 停止失败时附手动停止命令；树完成时的失败写入 `history.jsonl` 中该树的记录，并在 `stats` 的输出中列出。
 - **Prompt 模板定制**：角色模板位于 `assets/prompts/{deliver,review,review-evidence,ci-fix,conflict-fix,acceptance}.md`（`review-evidence.md` 用于证据审查席位），可通过配置 `routing.promptsDir` 或 `--prompts-dir` 覆盖单个或全部模板。非 review 席位模板统一禁止在 `tally_escalate` 中提出砍需求、拆结果、放宽断言或绕过未落地前置。
 
 ## 配置文件（`~/.config/tally/conductor.yml`）
 
 ```yaml
 dataDir: ~/.local/state/tally-conductor
+gateway:
+  url: http://127.0.0.1:4000
+  tokenFile: ~/.omp/auth-gateway.token
 policy:
   maxConcurrentSeats: 3
   recomputeIntervalSeconds: 60
@@ -46,6 +62,10 @@ policy:
     default: omp:tally
     roles:
       review: agy
+      ci_fix: dim
+      acceptance:
+        kind: dim
+        effort: medium
     promptsDir: ~/.config/tally/prompts
 launcher:
   linkPort: 47591
@@ -72,9 +92,13 @@ notifications:
   radarStaleMinutes: 60
 ```
 
+`gateway` 只能写在这份全局配置中，只接受 `url` 与 `tokenFile`，示例中的值就是默认值；token 本身不写进配置。
+
+harness 可以写成字符串 `omp`、`omp:<profile>`、`agy`、`dim`，或写成对象：`{kind: omp, profile, model, effort}`、`{kind: agy}`、`{kind: dim, model, effort}`，除 `kind` 外的字段都可省略。`policy.routing.default` 与 `policy.routing.roles.<角色>`、工作区配置和 issue 隐藏元信息的 `harness`，以及 `run` / `start` / `queue add` 的 `--harness`（对象写成 JSON）都接受这些形式。工作区、issue 与命令行的设置只替换默认 harness，`routing.roles` 中单独指定的角色不受影响。
+
 ### 工作区级配置（`<workspace>/.tally/conductor.yml`）
 
-当任务解析出 `workspace` 时，若存在 `<workspace>/.tally/conductor.yml`，`conductor` 会自动加载其中的工作区级覆盖（文件不存在时静默跳过；显式拒绝 `dataDir`、`launcher`、`notifications` 等宿主机字段）：
+当任务解析出 `workspace` 时，若存在 `<workspace>/.tally/conductor.yml`，`conductor` 会自动加载其中的工作区级覆盖（文件不存在时静默跳过；显式拒绝 `dataDir`、`launcher`、`notifications`、`gateway` 等宿主机字段）：
 
 ```yaml
 env:
@@ -100,6 +124,7 @@ cd conductor && bun install
 bun src/runtime/cli.ts run owner/repo#123
 bun src/runtime/cli.ts run owner/repo#123 --once --json
 bun src/runtime/cli.ts start owner/repo#123 --workspace /path/to/workspace --harness omp:tally
+bun src/runtime/cli.ts start owner/repo#123 --harness '{"kind":"dim","effort":"medium"}'
 
 # 暂停（单树或全部；--force 立即强杀进程树）与恢复（支持 --max-parallel）
 bun src/runtime/cli.ts pause owner/repo#123
@@ -110,7 +135,7 @@ bun src/runtime/cli.ts resume --all --max-parallel 2
 # 已停止/暂停的 agenda：清除阻塞与重试计数后重新启动
 bun src/runtime/cli.ts retry owner/repo#123
 
-# 查看、统计、停止与读日志
+# 查看、统计、读日志与停止（stop 会删除保留的席位目录并清除对话记录）
 bun src/runtime/cli.ts ls
 bun src/runtime/cli.ts status owner/repo#123
 bun src/runtime/cli.ts stats --days 7

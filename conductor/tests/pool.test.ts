@@ -41,6 +41,7 @@ import {
 	purgeAgenda,
 	saveAgendaState,
 } from "../src/runtime/store.ts";
+import { conversation } from "./fixtures.ts";
 
 const root = realpathSync(mkdtempSync("/tmp/tally-conductor-pool-"));
 afterAll(() => rmSync(root, { recursive: true, force: true }));
@@ -172,14 +173,14 @@ function createFakeDaemonRig(dataDir: string): FakeDaemonRig {
 		const r = makeRef(num);
 		const key = refKey(r);
 		const id = agendaIdForRef(r);
+		const loaded = await loadAgendaState(dataDir, id);
+		if (loaded.ok && loaded.value !== null) {
+			await saveAgendaState(dataDir, { ...loaded.value, status: "blocked", activeSeats: {}, updatedAt: Date.now() });
+		}
 		const running = active.get(key);
 		if (running !== undefined) {
 			await running.lock.release();
 			active.delete(key);
-		}
-		const loaded = await loadAgendaState(dataDir, id);
-		if (loaded.ok && loaded.value !== null) {
-			await saveAgendaState(dataDir, { ...loaded.value, status: "blocked", activeSeats: {}, updatedAt: Date.now() });
 		}
 	};
 
@@ -187,14 +188,14 @@ function createFakeDaemonRig(dataDir: string): FakeDaemonRig {
 		const r = makeRef(num);
 		const key = refKey(r);
 		const id = agendaIdForRef(r);
+		const loaded = await loadAgendaState(dataDir, id);
+		if (loaded.ok && loaded.value !== null) {
+			await saveAgendaState(dataDir, pauseAgenda(loaded.value, Date.now()));
+		}
 		const running = active.get(key);
 		if (running !== undefined) {
 			await running.lock.release();
 			active.delete(key);
-		}
-		const loaded = await loadAgendaState(dataDir, id);
-		if (loaded.ok && loaded.value !== null) {
-			await saveAgendaState(dataDir, pauseAgenda(loaded.value, Date.now()));
 		}
 	};
 
@@ -299,6 +300,8 @@ describe("pool state codec and persistence", () => {
 					targetKey: "acme/app#1",
 					role: "acceptance",
 					harness: { kind: "omp", profile: "tally" },
+					repo: "acme/app",
+					folder: "/tmp",
 					worktree: "/tmp/wt",
 					sessionId: null,
 					pid: 123,
@@ -546,6 +549,7 @@ for (;;) {
 		const spawnReal: PoolReconcileOptions["spawn"] = async (opts) => {
 			const sigFile = join(dataDir, `sig-${opts.reference.replace(/[^a-z0-9]/gi, "_")}`);
 			const child = Bun.spawn([process.execPath, workerScript, opts.reference, dataDir, sigFile], {
+				env: process.env,
 				stdin: "ignore",
 				stdout: "ignore",
 				stderr: "ignore",
@@ -964,6 +968,27 @@ for (;;) {
 		}
 	});
 
+	test("a queued dim harness with a model survives pool.json and reaches the spawned daemon's arguments", async () => {
+		const dataDir = dir("dim-harness");
+		const harness = { kind: "dim" as const, model: "anthropic/claude-sonnet-5-6", effort: "low" };
+		await enqueuePoolEntry({ dataDir, reference: "acme/app#70", launch: { ...EMPTY_LAUNCH, harness } });
+		const loaded = await loadPoolState(dataDir);
+		expect(loaded.ok && loaded.value.entries[0]?.launch.harness).toEqual(harness);
+		const spawned: (readonly string[] | undefined)[] = [];
+		await reconcilePool({
+			dataDir,
+			isIssueClosed: async () => false,
+			spawn: async (opts) => {
+				spawned.push(opts.extraArgs);
+				return { kind: "started", pid: process.pid, logPath: "/tmp/log" };
+			},
+			pause: async () => {},
+		});
+		expect(spawned).toHaveLength(1);
+		expect(spawned[0]?.[0]).toBe("--harness");
+		expect(JSON.parse(spawned[0]?.[1] ?? "null")).toEqual(harness);
+	});
+
 	test("local dep makes 0 isIssueClosed calls while active/blocked/queued and exactly 1 confirmation check when purged", async () => {
 		const dataDir = dir("local-after-purge-confirm");
 		const rig = createFakeDaemonRig(dataDir);
@@ -1154,12 +1179,12 @@ for (;;) {
 			const settledItem = {
 				...newItem("acme/app#11", 100),
 				stage: { kind: "merged_to_transit" as const, mergeCommit: "abc1234", prNumber: 55 },
-				lastSessionId: "sess-settled",
+				conversations: { deliver: conversation("sess-settled") },
 			};
 			const waitingItem = {
 				...newItem("acme/app#12", 100),
 				stage: { kind: "waiting_external_deps" as const, waitingOn: ["ext/repo#2"], reason: "waiting on upstream API" },
-				lastSessionId: "sess-12",
+				conversations: { deliver: conversation("sess-12") },
 			};
 			const base = makeState(10, {
 				status: "waiting_external_deps",
@@ -1202,7 +1227,7 @@ for (;;) {
 			expect(afterClear.value.waitingOn).toEqual([]);
 			expect(afterClear.value.items["acme/app#11"]?.stage.kind).toBe("merged_to_transit");
 			expect(afterClear.value.items["acme/app#12"]?.stage.kind).toBe("pending_deps");
-			expect(afterClear.value.items["acme/app#12"]?.lastSessionId).toBe("sess-12");
+			expect(afterClear.value.items["acme/app#12"]?.conversations).toEqual({ deliver: conversation("sess-12") });
 		} finally {
 			await rig.cleanup();
 		}
@@ -2126,6 +2151,24 @@ for (;;) {
 		expect(dynConflict.error).toContain("conflicting resource scopes");
 	});
 
+	test("a held resource is reported without parking the agenda or changing the pool when deferring is not allowed", async () => {
+		const dataDir = dir("would-defer");
+		await saveAgendaState(dataDir, { ...makeState(21, { resources: ["testbed"] }), status: "running" });
+		await enqueuePoolEntry({ dataDir, reference: "acme/app#21", resources: ["testbed"] });
+		const holder = await acquireAgendaLock(dataDir, "acme__app__21", "acme/app#21");
+		if (!holder.ok) throw new Error("lock is held");
+		try {
+			const before = await loadPoolState(dataDir);
+			const ask = (mayDefer: boolean) => tryAcquireDynamicResources(dataDir, "acme/app#22", ["testbed"], EMPTY_LAUNCH, 200, { mayDefer });
+			expect(await ask(false)).toEqual({ ok: true, value: { kind: "would_defer" } });
+			expect(await loadPoolState(dataDir)).toEqual(before);
+			expect(await ask(true)).toMatchObject({ ok: true, value: { kind: "deferred", holder: "acme/app#21" } });
+			expect(await loadPoolState(dataDir)).not.toEqual(before);
+		} finally {
+			await holder.value.release();
+		}
+	});
+
 	test("haltAgenda releaseLocks releases uncommitted 2PL locks on resource pause while preserving default pause, and CLI ls/queue ls --json expose observability metrics", async () => {
 		const dataDir = dir("halt-release-and-cli-metrics");
 		const r = makeRef(42);
@@ -2472,6 +2515,8 @@ for (;;) {
 					targetKey: "acme/app#1",
 					role: "deliver",
 					harness: { kind: "omp", profile: "tally" },
+					repo: "acme/app",
+					folder: "/tmp",
 					worktree: "/tmp/wt",
 					sessionId: null,
 					pid: 123,

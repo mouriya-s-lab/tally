@@ -1,14 +1,7 @@
-import { afterAll, describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import {
-	type AvailableInstallation,
-	createRuntimeRegistry,
-	type Event,
-	type Runtime,
-	type Session,
-	type SessionOptions,
-} from "@botiverse/oar";
+import type { AvailableInstallation, Event, Runtime, Session, SessionOptions } from "@botiverse/oar";
 import {
 	GHC_LABEL,
 	type ItemAssessment,
@@ -24,17 +17,19 @@ import {
 	type TallyNodeSpec,
 	type TransitAssessment,
 } from "../../skills/gh-contract/src/contract/index.ts";
-import { DEFAULT_POLICY, validateResourceScopesAcrossPool } from "../src/domain/dsl.ts";
+import { DEFAULT_POLICY } from "../src/domain/dsl.ts";
 import { parseIssueConductorMeta } from "../src/domain/issue-meta.ts";
 import { initAgenda, initPendingAgenda, parkAgendaForExternalDeps, pauseAgenda, retryAgenda } from "../src/domain/machine.ts";
-import { type ActiveSeat, type ConductorPolicy, EMPTY_LAUNCH } from "../src/domain/types.ts";
+import { validateResourceScopesAcrossPool } from "../src/domain/resources.ts";
+import { type ActiveSeat, type AgendaState, type ConductorPolicy, EMPTY_LAUNCH, type HarnessSpec } from "../src/domain/types.ts";
+import { createAgyStrategy } from "../src/harness/agy.ts";
 import { isProcessAlive } from "../src/ports/flock.ts";
 import { createSeatHost, type SeatHost, type SeatOutcome } from "../src/ports/seat-host.ts";
 import type { TallyContractPort } from "../src/ports/tally-contract.ts";
 import { createWorktreeManager, type WorktreeManager } from "../src/ports/worktrees.ts";
 import { haltAgenda, resumeAgendas, spawnDetachedConductor } from "../src/runtime/cli.ts";
 import { runAgendaDaemon } from "../src/runtime/daemon.ts";
-import { enqueuePoolEntry, loadPoolState, savePoolState, tryClaimOrDeferResources } from "../src/runtime/pool.ts";
+import { enqueuePoolEntry, loadPoolState, reconcilePool, savePoolState, tryClaimOrDeferResources } from "../src/runtime/pool.ts";
 import {
 	type AgendaEvent,
 	acquireAgendaLock,
@@ -43,13 +38,32 @@ import {
 	agendaLockHolder,
 	listAgendas,
 	loadAgendaState,
+	readAgendaEvents,
 	saveAgendaState,
 	sessionAgendaDir,
 	stateFilePath,
 	worktreeAgendaDir,
 } from "../src/runtime/store.ts";
 import type { FakeLogEntry, FakeScenario } from "./fake-omp.ts";
-import { check, child, contract, issueData, node, P1, prSnap, ref, repo, standaloneGraph, treeGraph } from "./fixtures.ts";
+import {
+	check,
+	child,
+	contract,
+	gateway,
+	issueData,
+	node,
+	ompConfigDir,
+	P1,
+	prSnap,
+	ref,
+	repo,
+	standaloneGraph,
+	treeGraph,
+	withOmp,
+} from "./fixtures.ts";
+import { callTool, script } from "./seat-rig.ts";
+
+setDefaultTimeout(60_000);
 
 const root = realpathSync(mkdtempSync("/tmp/tally-conductor-daemon-"));
 afterAll(() => rmSync(root, { recursive: true, force: true }));
@@ -84,7 +98,7 @@ type Rig = {
 	pushBranch(branch: string, file: string): string;
 	entries(): readonly FakeLogEntry[];
 	wtAdds(): readonly Readonly<Record<string, unknown>>[];
-	seatHost(ompBin?: string, idleTimeoutMs?: number, oarRegistry?: ReturnType<typeof createRuntimeRegistry>): SeatHost;
+	seatHost(ompBin?: string, idleTimeoutMs?: number, agyRuntime?: Runtime): SeatHost;
 };
 
 function rig(name: string, scenario: FakeScenario): Rig {
@@ -150,13 +164,13 @@ function rig(name: string, scenario: FakeScenario): Rig {
 				.filter((line) => line !== "")
 				.map((line) => JSON.parse(line) as Readonly<Record<string, unknown>>);
 		},
-		seatHost(bin = ompBin, idleTimeoutMs = 30_000, oarRegistry?: ReturnType<typeof createRuntimeRegistry>) {
+		seatHost(bin = ompBin, idleTimeoutMs = 30_000, agyRuntime?: Runtime) {
 			return createSeatHost({
 				dataDir,
 				worktrees,
+				gateway,
 				idleTimeoutMs,
-				ompBin: bin,
-				...(oarRegistry !== undefined ? { oarRegistry } : {}),
+				harnesses: { ...withOmp(bin), ...(agyRuntime !== undefined ? { agy: createAgyStrategy({ runtime: agyRuntime }) } : {}) },
 				abortGraceMs: 500,
 			});
 		},
@@ -1560,11 +1574,287 @@ describe("agenda daemon with real git, store, seat host and an omp rpc peer", ()
 	}, 60_000);
 });
 
+describe("work of a writing seat that cannot be pushed", () => {
+	const rejecting = (r: Rig): string => {
+		for (const [key, value] of [
+			["user.name", "t"],
+			["user.email", "t@example.com"],
+			["commit.gpgsign", "false"],
+		] as const) {
+			git(r.primaryRepo, "config", key, value);
+		}
+		const hook = join(r.remote, "hooks", "pre-receive");
+		writeFileSync(hook, "#!/bin/sh\necho 'secret scanning found a token' >&2\nexit 1\n");
+		chmodSync(hook, 0o755);
+		return hook;
+	};
+	const unfinished = async (): Promise<ItemAssessment> => ({ kind: "needs_implementation", pr: null, reason: "还没有 PR" });
+
+	test("a daemon start blocks the task of a dead daemon's leftovers and notifies, and after the cause is fixed a retry publishes them", async () => {
+		const r = rig("startup-unpublished", "submit");
+		const agendaId = agendaIdForRef(spec.ref);
+		const stale = join(r.dataDir, "worktrees", agendaId, "seat-killed");
+		const left = await r.worktrees.prepare(
+			join(stale, "app"),
+			{ kind: "branch", repo, targetBase: "main", branchName: branch },
+			{ worktreeDir: stale },
+		);
+		if (!left.ok) throw new Error(left.error);
+		writeFileSync(join(left.value.path, "draft.txt"), "draft\n");
+		const hook = rejecting(r);
+		await saveAgendaState(r.dataDir, initAgenda(agendaId, graph, Date.now()));
+
+		const blocked = await run(r, spec.ref, contract({ loadGraph: async () => graph, assessItem: unfinished }));
+		expect(blocked.exitCode).toBe(1);
+		expect(r.entries()).toEqual([]);
+		expect(blocked.state.items[spec.key]?.stage).toMatchObject({ kind: "blocked", reason: expect.stringContaining(left.value.path) });
+		const events = blocked.events.filter((e) => e.kind === "seat_unpublished");
+		expect(events.map((e) => e.target)).toEqual([spec.key]);
+		for (const part of [left.value.path, branch, "secret scanning found a token"]) expect(events[0]?.detail).toContain(part);
+		expect(readFileSync(join(left.value.path, "draft.txt"), "utf8")).toBe("draft\n");
+
+		rmSync(hook);
+		await saveAgendaState(r.dataDir, retryAgenda(blocked.state, Date.now()));
+		const port = contract({ loadGraph: async () => graph, assessItem: async () => merged(r), assessTransit: closed });
+		expect((await run(r, spec.ref, port)).state.status).toBe("completed");
+		expect(git(r.remote, "show", `${branch}:draft.txt`)).toBe("draft");
+	});
+
+	test("a leftover on a branch name that two repositories share blocks the task of its own repository", async () => {
+		const r = rig("startup-shared-branch", "submit");
+		const tree = treeGraph([child(2), child(3)], null);
+		const agendaId = agendaIdForRef(tree.root);
+		const stale = join(r.dataDir, "worktrees", agendaId, "seat-killed");
+		const left = await r.worktrees.prepare(
+			join(stale, "app"),
+			{ kind: "branch", repo, targetBase: "main", branchName: "feat/x" },
+			{ worktreeDir: stale },
+		);
+		if (!left.ok) throw new Error(left.error);
+		writeFileSync(join(left.value.path, "draft.txt"), "draft\n");
+		rejecting(r);
+		const fresh = initAgenda(agendaId, tree, Date.now());
+		const adopted = { "acme/app#2": { owner: "acme", name: "lib" }, "acme/app#3": repo };
+		const items = Object.entries(adopted).map(([key, prRepo]) => {
+			const item = fresh.items[key];
+			if (item === undefined) throw new Error(`no item ${key}`);
+			return [key, { ...item, prBranch: "feat/x", prRef: { repo: prRepo, number: 12 } }] as const;
+		});
+		await saveAgendaState(r.dataDir, { ...fresh, items: Object.fromEntries(items) });
+
+		const port = contract({
+			loadGraph: async () => tree,
+			assessItem: async (item) => (item.key === "acme/app#2" ? merged(r) : unfinished()),
+		});
+		const blocked = await run(r, tree.root, port);
+		expect(blocked.events.filter((e) => e.kind === "seat_unpublished").map((e) => e.target)).toEqual(["acme/app#3"]);
+	});
+
+	test("a tree that completes with work that cannot be pushed notifies, keeps its state, and is cleaned up once the work was pushed by hand", async () => {
+		const r = rig("completed-unpublished", "submit");
+		const agendaId = agendaIdForRef(spec.ref);
+		const folder = join(r.dataDir, "seats", agendaId, "seat-1");
+		const checkout = join(folder, "app");
+		let hook = "";
+		const port = contract({
+			loadGraph: async () => graph,
+			assessItem: async () => {
+				if (hook === "") {
+					const left = await r.worktrees.prepare(
+						checkout,
+						{ kind: "branch", repo, targetBase: "main", branchName: branch },
+						{ worktreeDir: folder },
+					);
+					if (!left.ok) throw new Error(left.error);
+					writeFileSync(join(checkout, "draft.txt"), "draft\n");
+					hook = rejecting(r);
+				}
+				return merged(r);
+			},
+			assessTransit: closed,
+		});
+		await enqueuePoolEntry({ dataDir: r.dataDir, reference: spec.key });
+		const finished = await runAgendaDaemon({
+			rootRef: spec.ref,
+			dataDir: r.dataDir,
+			policy,
+			contract: port,
+			seatHost: r.seatHost(),
+			log: () => {},
+		});
+		expect(finished.ok && finished.value.state.status).toBe("completed");
+		const alerts = (await readAgendaEvents(r.dataDir, agendaId)).filter((e) => e.kind === "seat_unpublished");
+		expect(alerts.map((e) => e.detail)).toEqual([expect.stringContaining("secret scanning found a token")]);
+		expect(alerts[0]?.detail).toContain(checkout);
+
+		const spawned: string[] = [];
+		const reconcile = async () => {
+			const res = await reconcilePool({
+				dataDir: r.dataDir,
+				spawn: async ({ reference }) => {
+					spawned.push(reference);
+					return { kind: "started", pid: 1, logPath: "" };
+				},
+				pause: async () => {},
+				isIssueClosed: async () => false,
+			});
+			if (!res.ok) throw new Error(res.error);
+			return res.value.actions;
+		};
+		expect(await reconcile()).toMatchObject([{ kind: "removed", rootKey: spec.key, reason: "completed" }]);
+		expect(await reconcile()).toEqual([]);
+		const kept = await loadAgendaState(r.dataDir, agendaId);
+		expect(kept.ok && kept.value?.status).toBe("completed");
+		expect(readFileSync(join(checkout, "draft.txt"), "utf8")).toBe("draft\n");
+
+		rmSync(hook);
+		git(checkout, "push", "--quiet", "origin", `HEAD:refs/heads/${branch}`);
+		expect(await reconcile()).toEqual([]);
+		expect(existsSync(folder)).toBe(false);
+		expect(existsSync(agendaDir(r.dataDir, agendaId))).toBe(false);
+		expect(spawned).toEqual([]);
+	});
+
+	test("a seat that ends with work the daemon cannot push blocks its task, and a retry lets it continue before any review", async () => {
+		const r = rig("seat-unpublished", "submit");
+		let hook = "";
+		let handedOff = false;
+		const s = script(async (turn) => {
+			if (s.inputs.length > 1) {
+				rmSync(hook);
+				handedOff = !(await callTool(turn.options, "tally_submit", { summary: "done" })).isError;
+				return;
+			}
+			writeFileSync(join(turn.options.cwd, "draft.txt"), "draft\n");
+			hook = rejecting(r);
+			await callTool(turn.options, "tally_escalate", { reason: "cannot push" });
+		});
+		const events: AgendaEvent[] = [];
+		const daemon = async (assessItem: () => Promise<ItemAssessment>): Promise<AgendaState> => {
+			const res = await runAgendaDaemon({
+				rootRef: spec.ref,
+				dataDir: r.dataDir,
+				policy,
+				launch: { ...EMPTY_LAUNCH, harness: { kind: "agy" } },
+				contract: contract({ loadGraph: async () => graph, assessItem, assessTransit: closed }),
+				seatHost: r.seatHost(r.ompBin, 30_000, s.runtime),
+				log: () => {},
+				onEvent: (ev) => events.push(ev),
+			});
+			if (!res.ok) throw new Error(res.error);
+			return res.value.state;
+		};
+		const blocked = await daemon(unfinished);
+		const stage = blocked.items[spec.key]?.stage;
+		expect(stage?.kind).toBe("blocked");
+		const reason = stage?.kind === "blocked" ? stage.reason : "";
+		for (const part of [s.opened[0]?.cwd ?? "?", branch, "secret scanning found a token", "cannot push"]) expect(reason).toContain(part);
+		expect(events.filter((e) => e.kind === "seat_unpublished").map((e) => [e.target, e.detail])).toEqual([[spec.key, reason]]);
+		expect(s.opened).toHaveLength(1);
+
+		events.length = 0;
+		await saveAgendaState(r.dataDir, retryAgenda(blocked, Date.now()));
+		const finished = await daemon(async () =>
+			handedOff
+				? merged(r)
+				: {
+						kind: "needs_review",
+						pr: prSnap(12, undefined, { headRefName: branch }),
+						review: { kind: "missing", reason: "no review" },
+						mode: "full",
+					},
+		);
+		expect(finished.status).toBe("completed");
+		expect(events.filter((e) => e.kind === "seat_unpublished")).toEqual([]);
+		expect(s.opened.map((o) => o.cwd)).toEqual([s.opened[0]?.cwd ?? "?", s.opened[0]?.cwd ?? "?"]);
+		expect(s.opened[1]?.resume).toBeDefined();
+		expect(s.inputs[1]).toContain("secret scanning found a token");
+		expect(git(r.remote, "show", `${branch}:draft.txt`)).toBe("draft");
+	});
+});
+
+describe("continued conversations", () => {
+	test("a second deliver seat gets the first deliver seat's conversation, not the review's, and completion discards the kept folders", async () => {
+		const r = rig("continued-conversations", "submit");
+		const dim: HarnessSpec = { kind: "dim" };
+		const priors: { readonly role: string; readonly prior: string | null; readonly folder: string | null }[] = [];
+		const calls: string[] = [];
+		let finish: () => void = () => {};
+		const seatHost: SeatHost = {
+			launch: async (req, onDone) => {
+				const n = priors.length + 1;
+				priors.push({
+					role: req.role,
+					prior: req.priorConversation?.sessionId ?? null,
+					folder: req.priorConversation?.folder ?? null,
+				});
+				const seat: ActiveSeat = {
+					seatId: `seat-${n}`,
+					targetKey: req.targetKey,
+					role: req.role,
+					harness: req.harness,
+					repo: repoKey(req.worktreeSpec.repo),
+					folder: `/kept/seat-${n}`,
+					worktree: `/kept/seat-${n}/app`,
+					sessionId: `sess-${n}`,
+					pid: null,
+					revision: req.revision,
+					startedAt: Date.now(),
+				};
+				finish = () => onDone(seat, { kind: "aborted", reason: "", sessionId: `sess-${n}` });
+				return { ok: true, value: seat };
+			},
+			reclaim: async () => {
+				calls.push("reclaim");
+				return { unpublished: [], failures: [] };
+			},
+			discardAgenda: async (id) => {
+				calls.push(`discard state=${existsSync(agendaDir(r.dataDir, id))}`);
+				return { unpublished: [], failures: [] };
+			},
+			cancelAll: async () => {},
+			dispose: async () => {},
+		};
+		const pr = prSnap(12);
+		const res = await runAgendaDaemon({
+			rootRef: spec.ref,
+			dataDir: r.dataDir,
+			policy,
+			launch: { ...EMPTY_LAUNCH, harness: dim },
+			contract: contract({
+				loadGraph: async () => graph,
+				assessItem: async (): Promise<ItemAssessment> => {
+					if (priors.length === 0) return { kind: "needs_implementation", pr: null, reason: "none" };
+					if (priors.length === 1) return { kind: "needs_review", pr, review: { kind: "missing", reason: "no review" }, mode: "full" };
+					if (priors.length === 2) return { kind: "needs_implementation", pr, reason: "fix" };
+					return merged(r);
+				},
+				assessTransit: closed,
+			}),
+			seatHost,
+			log: () => {},
+			onEvent: (ev) => {
+				if (ev.kind === "seat_launched") finish();
+			},
+		});
+		expect(res.ok && res.value.state.status).toBe("completed");
+		expect(priors).toEqual([
+			{ role: "deliver", prior: null, folder: null },
+			{ role: "review", prior: null, folder: null },
+			{ role: "deliver", prior: "sess-1", folder: "/kept/seat-1" },
+		]);
+		expect(calls).toEqual(["reclaim", "discard state=true"]);
+	}, 60_000);
+});
+
 describe("pause, force-kill, resume, and per-tree purge", () => {
 	const DAEMON_MOD = join(import.meta.dir, "../src/runtime/daemon.ts");
 	const SEAT_HOST_MOD = join(import.meta.dir, "../src/ports/seat-host.ts");
 	const WORKTREES_MOD = join(import.meta.dir, "../src/ports/worktrees.ts");
 	const DSL_MOD = join(import.meta.dir, "../src/domain/dsl.ts");
+	const HARNESS_MOD = join(import.meta.dir, "../src/harness/index.ts");
+	const OMP_MOD = join(import.meta.dir, "../src/harness/omp.ts");
+	const FAKE_GATEWAY_MOD = join(import.meta.dir, "fake-gateway.ts");
 
 	function writeMockCli(
 		dir: string,
@@ -1579,9 +1869,20 @@ describe("pause, force-kill, resume, and per-tree purge", () => {
 	): string {
 		const script = join(dir, "mock-cli.ts");
 		writeFileSync(
+			join(dir, "isolate-omp.ts"),
+			`import { dropProviderKeys } from ${JSON.stringify(FAKE_GATEWAY_MOD)};
+
+process.env.PI_CONFIG_DIR = ${JSON.stringify(ompConfigDir)};
+dropProviderKeys();
+`,
+		);
+		writeFileSync(
 			script,
-			`import { readFileSync } from "node:fs";
+			`import "./isolate-omp.ts";
+import { readFileSync } from "node:fs";
 import { DEFAULT_POLICY } from ${JSON.stringify(DSL_MOD)};
+import { HARNESSES } from ${JSON.stringify(HARNESS_MOD)};
+import { createOmpStrategy } from ${JSON.stringify(OMP_MOD)};
 import { createSeatHost } from ${JSON.stringify(SEAT_HOST_MOD)};
 import { createWorktreeManager } from ${JSON.stringify(WORKTREES_MOD)};
 import { runAgendaDaemon } from ${JSON.stringify(DAEMON_MOD)};
@@ -1606,7 +1907,7 @@ if (${JSON.stringify(opts.grandchildPidFile ?? "")} !== "") {
 	process.env.FAKE_OMP_SPAWN_GRANDCHILD_PID_FILE = ${JSON.stringify(opts.grandchildPidFile ?? "")};
 }
 const worktrees = createWorktreeManager(${JSON.stringify(opts.reposDir)}, { ompBin: ${JSON.stringify(opts.ompBin)}, ovnfsBin: null });
-const seatHost = createSeatHost({ dataDir, worktrees, idleTimeoutMs: 60_000, ompBin: ${JSON.stringify(opts.ompBin)}, abortGraceMs: 200 });
+const seatHost = createSeatHost({ dataDir, worktrees, gateway: ${JSON.stringify(gateway)}, idleTimeoutMs: 60_000, harnesses: { ...HARNESSES, omp: createOmpStrategy({ bin: ${JSON.stringify(opts.ompBin)} }) }, abortGraceMs: 200 });
 const policy = { ...DEFAULT_POLICY, recomputeIntervalSeconds: 0.05, ciPollSeconds: 1, landTimeoutSeconds: 5 };
 const phase = () => readFileSync(${JSON.stringify(opts.phaseFile)}, "utf8").trim();
 const spec = {
@@ -1763,7 +2064,7 @@ process.exit(res.ok ? res.value.exitCode : 1);
 			expect(pausedState.value.items["acme/app#7"]?.reviewCycles).toBe(1);
 			expect(pausedState.value.items["acme/app#7"]?.prRef).toEqual(ref(12));
 			expect(pausedState.value.items["acme/app#7"]?.runs).toBeNull();
-			expect(pausedState.value.items["acme/app#7"]?.lastSessionId).toBe(`fake-${seatPid}`);
+			expect(pausedState.value.items["acme/app#7"]?.conversations).toEqual({});
 
 			writeFileSync(phaseFile, "complete");
 			const resumed = await resumeAgendas({
@@ -1957,7 +2258,7 @@ describe("seat supervision", () => {
 		expect(resumed?.cwd).toBe(stalled?.cwd);
 	}, 60_000);
 
-	test("an agy (oar:antigravity) seat isolates its worktree via omp worktree add and cleans it up on finish", async () => {
+	test("an agy seat isolates its worktree via omp worktree add and keeps it until the agenda is discarded", async () => {
 		const r = rig("agy-wt-isolation", "submit");
 		const observed: { cwd: string | null; mcpUrl: string | null; branch: string | null } = { cwd: null, mcpUrl: null, branch: null };
 
@@ -2044,8 +2345,7 @@ describe("seat supervision", () => {
 			},
 		} as unknown as Runtime;
 
-		const registry = createRuntimeRegistry([fakeRuntime]);
-		const host = r.seatHost(r.ompBin, 30_000, registry);
+		const host = r.seatHost(r.ompBin, 30_000, fakeRuntime);
 		const finished = Promise.withResolvers<SeatOutcome>();
 		const launched = await host.launch(
 			{
@@ -2053,7 +2353,7 @@ describe("seat supervision", () => {
 				targetKey: spec.key,
 				role: "deliver",
 				revision: 1,
-				harness: { kind: "oar", runtime: "antigravity" },
+				harness: { kind: "agy" },
 				worktreeSpec: { kind: "branch", repo, targetBase: "main", branchName: branch },
 				brief: (worktree) => `# Tally Deliver Seat\n\nWorktree: \`${worktree}\``,
 				seatContext: async () => "{}",
@@ -2070,10 +2370,12 @@ describe("seat supervision", () => {
 		expect(observed.cwd).not.toBeNull();
 		expect(observed.cwd).not.toBe(r.primaryRepo);
 		expect(observed.branch).toBe(branch);
+		expect(existsSync(observed.cwd!)).toBe(true);
+		expect(await host.discardAgenda("acme__app__7")).toEqual({ unpublished: [], failures: [] });
 		expect(existsSync(observed.cwd!)).toBe(false);
 		expect(r.wtAdds()).toHaveLength(1);
 		expect(r.wtAdds()[0]?.branchName).toBe(branch);
-		expect(r.wtAdds()[0]?.ompWorktreeDir).toStartWith(join(r.dataDir, "worktrees", "acme__app__7", "seat-"));
+		expect(r.wtAdds()[0]?.ompWorktreeDir).toStartWith(join(r.dataDir, "seats", "acme__app__7", "seat-"));
 	}, 60_000);
 
 	test("deliver, review, and acceptance seats receive materialized rewrittenBody, local scene/drift/attachment paths against their prepared worktree, and seatContext fields", async () => {
@@ -3060,7 +3362,7 @@ for await (const chunk of Bun.stdin.stream()) {
 		if (msg.type === "set_host_tools") {
 			write({ id: msg.id, type: "response", command: "set_host_tools", success: true });
 		} else if (msg.type === "get_state") {
-			write({ id: msg.id, type: "response", command: "get_state", success: true, data: { sessionId: "sess-wu", sessionFile: join(process.cwd(), "wu.jsonl") } });
+			write({ id: msg.id, type: "response", command: "get_state", success: true, data: { sessionId: "sess-wu", sessionFile: join(process.cwd(), "wu.jsonl"), model: { provider: "tally-gateway", id: "anthropic/claude-sonnet-5-6" } } });
 		} else if (msg.type === "prompt" && typeof msg.message === "string" && msg.message.startsWith("/wt ")) {
 			const br = msg.message.slice(4).trim();
 			const wtBase = process.env.OMP_WORKTREE_DIR ?? "/tmp";
@@ -3377,7 +3679,7 @@ for await (const chunk of Bun.stdin.stream()) {
 		if (msg.type === "set_host_tools") {
 			write({ id: msg.id, type: "response", command: "set_host_tools", success: true });
 		} else if (msg.type === "get_state") {
-			write({ id: msg.id, type: "response", command: "get_state", success: true, data: { sessionId: "sess-scripted", sessionFile: join(process.cwd(), "scripted.jsonl") } });
+			write({ id: msg.id, type: "response", command: "get_state", success: true, data: { sessionId: "sess-scripted", sessionFile: join(process.cwd(), "scripted.jsonl"), model: { provider: "tally-gateway", id: "anthropic/claude-sonnet-5-6" } } });
 		} else if (msg.type === "prompt" && typeof msg.message === "string" && msg.message.startsWith("/wt ")) {
 			const br = msg.message.slice(4).trim();
 			const wtBase = process.env.OMP_WORKTREE_DIR ?? "/tmp";
@@ -3694,7 +3996,7 @@ for await (const chunk of Bun.stdin.stream()) {
 		if (msg.type === "set_host_tools") {
 			write({ id: msg.id, type: "response", command: "set_host_tools", success: true });
 		} else if (msg.type === "get_state") {
-			write({ id: msg.id, type: "response", command: "get_state", success: true, data: { sessionId: "sess-mt", sessionFile: join(process.cwd(), "mt.jsonl") } });
+			write({ id: msg.id, type: "response", command: "get_state", success: true, data: { sessionId: "sess-mt", sessionFile: join(process.cwd(), "mt.jsonl"), model: { provider: "tally-gateway", id: "anthropic/claude-sonnet-5-6" } } });
 		} else if (msg.type === "prompt" && typeof msg.message === "string" && msg.message.startsWith("/wt ")) {
 			const br = msg.message.slice(4).trim();
 			const wtBase = process.env.OMP_WORKTREE_DIR ?? "/tmp";
@@ -4064,7 +4366,7 @@ for await (const chunk of Bun.stdin.stream()) {
 		if (msg.type === "set_host_tools") {
 			write({ id: msg.id, type: "response", command: "set_host_tools", success: true });
 		} else if (msg.type === "get_state") {
-			write({ id: msg.id, type: "response", command: "get_state", success: true, data: { sessionId: "sess-prom", sessionFile: join(process.cwd(), "prom.jsonl") } });
+			write({ id: msg.id, type: "response", command: "get_state", success: true, data: { sessionId: "sess-prom", sessionFile: join(process.cwd(), "prom.jsonl"), model: { provider: "tally-gateway", id: "anthropic/claude-sonnet-5-6" } } });
 		} else if (msg.type === "prompt" && typeof msg.message === "string" && msg.message.startsWith("/wt ")) {
 			const br = msg.message.slice(4).trim();
 			const wtBase = process.env.OMP_WORKTREE_DIR ?? "/tmp";
@@ -4268,7 +4570,7 @@ for await (const chunk of Bun.stdin.stream()) {
 		if (msg.type === "set_host_tools") {
 			write({ id: msg.id, type: "response", command: "set_host_tools", success: true });
 		} else if (msg.type === "get_state") {
-			write({ id: msg.id, type: "response", command: "get_state", success: true, data: { sessionId: "sess-res", sessionFile: join(process.cwd(), "res.jsonl") } });
+			write({ id: msg.id, type: "response", command: "get_state", success: true, data: { sessionId: "sess-res", sessionFile: join(process.cwd(), "res.jsonl"), model: { provider: "tally-gateway", id: "anthropic/claude-sonnet-5-6" } } });
 		} else if (msg.type === "prompt" && typeof msg.message === "string" && msg.message.startsWith("/wt ")) {
 			const br = msg.message.slice(4).trim();
 			const wtBase = process.env.OMP_WORKTREE_DIR ?? "/tmp";
@@ -4500,7 +4802,8 @@ for await (const chunk of Bun.stdin.stream()) {
 					seatLaunches += 1;
 					throw new Error("seatHost.launch must never be called when resource pre-check defers");
 				},
-				discardStale: async () => {},
+				reclaim: async () => ({ unpublished: [], failures: [] }),
+				discardAgenda: async () => ({ unpublished: [], failures: [] }),
 				cancelAll: async () => {},
 				dispose: async () => {},
 			};
@@ -4636,7 +4939,7 @@ for await (const chunk of Bun.stdin.stream()) {
 		if (msg.type === "set_host_tools") {
 			write({ id: msg.id, type: "response", command: "set_host_tools", success: true });
 		} else if (msg.type === "get_state") {
-			write({ id: msg.id, type: "response", command: "get_state", success: true, data: { sessionId: "sess-acq", sessionFile: join(process.cwd(), "acq.jsonl") } });
+			write({ id: msg.id, type: "response", command: "get_state", success: true, data: { sessionId: "sess-acq", sessionFile: join(process.cwd(), "acq.jsonl"), model: { provider: "tally-gateway", id: "anthropic/claude-sonnet-5-6" } } });
 		} else if (msg.type === "prompt" && typeof msg.message === "string" && msg.message.startsWith("/wt ")) {
 			const br = msg.message.slice(4).trim();
 			const wtBase = process.env.OMP_WORKTREE_DIR ?? "/tmp";
@@ -4815,7 +5118,7 @@ for await (const chunk of Bun.stdin.stream()) {
 		if (msg.type === "set_host_tools") {
 			write({ id: msg.id, type: "response", command: "set_host_tools", success: true });
 		} else if (msg.type === "get_state") {
-			write({ id: msg.id, type: "response", command: "get_state", success: true, data: { sessionId: "sess-cb", sessionFile: join(process.cwd(), "cb.jsonl") } });
+			write({ id: msg.id, type: "response", command: "get_state", success: true, data: { sessionId: "sess-cb", sessionFile: join(process.cwd(), "cb.jsonl"), model: { provider: "tally-gateway", id: "anthropic/claude-sonnet-5-6" } } });
 		} else if (msg.type === "prompt" && typeof msg.message === "string" && msg.message.startsWith("/wt ")) {
 			const br = msg.message.slice(4).trim();
 			const wtBase = process.env.OMP_WORKTREE_DIR ?? "/tmp";
@@ -5043,7 +5346,7 @@ for await (const chunk of Bun.stdin.stream()) {
 		if (msg.type === "set_host_tools") {
 			write({ id: msg.id, type: "response", command: "set_host_tools", success: true });
 		} else if (msg.type === "get_state") {
-			write({ id: msg.id, type: "response", command: "get_state", success: true, data: { sessionId: "sess-d81", sessionFile: join(process.cwd(), "d81.jsonl") } });
+			write({ id: msg.id, type: "response", command: "get_state", success: true, data: { sessionId: "sess-d81", sessionFile: join(process.cwd(), "d81.jsonl"), model: { provider: "tally-gateway", id: "anthropic/claude-sonnet-5-6" } } });
 		} else if (msg.type === "prompt" && typeof msg.message === "string" && msg.message.startsWith("/wt ")) {
 			const br = msg.message.slice(4).trim();
 			const wtBase = process.env.OMP_WORKTREE_DIR ?? "/tmp";
@@ -5165,7 +5468,7 @@ for await (const chunk of Bun.stdin.stream()) {
 		if (msg.type === "set_host_tools") {
 			write({ id: msg.id, type: "response", command: "set_host_tools", success: true });
 		} else if (msg.type === "get_state") {
-			write({ id: msg.id, type: "response", command: "get_state", success: true, data: { sessionId: "sess-d82", sessionFile: join(process.cwd(), "d82.jsonl") } });
+			write({ id: msg.id, type: "response", command: "get_state", success: true, data: { sessionId: "sess-d82", sessionFile: join(process.cwd(), "d82.jsonl"), model: { provider: "tally-gateway", id: "anthropic/claude-sonnet-5-6" } } });
 		} else if (msg.type === "prompt" && typeof msg.message === "string" && msg.message.startsWith("/wt ")) {
 			const br = msg.message.slice(4).trim();
 			const wtBase = process.env.OMP_WORKTREE_DIR ?? "/tmp";
@@ -5241,7 +5544,7 @@ for await (const chunk of Bun.stdin.stream()) {
 		if (msg.type === "set_host_tools") {
 			write({ id: msg.id, type: "response", command: "set_host_tools", success: true });
 		} else if (msg.type === "get_state") {
-			write({ id: msg.id, type: "response", command: "get_state", success: true, data: { sessionId: "sess-a83", sessionFile: join(process.cwd(), "a83.jsonl") } });
+			write({ id: msg.id, type: "response", command: "get_state", success: true, data: { sessionId: "sess-a83", sessionFile: join(process.cwd(), "a83.jsonl"), model: { provider: "tally-gateway", id: "anthropic/claude-sonnet-5-6" } } });
 		} else if (msg.type === "prompt" && typeof msg.message === "string" && msg.message.startsWith("/wt ")) {
 			const br = msg.message.slice(4).trim();
 			const wtBase = process.env.OMP_WORKTREE_DIR ?? "/tmp";
@@ -5676,7 +5979,7 @@ console.log(lock.ok ? "acquired" : "held");
 for await (const _ of Bun.stdin.stream()) {}
 if (lock.ok) await lock.value.release();`,
 			],
-			{ stdin: "pipe", stdout: "pipe", stderr: "inherit" },
+			{ stdin: "pipe", stdout: "pipe", stderr: "inherit", env: process.env },
 		);
 	const firstLine = async (proc: Holder): Promise<string> => {
 		const reader = proc.stdout.getReader();

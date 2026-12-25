@@ -1,3 +1,4 @@
+import { join } from "node:path";
 import {
 	type CheckResult,
 	type IssueData,
@@ -9,7 +10,12 @@ import {
 	type TallyNodeSpec,
 	treeBranch,
 } from "../../skills/gh-contract/src/contract/index.ts";
+import type { GatewayConfig, SeatConversation } from "../src/domain/types.ts";
+import { HARNESSES } from "../src/harness/index.ts";
+import { createOmpStrategy } from "../src/harness/omp.ts";
+import type { HarnessTable } from "../src/harness/strategy.ts";
 import type { TallyContractPort } from "../src/ports/tally-contract.ts";
+import { configDirEnv, dropProviderKeys, removeAtExit, startFakeGateway, writeOmpProfile } from "./fake-gateway.ts";
 
 export const repo = { owner: "acme", name: "app" };
 export const P1 = "1".repeat(40);
@@ -17,6 +23,26 @@ export const H1 = "a".repeat(40);
 export const H2 = "b".repeat(40);
 
 export const ref = (number: number): Ref => ({ repo, number });
+
+const fakeGateway = startFakeGateway();
+removeAtExit(fakeGateway.dir);
+export const gateway: GatewayConfig = fakeGateway.config;
+const ompRoot = join(fakeGateway.dir, "omp");
+writeOmpProfile(ompRoot, "tally", { config: "modelRoles:\n  default: anthropic/claude-sonnet-5-6:low\n" });
+export const ompConfigDir = configDirEnv(ompRoot);
+process.env.PI_CONFIG_DIR = ompConfigDir;
+dropProviderKeys();
+
+export const withOmp = (bin: string): HarnessTable => ({ ...HARNESSES, omp: createOmpStrategy({ bin }) });
+
+export const conversation = (sessionId: string, over: Partial<SeatConversation> = {}): SeatConversation => ({
+	harness: { kind: "omp", profile: "tally" },
+	sessionId,
+	repo: "acme/app",
+	folder: "/data/seats/a/seat-1",
+	worktree: "/data/seats/a/seat-1/app",
+	...over,
+});
 
 export function node(number: number, over: Partial<TallyNodeSpec> = {}): TallyNodeSpec {
 	return {

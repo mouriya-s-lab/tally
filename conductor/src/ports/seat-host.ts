@@ -1,16 +1,16 @@
 import { randomUUID } from "node:crypto";
-import { access } from "node:fs/promises";
-import { basename, join } from "node:path";
-import type { RuntimeRegistry } from "@botiverse/oar";
+import { basename } from "node:path";
 import { type Ref, type Repo, refKey, repoKey } from "../../../skills/gh-contract/src/contract/index.ts";
-import { parseResourceSpec } from "../domain/dsl.ts";
 import { DEFAULT_RECOVERY, planRecovery, type RecoveryPolicy, type SeatFailure, ZERO_COUNTS } from "../domain/recovery.ts";
-import type { ActiveSeat, HarnessSpec, Millis, Result, SeatRole } from "../domain/types.ts";
+import { parseResourceSpec } from "../domain/resources.ts";
+import type { ActiveSeat, GatewayConfig, HarnessSpec, Millis, Result, SeatConversation, SeatRole } from "../domain/types.ts";
+import { HARNESSES, harnessOf } from "../harness/index.ts";
+import type { HarnessSession, HarnessTable } from "../harness/strategy.ts";
+import { describeBlocked, discardAgendaFolders, type FolderReport, reclaimAgendaFolders } from "./kept-seats.ts";
 import { type ConductorMcpServer, startConductorMcpServer } from "./mcp-server.ts";
-import { type OarSeatSession, openOarSeatSession } from "./oar-host.ts";
-import { type OmpRpcSession, openOmpRpcSession } from "./omp-rpc-host.ts";
 import type { SeatHandoff, SeatToolHandlers } from "./seat-tools.ts";
-import type { PreparedWorktree, WorktreeManager, WorktreeSpec } from "./worktrees.ts";
+import { createSeatWorkspaces, describeContinuation, type SeatWorkspace } from "./seat-workspace.ts";
+import { type BranchCheckout, type KeptCheckout, repoLower, type WorktreeManager, type WorktreeSpec } from "./worktrees.ts";
 
 export type EvidenceInput = Parameters<SeatToolHandlers["recordEvidence"]>[0];
 
@@ -21,6 +21,7 @@ export type WaitUpstreamCallbackResult = {
 
 export type AcquireResourceOutcome =
 	| { readonly kind: "granted"; readonly message: string; readonly heldResources?: readonly string[] }
+	| { readonly kind: "would_pause" }
 	| { readonly kind: "paused_for_resource"; readonly message: string };
 
 export type SeatLaunchRequest = {
@@ -37,7 +38,7 @@ export type SeatLaunchRequest = {
 	readonly env?: Readonly<Record<string, string>>;
 	readonly heldResources?: readonly string[];
 	readonly brief: (worktree: string, companions: Readonly<Record<string, string>>) => string | Promise<string>;
-	readonly priorSessionId?: string | null;
+	readonly priorConversation?: SeatConversation | null;
 	readonly seatContext: () => Promise<string>;
 	readonly onOpenPr?: (input: { readonly title: string; readonly body: string }) => Promise<Result<string, string>>;
 	readonly onFileIssue?: (input: {
@@ -69,17 +70,27 @@ export type SeatLaunchRequest = {
 	readonly onAcquireResource?: (input: {
 		readonly resources: readonly string[];
 		readonly reason: string;
+		readonly mayPause: boolean;
 	}) => Promise<Result<AcquireResourceOutcome, string>>;
 };
 
 export type SeatOutcome =
 	| { readonly kind: "handed_off"; readonly handoff: SeatHandoff; readonly sessionId: string | null }
 	| { readonly kind: "escalated"; readonly reason: string; readonly sessionId: string | null }
-	| { readonly kind: "aborted"; readonly reason: string; readonly sessionId: string | null };
+	| { readonly kind: "aborted"; readonly reason: string; readonly sessionId: string | null }
+	| { readonly kind: "unpublished"; readonly reason: string; readonly sessionId: string | null };
+
+export type UnpublishedLeftovers = { readonly ok: false; readonly error: string; readonly unpublished: true };
+
+export type SeatLaunchResult = Result<ActiveSeat, string> | UnpublishedLeftovers;
 
 export type SeatHost = {
-	launch(req: SeatLaunchRequest, onDone: (seat: ActiveSeat, outcome: SeatOutcome) => void): Promise<Result<ActiveSeat, string>>;
-	discardStale(agendaId: string): Promise<void>;
+	launch(
+		req: SeatLaunchRequest,
+		onDone: (seat: ActiveSeat, outcome: SeatOutcome, stopFailures?: readonly string[]) => void,
+	): Promise<SeatLaunchResult>;
+	reclaim(agendaId: string): Promise<FolderReport>;
+	discardAgenda(agendaId: string): Promise<FolderReport>;
 	cancelAll(reason?: string): Promise<void>;
 	dispose(): Promise<void>;
 };
@@ -87,35 +98,22 @@ export type SeatHost = {
 export type SeatHostOptions = {
 	readonly dataDir: string;
 	readonly worktrees: WorktreeManager;
+	readonly gateway: GatewayConfig;
 	readonly idleTimeoutMs: number;
 	readonly toolTimeoutMs?: number;
 	readonly maxRuntimeMs?: number;
-	readonly oarRegistry?: RuntimeRegistry;
-	readonly ompBin?: string;
+	readonly harnesses?: HarnessTable;
 	readonly recovery?: RecoveryPolicy;
 	readonly abortGraceMs?: number;
 	readonly now?: () => Millis;
 };
 
-type UnifiedSession = {
-	pid(): number | null;
-	sessionId(): string | null;
-	lastEventAt(): Millis;
-	activeTools(): number;
-	prompt(text: string): Promise<SeatFailure | null>;
-	abort(): Promise<void>;
-	reopen(): Promise<Result<null, string>>;
-	dispose(): Promise<void>;
-};
-
 type OpenedSeat = {
-	readonly worktree: PreparedWorktree;
-	readonly companions: readonly PreparedWorktree[];
-	readonly companionPaths: Readonly<Record<string, string>>;
-	readonly seatWorktreeBase: string;
-	readonly companionBase: string | null;
-	readonly session: UnifiedSession;
-	readonly cleanupMcp: () => Promise<void>;
+	readonly workspace: SeatWorkspace;
+	readonly session: HarnessSession;
+	readonly preface: string;
+	readonly stopFailures: readonly string[];
+	close(): Promise<readonly string[]>;
 };
 
 function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
@@ -131,14 +129,6 @@ function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
 	};
 	signal.addEventListener("abort", onAbort, { once: true });
 	return done.promise;
-}
-
-async function fileExists(path: string | null): Promise<boolean> {
-	if (path === null) return false;
-	return access(path).then(
-		() => true,
-		() => false,
-	);
 }
 
 async function raceWithTimeout<T>(promise: Promise<T>, ms: number): Promise<T | null> {
@@ -180,203 +170,131 @@ function formatHeldResourcesEnv(resources: readonly string[] | undefined): strin
 	return normalizeHeldResourceNames(resources).join(",");
 }
 
+const COMMIT_SUBJECT_LIMIT = 72;
+
+function submitCommitMessage(summary: string): string {
+	const text = summary.trim();
+	const firstLine = text.split("\n", 1)[0]?.trimEnd() ?? "";
+	if (firstLine.length <= COMMIT_SUBJECT_LIMIT) return text.replace(/^[^\n]*\n+/, `${firstLine}\n\n`);
+	return `${firstLine.slice(0, COMMIT_SUBJECT_LIMIT - 1).trimEnd()}…\n\n${text}`;
+}
+
+type PublishActivity = { running: number; lastEndedAt: Millis };
+
+type LiveSeat = {
+	readonly abort: AbortController;
+	readonly done: Promise<void>;
+	readonly branch: SeatBranch | null;
+	readonly priorFolder: string | null;
+};
+
+type SeatBranch = { readonly repo: string; readonly name: string };
+
+function branchOf(spec: WorktreeSpec): SeatBranch | null {
+	return spec.kind === "branch" ? { repo: repoLower(spec.repo), name: spec.branchName } : null;
+}
+
 type WatchedPromptOutcome =
 	{ readonly kind: "done"; readonly failure: SeatFailure | null } | { readonly kind: "max_runtime_exceeded"; readonly reason: string };
 
 export function createSeatHost(options: SeatHostOptions): SeatHost {
 	const now = options.now ?? Date.now;
+	const harnesses = options.harnesses ?? HARNESSES;
+	const workspaces = createSeatWorkspaces({ dataDir: options.dataDir, worktrees: options.worktrees, harnesses });
 	const recovery = options.recovery ?? DEFAULT_RECOVERY;
 	const abortGraceMs = options.abortGraceMs ?? 10_000;
 	const toolTimeoutMs = Math.max(options.idleTimeoutMs, options.toolTimeoutMs ?? options.idleTimeoutMs * 3);
 	const maxRuntimeMs = options.maxRuntimeMs;
 	const watchMs = Math.max(20, Math.min(10_000, Math.floor(options.idleTimeoutMs / 4)));
-	const live = new Map<string, { readonly abort: AbortController; done: Promise<void> }>();
+	const live = new Map<string, LiveSeat>();
 	let mcpPromise: Promise<ConductorMcpServer> | null = null;
 	let disposed = false;
+
+	const keptConversation = (req: SeatLaunchRequest): SeatConversation | null =>
+		harnessOf(req.harness, harnesses).seatFolder === "kept" ? (req.priorConversation ?? null) : null;
 
 	const openSeat = async (
 		req: SeatLaunchRequest,
 		seatId: string,
-		agendaWorktreeRoot: string,
-		sessionDir: string,
 		handlers: SeatToolHandlers,
 		seatEnv: () => Readonly<Record<string, string>>,
-	): Promise<Result<OpenedSeat, string>> => {
-		const seatWorktreeBase = join(agendaWorktreeRoot, seatId);
-		const companions: PreparedWorktree[] = [];
-		const companionPaths: Record<string, string> = {};
-		const companionSpecs = req.companionSpecs ?? [];
-		const companionBase = companionSpecs.length > 0 ? join(agendaWorktreeRoot, `${seatId}-companions`) : null;
+	): Promise<Result<OpenedSeat, string> | UnpublishedLeftovers> => {
+		const strategy = harnessOf(req.harness, harnesses);
+		const openIn = ({ folder, worktree }: SeatWorkspace, resume: string | null) =>
+			strategy.open(
+				{
+					dataDir: options.dataDir,
+					agendaId: req.agendaId,
+					seatId,
+					role: req.role,
+					folder,
+					cwd: worktree.path,
+					resume,
+					gateway: options.gateway,
+					handlers,
+					seatEnv,
+					mcp() {
+						mcpPromise ??= startConductorMcpServer();
+						return mcpPromise;
+					},
+					now,
+				},
+				req.harness,
+			);
 
-		const cleanupCompanions = async (): Promise<void> => {
-			for (const comp of companions) {
-				await options.worktrees.release(comp).catch(() => {});
-			}
-			if (companionBase !== null) await options.worktrees.discardStale(companionBase).catch(() => {});
-		};
-
-		for (const compSpec of companionSpecs) {
-			const key = repoKey(compSpec.repo);
-			const compPath = join(companionBase!, `${compSpec.repo.owner}__${compSpec.repo.name}`.toLowerCase());
-			const preparedComp = await options.worktrees.prepare(compPath, compSpec, { worktreeDir: companionBase! });
-			if (!preparedComp.ok) {
-				await cleanupCompanions();
-				return { ok: false, error: `Companion worktree ${key} failed: ${preparedComp.error}` };
-			}
-			companions.push(preparedComp.value);
-			companionPaths[key] = preparedComp.value.path;
+		const stopFailures: string[] = [];
+		const prior = keptConversation(req);
+		const branch = branchOf(req.worktreeSpec);
+		const others = () => [...live].filter(([id]) => id !== seatId);
+		if (branch !== null && others().some(([, other]) => other.branch?.name === branch.name && other.branch.repo === branch.repo)) {
+			return { ok: false, error: `Another running seat works on ${branch.name} in ${branch.repo}` };
 		}
-
-		const worktreeName = basename(req.worktreeSpec.repo.name) || "checkout";
-		await options.worktrees
-			.linkWorkspaceSiblings(seatWorktreeBase, {
-				currentRepo: req.worktreeSpec.repo,
-				workspace: req.workspace ?? null,
-				explicitRepos: req.repos,
-				companions: companionPaths,
-				skipNames: new Set([worktreeName]),
-			})
-			.catch(() => {});
-
-		const worktreePath = join(seatWorktreeBase, worktreeName);
-		const prepared = await options.worktrees.prepare(worktreePath, req.worktreeSpec, { worktreeDir: seatWorktreeBase });
-		if (!prepared.ok) {
-			await cleanupCompanions();
-			await options.worktrees.discardStale(seatWorktreeBase).catch(() => {});
-			return prepared;
-		}
-		const worktree = prepared.value;
-
-		if (req.harness.kind === "omp") {
-			const harness = req.harness;
-			const first = await openOmpRpcSession({
-				harness,
-				role: req.role,
-				cwd: worktree.path,
-				sessionDir,
-				seatId,
-				worktreeDir: seatWorktreeBase,
-				handlers,
-				env: seatEnv(),
-				...(options.ompBin !== undefined ? { ompBin: options.ompBin } : {}),
-				now,
-			});
-			if (!first.ok) {
-				await options.worktrees.release(worktree).catch(() => {});
-				await cleanupCompanions();
-				await options.worktrees.discardStale(seatWorktreeBase).catch(() => {});
-				return first;
-			}
-
-			let current: OmpRpcSession | null = first.value;
-			const session: UnifiedSession = {
-				pid: () => current?.pid() ?? null,
-				sessionId: () => current?.sessionId() ?? null,
-				lastEventAt: () => current?.telemetry().lastEventAt ?? now(),
-				activeTools: () => current?.telemetry().activeTools ?? 0,
-				async prompt(text) {
-					if (current === null) return { kind: "process_exited", code: null, signal: null };
-					const res = await current.prompt(text);
-					return res.kind === "failed" ? res.failure : null;
-				},
-				async abort() {
-					await current?.abort();
-				},
-				async reopen() {
-					const rawResume = current?.sessionFile() ?? null;
-					await current?.dispose();
-					current = null;
-					const resume = (await fileExists(rawResume)) ? rawResume : null;
-					const next = await openOmpRpcSession({
-						harness,
-						role: req.role,
-						cwd: worktree.path,
-						sessionDir,
-						seatId,
-						worktreeDir: seatWorktreeBase,
-						resume,
-						handlers,
-						env: seatEnv(),
-						...(options.ompBin !== undefined ? { ompBin: options.ompBin } : {}),
-						now,
-					});
-					if (!next.ok) return next;
-					current = next.value;
-					return { ok: true, value: null };
-				},
-				async dispose() {
-					await current?.dispose();
-					current = null;
-				},
-			};
-			return {
-				ok: true,
-				value: { worktree, companions, companionPaths, seatWorktreeBase, companionBase, session, cleanupMcp: async () => {} },
-			};
-		}
-
-		mcpPromise ??= startConductorMcpServer();
-		const mcp = await mcpPromise;
-		const reg = mcp.register(req.role, handlers);
-		const activeToolIds = new Set<string>();
-		const opened = await openOarSeatSession({
-			harness: req.harness,
-			cwd: worktree.path,
-			mcp: reg,
-			resume: req.priorSessionId ?? null,
-			...(options.oarRegistry !== undefined ? { registry: options.oarRegistry } : {}),
-			now,
-			onEvent: (event) => {
-				if (event.kind === "tool_call_started") activeToolIds.add(event.callId);
-				else if (event.kind === "tool_call_ended") activeToolIds.delete(event.callId);
-				else if (event.kind === "turn_ended" || event.kind === "exited") activeToolIds.clear();
-			},
+		const left = await workspaces.publishLeftovers(req, prior?.folder ?? null, (folder) =>
+			others().some(([id, other]) => basename(folder) === id || folder === other.priorFolder),
+		);
+		const refuse = (): UnpublishedLeftovers => ({
+			ok: false,
+			error: [...left.map((kept) => describeBlocked(kept, false)), ...stopFailures].join("; "),
+			unpublished: true,
 		});
-		if (!opened.ok) {
-			mcp.unregister(reg.id);
-			await options.worktrees.release(worktree).catch(() => {});
-			await cleanupCompanions();
-			await options.worktrees.discardStale(seatWorktreeBase).catch(() => {});
-			return opened;
+		const own = left.find((kept) => kept.folder === prior?.folder && kept.branch === branch?.name);
+		if (left.some((kept) => kept !== own)) return refuse();
+		if (prior !== null) {
+			const kept = await workspaces.refresh(req, prior);
+			if (!kept.ok) return kept;
+			if (kept.value !== null) {
+				const { workspace } = kept.value;
+				const resumed = await openIn(workspace, prior.sessionId);
+				if (resumed.ok) {
+					const preface = `${describeContinuation(kept.value, own)}\n\n`;
+					return { ok: true, value: { workspace, session: resumed.value, preface, stopFailures, close: async () => [] } };
+				}
+				if (resumed.error.kind === "failed") return { ok: false, error: resumed.error.error };
+				if (resumed.error.stopFailure !== null) stopFailures.push(resumed.error.stopFailure);
+			}
 		}
-		const oar: OarSeatSession = opened.value;
-		const session: UnifiedSession = {
-			pid: () => null,
-			sessionId: () => oar.sessionId(),
-			lastEventAt: () => oar.lastEventAt(),
-			activeTools: () => activeToolIds.size,
-			async prompt(text) {
-				const res = await oar.prompt(text);
-				return res.kind === "failed" ? res.failure : null;
-			},
-			abort: () => oar.abort(),
-			async reopen() {
-				activeToolIds.clear();
-				return oar.reopen();
-			},
-			dispose: () => oar.dispose(),
-		};
-		return {
-			ok: true,
-			value: {
-				worktree,
-				companions,
-				companionPaths,
-				seatWorktreeBase,
-				companionBase,
-				session,
-				cleanupMcp: async () => mcp.unregister(reg.id),
-			},
-		};
+
+		if (own !== undefined) return refuse();
+		const prepared = await workspaces.prepare(req, seatId, strategy.seatFolder);
+		if (!prepared.ok) return { ok: false, error: [prepared.error, ...stopFailures].join("; ") };
+		const workspace = prepared.value;
+		const opened = await openIn(workspace, null);
+		if (!opened.ok) {
+			return { ok: false, error: [opened.error.error, ...(await workspace.discard()), ...stopFailures].join("; ") };
+		}
+		const close = async (): Promise<readonly string[]> => (strategy.seatFolder === "per_seat" ? workspace.discard() : []);
+		return { ok: true, value: { workspace, session: opened.value, preface: "", stopFailures, close } };
 	};
 
 	const watchedPrompt = async (
-		session: UnifiedSession,
+		session: HarnessSession,
 		text: string,
+		stopSession: () => Promise<void>,
 		signal: AbortSignal,
 		handoffReady: Promise<void>,
 		hasHandoff: () => boolean,
 		seatStartedAt: Millis,
+		publishes: Readonly<PublishActivity>,
 	): Promise<WatchedPromptOutcome> => {
 		const turn = session.prompt(text).then((failure) => ({ kind: "turn" as const, failure }));
 		const handoffWatch = handoffReady.then(() => ({ kind: "handoff" as const }));
@@ -387,7 +305,7 @@ export function createSeatHost(options: SeatHostOptions): SeatHost {
 				if (elapsedMs >= maxRuntimeMs) {
 					void session.abort().catch(() => {});
 					const graceful = await raceWithTimeout(turn, abortGraceMs);
-					if (graceful === null) await session.dispose().catch(() => {});
+					if (graceful === null) await stopSession();
 					return { kind: "max_runtime_exceeded", reason: formatMaxRuntimeReason(elapsedMs, maxRuntimeMs) };
 				}
 			}
@@ -404,14 +322,14 @@ export function createSeatHost(options: SeatHostOptions): SeatHost {
 				void session.abort().catch(() => {});
 				const graceful = await raceWithTimeout(turn, abortGraceMs);
 				if (graceful !== null) return { kind: "done", failure: graceful.failure };
-				await session.dispose().catch(() => {});
+				await stopSession();
 				const settled = await raceWithTimeout(turn, 500);
 				return { kind: "done", failure: settled?.failure ?? null };
 			}
 			if (signal.aborted) {
 				const graceful = await raceWithTimeout(turn, abortGraceMs);
 				if (graceful !== null) return { kind: "done", failure: graceful.failure };
-				await session.dispose().catch(() => {});
+				await stopSession();
 				const settled = await raceWithTimeout(turn, 500);
 				return { kind: "done", failure: settled?.failure ?? null };
 			}
@@ -420,12 +338,12 @@ export function createSeatHost(options: SeatHostOptions): SeatHost {
 				if (elapsedMs >= maxRuntimeMs) {
 					void session.abort().catch(() => {});
 					const graceful = await raceWithTimeout(turn, abortGraceMs);
-					if (graceful === null) await session.dispose().catch(() => {});
+					if (graceful === null) await stopSession();
 					return { kind: "max_runtime_exceeded", reason: formatMaxRuntimeReason(elapsedMs, maxRuntimeMs) };
 				}
 			}
-			const effectiveIdleLimitMs = session.activeTools() > 0 ? toolTimeoutMs : options.idleTimeoutMs;
-			const idleMs = now() - session.lastEventAt();
+			const effectiveIdleLimitMs = session.activeTools() + publishes.running > 0 ? toolTimeoutMs : options.idleTimeoutMs;
+			const idleMs = now() - Math.max(session.lastEventAt(), publishes.lastEndedAt);
 			if (idleMs >= effectiveIdleLimitMs) {
 				await raceWithTimeout(
 					session.abort().catch(() => {}),
@@ -440,11 +358,10 @@ export function createSeatHost(options: SeatHostOptions): SeatHost {
 		async launch(req, onDone) {
 			if (disposed) return { ok: false, error: "Seat host has shut down" };
 			const seatId = `seat-${randomUUID().slice(0, 10)}`;
-			const worktreeBase = join(options.dataDir, "worktrees", req.agendaId);
-			const sessionDir = join(options.dataDir, "sessions", req.agendaId);
 
 			let handoff: SeatHandoff | null = null;
 			let resolvedCheckouts: readonly string[] | null = null;
+			let branchCheckout: BranchCheckout | null = null;
 			let currentHeldResources: readonly string[] = req.heldResources ?? [];
 			let handoffTimer: ReturnType<typeof setTimeout> | null = null;
 			const handoffReady = Promise.withResolvers<void>();
@@ -454,6 +371,33 @@ export function createSeatHost(options: SeatHostOptions): SeatHost {
 				TALLY_AGENDA_ROOT: req.agendaRootKey ?? req.agendaId,
 				TALLY_HELD_RESOURCES: formatHeldResourcesEnv(currentHeldResources),
 			});
+			let seatEnded = false;
+			let publishChain: Promise<unknown> = Promise.resolve();
+			const publishes: PublishActivity = { running: 0, lastEndedAt: 0 };
+			const publish = async (user: "live_seat" | "none", message: string): Promise<KeptCheckout | null> => {
+				const checkout = branchCheckout;
+				if (checkout === null) return null;
+				publishes.running += 1;
+				const published = publishChain.then(() => options.worktrees.publish(checkout, user, message));
+				publishChain = published;
+				const kept = await published;
+				publishes.running -= 1;
+				publishes.lastEndedAt = now();
+				return kept;
+			};
+			const seatCommitMessage = `chore: save ${req.role} work for ${req.targetKey}`;
+			const refuseTool = (): Result<never, string> | null => {
+				if (handoff !== null) return { ok: false, error: "Seat has already handed off" };
+				return seatEnded ? { ok: false, error: "Seat has already ended" } : null;
+			};
+			const publishForTool = async (tool: string, message = seatCommitMessage): Promise<Result<never, string> | null> => {
+				const kept = await publish("live_seat", message);
+				if (kept === null) return refuseTool();
+				return {
+					ok: false,
+					error: `${tool} was not carried out, because the work in ${kept.path} could not be committed and pushed to ${kept.branch}. Fix the cause and call ${tool} again.\n${kept.reason}`,
+				};
+			};
 			const markHandoff = (next: SeatHandoff): void => {
 				handoff = next;
 				if (handoffTimer === null) {
@@ -467,10 +411,10 @@ export function createSeatHost(options: SeatHostOptions): SeatHost {
 				async seat() {
 					return { ok: true, value: await req.seatContext() };
 				},
-				openPr: (input) =>
-					req.onOpenPr !== undefined
-						? req.onOpenPr(input)
-						: Promise.resolve({ ok: false, error: "tally_open_pr is not available for this seat" }),
+				async openPr(input) {
+					if (req.onOpenPr === undefined) return { ok: false, error: "tally_open_pr is not available for this seat" };
+					return (await publishForTool("tally_open_pr")) ?? req.onOpenPr(input);
+				},
 				fileIssue: (input) =>
 					req.onFileIssue !== undefined
 						? req.onFileIssue(input)
@@ -480,7 +424,8 @@ export function createSeatHost(options: SeatHostOptions): SeatHost {
 						? req.onFileUpstreamIssue(input)
 						: Promise.resolve({ ok: false, error: "tally_file_upstream_issue is not available for this seat" }),
 				async submit(input) {
-					if (handoff !== null) return { ok: false, error: "Seat has already handed off" };
+					const refused = refuseTool() ?? (await publishForTool("tally_submit", submitCommitMessage(input.summary)));
+					if (refused !== null) return refused;
 					markHandoff({ kind: "submit", prRef: input.prRef, summary: input.summary });
 					return { ok: true, value: JSON.stringify({ ok: true, accepted: "submit" }) };
 				},
@@ -500,6 +445,8 @@ export function createSeatHost(options: SeatHostOptions): SeatHost {
 					if (req.onWaitUpstream === undefined) {
 						return { ok: false, error: "tally_wait_upstream is not available for this seat" };
 					}
+					const refused = await publishForTool("tally_wait_upstream");
+					if (refused !== null) return refused;
 					const verified = await req.onWaitUpstream(input);
 					if (!verified.ok) return verified;
 					const resolvedIssues =
@@ -531,8 +478,15 @@ export function createSeatHost(options: SeatHostOptions): SeatHost {
 					if (req.onAcquireResource === undefined) {
 						return { ok: false, error: "tally_acquire_resource is not available for this seat" };
 					}
-					const decision = await req.onAcquireResource(input);
+					let decision = await req.onAcquireResource({ ...input, mayPause: req.worktreeSpec.kind !== "branch" });
+					if (decision.ok && decision.value.kind === "would_pause") {
+						const refused = await publishForTool("tally_acquire_resource");
+						if (refused !== null) return refused;
+						decision = await req.onAcquireResource({ ...input, mayPause: true });
+					}
 					if (!decision.ok) return decision;
+					if (decision.value.kind === "would_pause")
+						return { ok: false, error: "The resource request was not decided; call the tool again" };
 					if (decision.value.kind === "granted") {
 						currentHeldResources = decision.value.heldResources ?? [...new Set([...currentHeldResources, ...input.resources])];
 						return {
@@ -559,15 +513,45 @@ export function createSeatHost(options: SeatHostOptions): SeatHost {
 				},
 				async escalate(input) {
 					if (handoff !== null) return { ok: false, error: "Seat has already handed off" };
+					await publish("live_seat", seatCommitMessage);
+					const refused = refuseTool();
+					if (refused !== null) return refused;
 					markHandoff({ kind: "escalate", reason: input.reason });
 					return { ok: true, value: JSON.stringify({ ok: true, accepted: "escalate" }) };
 				},
 			};
 
-			const opened = await openSeat(req, seatId, worktreeBase, sessionDir, handlers, seatEnv);
-			if (!opened.ok) return opened;
-			const { worktree, companions, companionPaths, seatWorktreeBase, companionBase, session, cleanupMcp } = opened.value;
-			resolvedCheckouts = [worktree.path, ...companions.map((c) => c.path)];
+			const abort = new AbortController();
+			const ended = Promise.withResolvers<void>();
+			const branch = branchOf(req.worktreeSpec);
+			live.set(seatId, {
+				abort,
+				done: ended.promise,
+				branch,
+				priorFolder: keptConversation(req)?.folder ?? null,
+			});
+			const opened = await openSeat(req, seatId, handlers, seatEnv).catch((error) => ({
+				ok: false as const,
+				error: error instanceof Error ? error.message : String(error),
+			}));
+			if (!opened.ok) {
+				live.delete(seatId);
+				ended.resolve();
+				return opened;
+			}
+			const { workspace, session, preface, close } = opened.value;
+			const stopFailures = new Set(opened.value.stopFailures);
+			const stopSession = async (): Promise<void> => {
+				const stopped = await session
+					.dispose()
+					.catch((error): Result<null, string> => ({ ok: false, error: error instanceof Error ? error.message : String(error) }));
+				if (!stopped.ok) stopFailures.add(stopped.error);
+			};
+			const { worktree, companionPaths } = workspace;
+			resolvedCheckouts = [worktree.path, ...Object.values(companionPaths)];
+			if (branch !== null) {
+				branchCheckout = { folder: workspace.folder, path: worktree.path, repo: branch.repo, branch: branch.name };
+			}
 
 			const seatStartedAt = now();
 			const initialHeldNames = normalizeHeldResourceNames(currentHeldResources);
@@ -576,6 +560,8 @@ export function createSeatHost(options: SeatHostOptions): SeatHost {
 				targetKey: req.targetKey,
 				role: req.role,
 				harness: req.harness,
+				repo: repoKey(req.worktreeSpec.repo),
+				folder: workspace.folder,
 				worktree: worktree.path,
 				sessionId: session.sessionId(),
 				pid: session.pid(),
@@ -583,19 +569,17 @@ export function createSeatHost(options: SeatHostOptions): SeatHost {
 				startedAt: seatStartedAt,
 				...(initialHeldNames.length > 0 ? { heldResources: initialHeldNames } : {}),
 			};
-			const abort = new AbortController();
-			const entry = { abort, done: Promise.resolve() };
-			live.set(seatId, entry);
-
 			const supervise = async (): Promise<void> => {
 				let counts = ZERO_COUNTS;
 				let outcome: SeatOutcome | null = null;
 				const onAbort = () => {
-					void session.abort();
+					void session.abort().catch(() => {});
 				};
 				abort.signal.addEventListener("abort", onAbort, { once: true });
 				try {
-					let nextPrompt = await req.brief(worktree.path, companionPaths);
+					await Bun.sleep(0);
+					const brief = abort.signal.aborted ? "" : await req.brief(worktree.path, companionPaths);
+					let nextPrompt = `${preface}${brief}`;
 					for (;;) {
 						if (abort.signal.aborted) {
 							outcome = { kind: "aborted", reason: String(abort.signal.reason ?? "cancelled"), sessionId: session.sessionId() };
@@ -611,10 +595,12 @@ export function createSeatHost(options: SeatHostOptions): SeatHost {
 						const watched = await watchedPrompt(
 							session,
 							nextPrompt,
+							stopSession,
 							abort.signal,
 							handoffReady.promise,
 							() => handoff !== null,
 							seatStartedAt,
+							publishes,
 						);
 						if (handoff !== null) {
 							outcome =
@@ -670,25 +656,33 @@ export function createSeatHost(options: SeatHostOptions): SeatHost {
 						handoffTimer = null;
 					}
 					abort.signal.removeEventListener("abort", onAbort);
-					await session.dispose().catch(() => {});
-					await cleanupMcp().catch(() => {});
-					await options.worktrees.release(worktree).catch(() => {});
-					for (const comp of companions) {
-						await options.worktrees.release(comp).catch(() => {});
+					seatEnded = true;
+					await stopSession();
+					let ended: SeatOutcome = outcome ?? { kind: "aborted", reason: "ended", sessionId: seat.sessionId };
+					const kept = await publish("none", seatCommitMessage);
+					if (kept === null) {
+						for (const failure of await close()) stopFailures.add(failure);
+					} else {
+						const endedWith = ended.kind === "handed_off" ? ended.handoff.kind : ended.reason;
+						const continues = harnessOf(req.harness, harnesses).seatFolder === "kept" && ended.sessionId !== null;
+						const reason = `${describeBlocked(kept, continues)}. The seat ended with: ${endedWith}`;
+						ended = { kind: "unpublished", reason, sessionId: ended.sessionId };
 					}
-					await options.worktrees.discardStale(seatWorktreeBase).catch(() => {});
-					if (companionBase !== null) await options.worktrees.discardStale(companionBase).catch(() => {});
 					live.delete(seatId);
-					onDone(seat, outcome ?? { kind: "aborted", reason: "ended", sessionId: seat.sessionId });
+					onDone(seat, ended, [...stopFailures]);
 				}
 			};
 
-			entry.done = supervise();
+			void supervise().finally(ended.resolve);
 			return { ok: true, value: seat };
 		},
 
-		async discardStale(agendaId) {
-			await options.worktrees.discardStale(join(options.dataDir, "worktrees", agendaId));
+		async reclaim(agendaId) {
+			return reclaimAgendaFolders({ dataDir: options.dataDir, agendaId }, options.worktrees, harnesses);
+		},
+
+		async discardAgenda(agendaId) {
+			return discardAgendaFolders({ dataDir: options.dataDir, agendaId }, options.worktrees, harnesses);
 		},
 
 		async cancelAll(reason = "conductor shutting down") {

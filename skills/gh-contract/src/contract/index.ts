@@ -1,4 +1,17 @@
 export type { CheckResult, StaleReason, StepStatus } from "../evidence/check.ts";
+export {
+  acquireClaim,
+  type Claim,
+  type ClaimHolder,
+  type ClaimOutcome,
+  clearClosedClaim,
+  conductorHolder,
+  describeClaim,
+  readClaim,
+  type ReleaseOutcome,
+  releaseClaim,
+  sameHolder,
+} from "../claim.ts";
 export { evAttach, evRun } from "../evidence/capture.ts";
 export type { ReplayOptions, ReplayReport } from "../evidence/replay.ts";
 export {

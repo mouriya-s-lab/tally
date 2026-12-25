@@ -1,6 +1,6 @@
 ---
 name: gh-contract
-description: ghc CLI：程序化读取与检查 GitHub issue/PR 内容——完整抓取（含原始意图、现场包与漂移、Session 日志）、现场包采集与发布、issue 与普通 PR 模板、issue/PR/树 lint（含发布前离线检查草稿）、证据采集与证据包、diff 审查与证据审查结论首行、合并前提与 `ghc land` 落盘。带 `ghc` 标签走完整契约检查，未打 `ghc` 标签跳过全部契约检查仅托管合并。writing-issue / writing-complex-issues / delivering-issues / writing-pr / review-pr / landing-transit 要求调用它的地方使用。
+description: ghc CLI：程序化读取与检查 GitHub issue/PR 内容——完整抓取（含原始意图、现场包与漂移、Session 日志）、中转根领取锁、现场包采集与发布、issue 与普通 PR 模板、issue/PR/树 lint（含发布前离线检查草稿）、证据采集与证据包、diff 审查与证据审查结论首行、合并前提与 `ghc land` 落盘。带 `ghc` 标签走完整契约检查，未打 `ghc` 标签跳过全部契约检查仅托管合并。writing-issue / writing-complex-issues / delivering-issues / writing-pr / review-pr / landing-transit 要求调用它的地方使用。
 disable-model-invocation: true
 ---
 
@@ -17,6 +17,7 @@ disable-model-invocation: true
 | 命令 | 何时用 |
 |---|---|
 | `ghc fetch <ref> [--checkout PATH]...` | 读任何 issue/PR 之前：一次落盘正文、comment、review、timeline、checks、图边、附件，展开契约引用；issue 还写出最近祖先的原始意图 `intent.md`，解开最近祖先的现场包并与检出比较（`scene/drift.json` 与 diff），列出 Session 日志位置（支持 `omp`/`agy`/`claude`/`codex`）；PR 同时在本地写出 `diff.patch`，需要查阅 diff hunk 引用的符号上下文时再带 `--checkout PATH`（把 PATH 置于 PR head，不存在则克隆，`origin/<base>` 同步到 base）。之后只读本地文件 |
+| `ghc claim <issue> [--show \| --takeover <锁 id> \| --release]` | 实现或收口前领取 issue 所属的中转根，与 conductor 共用一把锁；已被占用时退出 1 并报出持有者。锁是 issue 所在仓库的 `refs/tally/claim/<中转根编号>`，网页上看不到，用 `--show`、`ghc fetch` 或 `ghc radar` 查看；不会自动过期，确认持有者已结束后才 `--takeover` |
 | `ghc scene create/commit/publish` | 写 issue 前的调研：建暂存区、交入文件、上传并输出头部两行；空暂存区、私有 repo、疑似凭据时拒绝上传 |
 | `ghc template …` | 起草受管 issue（`--scene` / `--shape` / `--no-code` / `--role` / `--integration`）或普通 PR（`--pr`，无证据要求）：输出对应空模板 |
 | `ghc issue create --repo <r> --title <t> --body-file <f> [--parent <ref>] [--bug]` | 离线校验草稿后创建带 `ghc` 标签的受管 issue（传 `--parent` 挂载为 sub-issue；传 `--bug` 仅用于独立单仓 issue，同时打 `bug` 标签进入快速抢占通道） |

@@ -188,7 +188,7 @@ describe("ghc radar", () => {
       const deps: RadarDeps = {
         currentRepo: async () => APP,
         discoverReposForOwner: async () => [APP],
-        loadRepoInFlight: async () => ({ defaultBranch: "main", issues, prs }),
+        loadRepoInFlight: async () => ({ defaultBranch: "main", issues, prs, claims: [] }),
         getIssueState: async (ref) => (ref.number === 99 ? "CLOSED" : "OPEN"),
         isProcessAlive: (pid) => pid === process.pid,
       };
@@ -233,6 +233,7 @@ describe("ghc radar", () => {
         discoverReposForOwner: async () => [APP],
         loadRepoInFlight: async () => ({
           defaultBranch: "main",
+          claims: [],
           issues: [],
           prs: [
             basePr({
@@ -332,6 +333,7 @@ describe("ghc radar", () => {
         '      exit 0 ;;',
         '  esac',
         'fi',
+        'case "$2" in *git/matching-refs/tally/claim/*) echo "[]"; exit 0 ;; esac',
         'echo "unexpected gh args: $*" >&2',
         'exit 1',
       ].join("\n");

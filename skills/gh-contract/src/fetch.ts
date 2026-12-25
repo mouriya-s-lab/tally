@@ -10,6 +10,7 @@ import { type Harness, type IssueMeta, parseIssue, parseMeta, type SceneBundle, 
 import { arr, bool, field, obj, str } from "./json.ts";
 import { EnvError, graphql, run, UsageError } from "./proc.ts";
 import { type Ref, refKey, type Repo, repoKey, sameRepo } from "./ref.ts";
+import { type Claim, claimRoot, readClaim } from "./claim.ts";
 import { countDrift, type DriftCounts, driftOf, parseManifest } from "./scene.ts";
 
 const PAGE = "pageInfo { hasNextPage endCursor }";
@@ -383,6 +384,7 @@ export type FetchReport = {
   readonly sessions: readonly SessionReport[];
   readonly notes: readonly string[];
   readonly checkout: ReviewCheckout | null;
+  readonly claim: Claim | null;
 };
 
 export async function fetchWithReport(ref: Ref, outDir: string | null, checkoutPaths: readonly string[] = []): Promise<FetchReport> {
@@ -402,12 +404,17 @@ export async function fetchWithReport(ref: Ref, outDir: string | null, checkoutP
   let sessions: SessionReport[] = [];
   const notes: string[] = [];
   let checkout: ReviewCheckout | null = null;
+  let claim: Claim | null = null;
   if (kind === "Issue") {
     const checkouts = await resolveCheckouts(checkoutPaths);
     const issue = await getIssue(ref);
     core = issue;
     ghcManaged = hasGhcLabel(issue.labels);
     extras = await issueExtras(ref);
+    claim = await readClaim(claimRoot(issue)).catch((e: unknown) => {
+      notes.push(`无法读取领取锁：${e instanceof Error ? e.message : String(e)}`);
+      return null;
+    });
     if (ghcManaged) {
       contractRefs = await expandRefs(issue, join(dir, "refs"));
       const walked = await metaChain(issue);
@@ -466,6 +473,7 @@ export async function fetchWithReport(ref: Ref, outDir: string | null, checkoutP
     sessions,
     notes,
     checkout,
+    claim,
   };
 }
 

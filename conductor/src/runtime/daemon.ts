@@ -3,7 +3,9 @@ import { join } from "node:path";
 import {
 	codeRepo,
 	collectExternalDependencies,
+	conductorHolder,
 	createTickCache,
+	describeClaim,
 	hasBugLabel,
 	hasGhcLabel,
 	type IssueData,
@@ -989,6 +991,8 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 		};
 	}
 
+	const claimHolder = conductorHolder(options.dataDir);
+	let ownsClaim = false;
 	let wakeup = Promise.withResolvers<void>();
 	let stopMode: "none" | "pause" | "stop" = "none";
 	let completed = false;
@@ -2782,7 +2786,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 		};
 
 		const releaseHeldTransitLocks = async (s: AgendaState, g: TallyGraph): Promise<void> => {
-			if (s.transit.stage.kind === "done") return;
+			if (!ownsClaim || s.transit.stage.kind === "done") return;
 			try {
 				const heldPrs = await contract.openHeldTransitPrs(g);
 				if (heldPrs.length === 0) return;
@@ -2889,6 +2893,14 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 			if (graph !== null) {
 				await releaseHeldTransitLocks(state, graph);
 			}
+			if (!isPause && ownsClaim) {
+				try {
+					await contract.releaseClaim(options.rootRef, claimHolder);
+					ownsClaim = false;
+				} catch (error) {
+					await emit("claim_release_failed", message(error), rootKey);
+				}
+			}
 			state = isPause ? pauseAgenda(state, now()) : stopAgenda(state, now());
 			currentlyHeldResourceNames.clear();
 			dynamicHeldByTarget.clear();
@@ -2961,7 +2973,15 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 				tickCache = createTickCache();
 				try {
 					const loadedGraph = await contract.loadGraph(options.rootRef, tickCache);
-					if (loadedGraph.lintErrors.length === 0 && loadedGraph.rootState !== "CLOSED") {
+					const claimErrors: string[] = [];
+					if (!options.once && loadedGraph.rootState !== "CLOSED") {
+						const outcome = await contract.acquireClaim(options.rootRef, claimHolder);
+						ownsClaim = outcome.kind === "acquired" || outcome.kind === "already";
+						if (outcome.kind === "acquired") await emit("claim_acquired", describeClaim(outcome.claim), loadedGraph.rootKey);
+						if (outcome.kind === "held") claimErrors.push(`已被占用：${describeClaim(outcome.claim)}`);
+						if (outcome.kind === "changed") throw new Error(`claim on ${rootKey} changed while acquiring it`);
+					}
+					if (claimErrors.length === 0 && loadedGraph.lintErrors.length === 0 && loadedGraph.rootState !== "CLOSED") {
 						await resolveExternalDeps(loadedGraph, state, tickCache);
 					}
 					let rootMetaResources: readonly string[] = [];
@@ -3044,8 +3064,9 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 							),
 						);
 					}
+					const addedErrors = [...claimErrors, ...configErrors];
 					const effectiveGraph: TallyGraph =
-						configErrors.length > 0 ? { ...loadedGraph, lintErrors: [...loadedGraph.lintErrors, ...configErrors] } : loadedGraph;
+						addedErrors.length > 0 ? { ...loadedGraph, lintErrors: [...loadedGraph.lintErrors, ...addedErrors] } : loadedGraph;
 					graph = effectiveGraph;
 					needInitialSync = false;
 					needGraphReload = false;
@@ -3690,6 +3711,11 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 				if (stopMode !== "none") return await handleStopOrPause();
 				if (s.status === "completed") {
 					currentlyHeldResourceNames.clear();
+					try {
+						await contract.clearClosedClaim(options.rootRef);
+					} catch (error) {
+						await emit("claim_release_failed", message(error), rootKey);
+					}
 					await emit("daemon_completed", `agenda ${rootKey} completed`);
 					completed = true;
 					terminalHistory = { state: s, outcome: "completed", reason: null };

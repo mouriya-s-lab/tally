@@ -2,6 +2,7 @@
 
 ## 1. 中转分支
 
+- 建分支或接续已有分支前，本会话已用 `ghc claim <issue>` 持有该中转根；平铺的一批独立 issue 逐个领取，已被占用的跳过并报告。
 - 每个顶层 issue（单个 issue 或树根）在代码所在的每个 repo 有一条中转分支 `tree/<owner>-<repo>-<编号>`：树内 child 用树根的 owner、repo 与编号，单个 issue 用它自己的。不存在时从该 repo 默认分支最新提交建并推送。
 - 所有交付 PR 的 base 都是中转分支，从不直接合入默认分支；中转分支到默认分支只经 `../../landing-transit/SKILL.md`。
 - 平铺的一批独立 issue 各有各的中转分支，互不等待。

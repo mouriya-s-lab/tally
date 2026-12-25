@@ -146,6 +146,8 @@ beforeAll(async () => {
   });
   issueBin = fakeGh("gh-issue", {
     repository: {
+      id: "R_1",
+      defaultBranchRef: null,
       issueOrPullRequest: { __typename: "Issue" },
       issue: {
         id: "I_3",

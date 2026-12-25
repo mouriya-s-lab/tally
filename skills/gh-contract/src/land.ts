@@ -41,6 +41,7 @@ import {
   pushWithLease,
   unmergedFiles,
 } from "./git.ts";
+import { clearClosedClaim } from "./claim.ts";
 import { codeRepo } from "./issue.ts";
 import { formatDiagnostic } from "./lint.ts";
 import { assessUnlabeledPrMergeReady, prMergeReady, TREE_DEPS, type TreeDeps, treeStatus } from "./merge.ts";
@@ -978,6 +979,11 @@ export async function landCommand(
         },
         deps,
       );
+  if (opts.tree && outcome.kind === "merged") {
+    await clearClosedClaim(ref).catch((e: unknown) => {
+      deps.log(`WARN  领取锁未清除（${e instanceof Error ? e.message : String(e)}）：重跑 ghc claim ${refKey(ref)} --release\n`);
+    });
+  }
   const warnings = events.filter((e) => e.startsWith("WARN "));
   const errors = events.filter((e) => e.startsWith("ERROR "));
   const lastStage = [...events].reverse().find((e) => !e.startsWith("WARN ") && !e.startsWith("ERROR ") && !e.startsWith("冲突\t"));

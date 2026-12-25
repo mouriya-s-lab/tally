@@ -1,8 +1,13 @@
 import {
+	acquireClaim,
 	assessItem,
 	assessTransit,
 	beginTransitTransaction,
+	type Claim,
+	type ClaimHolder,
+	type ClaimOutcome,
 	type CreateChildIssueInput,
+	clearClosedClaim,
 	createChildIssue,
 	createManagedIssue,
 	createPrLightProbeCache,
@@ -41,9 +46,12 @@ import {
 	prQueueWatchRest,
 	publishTargetEvidence,
 	type Ref,
+	type ReleaseOutcome,
 	type ReplayOptions,
 	type ReplayReport,
 	type Repo,
+	readClaim,
+	releaseClaim,
 	releaseTransitTransaction,
 	replayTargetEvidence,
 	type SyncedTreePrCloses,
@@ -58,6 +66,10 @@ import {
 
 export type TallyContractPort = {
 	loadGraph(rootRef: Ref, cache?: TickCache): Promise<TallyGraph>;
+	readClaim(root: Ref): Promise<Claim | null>;
+	acquireClaim(root: Ref, holder: ClaimHolder): Promise<ClaimOutcome>;
+	releaseClaim(root: Ref, holder: ClaimHolder): Promise<ReleaseOutcome>;
+	clearClosedClaim(root: Ref): Promise<ReleaseOutcome>;
 	getIssue(ref: Ref): Promise<IssueData>;
 	issueState(ref: Ref): Promise<"OPEN" | "CLOSED">;
 	assessItem(node: TallyNodeSpec, knownPr?: Ref | null, cache?: TickCache): Promise<ItemAssessment>;
@@ -104,6 +116,10 @@ export function createLiveTallyContractPort(): TallyContractPort {
 	const prLightCache = createPrLightProbeCache();
 	return {
 		loadGraph: (rootRef, cache) => loadTallyGraph(rootRef, undefined, cache),
+		readClaim: (root) => readClaim(root),
+		acquireClaim: (root, holder) => acquireClaim(root, holder),
+		releaseClaim: (root, holder) => releaseClaim(root, holder),
+		clearClosedClaim: (root) => clearClosedClaim(root),
 		getIssue: (ref) => getIssue(ref),
 		issueState: (ref) => issueState(ref),
 		assessItem: (node, knownPr, cache) => assessItem(node, knownPr, undefined, cache),

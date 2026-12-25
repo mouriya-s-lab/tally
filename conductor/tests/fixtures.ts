@@ -190,6 +190,10 @@ export function contract(over: Partial<TallyContractPort>): TallyContractPort {
 	};
 	return {
 		loadGraph: unexpected("loadGraph"),
+		readClaim: async () => null,
+		acquireClaim: async (root, holder) => ({ kind: "acquired", claim: { root, id: P1, holder, claimedAt: "2026-12-01T00:00:00Z" } }),
+		releaseClaim: async () => ({ kind: "none" }),
+		clearClosedClaim: async () => ({ kind: "none" }),
 		getIssue: async (r) => issueData(r),
 		issueState: async () => "OPEN",
 		assessItem: unexpected("assessItem"),

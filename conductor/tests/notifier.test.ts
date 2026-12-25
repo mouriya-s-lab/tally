@@ -540,6 +540,7 @@ describe("serveLauncher resident alert monitor", () => {
 			openManagedIssues: 2,
 			openManagedPrs: 2,
 			activeConductorRoots: [],
+			claims: [],
 			anomalies: [
 				{
 					kind: "conflicting_pr",
@@ -648,6 +649,7 @@ describe("serveLauncher resident alert monitor", () => {
 					openManagedIssues: 0,
 					openManagedPrs: 0,
 					activeConductorRoots: [],
+					claims: [],
 					anomalies: [],
 				};
 			},

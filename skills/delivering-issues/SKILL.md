@@ -16,9 +16,11 @@ description: 实现与交付 issue 的场景路由：先 ghc fetch 核对实时�
 | 实现或审查中遇到结果不成立、本层无入口或跨单元设计缺口 | [contract-gap.md](references/contract-gap.md) |
 | 中转根的交付 PR 全部合入中转分支 | `../landing-transit/SKILL.md` |
 
+实现或收口前先运行 `ghc claim <issue>` 领取它的中转根（树内 child 归到树根，一个中转根同一时刻只有一个会话处理）：退出 1 表示已被其他会话或 conductor 占用，报告持有者并停止，不建分支、不开 PR；派给子代理的切片由领取的会话负责，子代理不领取。conductor 席位不领取，锁由 conductor 持有。
+
 ## 共用底线
 
-- **权威状态在 GitHub 与 git**：本地计划只作索引，压缩或换会话后重新按实时状态校准；接手旧分支前确认原会话已结束，推送被拒不强推。
+- **权威状态在 GitHub 与 git**：本地计划只作索引，压缩或换会话后重新按实时状态校准；接手旧分支前确认原会话已结束，再用 `ghc claim <issue> --takeover <锁 id>` 接管，推送被拒不强推；放弃处理时运行 `ghc claim <issue> --release`，落盘成功时由 `ghc land <中转根> --tree` 清除。
 - **标签准入**：本流程面向带 `ghc` 标签的受管 issue 与交付 PR（交付 PR 创建时必须带 `--label ghc`）；未打 `ghc` 标签的普通 PR 跳过全部 `ghc` 契约检查、无证据要求，直接走 `../writing-pr/references/plain.md` 并经 `ghc land <PR>` 托管合并（普通紧急热修 PR 打 `bug` 标签后跑 `ghc land <PR>` 同享 `merge-queue` Tier-0 抢占通道）。
 - **两段分工**：交付 PR 阶段只管实现与 diff 审查，不采证据、不等 CI、不发证据包；CI 转绿、采证与证据审查只在中转分支上做一次。落盘只经 `ghc land`；`PASS` 后暴露的任何新缺陷一律另开新 issue 和 PR。
 - **运行时跨仓新 bug 严禁挂 sub-issue**：`sub-issue` 是共享同一中转分支与有序 2PL 合并队列锁的事务成员边，仅在建树期由 `../writing-complex-issues/SKILL.md` 规划多仓拓扑（`owner`/`跟随`/`迁移`/`总体验收`/`发现成组`）；交付期间发现**其他仓库**（单 issue 根的非本仓，或计划树的计划仓库集合之外的仓库）的新 bug 时，**严禁跨仓挂为当前 issue/树的 sub-issue**。

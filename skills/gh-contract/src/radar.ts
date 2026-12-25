@@ -1,6 +1,7 @@
 import { readdir, readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { type Claim, listClaims } from "./claim.ts";
 import { checkoutAt } from "./git.ts";
 import {
   type CheckState,
@@ -38,6 +39,7 @@ export type RadarReport = {
   readonly openManagedIssues: number;
   readonly openManagedPrs: number;
   readonly activeConductorRoots: readonly string[];
+  readonly claims: readonly Claim[];
   readonly anomalies: readonly RadarAnomaly[];
 };
 
@@ -94,6 +96,7 @@ export type RepoInFlightSnapshot = {
   readonly defaultBranch: string;
   readonly issues: readonly RadarIssueSnapshot[];
   readonly prs: readonly RadarPrSnapshot[];
+  readonly claims: readonly Claim[];
 };
 
 export type RadarDeps = {
@@ -525,6 +528,7 @@ function parseRadarRollupChecks(nodes: readonly unknown[]): readonly RadarCheckS
 
 async function loadRepoInFlightLive(repo: Repo): Promise<RepoInFlightSnapshot> {
   let defaultBranch = "main";
+  let hasCommits = false;
   const issues: RadarIssueSnapshot[] = [];
   let issueCursor: string | null = null;
   for (;;) {
@@ -536,6 +540,7 @@ async function loadRepoInFlightLive(repo: Repo): Promise<RepoInFlightSnapshot> {
     if (repoObj === null) throw new EnvError(`repository ${repoKey(repo)} not found`);
     const defRef = objOrNull(field(repoObj, "defaultBranchRef"), "defaultBranchRef");
     if (defRef !== null) defaultBranch = str(field(defRef, "name"), "defaultBranchRef.name");
+    hasCommits = defRef !== null;
     const conn = obj(field(repoObj, "issues"), "issues");
     for (const raw of arr(field(conn, "nodes"), "issues.nodes")) {
       const n = obj(raw, "issue");
@@ -643,7 +648,7 @@ async function loadRepoInFlightLive(repo: Repo): Promise<RepoInFlightSnapshot> {
     if (prCursor === null) break;
   }
 
-  return { defaultBranch, issues, prs };
+  return { defaultBranch, issues, prs, claims: hasCommits ? await listClaims(repo) : [] };
 }
 
 const LIVE_RADAR_DEPS: RadarDeps = {
@@ -910,6 +915,7 @@ export async function scanInFlightRadar(
     openManagedIssues: allOpenIssues.length,
     openManagedPrs: allOpenManagedPrs.length,
     activeConductorRoots,
+    claims: snapshots.flatMap((snap) => snap.claims),
     anomalies,
   };
 }

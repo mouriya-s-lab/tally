@@ -4,6 +4,8 @@ import { dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
 	collectExternalDependencies,
+	conductorHolder,
+	describeClaim,
 	hasBugLabel,
 	issueState,
 	loadTallyGraph,
@@ -12,6 +14,7 @@ import {
 	type Ref,
 	refKey,
 	repoKey,
+	sameHolder,
 	type TallyGraph,
 } from "../../../skills/gh-contract/src/contract/index.ts";
 import { applyMetaToLaunch, launchToCliArgs, mergeAgendaLaunch, parseIssueConductorMeta } from "../domain/issue-meta.ts";
@@ -304,7 +307,10 @@ export async function haltAgenda(options: {
 	readonly force: boolean;
 	readonly graceMs: number;
 	readonly releaseLocks?: boolean;
-	readonly contract?: Pick<TallyContractPort, "loadGraph" | "openHeldTransitPrs" | "releaseTransitTransaction">;
+	readonly contract?: Pick<
+		TallyContractPort,
+		"loadGraph" | "openHeldTransitPrs" | "releaseTransitTransaction" | "readClaim" | "releaseClaim"
+	>;
 }): Promise<HaltOutcome> {
 	const rootKey = refKey(options.ref);
 	const agendaId = agendaIdForRef(options.ref);
@@ -316,6 +322,26 @@ export async function haltAgenda(options: {
 		return { kind: "not_found", rootKey };
 	}
 	const targetStatus = options.mode === "pause" ? "paused" : "stopped";
+	const contract = options.contract ?? createLiveTallyContractPort();
+	const claimHolder = conductorHolder(options.dataDir);
+	const releaseAgendaClaim = async (): Promise<void> => {
+		try {
+			const outcome = await contract.releaseClaim(options.ref, claimHolder);
+			if (outcome.kind === "released") {
+				await appendAgendaEvent(options.dataDir, agendaId, {
+					kind: "claim_released",
+					target: rootKey,
+					detail: describeClaim(outcome.claim),
+				});
+			}
+		} catch (error) {
+			await appendAgendaEvent(options.dataDir, agendaId, {
+				kind: "claim_release_failed",
+				target: rootKey,
+				detail: error instanceof Error ? error.message : String(error),
+			});
+		}
+	};
 	const stopSeats = async (): Promise<readonly string[]> => {
 		const worktrees = createWorktreeManager(`${options.dataDir}/repos`);
 		const scope = { dataDir: options.dataDir, agendaId };
@@ -332,7 +358,10 @@ export async function haltAgenda(options: {
 		if (!lock.ok) return { kind: "already", status: targetStatus, rootKey, stopFailures: [] };
 		try {
 			const stopFailures = await stopSeats();
-			if (options.mode === "stop") await saveAgendaState(options.dataDir, forgetConversations(beforeState));
+			if (options.mode === "stop") {
+				await saveAgendaState(options.dataDir, forgetConversations(beforeState));
+				await releaseAgendaClaim();
+			}
 			return { kind: "already", status: targetStatus, rootKey, stopFailures };
 		} finally {
 			await lock.value.release();
@@ -389,9 +418,9 @@ export async function haltAgenda(options: {
 					(options.releaseLocks === true || (releaseLocks && loaded.value.status !== targetStatus));
 				if (shouldReleaseLocks) {
 					try {
-						const contract = options.contract ?? createLiveTallyContractPort();
-						const graph = await contract.loadGraph(options.ref);
-						const heldPrs = await contract.openHeldTransitPrs(graph);
+						const claim = await contract.readClaim(options.ref);
+						const heldElsewhere = claim !== null && !sameHolder(claim.holder, claimHolder);
+						const heldPrs = heldElsewhere ? [] : await contract.openHeldTransitPrs(await contract.loadGraph(options.ref));
 						if (heldPrs.length > 0) {
 							await contract.releaseTransitTransaction(heldPrs);
 							await appendAgendaEvent(options.dataDir, agendaId, {
@@ -430,6 +459,7 @@ export async function haltAgenda(options: {
 				} else if (options.mode === "stop") {
 					await saveAgendaState(options.dataDir, forgetConversations(loaded.value));
 				}
+				if (options.mode === "stop") await releaseAgendaClaim();
 			}
 		} finally {
 			await lock.value.release();

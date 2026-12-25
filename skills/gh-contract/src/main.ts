@@ -2,6 +2,7 @@
 // `ghc ev run` exits with the observed command's status instead.
 
 import { join } from "node:path";
+import { type ClaimAction, claimCommand, describeClaim } from "./claim.ts";
 import { evAttach, evRun } from "./evidence/capture.ts";
 import { evPlan } from "./evidence/plan.ts";
 import { evCheck, evPublish, resolvePublishTarget, type Target } from "./evidence/publish.ts";
@@ -39,6 +40,8 @@ const HELP = `ghc — GitHub issue/PR 内容契约
   ghc fetch <ref> [--out DIR] [--checkout PATH]... [--json]
                                               完整抓取 issue/PR 到本地（默认 /tmp/ghc/<owner>-<repo>-<N>）；
                                               PR 同步保存 diff.patch，issue 还取回原始意图、现场包（解包并对比检出的差异）和 Session 日志位置
+  ghc claim <issue> [--show | --takeover <锁 id> | --release] [--json]
+                                              领取中转根（子 issue 归到树根）；已被他人占用时退出 1 并报出持有者
   ghc scene create <name> --repo owner/repo [--json]
                                               新建现场包暂存区（调查时用）
   ghc scene commit <name> <path>... [--json]  把调查用到的文件/目录存入暂存区（同仓库同路径后者覆盖）
@@ -171,6 +174,9 @@ const SUBCOMMAND_HELP: Readonly<Record<string, string>> = {
   fetch: `用法：ghc fetch <ref> [--out DIR] [--checkout PATH]... [--json]
 完整抓取 issue/PR 到本地（默认 /tmp/ghc/<owner>-<repo>-<N>）；PR 同步写出 diff.patch，issue 还写出原始意图 intent.md、展开现场包与 drift、列出 Session 日志。
 issue 的 --checkout 是现场包对比用的已有检出（可多个）；PR 只接受一个 --checkout：路径不存在时克隆该仓库，已有检出须属于同一仓库且已跟踪文件无未提交改动，随后抓取 PR head 与 base，HEAD 切到 PR head（游离），origin/<base> 同步到 base。`,
+  claim: `用法：ghc claim <issue> [--show | --takeover <锁 id> | --release] [--json]
+领取 issue 所属的中转根（树根，或独立 issue 自身），同一时刻只有一个持有者；本会话已持有时退出 0，被他人占用时退出 1 并报出持有者与锁 id。
+--show：只查看持有者。--takeover：确认原持有者已结束后接管，锁 id 必须仍是当前值。--release：释放本会话持有的锁；issue 已关闭时可清除任何遗留锁。`,
   scene: `用法：
   ghc scene create <name> --repo owner/repo [--json]
   ghc scene commit <name> <path>... [--json]
@@ -428,11 +434,24 @@ async function main(argv: readonly string[], json: boolean): Promise<number> {
         if (!report.ghcManaged) {
           process.stderr.write("  未打 ghc 标签：不做契约检查，ghc 仅托管合并（普通 PR 模板：ghc template --pr）\n");
         }
+        if (report.claim !== null) process.stderr.write(`  领取：${describeClaim(report.claim)}\n`);
         for (const l of sceneLines(report)) process.stderr.write(`  ${l}\n`);
         for (const w of warnings) process.stderr.write(`WARN  ${w}\n`);
         for (const s of nextSteps) process.stderr.write(`下一步：${s}\n`);
       }
       return 0;
+    }
+    case "claim": {
+      const f = parseFlags(tailArgs(sub, rest), ["--takeover"], ["--show", "--release"]);
+      ensureMaxPositional(f, 1, "claim");
+      const expected = one(f, "--takeover");
+      const actions: ClaimAction[] = [
+        ...(f.bools.has("--show") ? [{ kind: "show" } as const] : []),
+        ...(f.bools.has("--release") ? [{ kind: "release" } as const] : []),
+        ...(expected !== null ? [{ kind: "takeover", expected } as const] : []),
+      ];
+      if (actions.length > 1) throw new UsageError("--show、--takeover 与 --release 只能选一个");
+      return claimCommand(parseRefArg(f.positional[0], "issue"), actions[0] ?? { kind: "acquire" }, json);
     }
     case "scene": {
       const f = parseFlags(rest, ["--repo"], []);
@@ -887,6 +906,7 @@ function emitRadarOutput(report: RadarReport, failOnStall: boolean, json: boolea
   if (report.activeConductorRoots.length > 0) {
     process.stdout.write(`活跃本地 conductor：${report.activeConductorRoots.join(", ")}\n`);
   }
+  for (const c of report.claims) process.stdout.write(`领取：${describeClaim(c)}\n`);
   for (const a of report.anomalies) {
     const age = a.ageMinutes === null ? "-" : `${a.ageMinutes}m`;
     process.stdout.write(`[${a.kind}]\t${a.ref}\t${age}\t${a.summary}\t${a.url}\n`);

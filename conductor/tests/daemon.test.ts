@@ -1972,6 +1972,10 @@ const res = await runAgendaDaemon({
 						},
 						review: { kind: "failed", verdictText: "FAIL@Gate2", verdictUrl: "https://github.com/acme/app/pull/12#c1", gate: 2, verdict: { kind: "fail", gate: 2 } },
 					},
+		readClaim: async () => null,
+		acquireClaim: async (root, holder) => ({ kind: "acquired", claim: { root, id: "1".repeat(40), holder, claimedAt: "2026-12-01T00:00:00Z" } }),
+		releaseClaim: async () => ({ kind: "none" }),
+		clearClosedClaim: async () => ({ kind: "none" }),
 		assessTransit: async () => ({ kind: "closed" }),
 		createChildIssue: async () => { throw new Error("unused"); },
 		openDeliveryPr: async () => { throw new Error("unused"); },
@@ -2747,6 +2751,7 @@ describe("seat supervision", () => {
 			},
 		});
 		const cliReleased: string[] = [];
+		let claimReleases = 0;
 		const halted = await haltAgenda({
 			dataDir: r2.dataDir,
 			ref: tree.root,
@@ -2755,6 +2760,11 @@ describe("seat supervision", () => {
 			graceMs: 500,
 			contract: {
 				loadGraph: async () => tree,
+				readClaim: async () => null,
+				releaseClaim: async () => {
+					claimReleases += 1;
+					return { kind: "none" };
+				},
 				openHeldTransitPrs: async () => [ref(30)],
 				releaseTransitTransaction: async (prs) => {
 					cliReleased.push(...prs.map(refKey));
@@ -2763,8 +2773,37 @@ describe("seat supervision", () => {
 		});
 		expect(halted.kind).toBe("stopped");
 		expect(cliReleased).toEqual(["acme/app#30"]);
+		expect(claimReleases).toBe(1);
 		const after = await loadAgendaState(r2.dataDir, agendaIdForRef(tree.root));
 		expect(after.ok && after.value?.status).toBe("stopped");
+	}, 60_000);
+
+	test("a root claimed by someone else blocks the daemon and stop, without touching the holder's merge-queue locks or claim", async () => {
+		const r = rig("claimed-elsewhere", "submit");
+		const tree = treeGraph([child(2)], null);
+		const claim = {
+			root: tree.root,
+			id: P1,
+			holder: { kind: "agent", host: "h", harness: "omp", session: "other-session" },
+			claimedAt: "2026-12-01T00:00:00Z",
+		} as const;
+		const port = contract({
+			loadGraph: async () => tree,
+			assessItem: async () => ({ kind: "needs_implementation", pr: null, reason: "还没有 PR" }),
+			acquireClaim: async () => ({ kind: "held", claim }),
+			readClaim: async () => claim,
+			releaseClaim: async () => ({ kind: "held", claim }),
+			openHeldTransitPrs: async () => [ref(30)],
+		});
+		const result = await run(r, tree.root, port);
+		expect(result.exitCode).toBe(1);
+		expect(result.state.status).toBe("blocked");
+		expect(result.state.graphErrors.join()).toContain("other-session");
+		expect(result.events.some((e) => e.kind === "seat_launched" || e.kind.startsWith("transit_locks"))).toBe(false);
+
+		await haltAgenda({ dataDir: r.dataDir, ref: tree.root, mode: "stop", force: true, graceMs: 500, contract: port });
+		const events = await readAgendaEvents(r.dataDir, agendaIdForRef(tree.root));
+		expect(events.some((e) => e.kind.startsWith("transit_locks") || e.kind === "claim_released")).toBe(false);
 	}, 60_000);
 
 	test("seatContext omits duplicated body and spec body/comments for deliver, review, acceptance, and conflict_fix while keeping live fields and preserving ci_fix body", async () => {

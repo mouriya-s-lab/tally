@@ -512,6 +512,8 @@ describe("P0-2a: SIGUSR1 pause and default haltAgenda pause release held transit
 			graceMs: 500,
 			contract: {
 				loadGraph: async () => graph,
+				readClaim: async () => null,
+				releaseClaim: async () => ({ kind: "none" }),
 				openHeldTransitPrs: async () => [ref(221)],
 				releaseTransitTransaction: async (prs) => {
 					released.push(...prs.map(refKey));

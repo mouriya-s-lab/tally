@@ -7,6 +7,8 @@ description: 中转分支收口路由：中转根（单个 issue 或 Issue 树�
 
 接 `../delivering-issues/SKILL.md`：中转根的交付 PR 已全部经 diff 审查合入中转分支 `tree/<owner>-<repo>-<编号>`；中转根是单个 issue 自身或树根。本阶段把标签驱动合并队列（`mouriya-devops/merge-queue`）当作默认分支的串行事务锁，按全局仓库有序两阶段锁（Ordered 2PL）推进，前一步没完成不做下一步（由 `conductor/` 驱动时，`conflict_fix` 席位在持锁状态下解决中转分支冲突、`ci_fix` 席位做 CI 修复、`acceptance` 席位做采证、`review` 席位做证据审查，开中转 PR、有序开启/释放队列事务、回放与发布证据包、`ghc land --tree` 租约续期与突发提交/落盘及 `waiting_merge_queue` 等待由 daemon 执行）：
 
+开始前运行 `ghc claim <中转根>`：退出 1 表示由其他会话或 conductor 持有，报告持有者并停止；中转根落盘后锁由 `ghc land <中转根> --tree` 清除。
+
 | 步骤 | 完成判据 | 细则 |
 |---|---|---|
 | 1. 开中转 PR 并按全序取锁对齐 | 每个涉及的 repo 有一个带 `ghc` 的 open 中转 PR，`ghc lint <中转 PR>` 退出 0；常规标签队列仓库已按规范小写名升序依次拿到 `merge-queue: processing` + `merge-queue: preparing` 事务锁、完成自动 rebase 或锁内解冲突，且 `behind_by == 0`、可合并缓存已稳定；单仓独立 `bug` 根跳过 `preparing` 取锁，直接无锁进入步骤 2 | 下节模板与队列事务 |

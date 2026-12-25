@@ -10,7 +10,6 @@ import { haltAgenda } from "../src/runtime/cli.ts";
 import { runAgendaDaemon } from "../src/runtime/daemon.ts";
 import {
 	type AgendaHistoryRecord,
-	classifyTerminalBlockedOutcome,
 	computeDurationsFromEvents,
 	extractAgendaTokens,
 	formatConductorStatsText,
@@ -20,6 +19,7 @@ import {
 	recordAgendaHistory,
 	summarizeConductorHistory,
 } from "../src/runtime/history.ts";
+import { enqueuePoolEntry } from "../src/runtime/pool.ts";
 import { type AgendaEvent, agendaDir, agendaIdForRef, saveAgendaState, sessionAgendaDir, worktreeAgendaDir } from "../src/runtime/store.ts";
 import { contract, node, prSnap, ref, standaloneGraph } from "./fixtures.ts";
 
@@ -263,38 +263,11 @@ describe("conductor history ledger & stats", () => {
 		expect(formatConductorStatsText(summarizeConductorHistory(history))).toContain("  acme/app#11: App Server of seat 1 left running\n");
 	});
 
-	test("terminal blocked, awaiting_human, and stopped outcomes archive while non-terminal paused and waiting_external_deps do not", async () => {
+	test("a stopped agenda archives while paused and waiting_external_deps do not", async () => {
 		const dir = join(root, "terminal-outcomes");
 		const dataDir = join(dir, "data");
 
-		const blockedRef = ref(21);
-		const blockedGraph = standaloneGraph(node(21), ["missing section"]);
-		const blockedRes = await runAgendaDaemon({
-			rootRef: blockedRef,
-			dataDir,
-			policy: fastPolicy,
-			contract: contract({ loadGraph: async () => blockedGraph }),
-			seatHost: makeFakeSeatHost(dataDir, () => ({ kind: "aborted", reason: "unused", sessionId: null })),
-		});
-		expect(blockedRes.ok).toBe(true);
-		if (blockedRes.ok) expect(blockedRes.value.exitCode).toBe(1);
-
-		const humanRef = ref(22);
-		const humanSpec = node(22);
-		const humanGraph = standaloneGraph(humanSpec);
-		const humanRes = await runAgendaDaemon({
-			rootRef: humanRef,
-			dataDir,
-			policy: { ...fastPolicy, autoLand: false },
-			contract: contract({
-				loadGraph: async () => humanGraph,
-				assessItem: async () => ({ kind: "ready_to_land", pr: prSnap(220) }),
-			}),
-			seatHost: makeFakeSeatHost(dataDir, () => ({ kind: "aborted", reason: "unused", sessionId: null })),
-		});
-		expect(humanRes.ok).toBe(true);
-		if (humanRes.ok) expect(humanRes.value.exitCode).toBe(1);
-
+		await enqueuePoolEntry({ dataDir, reference: "acme/app#999" });
 		const extRef = ref(23);
 		const extSpec = node(23, { dependsOn: [ref(999)] });
 		const extGraph = standaloneGraph(extSpec);
@@ -338,14 +311,8 @@ describe("conductor history ledger & stats", () => {
 		expect(stoppedOutcome.kind).toBe("stopped");
 
 		const history = await loadAgendaHistory(dataDir);
-		expect(history.map((r) => ({ rootKey: r.rootKey, outcome: r.outcome }))).toEqual([
-			{ rootKey: "acme/app#21", outcome: "blocked" },
-			{ rootKey: "acme/app#22", outcome: "awaiting_human" },
-			{ rootKey: "acme/app#25", outcome: "stopped" },
-		]);
-		expect(history[0]?.reason).toContain("missing section");
-		expect(history[1]?.reason).toContain("autoLand=false");
-		expect(history[2]?.reason).toContain("stopped");
+		expect(history.map((r) => ({ rootKey: r.rootKey, outcome: r.outcome }))).toEqual([{ rootKey: "acme/app#25", outcome: "stopped" }]);
+		expect(history[0]?.reason).toContain("stopped");
 	});
 
 	test("daemon SIGTERM archives stopped history while SIGUSR1 pause does not", async () => {
@@ -771,7 +738,7 @@ describe("conductor history ledger & stats", () => {
 		expect(JSON.parse(lsRes.stdout)).toEqual([]);
 	});
 
-	test("parseSinceOption, summarizeConductorHistory, classifyTerminalBlockedOutcome, and formatConductorStatsText handle edge cases", () => {
+	test("parseSinceOption, summarizeConductorHistory, and formatConductorStatsText handle edge cases", () => {
 		const now = 1_735_000_000_000;
 		const d7 = parseSinceOption("7d", now);
 		expect(d7).toEqual({ ok: true, value: now - 7 * 86_400_000 });
@@ -786,18 +753,5 @@ describe("conductor history ledger & stats", () => {
 		expect(empty.completionRate).toBeNull();
 		expect(empty.wallClockMs).toEqual({ totalMs: 0, medianMs: null, p90Ms: null });
 		expect(formatConductorStatsText(empty)).toContain("No archived agenda history records matched.");
-
-		const base = initPendingAgenda("acme__app__50", "acme/app#50", now, EMPTY_LAUNCH);
-		const awaiting: AgendaState = {
-			...base,
-			transit: { ...base.transit, stage: { kind: "awaiting_human", reason: "needs sign-off" } },
-		};
-		expect(classifyTerminalBlockedOutcome(awaiting)).toEqual({ outcome: "awaiting_human", reason: "needs sign-off" });
-
-		const mixed: AgendaState = {
-			...awaiting,
-			graphErrors: ["invalid body"],
-		};
-		expect(classifyTerminalBlockedOutcome(mixed)).toEqual({ outcome: "blocked", reason: "invalid body" });
 	});
 });

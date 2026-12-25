@@ -61,6 +61,7 @@ import {
 	type TickCache,
 	type TransitAssessment,
 	type TreeLandOutcome,
+	takeOverClaim,
 	type Verdict,
 } from "../../../skills/gh-contract/src/contract/index.ts";
 
@@ -68,6 +69,7 @@ export type TallyContractPort = {
 	loadGraph(rootRef: Ref, cache?: TickCache): Promise<TallyGraph>;
 	readClaim(root: Ref): Promise<Claim | null>;
 	acquireClaim(root: Ref, holder: ClaimHolder): Promise<ClaimOutcome>;
+	takeOverClaim(root: Ref, holder: ClaimHolder, expected: string): Promise<ClaimOutcome>;
 	releaseClaim(root: Ref, holder: ClaimHolder): Promise<ReleaseOutcome>;
 	clearClosedClaim(root: Ref): Promise<ReleaseOutcome>;
 	getIssue(ref: Ref): Promise<IssueData>;
@@ -118,6 +120,7 @@ export function createLiveTallyContractPort(): TallyContractPort {
 		loadGraph: (rootRef, cache) => loadTallyGraph(rootRef, undefined, cache),
 		readClaim: (root) => readClaim(root),
 		acquireClaim: (root, holder) => acquireClaim(root, holder),
+		takeOverClaim: (root, holder, expected) => takeOverClaim(root, holder, expected),
 		releaseClaim: (root, holder) => releaseClaim(root, holder),
 		clearClosedClaim: (root) => clearClosedClaim(root),
 		getIssue: (ref) => getIssue(ref),

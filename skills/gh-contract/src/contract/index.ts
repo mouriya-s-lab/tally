@@ -11,6 +11,7 @@ export {
   type ReleaseOutcome,
   releaseClaim,
   sameHolder,
+  takeOverClaim,
 } from "../claim.ts";
 export { evAttach, evRun } from "../evidence/capture.ts";
 export type { ReplayOptions, ReplayReport } from "../evidence/replay.ts";

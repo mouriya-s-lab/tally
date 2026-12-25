@@ -1,7 +1,7 @@
 import { appendFile, mkdir, open, readdir, readFile } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { parseRef, parseRepo, repoKey } from "../../../skills/gh-contract/src/contract/index.ts";
-import type { AgendaState, Millis, Result, SeatRole } from "../domain/types.ts";
+import { type AgendaState, type Millis, type Result, SEAT_ROLES, type SeatRole } from "../domain/types.ts";
 import { lockExclusive } from "../ports/flock.ts";
 import { type AgendaEvent, historyFilePath, historyLockFilePath, readAllAgendaEvents, sessionAgendaDir } from "./store.ts";
 
@@ -103,7 +103,6 @@ export type ConductorHistorySummary = {
 	readonly records: readonly AgendaHistoryRecord[];
 };
 
-const SEAT_ROLES: readonly SeatRole[] = ["deliver", "review", "ci_fix", "conflict_fix", "acceptance"];
 const OUTCOMES: readonly AgendaHistoryOutcome[] = ["completed", "blocked", "awaiting_human", "stopped"];
 const QUEUE_AND_CI_STAGES = new Set<string>(["waiting_ci", "waiting_merge_queue", "beginning_queue_transaction"]);
 const TERMINAL_OR_PAUSE_EVENTS = new Set<string>([
@@ -152,44 +151,6 @@ function roundCost(value: number): number {
 
 function historyDedupKey(agendaId: string, outcome: AgendaHistoryOutcome, finishedAt: Millis): string {
 	return `${agendaId}\0${outcome}\0${finishedAt}`;
-}
-
-export function classifyTerminalBlockedOutcome(state: AgendaState): {
-	readonly outcome: "blocked" | "awaiting_human";
-	readonly reason: string | null;
-} {
-	const blockedReasons: string[] = [];
-	const awaitingHumanReasons: string[] = [];
-
-	if (state.graphErrors.length > 0) {
-		blockedReasons.push(state.graphErrors.join("；"));
-	}
-	for (const item of Object.values(state.items)) {
-		if (item.stage.kind === "blocked") {
-			blockedReasons.push(`${item.key}: ${item.stage.reason}`);
-		} else if (item.stage.kind === "awaiting_human") {
-			awaitingHumanReasons.push(`${item.key}: ${item.stage.reason}`);
-		}
-	}
-	if (state.transit.stage.kind === "blocked") {
-		blockedReasons.push(state.transit.stage.reason);
-	} else if (state.transit.stage.kind === "awaiting_human") {
-		awaitingHumanReasons.push(state.transit.stage.reason);
-	}
-
-	if (awaitingHumanReasons.length > 0 && blockedReasons.length === 0) {
-		return { outcome: "awaiting_human", reason: awaitingHumanReasons.join("；") };
-	}
-	if (blockedReasons.length > 0) {
-		return { outcome: "blocked", reason: blockedReasons.join("；") };
-	}
-	const fallback =
-		state.transit.lastError ??
-		Object.values(state.items)
-			.map((i) => i.lastError)
-			.find((e): e is string => e !== null && e.trim() !== "") ??
-		"blocked with no runnable work";
-	return { outcome: "blocked", reason: fallback };
 }
 
 export function collectAgendaRepos(state: AgendaState, knownRepos?: readonly string[]): readonly string[] {

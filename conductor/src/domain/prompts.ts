@@ -9,6 +9,8 @@ export type PromptKind = SeatRole | "evidence_review";
 
 function promptFilename(kind: PromptKind): string {
 	switch (kind) {
+		case "lead":
+			return "lead.md";
 		case "deliver":
 			return "deliver.md";
 		case "review":

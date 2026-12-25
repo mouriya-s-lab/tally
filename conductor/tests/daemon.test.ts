@@ -29,7 +29,7 @@ import type { TallyContractPort } from "../src/ports/tally-contract.ts";
 import { createWorktreeManager, type WorktreeManager } from "../src/ports/worktrees.ts";
 import { haltAgenda, resumeAgendas, spawnDetachedConductor } from "../src/runtime/cli.ts";
 import { runAgendaDaemon } from "../src/runtime/daemon.ts";
-import { enqueuePoolEntry, loadPoolState, reconcilePool, savePoolState, tryClaimOrDeferResources } from "../src/runtime/pool.ts";
+import { enqueuePoolEntry, loadPoolState, savePoolState, tryClaimOrDeferResources } from "../src/runtime/pool.ts";
 import {
 	type AgendaEvent,
 	acquireAgendaLock,
@@ -54,6 +54,7 @@ import {
 	node,
 	ompConfigDir,
 	P1,
+	pauseAtProblem,
 	prSnap,
 	ref,
 	repo,
@@ -177,7 +178,13 @@ function rig(name: string, scenario: FakeScenario): Rig {
 	};
 }
 
-async function run(r: Rig, rootRef: TallyNodeSpec["ref"], port: TallyContractPort, seatHost: SeatHost = r.seatHost()) {
+async function run(
+	r: Rig,
+	rootRef: TallyNodeSpec["ref"],
+	port: TallyContractPort,
+	seatHost: SeatHost = r.seatHost(),
+	atProblem: (event: AgendaEvent) => void = pauseAtProblem,
+) {
 	const events: AgendaEvent[] = [];
 	const res = await runAgendaDaemon({
 		rootRef,
@@ -186,7 +193,10 @@ async function run(r: Rig, rootRef: TallyNodeSpec["ref"], port: TallyContractPor
 		contract: port,
 		seatHost,
 		log: () => {},
-		onEvent: (ev) => events.push(ev),
+		onEvent: (ev) => {
+			events.push(ev);
+			atProblem(ev);
+		},
 	});
 	if (!res.ok) throw new Error(res.error);
 	if (res.value.state.status === "completed") {
@@ -311,7 +321,7 @@ describe("agenda daemon with real git, store, seat host and an omp rpc peer", ()
 			assessItem: async () => ({ kind: "needs_implementation", pr: null, reason: "还没有 PR" }),
 		});
 		const result = await run(r, spec.ref, port);
-		expect(result.exitCode).toBe(1);
+		expect(result.exitCode).toBe(0);
 		expect(result.state.items[spec.key]?.stage.kind).toBe("blocked");
 		expect(r.entries().filter((e) => e.role === "deliver")).toHaveLength(policy.maxRunsWithoutProgress);
 	}, 60_000);
@@ -491,7 +501,7 @@ describe("agenda daemon with real git, store, seat host and an omp rpc peer", ()
 		expect(begunEvent?.detail).toBe("acme/app#30");
 	}, 60_000);
 
-	test("conflicting multi-repo transit releases held queue locks, emits transit_locks_released, and exits blocked", async () => {
+	test("conflicting multi-repo transit releases held queue locks, emits transit_locks_released, and becomes a problem", async () => {
 		const r = rig("transit-release-locks", "submit");
 		const libRepo = { owner: "acme", name: "lib" };
 		const libPr = { repo: libRepo, number: 31 };
@@ -513,10 +523,10 @@ describe("agenda daemon with real git, store, seat host and an omp rpc peer", ()
 			openHeldTransitPrs: async () => (locksHeld ? [ref(30), libPr] : []),
 		});
 		const result = await run(r, tree.root, port);
-		expect(result.exitCode).toBe(1);
-		expect(result.state.status).toBe("blocked");
+		expect(result.exitCode).toBe(0);
+		expect(result.state.status).toBe("paused");
 		expect(result.state.transit.stage).toEqual({
-			kind: "awaiting_human",
+			kind: "blocked",
 			reason: "acme/app#30: mergeable = CONFLICTING",
 		});
 		expect(released).toEqual(["acme/app#30", "acme/lib#31"]);
@@ -525,7 +535,7 @@ describe("agenda daemon with real git, store, seat host and an omp rpc peer", ()
 		expect(releasedEvent?.detail).toBe("acme/app#30, acme/lib#31");
 	}, 60_000);
 
-	test("seat_escalated during transit releases held merge-queue locks, preserves ghc, and emits transit_locks_released before daemon_blocked", async () => {
+	test("seat_escalated during transit releases held merge-queue locks, preserves ghc, and emits transit_locks_released before the lead takes over", async () => {
 		const r = rig("transit-seat-escalated-locks", "escalate");
 		r.pushBranch("tree/acme-app-1", "transit.txt");
 		const libRepo = { owner: "acme", name: "lib" };
@@ -582,9 +592,9 @@ describe("agenda daemon with real git, store, seat host and an omp rpc peer", ()
 			},
 		});
 		const result = await run(r, tree.root, port);
-		expect(result.exitCode).toBe(1);
+		expect(result.exitCode).toBe(0);
 		expect(result.state.version).toBe(3);
-		expect(result.state.status).toBe("blocked");
+		expect(result.state.status).toBe("paused");
 		expect(result.state.transit.stage.kind).toBe("blocked");
 		expect(released).toEqual(["acme/app#30", "acme/lib#31"]);
 		expect([...(labels.get("acme/app#30") ?? [])]).toEqual([GHC_LABEL]);
@@ -592,7 +602,7 @@ describe("agenda daemon with real git, store, seat host and an omp rpc peer", ()
 		const kinds = result.events.map((e) => e.kind);
 		const escalatedIdx = kinds.indexOf("seat_escalated");
 		const releasedIdx = kinds.indexOf("transit_locks_released");
-		const blockedIdx = kinds.indexOf("daemon_blocked");
+		const blockedIdx = kinds.indexOf("daemon_paused");
 		expect(escalatedIdx).toBeGreaterThanOrEqual(0);
 		expect(releasedIdx).toBeGreaterThan(escalatedIdx);
 		expect(blockedIdx).toBeGreaterThan(releasedIdx);
@@ -600,11 +610,11 @@ describe("agenda daemon with real git, store, seat host and an omp rpc peer", ()
 		expect(releasedEvent?.target).toBe("transit:acme/app#1");
 		expect(releasedEvent?.detail).toBe("acme/app#30, acme/lib#31");
 		const persisted = await loadAgendaState(r.dataDir, agendaIdForRef(tree.root));
-		expect(persisted.ok && persisted.value?.status).toBe("blocked");
+		expect(persisted.ok && persisted.value?.status).toBe("paused");
 		expect(persisted.ok && persisted.value?.version).toBe(3);
 	}, 60_000);
 
-	test("wait_stalled during waiting_merge_queue releases held merge-queue locks and emits transit_locks_released before daemon_blocked", async () => {
+	test("wait_stalled during waiting_merge_queue releases held merge-queue locks and emits transit_locks_released before the lead takes over", async () => {
 		const r = rig("wait-stall-mq-release-locks", "submit");
 		const tree = treeGraph([child(2)], null);
 		const stallPolicy: ConductorPolicy = { ...policy, waitStallTimeoutSeconds: 60, queueWaitStallTimeoutSeconds: 60 };
@@ -638,19 +648,22 @@ describe("agenda daemon with real git, store, seat host and an omp rpc peer", ()
 			seatHost: r.seatHost(),
 			now: () => clock,
 			log: () => {},
-			onEvent: (ev) => events.push(ev),
+			onEvent: (ev) => {
+				events.push(ev);
+				pauseAtProblem(ev);
+			},
 		});
 		expect(res.ok).toBe(true);
 		if (!res.ok) return;
-		expect(res.value.exitCode).toBe(1);
-		expect(res.value.state.status).toBe("blocked");
+		expect(res.value.exitCode).toBe(0);
+		expect(res.value.state.status).toBe("paused");
 		expect(res.value.state.transit.stage.kind).toBe("blocked");
 		expect(released).toEqual(["acme/app#30"]);
 		expect([...prLabels]).toEqual([GHC_LABEL]);
 		const kinds = events.map((e) => e.kind);
 		const stalledIdx = kinds.indexOf("wait_stalled");
 		const releasedIdx = kinds.indexOf("transit_locks_released");
-		const blockedIdx = kinds.indexOf("daemon_blocked");
+		const blockedIdx = kinds.indexOf("daemon_paused");
 		expect(stalledIdx).toBeGreaterThanOrEqual(0);
 		expect(releasedIdx).toBeGreaterThan(stalledIdx);
 		expect(blockedIdx).toBeGreaterThan(releasedIdx);
@@ -661,24 +674,19 @@ describe("agenda daemon with real git, store, seat host and an omp rpc peer", ()
 	test("waiting_items blocked releases held uncommitted transit locks so child fix failures never leak locks", async () => {
 		const r = rig("waiting-items-release", "escalate");
 		const tree = treeGraph([child(2)], null);
-		let probeCalls = 0;
 		const released: string[] = [];
 		const port = contract({
 			loadGraph: async () => tree,
 			assessItem: async () => ({ kind: "needs_implementation", pr: null, reason: "还没有 PR" }),
-			openHeldTransitPrs: async () => {
-				probeCalls += 1;
-				return [ref(30)];
-			},
+			openHeldTransitPrs: async () => (released.length === 0 ? [ref(30)] : []),
 			releaseTransitTransaction: async (prs) => {
 				released.push(...prs.map(refKey));
 			},
 		});
 		const result = await run(r, tree.root, port);
-		expect(result.exitCode).toBe(1);
-		expect(result.state.status).toBe("blocked");
+		expect(result.exitCode).toBe(0);
+		expect(result.state.status).toBe("paused");
 		expect(result.state.transit.stage.kind).toBe("waiting_items");
-		expect(probeCalls).toBe(1);
 		expect(released).toEqual(["acme/app#30"]);
 		expect(result.events.some((e) => e.kind === "transit_locks_released" && e.detail === "acme/app#30")).toBe(true);
 	}, 60_000);
@@ -713,8 +721,8 @@ describe("agenda daemon with real git, store, seat host and an omp rpc peer", ()
 			},
 		});
 		const first = await run(r, tree.root, firstPort);
-		expect(first.exitCode).toBe(1);
-		expect(first.state.status).toBe("blocked");
+		expect(first.exitCode).toBe(0);
+		expect(first.state.status).toBe("paused");
 		expect(released).toEqual(["acme/app#30"]);
 		expect([...prLabels]).toEqual([GHC_LABEL]);
 
@@ -763,7 +771,7 @@ describe("agenda daemon with real git, store, seat host and an omp rpc peer", ()
 		expect(begunEvent?.detail).toBe("acme/app#30");
 	}, 60_000);
 
-	test("lock release failure on blocked exit emits transit_locks_release_failed without losing persisted blocked state", async () => {
+	test("lock release failure at a problem emits transit_locks_release_failed without losing the persisted problem", async () => {
 		const r = rig("transit-lock-release-error", "escalate");
 		r.pushBranch("tree/acme-app-1", "transit.txt");
 		const acceptance = child(4, { kind: "integration", composed: [ref(2)] });
@@ -784,17 +792,17 @@ describe("agenda daemon with real git, store, seat host and an omp rpc peer", ()
 			},
 		});
 		const result = await run(r, tree.root, port);
-		expect(result.exitCode).toBe(1);
-		expect(result.state.status).toBe("blocked");
+		expect(result.exitCode).toBe(0);
+		expect(result.state.status).toBe("paused");
 		expect(result.state.transit.stage.kind).toBe("blocked");
 		expect(result.events.some((e) => e.kind === "transit_locks_released")).toBe(false);
 		const failedIdx = result.events.findIndex((e) => e.kind === "transit_locks_release_failed");
-		const blockedIdx = result.events.findIndex((e) => e.kind === "daemon_blocked");
+		const blockedIdx = result.events.findIndex((e) => e.kind === "daemon_paused");
 		expect(failedIdx).toBeGreaterThanOrEqual(0);
 		expect(blockedIdx).toBeGreaterThan(failedIdx);
 		expect(result.events[failedIdx]?.detail).toContain("HTTP 502 Bad Gateway");
 		const persisted = await loadAgendaState(r.dataDir, agendaIdForRef(tree.root));
-		expect(persisted.ok && persisted.value?.status).toBe("blocked");
+		expect(persisted.ok && persisted.value?.status).toBe("paused");
 		expect(persisted.ok && persisted.value?.version).toBe(3);
 	}, 60_000);
 
@@ -835,7 +843,7 @@ describe("agenda daemon with real git, store, seat host and an omp rpc peer", ()
 		expect(syncedEvent?.detail).toBe("acme/app#30 (+acme/app#21)");
 	}, 60_000);
 
-	test("stalled waiting_merge_queue emits wait_stalled, blocks the agenda, and preserves lastProgressAt separately from poll updatedAt", async () => {
+	test("stalled waiting_merge_queue emits wait_stalled, becomes a problem, and preserves lastProgressAt separately from poll updatedAt", async () => {
 		const r = rig("wait-stall-mq", "submit");
 		const tree = treeGraph([child(2)], null);
 		const stallPolicy: ConductorPolicy = { ...policy, waitStallTimeoutSeconds: 60, queueWaitStallTimeoutSeconds: 60 };
@@ -870,13 +878,16 @@ describe("agenda daemon with real git, store, seat host and an omp rpc peer", ()
 			seatHost: r.seatHost(),
 			now: () => clock,
 			log: () => {},
-			onEvent: (ev) => events.push(ev),
+			onEvent: (ev) => {
+				events.push(ev);
+				pauseAtProblem(ev);
+			},
 		});
 		expect(res.ok).toBe(true);
 		if (!res.ok) return;
-		expect(res.value.exitCode).toBe(1);
+		expect(res.value.exitCode).toBe(0);
 		expect(res.value.state.version).toBe(3);
-		expect(res.value.state.status).toBe("blocked");
+		expect(res.value.state.status).toBe("paused");
 		expect(res.value.state.transit.stage.kind).toBe("blocked");
 		expect(summaryDuringWait).not.toBeNull();
 		expect(summaryDuringWait!.lastProgressAt).toBe(1_000_000);
@@ -896,14 +907,14 @@ describe("agenda daemon with real git, store, seat host and an omp rpc peer", ()
 		const lsRows = JSON.parse(lsJson.stdout.toString()) as { rootKey: string; lastProgressAt: number; status: string }[];
 		expect(lsRows).toHaveLength(1);
 		expect(lsRows[0]?.rootKey).toBe("acme/app#1");
-		expect(lsRows[0]?.status).toBe("blocked");
+		expect(lsRows[0]?.status).toBe("paused");
 		expect(typeof lsRows[0]?.lastProgressAt).toBe("number");
 
 		const statusJson = Bun.spawnSync([process.execPath, cliPath, "status", "acme/app#1", "--json"], { env });
 		expect(statusJson.exitCode).toBe(0);
 		const statusOut = JSON.parse(statusJson.stdout.toString()) as { lastProgressAt: number; state: { version: number; status: string } };
 		expect(statusOut.state.version).toBe(3);
-		expect(statusOut.state.status).toBe("blocked");
+		expect(statusOut.state.status).toBe("paused");
 		expect(statusOut.lastProgressAt).toBe(lsRows[0]!.lastProgressAt);
 
 		const lsText = Bun.spawnSync([process.execPath, cliPath, "ls"], { env });
@@ -936,7 +947,10 @@ describe("agenda daemon with real git, store, seat host and an omp rpc peer", ()
 			seatHost: r.seatHost(),
 			now: () => clock,
 			log: () => {},
-			onEvent: (ev) => events.push(ev),
+			onEvent: (ev) => {
+				events.push(ev);
+				pauseAtProblem(ev);
+			},
 		});
 		expect(res.ok).toBe(true);
 		if (!res.ok) return;
@@ -1028,12 +1042,12 @@ describe("agenda daemon with real git, store, seat host and an omp rpc peer", ()
 			assessTransit: async (): Promise<TransitAssessment> => ({ kind: "ci_failed", head, failedChecks: ["check"], prs: [ref(30)] }),
 		});
 		const result = await run(r, spec.ref, port);
-		expect(result.exitCode).toBe(1);
+		expect(result.exitCode).toBe(0);
 		expect(result.state.transit.stage.kind).toBe("blocked");
 		expect(r.entries().filter((e) => e.role === "ci_fix")).toHaveLength(policy.maxRunsWithoutProgress);
 	}, 60_000);
 
-	test("a transit that is still red on a new head after every fix stops for a human at maxCiFixCycles distinct heads", async () => {
+	test("a transit that is still red on a new head after every fix becomes a problem at maxCiFixCycles distinct heads", async () => {
 		const r = rig("ci-fix-new-heads", "submit");
 		const port = contract({
 			loadGraph: async () => graph,
@@ -1046,10 +1060,10 @@ describe("agenda daemon with real git, store, seat host and an omp rpc peer", ()
 			}),
 		});
 		const result = await run(r, spec.ref, port);
-		expect(result.exitCode).toBe(1);
+		expect(result.exitCode).toBe(0);
 		const stage = result.state.transit.stage;
-		expect(stage.kind).toBe("awaiting_human");
-		if (stage.kind === "awaiting_human") expect(stage.reason).toContain("check");
+		expect(stage.kind).toBe("blocked");
+		if (stage.kind === "blocked") expect(stage.reason).toContain("check");
 		expect(r.entries().filter((e) => e.role === "ci_fix")).toHaveLength(policy.maxCiFixCycles - 1);
 	}, 60_000);
 
@@ -1060,7 +1074,7 @@ describe("agenda daemon with real git, store, seat host and an omp rpc peer", ()
 			assessItem: async () => ({ kind: "needs_implementation", pr: null, reason: "还没有 PR" }),
 		});
 		const result = await run(r, spec.ref, port, r.seatHost(join(r.dir, "missing-omp")));
-		expect(result.exitCode).toBe(1);
+		expect(result.exitCode).toBe(0);
 		expect(result.events.filter((e) => e.kind === "seat_launch_failed")).toHaveLength(policy.maxRunsWithoutProgress);
 		const seatDir = join(r.dataDir, "worktrees", agendaIdForRef(spec.ref));
 		expect(existsSync(seatDir) ? readdirSync(seatDir) : []).toEqual([]);
@@ -1078,7 +1092,7 @@ describe("agenda daemon with real git, store, seat host and an omp rpc peer", ()
 			},
 		});
 		const result = await run(r, spec.ref, port);
-		expect(result.exitCode).toBe(1);
+		expect(result.exitCode).toBe(0);
 		expect(lands).toBe(policy.maxRunsWithoutProgress);
 		expect(result.state.items[spec.key]?.stage.kind).toBe("blocked");
 	}, 60_000);
@@ -1095,21 +1109,21 @@ describe("agenda daemon with real git, store, seat host and an omp rpc peer", ()
 			},
 		});
 		const result = await run(r, spec.ref, port);
-		expect(result.exitCode).toBe(1);
+		expect(result.exitCode).toBe(0);
 		expect(r.entries().filter((e) => e.role === "deliver")).toHaveLength(1);
 		expect(r.entries()[0]?.brief).toContain("src/app.ts");
 		expect(lands).toBe(policy.maxRunsWithoutProgress + 1);
 		expect(result.state.items[spec.key]?.stage.kind).toBe("blocked");
 	}, 60_000);
 
-	test("issue lint errors stop the agenda before any seat starts", async () => {
+	test("issue lint errors are a problem before any seat starts", async () => {
 		const r = rig("lint-errors", "submit");
 		const port = contract({
 			loadGraph: async () => standaloneGraph(spec, ["结果 1 没有声明面"]),
 			assessItem: async () => ({ kind: "needs_implementation", pr: null, reason: "还没有 PR" }),
 		});
 		const result = await run(r, spec.ref, port);
-		expect(result.exitCode).toBe(1);
+		expect(result.exitCode).toBe(0);
 		expect(result.state.graphErrors).toEqual(["结果 1 没有声明面"]);
 		expect(r.entries()).toEqual([]);
 	}, 60_000);
@@ -1472,12 +1486,15 @@ describe("agenda daemon with real git, store, seat host and an omp rpc peer", ()
 			seatHost: r.seatHost(),
 			now: () => clock,
 			log: () => {},
-			onEvent: (ev) => events.push(ev),
+			onEvent: (ev) => {
+				events.push(ev);
+				pauseAtProblem(ev);
+			},
 		});
 		expect(res.ok).toBe(true);
 		if (!res.ok) return;
-		expect(res.value.exitCode).toBe(1);
-		expect(res.value.state.status).toBe("blocked");
+		expect(res.value.exitCode).toBe(0);
+		expect(res.value.state.status).toBe("paused");
 		expect(loadGraphCalls).toBe(1);
 		expect(assessItemCalls).toBe(1);
 		expect(labelChecks).toBe(3);
@@ -1560,7 +1577,10 @@ describe("agenda daemon with real git, store, seat host and an omp rpc peer", ()
 			rateLimitBaseBackoffMs: 20,
 			rateLimitMaxBackoffMs: 80,
 			log: () => {},
-			onEvent: (ev) => events.push(ev),
+			onEvent: (ev) => {
+				events.push(ev);
+				pauseAtProblem(ev);
+			},
 		});
 		expect(res.ok).toBe(true);
 		if (!res.ok) return;
@@ -1605,7 +1625,7 @@ describe("work of a writing seat that cannot be pushed", () => {
 		await saveAgendaState(r.dataDir, initAgenda(agendaId, graph, Date.now()));
 
 		const blocked = await run(r, spec.ref, contract({ loadGraph: async () => graph, assessItem: unfinished }));
-		expect(blocked.exitCode).toBe(1);
+		expect(blocked.exitCode).toBe(0);
 		expect(r.entries()).toEqual([]);
 		expect(blocked.state.items[spec.key]?.stage).toMatchObject({ kind: "blocked", reason: expect.stringContaining(left.value.path) });
 		const events = blocked.events.filter((e) => e.kind === "seat_unpublished");
@@ -1650,7 +1670,7 @@ describe("work of a writing seat that cannot be pushed", () => {
 		expect(blocked.events.filter((e) => e.kind === "seat_unpublished").map((e) => e.target)).toEqual(["acme/app#3"]);
 	});
 
-	test("a tree that completes with work that cannot be pushed notifies, keeps its state, and is cleaned up once the work was pushed by hand", async () => {
+	test("a tree that completes with work that cannot be pushed notifies, stays open, and completes once the work was pushed", async () => {
 		const r = rig("completed-unpublished", "submit");
 		const agendaId = agendaIdForRef(spec.ref);
 		const folder = join(r.dataDir, "seats", agendaId, "seat-1");
@@ -1673,46 +1693,18 @@ describe("work of a writing seat that cannot be pushed", () => {
 			},
 			assessTransit: closed,
 		});
-		await enqueuePoolEntry({ dataDir: r.dataDir, reference: spec.key });
-		const finished = await runAgendaDaemon({
-			rootRef: spec.ref,
-			dataDir: r.dataDir,
-			policy,
-			contract: port,
-			seatHost: r.seatHost(),
-			log: () => {},
-		});
-		expect(finished.ok && finished.value.state.status).toBe("completed");
+		const held = await run(r, spec.ref, port);
+		expect(held.state.status).toBe("paused");
 		const alerts = (await readAgendaEvents(r.dataDir, agendaId)).filter((e) => e.kind === "seat_unpublished");
 		expect(alerts.map((e) => e.detail)).toEqual([expect.stringContaining("secret scanning found a token")]);
 		expect(alerts[0]?.detail).toContain(checkout);
-
-		const spawned: string[] = [];
-		const reconcile = async () => {
-			const res = await reconcilePool({
-				dataDir: r.dataDir,
-				spawn: async ({ reference }) => {
-					spawned.push(reference);
-					return { kind: "started", pid: 1, logPath: "" };
-				},
-				pause: async () => {},
-				isIssueClosed: async () => false,
-			});
-			if (!res.ok) throw new Error(res.error);
-			return res.value.actions;
-		};
-		expect(await reconcile()).toMatchObject([{ kind: "removed", rootKey: spec.key, reason: "completed" }]);
-		expect(await reconcile()).toEqual([]);
-		const kept = await loadAgendaState(r.dataDir, agendaId);
-		expect(kept.ok && kept.value?.status).toBe("completed");
 		expect(readFileSync(join(checkout, "draft.txt"), "utf8")).toBe("draft\n");
 
 		rmSync(hook);
 		git(checkout, "push", "--quiet", "origin", `HEAD:refs/heads/${branch}`);
-		expect(await reconcile()).toEqual([]);
+		await saveAgendaState(r.dataDir, retryAgenda(held.state, Date.now()));
+		expect((await run(r, spec.ref, port)).state.status).toBe("completed");
 		expect(existsSync(folder)).toBe(false);
-		expect(existsSync(agendaDir(r.dataDir, agendaId))).toBe(false);
-		expect(spawned).toEqual([]);
 	});
 
 	test("a seat that ends with work the daemon cannot push blocks its task, and a retry lets it continue before any review", async () => {
@@ -1739,7 +1731,10 @@ describe("work of a writing seat that cannot be pushed", () => {
 				contract: contract({ loadGraph: async () => graph, assessItem, assessTransit: closed }),
 				seatHost: r.seatHost(r.ompBin, 30_000, s.runtime),
 				log: () => {},
-				onEvent: (ev) => events.push(ev),
+				onEvent: (ev) => {
+					events.push(ev);
+					pauseAtProblem(ev);
+				},
 			});
 			if (!res.ok) throw new Error(res.error);
 			return res.value.state;
@@ -2733,7 +2728,10 @@ describe("seat supervision", () => {
 			contract: port,
 			seatHost: r.seatHost(),
 			log: () => {},
-			onEvent: (ev) => events.push(ev),
+			onEvent: (ev) => {
+				events.push(ev);
+				pauseAtProblem(ev);
+			},
 		});
 		expect(res.ok).toBe(true);
 		if (!res.ok) return;
@@ -2778,7 +2776,7 @@ describe("seat supervision", () => {
 		expect(after.ok && after.value?.status).toBe("stopped");
 	}, 60_000);
 
-	test("a root claimed by someone else blocks the daemon and stop, without touching the holder's merge-queue locks or claim", async () => {
+	test("a root claimed by someone else gets no seat, and stop leaves the holder's merge-queue locks and claim alone", async () => {
 		const r = rig("claimed-elsewhere", "submit");
 		const tree = treeGraph([child(2)], null);
 		const claim = {
@@ -2795,10 +2793,11 @@ describe("seat supervision", () => {
 			releaseClaim: async () => ({ kind: "held", claim }),
 			openHeldTransitPrs: async () => [ref(30)],
 		});
-		const result = await run(r, tree.root, port);
-		expect(result.exitCode).toBe(1);
-		expect(result.state.status).toBe("blocked");
-		expect(result.state.graphErrors.join()).toContain("other-session");
+		const result = await run(r, tree.root, port, r.seatHost(), (ev) => {
+			if (ev.kind === "claim_held") process.emit("SIGUSR1");
+		});
+		expect(result.state.status).toBe("paused");
+		expect(result.events.find((e) => e.kind === "claim_held")?.detail).toContain("other-session");
 		expect(result.events.some((e) => e.kind === "seat_launched" || e.kind.startsWith("transit_locks"))).toBe(false);
 
 		await haltAgenda({ dataDir: r.dataDir, ref: tree.root, mode: "stop", force: true, graceMs: 500, contract: port });
@@ -3212,6 +3211,7 @@ describe("seat supervision", () => {
 		let rootAssessItemCalls = 0;
 		let rootAssessTransitCalls = 0;
 		const rootReleased: string[] = [];
+		await enqueuePoolEntry({ dataDir: rRoot.dataDir, reference: refKey(extRoot) });
 		const rootRes = await run(
 			rRoot,
 			rootTree.root,
@@ -3240,7 +3240,7 @@ describe("seat supervision", () => {
 		expect(rootRes.state.waitingOn).toEqual(["acme/upstream#101"]);
 		expect(rootRes.state.transit.stage.kind).toBe("waiting_external_deps");
 		expect(rootRes.state.items["acme/app#2"]?.stage.kind).toBe("waiting_external_deps");
-		expect(rootStateCalls).toEqual(["acme/upstream#101"]);
+		expect(new Set(rootStateCalls)).toEqual(new Set(["acme/upstream#101"]));
 		expect(rootAssessItemCalls).toBe(0);
 		expect(rootAssessTransitCalls).toBe(0);
 		expect(rootReleased).toEqual(["acme/app#30"]);
@@ -3257,6 +3257,7 @@ describe("seat supervision", () => {
 		const itemStateCalls: string[] = [];
 		const assessedItems: string[] = [];
 		let itemAssessTransitCalls = 0;
+		await enqueuePoolEntry({ dataDir: rItem.dataDir, reference: refKey(extItem) });
 		const itemRes = await run(
 			rItem,
 			itemTree.root,
@@ -3282,7 +3283,7 @@ describe("seat supervision", () => {
 		expect(itemRes.state.items[cBlocked.key]?.stage.kind).toBe("waiting_external_deps");
 		expect(itemRes.state.items[cFree.key]?.stage.kind).toBe("merged_to_transit");
 		expect(assessedItems).toEqual([cFree.key]);
-		expect(itemStateCalls).toEqual(["acme/upstream#102"]);
+		expect(new Set(itemStateCalls)).toEqual(new Set(["acme/upstream#102"]));
 		expect(itemAssessTransitCalls).toBe(0);
 		expect(itemRes.events.some((e) => e.kind === "daemon_waiting_external_deps")).toBe(true);
 
@@ -3293,6 +3294,7 @@ describe("seat supervision", () => {
 		const intStateCalls: string[] = [];
 		let intAssessTransitCalls = 0;
 		let beginLockCalls = 0;
+		await enqueuePoolEntry({ dataDir: rInt.dataDir, reference: refKey(extInt) });
 		const intRes = await run(
 			rInt,
 			intTree.root,
@@ -3317,7 +3319,7 @@ describe("seat supervision", () => {
 		expect(intRes.state.waitingOn).toEqual(["acme/upstream#103"]);
 		expect(intRes.state.items[cDone.key]?.stage.kind).toBe("merged_to_transit");
 		expect(intRes.state.transit.stage.kind).toBe("waiting_external_deps");
-		expect(intStateCalls).toEqual(["acme/upstream#103"]);
+		expect(new Set(intStateCalls)).toEqual(new Set(["acme/upstream#103"]));
 		expect(intAssessTransitCalls).toBe(0);
 		expect(beginLockCalls).toBe(0);
 		const intWaitEv = intRes.events.find((e) => e.kind === "daemon_waiting_external_deps");
@@ -3457,6 +3459,7 @@ for await (const chunk of Bun.stdin.stream()) {
 			},
 		});
 
+		await enqueuePoolEntry({ dataDir: r.dataDir, reference: "acme/upstream#77" });
 		const result = await run(r, tree.root, port, r.seatHost(customOmp));
 		expect(result.exitCode).toBe(0);
 		expect(result.state.status).toBe("waiting_external_deps");
@@ -3504,6 +3507,7 @@ for await (const chunk of Bun.stdin.stream()) {
 				return issueData(target, { state: "CLOSED" });
 			},
 		});
+		await enqueuePoolEntry({ dataDir: rDeliver.dataDir, reference: "acme/upstream#77" });
 		const deliverRes = await run(rDeliver, deliverTree.root, deliverPort, rDeliver.seatHost(customOmp));
 		expect(deliverRes.exitCode).toBe(0);
 		expect(deliverRes.state.status).toBe("waiting_external_deps");
@@ -3610,7 +3614,7 @@ for await (const chunk of Bun.stdin.stream()) {
 		}
 	}, 60_000);
 
-	test("an already-CLOSED root with lintErrors completes cleanly on startup and post-land_transit reload without graph_invalid or daemon_blocked", async () => {
+	test("an already-CLOSED root with lintErrors completes cleanly on startup and post-land_transit reload without opening a problem", async () => {
 		const rStartup = rig("closed-root-startup-lint", "submit");
 		const closedTree: TallyGraph = {
 			...treeGraph(
@@ -3630,8 +3634,7 @@ for await (const chunk of Bun.stdin.stream()) {
 		expect(startupRes.state.transit.stage).toEqual({ kind: "done" });
 		expect(startupRes.state.items["acme/app#2"]?.stage).toEqual({ kind: "done" });
 		expect(startupRes.state.items["acme/app#5"]?.stage).toEqual({ kind: "done" });
-		expect(startupRes.events.some((e) => e.kind === "graph_invalid")).toBe(false);
-		expect(startupRes.events.some((e) => e.kind === "daemon_blocked")).toBe(false);
+		expect(startupRes.events.some((e) => e.kind === "problem_opened")).toBe(false);
 		expect(startupRes.events.some((e) => e.kind === "daemon_completed")).toBe(true);
 
 		const rPostLand = rig("closed-root-postland-lint", "submit");
@@ -3666,8 +3669,7 @@ for await (const chunk of Bun.stdin.stream()) {
 		expect(postLandRes.state.transit.stage).toEqual({ kind: "done" });
 		expect(postLandRes.state.items["acme/app#2"]?.stage).toEqual({ kind: "done" });
 		expect(postLandRes.state.items["acme/app#5"]?.stage).toEqual({ kind: "done" });
-		expect(postLandRes.events.some((e) => e.kind === "graph_invalid")).toBe(false);
-		expect(postLandRes.events.some((e) => e.kind === "daemon_blocked")).toBe(false);
+		expect(postLandRes.events.some((e) => e.kind === "problem_opened")).toBe(false);
 		expect(postLandRes.events.some((e) => e.kind === "daemon_completed")).toBe(true);
 	}, 60_000);
 
@@ -4282,6 +4284,7 @@ for await (const chunk of Bun.stdin.stream()) {
 		const closedUpstreams = new Set<string>(["acme/other#22"]);
 		const queried1: string[] = [];
 		let transitAssessed1 = 0;
+		await enqueuePoolEntry({ dataDir: rTransit.dataDir, reference: "acme/other#23" });
 		const restart1 = await run(
 			rTransit,
 			spec.ref,
@@ -4301,7 +4304,7 @@ for await (const chunk of Bun.stdin.stream()) {
 		);
 		expect(restart1.exitCode).toBe(0);
 		expect(restart1.state.status).toBe("waiting_external_deps");
-		expect(queried1.sort()).toEqual(["acme/other#22", "acme/other#23"]);
+		expect(new Set(queried1)).toEqual(new Set(["acme/other#22", "acme/other#23"]));
 		expect(restart1.state.waitingOn).toEqual(["acme/other#23"]);
 		expect(restart1.state.transit.stage).toEqual({
 			kind: "waiting_external_deps",
@@ -4528,12 +4531,15 @@ for await (const chunk of Bun.stdin.stream()) {
 			seatHost: r.seatHost(bin),
 			launch: { ...EMPTY_LAUNCH, workspace: "/tmp/ws", env: { BASE_ENV: "yes" } },
 			log: () => {},
-			onEvent: (ev) => events.push(ev),
+			onEvent: (ev) => {
+				events.push(ev);
+				pauseAtProblem(ev);
+			},
 		});
 		expect(res.ok).toBe(true);
 		if (!res.ok) throw new Error(res.error);
 		expect(res.value.exitCode).toBe(0);
-		expect(res.value.state.status).toBe("waiting_external_deps");
+		expect(events.filter((e) => e.kind === "problem_opened").map((e) => e.detail)).toEqual([expect.stringContaining("acme/unmanaged#91")]);
 		expect(promotedRefs).toEqual(["acme/other#88", "acme/other#89"]);
 		expect(
 			events
@@ -5126,7 +5132,7 @@ for await (const chunk of Bun.stdin.stream()) {
 		}
 	}, 60_000);
 
-	test("soft warnings (dynamic_findings_warning, repeated_repo_rework_warning, resource_hold_warning) and hard circuit breaker release 2PL locks to awaiting_human and recover cleanly on retry", async () => {
+	test("soft warnings (dynamic_findings_warning, repeated_repo_rework_warning, resource_hold_warning) and hard circuit breaker release 2PL locks, open a problem, and recover cleanly on retry", async () => {
 		const writeAccFindingOmp = (dir: string, fileName: string, counterFile: string): string => {
 			const bin = join(dir, fileName);
 			writeFileSync(
@@ -5318,13 +5324,16 @@ for await (const chunk of Bun.stdin.stream()) {
 				return clock;
 			},
 			log: () => {},
-			onEvent: (ev) => events.push(ev),
+			onEvent: (ev) => {
+				events.push(ev);
+				pauseAtProblem(ev);
+			},
 		});
 		expect(firstRun.ok).toBe(true);
 		if (!firstRun.ok) throw new Error(firstRun.error);
-		expect(firstRun.value.exitCode).toBe(1);
-		expect(firstRun.value.state.status).toBe("blocked");
-		expect(firstRun.value.state.transit.stage.kind).toBe("awaiting_human");
+		expect(firstRun.value.exitCode).toBe(0);
+		expect(firstRun.value.state.status).toBe("paused");
+		expect(firstRun.value.state.transit.stage.kind).toBe("blocked");
 		expect(firstRun.value.state.transit.acceptanceCycles).toBe(2);
 		expect(firstRun.value.state.transit.dynamicFindings).toBe(2);
 		expect(firstRun.value.state.transit.dynamicFindingsByRepo).toEqual({ "acme/app": 2 });

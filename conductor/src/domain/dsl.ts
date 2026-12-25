@@ -1,6 +1,15 @@
 import { DEFAULT_HARNESS, harnessOf, parseHarnessSpec } from "../harness/index.ts";
 import { asRecord, optionalString } from "./fields.ts";
-import type { ConductorPolicy, HarnessSpec, Result, RoutingConfig, SeatConversation, SeatConversations, SeatRole } from "./types.ts";
+import {
+	type ConductorPolicy,
+	type HarnessSpec,
+	type Result,
+	type RoutingConfig,
+	SEAT_ROLES,
+	type SeatConversation,
+	type SeatConversations,
+	type SeatRole,
+} from "./types.ts";
 
 export const DEFAULT_POLICY: ConductorPolicy = {
 	maxConcurrentSeats: 3,
@@ -22,8 +31,6 @@ export const DEFAULT_POLICY: ConductorPolicy = {
 	maxBugAcceptanceCycles: 3,
 	maxDynamicFindingsPerRepo: 3,
 	autoReplayEvidence: true,
-	autoPublishEvidence: true,
-	autoLand: true,
 	routing: {
 		defaultHarness: DEFAULT_HARNESS,
 		roleOverrides: {},
@@ -63,8 +70,6 @@ export function continuableConversation(
 	if (prior === undefined || prior.repo !== repo || strategy.seatFolder !== "kept") return null;
 	return strategy.sameConversation(harness, prior.harness) ? prior : null;
 }
-
-const SEAT_ROLES: readonly SeatRole[] = ["deliver", "review", "ci_fix", "conflict_fix", "acceptance"];
 
 function parseRouting(value: unknown, base: RoutingConfig): Result<RoutingConfig, string> {
 	if (value === undefined) return { ok: true, value: base };
@@ -160,10 +165,6 @@ export function parsePolicyObject(raw: unknown, base: ConductorPolicy = DEFAULT_
 	if (!maxDynamicFindingsPerRepo.ok) return maxDynamicFindingsPerRepo;
 	const autoReplayEvidence = boolField(rec.value.autoReplayEvidence, "autoReplayEvidence", base.autoReplayEvidence);
 	if (!autoReplayEvidence.ok) return autoReplayEvidence;
-	const autoPublishEvidence = boolField(rec.value.autoPublishEvidence, "autoPublishEvidence", base.autoPublishEvidence);
-	if (!autoPublishEvidence.ok) return autoPublishEvidence;
-	const autoLand = boolField(rec.value.autoLand, "autoLand", base.autoLand);
-	if (!autoLand.ok) return autoLand;
 	const routing = parseRouting(rec.value.routing, base.routing);
 	if (!routing.ok) return routing;
 
@@ -189,8 +190,6 @@ export function parsePolicyObject(raw: unknown, base: ConductorPolicy = DEFAULT_
 			maxBugAcceptanceCycles: maxBugAcceptanceCycles.value,
 			maxDynamicFindingsPerRepo: maxDynamicFindingsPerRepo.value,
 			autoReplayEvidence: autoReplayEvidence.value,
-			autoPublishEvidence: autoPublishEvidence.value,
-			autoLand: autoLand.value,
 			routing: routing.value,
 		},
 	};

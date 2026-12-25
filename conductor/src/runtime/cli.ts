@@ -18,7 +18,7 @@ import {
 	type TallyGraph,
 } from "../../../skills/gh-contract/src/contract/index.ts";
 import { applyMetaToLaunch, launchToCliArgs, mergeAgendaLaunch, parseIssueConductorMeta } from "../domain/issue-meta.ts";
-import { forgetConversations, lastProgressAt, pauseAgenda, retryAgenda, stopAgenda } from "../domain/machine.ts";
+import { forgetConversations, lastProgressAt, openProblems, pauseAgenda, retryAgenda, stopAgenda } from "../domain/machine.ts";
 import { normalizeResources, validateResourceScopesAcrossPool } from "../domain/resources.ts";
 import { type AgendaLaunch, type AgendaState, type ConductorPolicy, EMPTY_LAUNCH, type HarnessSpec, type Result } from "../domain/types.ts";
 import { HARNESS_FORMS, parseHarnessSpec } from "../harness/index.ts";
@@ -88,7 +88,7 @@ Usage:
   pause          gracefully pause running agenda(s) and force-kill all processes after grace timeout (or immediately with --force)
   resume         restart paused or interrupted agenda(s) from persisted per-tree state and launch config
   run --once     reconcile against GitHub once and save state (--json prints it); no seats or actions
-  retry          clear blocked stages and retry budgets of a stopped/paused agenda, then start its daemon
+  retry          clear open problems and retry budgets of a stopped/paused agenda, then start its daemon
   stats          summarize archived terminal agenda history, durations, rework cycles, and seat token/cost usage
   queue          manage the persistent multi-tree scheduling pool (add, ls, rm, parallel, tick)
 
@@ -486,9 +486,6 @@ export async function resumeAgendas(options: {
 
 	const startOne = async (ref: Ref, state: AgendaState): Promise<ResumeOutcome> => {
 		const rootKey = refKey(ref);
-		if (state.status === "blocked") {
-			return { kind: "skipped", rootKey, reason: "agenda is blocked; run tally-conductor retry" };
-		}
 		const resumeLaunch = state.cliLaunch ?? state.launch;
 		const started = await spawn({
 			reference: rootKey,
@@ -828,6 +825,9 @@ async function main(): Promise<number> {
 			if (state.waitingOn.length > 0) {
 				process.stdout.write(`  waitingOn: ${state.waitingOn.join(", ")}\n`);
 			}
+			if (state.heldBy !== undefined) {
+				process.stdout.write(`  held by: ${state.heldBy.holder} (waiting since ${new Date(state.heldBy.since).toISOString()})\n`);
+			}
 			for (const error of state.graphErrors) process.stdout.write(`  issue lint: ${error}\n`);
 			const detail = (
 				stage: {
@@ -855,6 +855,15 @@ async function main(): Promise<number> {
 				);
 			}
 			process.stdout.write(`  transit: ${detail(state.transit.stage, state.transit.lastError)}\n`);
+			for (const problem of openProblems(state)) {
+				process.stdout.write(`  lead: ${problem.targetKey}: ${problem.reason}\n`);
+			}
+			const { rounds, retryAt, lastError } = state.lead;
+			if (rounds > 0) {
+				process.stdout.write(
+					`  lead: round ${rounds}${retryAt === null ? "" : `, next at ${new Date(retryAt).toISOString()}`}${lastError === null ? "" : ` (last: ${lastError})`}\n`,
+				);
+			}
 			return 0;
 		}
 		case "logs": {

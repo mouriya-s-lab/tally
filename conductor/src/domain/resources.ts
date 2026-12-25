@@ -25,7 +25,6 @@ export const TRANSIT_STAGE_KINDS: readonly TransitStage["kind"][] = [
 	"waiting_merge_queue",
 	"waiting_external_deps",
 	"done",
-	"awaiting_human",
 	"blocked",
 ];
 

@@ -109,7 +109,7 @@ type FakeDaemonRig = {
 	readonly spawn: PoolReconcileOptions["spawn"];
 	readonly pause: PoolReconcileOptions["pause"];
 	completeAndPurge(num: number): Promise<void>;
-	markBlockedAndExit(num: number): Promise<void>;
+	markStoppedAndExit(num: number): Promise<void>;
 	markPausedAndExit(num: number): Promise<void>;
 	cleanup(): Promise<void>;
 };
@@ -169,13 +169,13 @@ function createFakeDaemonRig(dataDir: string): FakeDaemonRig {
 		await purgeAgenda(dataDir, id);
 	};
 
-	const markBlockedAndExit = async (num: number): Promise<void> => {
+	const markStoppedAndExit = async (num: number): Promise<void> => {
 		const r = makeRef(num);
 		const key = refKey(r);
 		const id = agendaIdForRef(r);
 		const loaded = await loadAgendaState(dataDir, id);
 		if (loaded.ok && loaded.value !== null) {
-			await saveAgendaState(dataDir, { ...loaded.value, status: "blocked", activeSeats: {}, updatedAt: Date.now() });
+			await saveAgendaState(dataDir, { ...loaded.value, status: "stopped", activeSeats: {}, updatedAt: Date.now() });
 		}
 		const running = active.get(key);
 		if (running !== undefined) {
@@ -206,7 +206,7 @@ function createFakeDaemonRig(dataDir: string): FakeDaemonRig {
 		active.clear();
 	};
 
-	return { active, spawned, paused, spawn, pause, completeAndPurge, markBlockedAndExit, markPausedAndExit, cleanup };
+	return { active, spawned, paused, spawn, pause, completeAndPurge, markStoppedAndExit, markPausedAndExit, cleanup };
 }
 
 describe("pool state codec and persistence", () => {
@@ -320,7 +320,7 @@ describe("pool state codec and persistence", () => {
 });
 
 describe("pool scheduling semantics", () => {
-	test("dynamic max-parallel grow/shrink and backfill on completion, blocked, pause, and closed root", async () => {
+	test("dynamic max-parallel grow/shrink and backfill on completion, stop, pause, and closed root", async () => {
 		const dataDir = dir("parallel-backfill");
 		const rig = createFakeDaemonRig(dataDir);
 		const closedIssues = new Set<string>(["acme/app#5"]);
@@ -359,11 +359,11 @@ describe("pool scheduling semantics", () => {
 			expect(rig.spawned).toEqual(["acme/app#1", "acme/app#2", "acme/app#3"]);
 			expect(r3.value.activeCount).toBe(2);
 
-			await rig.markBlockedAndExit(2);
+			await rig.markStoppedAndExit(2);
 			const r4 = await reconcilePool({ dataDir, spawn: rig.spawn, pause: rig.pause, isIssueClosed });
 			expect(r4.ok).toBe(true);
 			if (!r4.ok) throw new Error(r4.error);
-			expect(r4.value.state.entries.find((e) => e.rootKey === "acme/app#2")?.status).toBe("blocked");
+			expect(r4.value.state.entries.find((e) => e.rootKey === "acme/app#2")?.status).toBe("stopped");
 			expect(rig.spawned).toEqual(["acme/app#1", "acme/app#2", "acme/app#3"]);
 
 			await rig.markPausedAndExit(3);
@@ -534,8 +534,8 @@ for (;;) {
 		await lock.value.release();
 		process.exit(0);
 	}
-	if (cmd === "block") {
-		await saveAgendaState(dataDir, { ...initPendingAgenda(id, refStr, Date.now()), status: "blocked" });
+	if (cmd === "stop") {
+		await saveAgendaState(dataDir, { ...initPendingAgenda(id, refStr, Date.now()), status: "stopped" });
 		await lock.value.release();
 		process.exit(1);
 	}
@@ -621,10 +621,10 @@ for (;;) {
 		});
 
 		try {
-			const blockedAt = Date.now();
-			writeFileSync(join(dataDir, "sig-acme_app_2"), "block");
+			const stoppedAt = Date.now();
+			writeFileSync(join(dataDir, "sig-acme_app_2"), "stop");
 			await waitFor(() => startedAt.has("acme/app#3"), 3_000);
-			expect((startedAt.get("acme/app#3") ?? 0) - blockedAt).toBeLessThan(2_000);
+			expect((startedAt.get("acme/app#3") ?? 0) - stoppedAt).toBeLessThan(2_000);
 
 			await waitFor(async () => {
 				const st = await loadPoolState(dataDir);
@@ -633,7 +633,7 @@ for (;;) {
 			const loadedFinal = await loadPoolState(dataDir);
 			expect(loadedFinal.ok).toBe(true);
 			if (loadedFinal.ok) {
-				expect(loadedFinal.value.entries.find((e) => e.rootKey === "acme/app#2")?.status).toBe("blocked");
+				expect(loadedFinal.value.entries.find((e) => e.rootKey === "acme/app#2")?.status).toBe("stopped");
 				expect(loadedFinal.value.entries.find((e) => e.rootKey === "acme/app#3")?.status).toBe("running");
 			}
 			writeFileSync(join(dataDir, "sig-acme_app_3"), "complete");
@@ -941,11 +941,11 @@ for (;;) {
 			expect(checked).not.toContain("ext/repo#99");
 
 			checked.length = 0;
-			await rig.markBlockedAndExit(1);
+			await rig.markStoppedAndExit(1);
 			const rBlocked = await reconcilePool({ dataDir, spawn: rig.spawn, pause: rig.pause, isIssueClosed, checkClosedRoots: false });
 			expect(rBlocked.ok).toBe(true);
 			if (!rBlocked.ok) throw new Error(rBlocked.error);
-			expect(rBlocked.value.state.entries.find((e) => e.rootKey === "acme/app#1")?.status).toBe("blocked");
+			expect(rBlocked.value.state.entries.find((e) => e.rootKey === "acme/app#1")?.status).toBe("stopped");
 			expect(rBlocked.value.state.entries.find((e) => e.rootKey === "acme/app#2")?.lastReason).toBe("waiting on after: acme/app#1");
 			expect(checked).toEqual(["acme/app#1"]);
 
@@ -989,7 +989,7 @@ for (;;) {
 		expect(JSON.parse(spawned[0]?.[1] ?? "null")).toEqual(harness);
 	});
 
-	test("local dep makes 0 isIssueClosed calls while active/blocked/queued and exactly 1 confirmation check when purged", async () => {
+	test("local dep makes 0 isIssueClosed calls while active/stopped/queued and exactly 1 confirmation check when purged", async () => {
 		const dataDir = dir("local-after-purge-confirm");
 		const rig = createFakeDaemonRig(dataDir);
 		const closedIssues = new Set<string>();
@@ -1060,7 +1060,7 @@ for (;;) {
 		await enqueuePoolEntry({ dataDir, reference: "acme/app#3", after: ["acme/app#1", "ext/repo#77"] });
 		await enqueuePoolEntry({ dataDir, reference: "acme/app#4", after: ["acme/app#2", "ext/repo#88"] });
 
-		await saveAgendaState(dataDir, { ...makeState(2), status: "blocked" });
+		await saveAgendaState(dataDir, { ...makeState(2), status: "stopped" });
 
 		const scheduler = startPoolScheduler({
 			dataDir,
@@ -1079,7 +1079,7 @@ for (;;) {
 				return (
 					st.ok &&
 					st.value.entries.find((e) => e.rootKey === "acme/app#1")?.status === "running" &&
-					st.value.entries.find((e) => e.rootKey === "acme/app#2")?.status === "blocked"
+					st.value.entries.find((e) => e.rootKey === "acme/app#2")?.status === "stopped"
 				);
 			}, 3_000);
 			await scheduler.trigger();
@@ -1112,7 +1112,7 @@ for (;;) {
 		await setPoolMaxParallel({ dataDir, maxParallel: 2 });
 		await enqueuePoolEntry({ dataDir, reference: "acme/app#1", after: ["ext/repo#55"] });
 		await enqueuePoolEntry({ dataDir, reference: "acme/app#2" });
-		await saveAgendaState(dataDir, { ...makeState(2), status: "blocked" });
+		await saveAgendaState(dataDir, { ...makeState(2), status: "stopped" });
 
 		let clock = 1_000;
 		const scheduler = startPoolScheduler({
@@ -1132,7 +1132,7 @@ for (;;) {
 				const st = await loadPoolState(dataDir);
 				return (
 					st.ok &&
-					st.value.entries.find((e) => e.rootKey === "acme/app#2")?.status === "blocked" &&
+					st.value.entries.find((e) => e.rootKey === "acme/app#2")?.status === "stopped" &&
 					st.value.entries.find((e) => e.rootKey === "acme/app#1")?.lastReason?.includes("ext/repo#55") === true
 				);
 			}, 3_000);
@@ -1233,87 +1233,9 @@ for (;;) {
 		}
 	});
 
-	test("blocked entries with open local or external after deps auto-promote to waiting_external_deps while blocked entries with closed after deps stay blocked", async () => {
-		const dataDir = dir("blocked-auto-promote");
-		const rig = createFakeDaemonRig(dataDir);
-		const closedIssues = new Set<string>(["ext/repo#90"]);
-		const checked: string[] = [];
-		const isIssueClosed = async (r: Ref): Promise<boolean> => {
-			const key = refKey(r);
-			checked.push(key);
-			return closedIssues.has(key);
-		};
-
-		try {
-			await setPoolMaxParallel({ dataDir, maxParallel: 3 });
-			await enqueuePoolEntry({ dataDir, reference: "acme/app#1" });
-			await enqueuePoolEntry({ dataDir, reference: "acme/app#2", after: ["acme/app#1"] });
-			await enqueuePoolEntry({ dataDir, reference: "acme/app#3", after: ["ext/repo#80"] });
-			await enqueuePoolEntry({ dataDir, reference: "acme/app#4", after: ["ext/repo#90"] });
-
-			await saveAgendaState(dataDir, { ...makeState(2), status: "blocked" });
-			await saveAgendaState(dataDir, { ...makeState(3), status: "blocked" });
-			await saveAgendaState(dataDir, { ...makeState(4), status: "blocked" });
-
-			const rNoRootCheck = await reconcilePool({
-				dataDir,
-				spawn: rig.spawn,
-				pause: rig.pause,
-				isIssueClosed,
-				checkClosedRoots: false,
-				now: () => 1_000,
-			});
-			expect(rNoRootCheck.ok).toBe(true);
-			if (!rNoRootCheck.ok) throw new Error(rNoRootCheck.error);
-			expect(checked).toEqual([]);
-			expect(rNoRootCheck.value.state.entries.find((e) => e.rootKey === "acme/app#2")?.status).toBe("waiting_external_deps");
-			expect(rNoRootCheck.value.state.entries.find((e) => e.rootKey === "acme/app#3")?.status).toBe("blocked");
-			expect(rNoRootCheck.value.state.entries.find((e) => e.rootKey === "acme/app#4")?.status).toBe("blocked");
-
-			const s2 = await loadAgendaState(dataDir, agendaIdForRef(makeRef(2)));
-			expect(s2.ok && s2.value?.status).toBe("waiting_external_deps");
-			expect(s2.ok && s2.value?.waitingOn).toEqual(["acme/app#1"]);
-
-			const rWithRootCheck = await reconcilePool({
-				dataDir,
-				spawn: rig.spawn,
-				pause: rig.pause,
-				isIssueClosed,
-				checkClosedRoots: true,
-				now: () => 2_000,
-			});
-			expect(rWithRootCheck.ok).toBe(true);
-			if (!rWithRootCheck.ok) throw new Error(rWithRootCheck.error);
-			expect(rWithRootCheck.value.state.entries.find((e) => e.rootKey === "acme/app#3")?.status).toBe("waiting_external_deps");
-			expect(rWithRootCheck.value.state.entries.find((e) => e.rootKey === "acme/app#4")?.status).toBe("blocked");
-			expect(rig.spawned).toEqual(["acme/app#1"]);
-
-			const s3 = await loadAgendaState(dataDir, agendaIdForRef(makeRef(3)));
-			const s4 = await loadAgendaState(dataDir, agendaIdForRef(makeRef(4)));
-			expect(s3.ok && s3.value?.status).toBe("waiting_external_deps");
-			expect(s3.ok && s3.value?.waitingOn).toEqual(["ext/repo#80"]);
-			expect(s4.ok && s4.value?.status).toBe("blocked");
-
-			closedIssues.add("ext/repo#80");
-			const rUnblock3 = await reconcilePool({
-				dataDir,
-				spawn: rig.spawn,
-				pause: rig.pause,
-				isIssueClosed,
-				checkClosedRoots: false,
-				now: () => 3_000,
-			});
-			expect(rUnblock3.ok).toBe(true);
-			expect(rig.spawned).toEqual(["acme/app#1", "acme/app#3"]);
-			expect(rUnblock3.ok && rUnblock3.value.state.entries.find((e) => e.rootKey === "acme/app#4")?.status).toBe("blocked");
-		} finally {
-			await rig.cleanup();
-		}
-	});
-
-	test("enqueuePoolEntry with explicit --after transitions blocked or stopped agenda into waiting_external_deps", async () => {
+	test("enqueuePoolEntry with explicit --after transitions a stopped agenda into waiting_external_deps", async () => {
 		const dataDir = dir("enqueue-blocked-after");
-		await saveAgendaState(dataDir, { ...makeState(5), status: "blocked" });
+		await saveAgendaState(dataDir, { ...makeState(5), status: "stopped" });
 		await enqueuePoolEntry({ dataDir, reference: "acme/app#5", now: () => 100 });
 		const updated = await enqueuePoolEntry({ dataDir, reference: "acme/app#5", after: ["ext/repo#77"], now: () => 200 });
 		expect(updated.ok).toBe(true);
@@ -1547,7 +1469,7 @@ for (;;) {
 			expect(existsSync(agendaDir(dataDir, id1))).toBe(true);
 
 			closedIssues.add("acme/app#1");
-			await rig.markBlockedAndExit(1);
+			await rig.markStoppedAndExit(1);
 			const res = await scheduler.trigger();
 			expect(res).not.toBeNull();
 			expect(checked).toEqual(["acme/app#1"]);
@@ -1558,11 +1480,11 @@ for (;;) {
 			expect(res?.state.entries.map((e) => e.rootKey)).toEqual(["acme/app#2", "acme/app#3"]);
 
 			checked.length = 0;
-			await rig.markBlockedAndExit(3);
+			await rig.markStoppedAndExit(3);
 			const openExitRes = await scheduler.trigger();
 			expect(openExitRes).not.toBeNull();
 			expect(checked).toEqual(["acme/app#3"]);
-			expect(openExitRes?.state.entries.find((e) => e.rootKey === "acme/app#3")?.status).toBe("blocked");
+			expect(openExitRes?.state.entries.find((e) => e.rootKey === "acme/app#3")?.status).toBe("stopped");
 
 			checked.length = 0;
 			await scheduler.trigger();
@@ -2816,7 +2738,7 @@ describe("pool dependency cycle detection and read-only resource peek", () => {
 		expect(triadWithTail.has("acme/app#5")).toBe(false);
 	});
 
-	test("reconcilePool emits dependency_cycle once per unchanged cycle, updates lastReason, spares acyclic peers, and recovers when broken", async () => {
+	test("reconcilePool emits dependency_cycle once per unchanged cycle, updates lastReason, starts one member so its lead can break the cycle, and recovers when broken", async () => {
 		const dataDir = dir("dependency-cycle-reconcile");
 		const rig = createFakeDaemonRig(dataDir);
 		try {
@@ -2849,10 +2771,12 @@ describe("pool dependency cycle detection and read-only resource peek", () => {
 				{ kind: "dependency_cycle", rootKey: "acme/app#2", cycle: ["acme/app#2", "acme/app#3", "acme/app#1", "acme/app#2"] },
 				{ kind: "dependency_cycle", rootKey: "acme/app#3", cycle: ["acme/app#3", "acme/app#1", "acme/app#2", "acme/app#3"] },
 			]);
-			expect(rig.spawned).toEqual(["acme/app#5"]);
+			expect(rig.spawned).toEqual(["acme/app#1", "acme/app#5"]);
+			const breaker = await loadAgendaState(dataDir, agendaIdForRef(makeRef(1)));
+			expect(breaker.ok && breaker.value?.waitingOn).toEqual(["acme/app#2"]);
 
 			const byKey1 = new Map(tick1.value.state.entries.map((e) => [e.rootKey, e]));
-			expect(byKey1.get("acme/app#1")?.lastReason).toBe("dependency cycle: acme/app#1 -> acme/app#2 -> acme/app#3 -> acme/app#1");
+			expect(byKey1.get("acme/app#1")?.status).toBe("running");
 			expect(byKey1.get("acme/app#2")?.lastReason).toBe("dependency cycle: acme/app#2 -> acme/app#3 -> acme/app#1 -> acme/app#2");
 			expect(byKey1.get("acme/app#3")?.lastReason).toBe("dependency cycle: acme/app#3 -> acme/app#1 -> acme/app#2 -> acme/app#3");
 			expect(byKey1.get("acme/app#4")?.lastReason).toBe("waiting on after: acme/app#1");
@@ -2867,8 +2791,8 @@ describe("pool dependency cycle detection and read-only resource peek", () => {
 			expect(tick2.ok).toBe(true);
 			if (!tick2.ok) throw new Error(tick2.error);
 			expect(tick2.value.actions.filter((a) => a.kind === "dependency_cycle")).toEqual([]);
+			expect(rig.spawned).toEqual(["acme/app#1", "acme/app#5"]);
 			const byKey2 = new Map(tick2.value.state.entries.map((e) => [e.rootKey, e]));
-			expect(byKey2.get("acme/app#1")?.lastReason).toBe("dependency cycle: acme/app#1 -> acme/app#2 -> acme/app#3 -> acme/app#1");
 			expect(byKey2.get("acme/app#2")?.lastReason).toBe("dependency cycle: acme/app#2 -> acme/app#3 -> acme/app#1 -> acme/app#2");
 			expect(byKey2.get("acme/app#3")?.lastReason).toBe("dependency cycle: acme/app#3 -> acme/app#1 -> acme/app#2 -> acme/app#3");
 
@@ -2885,8 +2809,6 @@ describe("pool dependency cycle detection and read-only resource peek", () => {
 			if (!tick3.ok) throw new Error(tick3.error);
 			expect(tick3.value.actions.filter((a) => a.kind === "dependency_cycle")).toEqual([]);
 			expect(tick3.value.actions.some((a) => a.kind === "started" && a.rootKey === "acme/app#2")).toBe(true);
-			const byKey3 = new Map(tick3.value.state.entries.map((e) => [e.rootKey, e]));
-			expect(byKey3.get("acme/app#1")?.lastReason).toBe("waiting on after: acme/app#2");
 		} finally {
 			await rig.cleanup();
 		}

@@ -8,7 +8,7 @@ import { HARNESSES, harnessOf } from "../harness/index.ts";
 import type { HarnessSession, HarnessTable } from "../harness/strategy.ts";
 import { describeBlocked, discardAgendaFolders, type FolderReport, reclaimAgendaFolders } from "./kept-seats.ts";
 import { type ConductorMcpServer, startConductorMcpServer } from "./mcp-server.ts";
-import type { SeatHandoff, SeatToolHandlers } from "./seat-tools.ts";
+import type { DirectInput, SeatHandoff, SeatToolHandlers } from "./seat-tools.ts";
 import { createSeatWorkspaces, describeContinuation, type SeatWorkspace } from "./seat-workspace.ts";
 import { type BranchCheckout, type KeptCheckout, repoLower, type WorktreeManager, type WorktreeSpec } from "./worktrees.ts";
 
@@ -40,6 +40,8 @@ export type SeatLaunchRequest = {
 	readonly brief: (worktree: string, companions: Readonly<Record<string, string>>) => string | Promise<string>;
 	readonly priorConversation?: SeatConversation | null;
 	readonly seatContext: () => Promise<string>;
+	readonly onDirect?: (input: DirectInput) => Promise<Result<string, string>>;
+	readonly submitRefusal?: () => string | null;
 	readonly onOpenPr?: (input: { readonly title: string; readonly body: string }) => Promise<Result<string, string>>;
 	readonly onFileIssue?: (input: {
 		readonly repo: Repo | null;
@@ -411,6 +413,10 @@ export function createSeatHost(options: SeatHostOptions): SeatHost {
 				async seat() {
 					return { ok: true, value: await req.seatContext() };
 				},
+				direct: (input) =>
+					req.onDirect !== undefined
+						? req.onDirect(input)
+						: Promise.resolve({ ok: false, error: "tally_direct is not available for this seat" }),
 				async openPr(input) {
 					if (req.onOpenPr === undefined) return { ok: false, error: "tally_open_pr is not available for this seat" };
 					return (await publishForTool("tally_open_pr")) ?? req.onOpenPr(input);
@@ -424,6 +430,8 @@ export function createSeatHost(options: SeatHostOptions): SeatHost {
 						? req.onFileUpstreamIssue(input)
 						: Promise.resolve({ ok: false, error: "tally_file_upstream_issue is not available for this seat" }),
 				async submit(input) {
+					const unfinished = req.submitRefusal?.() ?? null;
+					if (unfinished !== null) return { ok: false, error: unfinished };
 					const refused = refuseTool() ?? (await publishForTool("tally_submit", submitCommitMessage(input.summary)));
 					if (refused !== null) return refused;
 					markHandoff({ kind: "submit", prRef: input.prRef, summary: input.summary });

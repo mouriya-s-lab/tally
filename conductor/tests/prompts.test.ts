@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { loadPromptTemplate, renderTemplate } from "../src/domain/prompts.ts";
 import type { SeatRole } from "../src/domain/types.ts";
 
-const ALL_ROLES: readonly SeatRole[] = ["acceptance", "deliver", "ci_fix", "conflict_fix", "review"];
+const ALL_ROLES: readonly SeatRole[] = ["lead", "acceptance", "deliver", "ci_fix", "conflict_fix", "review"];
 const WAIT_UPSTREAM_ROLES: readonly SeatRole[] = ["acceptance", "deliver", "ci_fix", "conflict_fix"];
 const FORBIDDEN_PROJECT_TERMS: readonly string[] = [
 	["pep", "gent"].join(""),
@@ -23,6 +23,18 @@ const FORBIDDEN_PROJECT_TERMS: readonly string[] = [
 ];
 
 const SAMPLE_VARS: Readonly<Record<SeatRole, Readonly<Record<string, string>>>> = {
+	lead: {
+		rootKey: "acme/app#1",
+		rootUrl: "https://github.com/acme/app/issues/1",
+		transitBranch: "tree/acme-app-1",
+		worktree: "/tmp/wt-lead",
+		eventsPath: "/tmp/data/events.jsonl",
+		daemonLogPath: "/tmp/data/daemon.log",
+		problems: "- `acme/app#2`：timed out",
+		items: "- acme/app#2 [blocked]",
+		decisions: "none",
+		rootBody: "Root body",
+	},
 	acceptance: {
 		rootKey: "acme/app#1",
 		targetKey: "acme/app#1",

@@ -250,7 +250,7 @@ describe("work left by a writing seat that ended without publishing it", () => {
 		});
 		const host = r.host({ ...kept(s) });
 		const first = await runSeat(host, request(r));
-		expect(first.outcome).toMatchObject({ kind: "unpublished", reason: expect.stringContaining("let the same seat continue there") });
+		expect(first.outcome).toMatchObject({ kind: "unpublished", reason: expect.stringContaining("once the lead directs this target") });
 
 		const refused = await host.launch(request(r), () => {});
 		expect(refused).toMatchObject({ ok: false, unpublished: true, error: expect.stringContaining(first.seat.worktree) });

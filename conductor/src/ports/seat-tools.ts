@@ -12,6 +12,7 @@ import type { Result, SeatRole } from "../domain/types.ts";
 
 export type SeatToolName =
 	| "tally_seat"
+	| "tally_direct"
 	| "tally_open_pr"
 	| "tally_file_issue"
 	| "tally_file_upstream_issue"
@@ -35,8 +36,16 @@ export type SeatHandoff =
 	| { readonly kind: "acquire_resource_wait"; readonly resources: readonly string[]; readonly reason: string }
 	| { readonly kind: "escalate"; readonly reason: string };
 
+export type DirectInput = {
+	readonly target: string;
+	readonly instruction: string;
+	readonly waitFor: readonly Ref[];
+	readonly takeOverClaim: boolean;
+};
+
 export type SeatToolHandlers = {
 	seat(): Promise<Result<string, string>>;
+	readonly direct?: (input: DirectInput) => Promise<Result<string, string>>;
 	openPr(input: { readonly title: string; readonly body: string }): Promise<Result<string, string>>;
 	fileIssue(input: { readonly repo: Repo | null; readonly title: string; readonly body: string }): Promise<Result<string, string>>;
 	readonly fileUpstreamIssue?: (input: {
@@ -72,6 +81,34 @@ const ALL_DEFINITIONS: Readonly<Record<SeatToolName, SeatToolDefinition>> = {
 		name: "tally_seat",
 		description: "Read the current bound tally seat context, issue/PR snapshot, target base branch, and worktree.",
 		parameters: { type: "object", properties: {}, additionalProperties: false },
+	},
+	tally_direct: {
+		name: "tally_direct",
+		description:
+			"Decide one open problem as the lead of this tree. Clears the block and every exhausted retry limit of the target; tally-conductor then sends out the next seat for it with your instruction. Pass wait_for only when the target must wait for open issues outside this tree: it parks until they close, managed issues among them are scheduled, and a wait that would form a dependency cycle is refused.",
+		parameters: {
+			type: "object",
+			properties: {
+				target: { type: "string", description: "Target key exactly as listed in the open problems." },
+				instruction: {
+					type: "string",
+					description:
+						"What the next seat must do differently: the cause you found, the decision you made, and the concrete steps. The seat sees none of your conversation.",
+				},
+				wait_for: {
+					type: "array",
+					items: { type: "string" },
+					description: "Optional open external issues in owner/repo#N format that must close first.",
+				},
+				take_over_claim: {
+					type: "boolean",
+					description:
+						"Only for the graph target while somebody else holds the claim on this root: true takes the claim over, and is allowed only after you verified that the holder has ended. Without it tally-conductor keeps waiting for the holder.",
+				},
+			},
+			required: ["target", "instruction"],
+			additionalProperties: false,
+		},
 	},
 	tally_open_pr: {
 		name: "tally_open_pr",
@@ -241,11 +278,12 @@ const ALL_DEFINITIONS: Readonly<Record<SeatToolName, SeatToolDefinition>> = {
 	},
 	tally_escalate: {
 		name: "tally_escalate",
-		description: "Escalate an unresolvable blocker or ambiguity to stop automated retries and surface it cleanly.",
+		description:
+			"Hand a problem you cannot solve in this seat to the lead agent of this tree, which decides it and sends out the next seat. No human reads it.",
 		parameters: {
 			type: "object",
 			properties: {
-				reason: { type: "string", description: "Exact blocker reason and what human input or fix is required." },
+				reason: { type: "string", description: "The exact problem, the evidence, what you tried, and the state you leave behind." },
 			},
 			required: ["reason"],
 			additionalProperties: false,
@@ -254,6 +292,7 @@ const ALL_DEFINITIONS: Readonly<Record<SeatToolName, SeatToolDefinition>> = {
 };
 
 const ROLE_TOOLS: Readonly<Record<SeatRole, readonly SeatToolName[]>> = {
+	lead: ["tally_seat", "tally_direct", "tally_file_issue", "tally_file_upstream_issue", "tally_acquire_resource", "tally_submit"],
 	deliver: [
 		"tally_seat",
 		"tally_open_pr",
@@ -334,6 +373,20 @@ function parseResources(value: unknown, field: string, opts: { readonly allowEmp
 	return { ok: true, value: out };
 }
 
+function parseIssueRefs(value: unknown, field: string): Result<readonly Ref[], string> {
+	if (!Array.isArray(value)) return { ok: false, error: `${field} must be an array of owner/repo#N references` };
+	const refs = new Map<string, Ref>();
+	for (const raw of value) {
+		if (typeof raw !== "string" || raw.trim() === "") {
+			return { ok: false, error: `${field} must contain only nonempty owner/repo#N references` };
+		}
+		const parsed = parseRef(raw.trim());
+		if (parsed === null) return { ok: false, error: `issue "${raw.trim()}" is not a valid owner/repo#N reference` };
+		refs.set(refKey(parsed), parsed);
+	}
+	return { ok: true, value: [...refs.values()] };
+}
+
 export async function dispatchSeatTool(
 	name: string,
 	args: Readonly<Record<string, unknown>>,
@@ -346,6 +399,18 @@ export async function dispatchSeatTool(
 	switch (name as SeatToolName) {
 		case "tally_seat":
 			return handlers.seat();
+		case "tally_direct": {
+			const target = asString(args.target, "target");
+			if (!target.ok) return target;
+			const instruction = asString(args.instruction, "instruction");
+			if (!instruction.ok) return instruction;
+			const waitFor = parseIssueRefs(args.wait_for ?? [], "wait_for");
+			if (!waitFor.ok) return waitFor;
+			const takeOverClaim = args.take_over_claim ?? false;
+			if (typeof takeOverClaim !== "boolean") return { ok: false, error: "take_over_claim must be a boolean" };
+			if (handlers.direct === undefined) return { ok: false, error: "tally_direct is not available for this seat" };
+			return handlers.direct({ target: target.value, instruction: instruction.value, waitFor: waitFor.value, takeOverClaim });
+		}
 		case "tally_open_pr": {
 			const title = asString(args.title, "title");
 			if (!title.ok) return title;
@@ -454,21 +519,8 @@ export async function dispatchSeatTool(
 			if (!Array.isArray(args.issues) || args.issues.length === 0) {
 				return { ok: false, error: "issues must be a nonempty array of owner/repo#N references" };
 			}
-			const seen = new Set<string>();
-			const issues: Ref[] = [];
-			for (const raw of args.issues) {
-				if (typeof raw !== "string" || raw.trim() === "") {
-					return { ok: false, error: "issues must contain only nonempty owner/repo#N references" };
-				}
-				const parsed = parseRef(raw.trim());
-				if (parsed === null) {
-					return { ok: false, error: `issue "${raw.trim()}" is not a valid owner/repo#N reference` };
-				}
-				const key = refKey(parsed);
-				if (seen.has(key)) continue;
-				seen.add(key);
-				issues.push(parsed);
-			}
+			const issues = parseIssueRefs(args.issues, "issues");
+			if (!issues.ok) return issues;
 			const reason = asString(args.reason, "reason");
 			if (!reason.ok) return reason;
 			let resources: readonly string[] | undefined;
@@ -477,7 +529,7 @@ export async function dispatchSeatTool(
 				if (!parsedResources.ok) return parsedResources;
 				resources = parsedResources.value;
 			}
-			return handlers.waitUpstream({ issues, reason: reason.value, ...(resources !== undefined ? { resources } : {}) });
+			return handlers.waitUpstream({ issues: issues.value, reason: reason.value, ...(resources !== undefined ? { resources } : {}) });
 		}
 		case "tally_acquire_resource": {
 			const resources = parseResources(args.resources, "resources", { allowEmpty: false });

@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import {
+	type Claim,
 	codeRepo,
 	collectExternalDependencies,
 	conductorHolder,
@@ -22,6 +23,7 @@ import {
 	type Repo,
 	refKey,
 	repoKey,
+	sameHolder,
 	sameRef,
 	sameRepo,
 	type TallyGraph,
@@ -29,23 +31,30 @@ import {
 	type TickCache,
 	type TransitAssessment,
 	type TreeLandOutcome,
+	treeBranch,
 } from "../../../skills/gh-contract/src/contract/index.ts";
 import { continuableConversation, harnessForRole, slugifyBranch } from "../domain/dsl.ts";
 import { applyMetaToLaunch, type IssueConductorMeta, mergeAgendaLaunch, parseIssueConductorMeta } from "../domain/issue-meta.ts";
 import {
 	acceptanceCircuitBreakReason,
+	applyDirection,
 	applyResult,
 	applyUnpublishedFolders,
+	blockTarget,
 	continuesIn,
 	deriveAgendaStatus,
 	detectWaitStall,
 	escalateWaitStall,
+	graphKey,
 	healResolvedExternalWaits,
 	initPendingAgenda,
 	itemNodes,
+	type LeadDirection,
 	lastProgressAt,
 	markItemConflict,
+	markUnpublished,
 	newItem,
+	openProblems,
 	partitionDependencies,
 	pauseAgenda,
 	planEffects,
@@ -66,6 +75,7 @@ import {
 	type ActiveSeat,
 	type AgendaLaunch,
 	type AgendaState,
+	type ClaimWait,
 	type ConductorEffect,
 	type ConductorPolicy,
 	type EffectResult,
@@ -77,7 +87,7 @@ import {
 	type SeatRole,
 } from "../domain/types.ts";
 import { DEFAULT_HARNESS, harnessOf } from "../harness/index.ts";
-import { describeBlocked, describeReport, describeUnpublished, type FolderReport } from "../ports/kept-seats.ts";
+import { describeBlocked, describeUnpublished, type FolderReport } from "../ports/kept-seats.ts";
 import type {
 	AcquireResourceOutcome,
 	EvidenceInput,
@@ -87,6 +97,7 @@ import type {
 	SeatOutcome,
 	WaitUpstreamCallbackResult,
 } from "../ports/seat-host.ts";
+import type { DirectInput } from "../ports/seat-tools.ts";
 import type { TallyContractPort } from "../ports/tally-contract.ts";
 import { type BranchCheckout, type PreparedWorktree, repoLower, type WorktreeManager, type WorktreeSpec } from "../ports/worktrees.ts";
 import {
@@ -97,7 +108,7 @@ import {
 	mergeRepoResources,
 	type WorkspaceConductorConfig,
 } from "./config.ts";
-import { type AgendaHistoryOutcome, classifyTerminalBlockedOutcome, recordAgendaHistory } from "./history.ts";
+import { type AgendaHistoryOutcome, recordAgendaHistory } from "./history.ts";
 import {
 	activeReservedResourceSpecsForRoot,
 	enqueuePoolEntry,
@@ -119,6 +130,8 @@ import {
 	agendaIdForRef,
 	agendaLockHolder,
 	appendAgendaEvent,
+	daemonLogPath,
+	eventsFilePath,
 	loadAgendaState,
 	purgeAgenda,
 	saveAgendaState,
@@ -157,6 +170,7 @@ const DEFAULT_RATE_LIMIT_MAX_MS = 900_000;
 const DEFAULT_LOW_RATE_LIMIT_THRESHOLD = 400;
 const DEFAULT_QUEUE_ACQUISITION_POLL_MS: readonly number[] = [2_000, 4_000, 8_000, 15_000];
 const MAX_PARENT_CHAIN_DEPTH = 16;
+const LEAD_STUCK_ROUNDS = 3;
 const LEADING_PR_REF_RE = /^([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+#\d+)\b/;
 const MERGEABLE_UNSETTLED_REASON_RE = /^([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+#\d+):\s*mergeable\s*=\s*([A-Z_]+)/;
 const PENDING_CHECK_REASON_RE = /^([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+#\d+)(?::\s*|\s+)(.+?)：pending(?:\b|（|$)/;
@@ -793,10 +807,52 @@ function deliveredLabel(item: ItemRecord): string | null {
 		case "waiting_mergeable":
 		case "waiting_external_deps":
 		case "landing":
-		case "awaiting_human":
 		case "blocked":
 			return null;
 	}
+}
+
+function unreadableGraph(root: Ref): TallyGraph {
+	return {
+		root,
+		rootKey: refKey(root),
+		rootTitle: "",
+		rootState: "OPEN",
+		isTree: false,
+		transitBranch: treeBranch(root),
+		repos: [],
+		plannedRepos: [],
+		nodes: [],
+		integrationNode: null,
+		lintErrors: [],
+	};
+}
+
+function describeTree(state: AgendaState): string {
+	const describe = (key: string, stage: string, pr: string | null, error: string | null): string =>
+		`- ${key} [${stage}]${pr === null ? "" : ` ${pr}`}${error === null ? "" : `：${error}`}`;
+	return [
+		...Object.values(state.items).map((i) => describe(i.key, i.stage.kind, i.prUrl, i.lastError)),
+		describe(state.transit.key, state.transit.stage.kind, null, state.transit.lastError),
+	].join("\n");
+}
+
+function describeProblems(state: AgendaState): string {
+	const problems = openProblems(state);
+	return problems.length === 0 ? "none" : problems.map((p) => `- \`${p.targetKey}\`：${p.reason}`).join("\n");
+}
+
+function describeDecisions(state: AgendaState): string {
+	const { decisions, lastError } = state.lead;
+	const lines = decisions.map(
+		(d) => `- ${new Date(d.at).toISOString()} \`${d.targetKey}\`\n  - 问题：${d.problem}\n  - 指示：${d.instruction}`,
+	);
+	if (lastError !== null) lines.push(`- 上一轮主席位没有正常结束：${lastError}`);
+	return lines.length === 0 ? "none" : lines.join("\n");
+}
+
+function withGuidance(context: string, guidance: string | undefined): string {
+	return guidance === undefined ? context : `${context}\n\n主席位对本目标的指示：${guidance}`;
 }
 
 function deliveredItems(state: AgendaState): string {
@@ -1045,6 +1101,15 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 	const results: EffectResult[] = [];
 	const pendingPrOpens: PendingPrOpen[] = [];
 	const pendingFiledNodes: PendingFiledNode[] = [];
+	const pendingDirections: LeadDirection[] = [];
+	const announcedProblems = new Map<string, string>();
+	const readFailures = new Map<string, number>();
+	const unreadableTargets: { readonly targetKey: string; readonly reason: string }[] = [];
+	let locksReleasedFor: string | null = null;
+	let graphUnverified = false;
+	let reloadGraphNextTick = false;
+	let leadTimer: { readonly at: Millis; readonly timer: ReturnType<typeof setTimeout> } | null = null;
+	let discarded: FolderReport = { unpublished: [], failures: [] };
 	const knownPrByTarget = new Map<string, { readonly prRef: Ref; readonly prUrl: string; readonly prBranch: string }>();
 	const landConflictDispatchedHead = new Map<string, string>();
 	const seatFiledIssue = new Set<string>();
@@ -1187,19 +1252,24 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 		await notifyLauncherPoolTick(port, options.dataDir).catch(() => {});
 	};
 
-	const syncPoolForWaitingExternal = async (waitingKeys: readonly string[], registerIfMissing: boolean): Promise<void> => {
+	const armLeadTimer = (retryAt: Millis | null): void => {
+		if (leadTimer?.at === retryAt) return;
+		if (leadTimer !== null) clearTimeout(leadTimer.timer);
+		leadTimer = retryAt === null ? null : { at: retryAt, timer: setTimeout(triggerWake, Math.max(0, retryAt - now())) };
+	};
+
+	const syncPoolEntry = async (waitingKeys: readonly string[], mode: "add" | "replace"): Promise<void> => {
 		const filtered = waitingKeys.filter((k) => k !== "" && k.toLowerCase() !== rootKey.toLowerCase());
 		const poolLoaded = await loadPoolState(options.dataDir, now).catch(() => null);
 		if (poolLoaded === null || !poolLoaded.ok) return;
 		const existing = poolLoaded.value.entries.find((e) => e.rootKey.toLowerCase() === rootKey.toLowerCase());
 		if (existing === undefined) {
-			if (!registerIfMissing) return;
 			const rootMetaParsed = graph?.rootBody !== undefined ? parseIssueConductorMeta(graph.rootBody) : null;
 			const rootResources = mergeNormalizedResources(
 				state.resources,
 				rootMetaParsed?.ok && rootMetaParsed.value !== null ? rootMetaParsed.value.resources : undefined,
 			);
-			await enqueuePoolEntry({
+			const registered = await enqueuePoolEntry({
 				dataDir: options.dataDir,
 				reference: rootKey,
 				...(filtered.length > 0 ? { after: filtered } : {}),
@@ -1208,18 +1278,22 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 				launch: rootEffectiveLaunch,
 				cliLaunch: effectiveCliLaunch,
 				now,
-			}).catch(() => {});
+			}).catch((error): Result<never, string> => ({ ok: false, error: message(error) }));
+			if (!registered.ok) await emit("pool_register_failed", registered.error);
 			return;
 		}
-		if (filtered.length === 0) return;
-		const mergedAfter = mergeWaitingKeys(existing.after, filtered);
-		if (mergedAfter.length === existing.after.length) return;
-		await enqueuePoolEntry({
+		const missingResources = state.resources.filter((spec) => !existing.resources.includes(spec));
+		const after = mode === "add" || filtered.length === 0 ? mergeWaitingKeys(existing.after, filtered) : filtered;
+		const sameAfter = after.length === existing.after.length && after.every((key) => existing.after.includes(key));
+		if (sameAfter && missingResources.length === 0) return;
+		const updated = await enqueuePoolEntry({
 			dataDir: options.dataDir,
 			reference: rootKey,
-			after: mergedAfter,
+			...(sameAfter ? {} : { after }),
+			resources: missingResources,
 			now,
-		}).catch(() => {});
+		}).catch((error): Result<never, string> => ({ ok: false, error: message(error) }));
+		if (!updated.ok) await emit("pool_register_failed", updated.error);
 	};
 
 	const recordGitHubError = async (error: unknown, kind: "graph_error" | "assess_error", target?: string): Promise<boolean> => {
@@ -1243,7 +1317,52 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 			return true;
 		}
 		await emit(kind, message(error), target);
+		const failing = target ?? graphKey(rootKey);
+		const failures = (readFailures.get(failing) ?? 0) + 1;
+		readFailures.set(failing, failures);
+		if (failures === basePolicy.maxRunsWithoutProgress) {
+			unreadableTargets.push({ targetKey: failing, reason: `连续 ${failures} 次读取 GitHub 失败：${message(error)}` });
+		}
 		return false;
+	};
+
+	const applyUnreadableTargets = (s: AgendaState): AgendaState => {
+		let next = s;
+		for (const { targetKey, reason } of unreadableTargets.splice(0)) {
+			if (targetKey === graphKey(rootKey)) next = { ...next, graphErrors: [...next.graphErrors, reason] };
+			else next = blockTarget(next, targetKey, reason, now());
+		}
+		return next;
+	};
+
+	const strandedWait = async (
+		s: AgendaState,
+		g: TallyGraph,
+	): Promise<{ readonly targetKey: string; readonly waitKey: string; readonly reason: string } | "closed_meanwhile" | null> => {
+		const inTreeLower = new Set([...inTreeKeySet(g)].map((k) => k.toLowerCase()));
+		const accepted = new Set(s.lead.acceptedWaits.map((k) => k.toLowerCase()));
+		const targets = [...Object.values(s.items), s.transit].flatMap((t) =>
+			t.stage.kind === "waiting_external_deps" ? t.stage.waitingOn.map((waitKey) => ({ targetKey: t.key, waitKey })) : [],
+		);
+		const waits = [...targets, ...s.waitingOn.map((key) => ({ targetKey: s.transit.key, waitKey: key }))];
+		let closedMeanwhile = false;
+		for (const waitKey of new Set(waits.map((w) => w.waitKey))) {
+			const waited = parseRef(waitKey);
+			if (waited === null || (await contract.issueState(waited).catch(() => "OPEN")) !== "CLOSED") continue;
+			externalDepState.set(waitKey.toLowerCase(), "CLOSED");
+			closedMeanwhile = true;
+		}
+		if (closedMeanwhile) return "closed_meanwhile";
+		const pool = await loadPoolState(options.dataDir, now).catch(() => null);
+		const entries = pool?.ok ? pool.value.entries : [];
+		for (const { targetKey, waitKey } of waits) {
+			const cycle = findUpstreamDependencyCycle(rootKey, inTreeLower, waitKey, [], entries);
+			if (cycle !== null) return { targetKey, waitKey, reason: `依赖成环，谁都无法先完成：${cycle.join(" -> ")}` };
+			const lower = waitKey.toLowerCase();
+			if (accepted.has(lower) || entries.some((e) => e.rootKey.toLowerCase() === lower)) continue;
+			return { targetKey, waitKey, reason: `等待外部 issue ${waitKey} 关闭，但调度池中没有任务在处理它` };
+		}
+		return null;
 	};
 
 	const applyPendingPrOpens = (s: AgendaState): AgendaState => {
@@ -1360,11 +1479,11 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 		const initialWorkspace = effectiveCliLaunch.workspace ?? baseConfigLaunch.workspace;
 		if (initialWorkspace !== null) {
 			const wsLoaded = await loadWorkspaceConductorConfig(initialWorkspace);
-			if (!wsLoaded.ok) return { ok: false, error: wsLoaded.error };
-			const mergedRR = mergeRepoResources(options.repoResources, wsLoaded.value?.repoResources);
-			if (!mergedRR.ok) return { ok: false, error: mergedRR.error };
-			activeWorkspaceConfig = wsLoaded.value;
-			effectiveRepoResources = mergedRR.value;
+			const mergedRR = wsLoaded.ok ? mergeRepoResources(options.repoResources, wsLoaded.value?.repoResources) : wsLoaded;
+			if (wsLoaded.ok && mergedRR.ok) {
+				activeWorkspaceConfig = wsLoaded.value;
+				effectiveRepoResources = mergedRR.value;
+			}
 		}
 		rootEffectiveLaunch = expandLaunchPaths(
 			mergeAgendaLaunch(applyWorkspaceConfigToLaunch(baseConfigLaunch, activeWorkspaceConfig), effectiveCliLaunch),
@@ -1413,6 +1532,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 		state = unpublished.state;
 		await persist(state);
 		await emit("daemon_started", `root=${rootKey} pid=${process.pid}`);
+		if (!options.once) await syncPoolEntry([], "add");
 		for (const { targetKey, reason } of unpublished.blocked) await emit("seat_unpublished", reason, targetKey);
 		let lastRecordedTransitStage = state.transit.stage.kind;
 
@@ -1528,7 +1648,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 				}
 				if (plannedRepos.some((r) => sameRepo(r, input.repo))) {
 					const guidance =
-						role === "ci_fix" || role === "acceptance"
+						role === "ci_fix" || role === "acceptance" || role === "lead"
 							? "file a same-tree finding via tally_file_issue instead of tally_file_upstream_issue"
 							: "wait on in-tree sibling dependencies or call tally_escalate for cross-unit contract gaps instead of tally_file_upstream_issue";
 					return {
@@ -1644,7 +1764,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 				});
 				const enqueued = enqueuedRes.ok;
 				pendingUpstreamFiledCount += 1;
-				await syncPoolForWaitingExternal([newKey], true);
+				if (role !== "lead") await syncPoolEntry([newKey], "add");
 				await triggerLauncherPoolTick();
 				filedUpstreamByKey.set(dedupKey, {
 					issueKey: newKey,
@@ -1841,6 +1961,50 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 						resolvedIssues: validated.map((v) => v.depRef),
 					},
 				};
+			};
+
+		const directFor =
+			(g: TallyGraph) =>
+			async ({ target, instruction, waitFor, takeOverClaim }: DirectInput): Promise<Result<string, string>> => {
+				const problems = openProblems(state);
+				const problem = problems.find((p) => p.targetKey.toLowerCase() === target.toLowerCase());
+				if (problem === undefined) {
+					return {
+						ok: false,
+						error: `${target} is not an open problem. Open problems: ${problems.map((p) => p.targetKey).join(", ") || "none"}`,
+					};
+				}
+				const { targetKey } = problem;
+				if (takeOverClaim) {
+					if (targetKey !== graphKey(rootKey) || state.heldBy === undefined) {
+						return { ok: false, error: `take_over_claim applies only to ${graphKey(rootKey)} while somebody else holds the claim` };
+					}
+					try {
+						const outcome = await contract.takeOverClaim(options.rootRef, claimHolder, state.heldBy.id);
+						if (outcome.kind !== "acquired") {
+							return {
+								ok: false,
+								error: `The claim changed and was not taken over: ${outcome.claim === null ? "it was released; decide the target without take_over_claim" : describeClaim(outcome.claim)}`,
+							};
+						}
+						await emit("claim_taken_over", `${describeClaim(outcome.claim)}；原持有者：${state.heldBy.holder}`, rootKey);
+					} catch (error) {
+						return { ok: false, error: message(error) };
+					}
+				}
+				let waitingOn: readonly string[] | null = null;
+				if (waitFor.length > 0) {
+					if (state.items[targetKey] === undefined && (targetKey !== state.transit.key || state.transit.stage.kind === "done")) {
+						return { ok: false, error: `${targetKey} cannot wait for other issues; decide it without wait_for` };
+					}
+					const accepted = await waitUpstreamFor(g)({ issues: waitFor, reason: instruction });
+					if (!accepted.ok) return accepted;
+					waitingOn = accepted.value.resolvedIssues.map(refKey);
+				}
+				pendingDirections.push({ targetKey, instruction, waitingOn });
+				triggerWake();
+				await emit("lead_directed", instruction, targetKey, { problem: problem.reason, waitingOn: waitingOn ?? [] });
+				return { ok: true, value: JSON.stringify({ ok: true, target: targetKey, waitingOn: waitingOn ?? [] }) };
 			};
 
 		const acquireResourceFor =
@@ -2042,6 +2206,76 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 		): Promise<Result<SeatLaunchRequest, string>> => {
 			const s = state;
 			const seatHeldResources = heldResourcesForSeat(s, targetKey, role, revision, reason, extraHeldNames);
+			if (role === "lead") {
+				const seatPolicy = policyWithLaunch(basePolicy, rootEffectiveLaunch);
+				const harness = harnessForRole(seatPolicy, role);
+				const template = await loadPromptTemplate(role, seatPolicy.routing.promptsDir);
+				const primaryRepo = rootCodeRepoOf(g);
+				const eventsPath = eventsFilePath(options.dataDir, agendaId);
+				return {
+					ok: true,
+					value: {
+						agendaId,
+						agendaRootKey: rootKey,
+						targetKey,
+						role,
+						revision,
+						harness,
+						priorConversation: continuableConversation(s.lead.conversations, role, harness, repoKey(primaryRepo)),
+						worktreeSpec: { kind: "base_readonly", repo: primaryRepo, targetBase: g.transitBranch },
+						workspace: rootEffectiveLaunch.workspace,
+						repos: rootEffectiveLaunch.repos,
+						env: rootEffectiveLaunch.env,
+						heldResources: seatHeldResources,
+						brief: (worktree) =>
+							renderTemplate(template, {
+								rootKey: g.rootKey,
+								rootUrl: `https://github.com/${repoKey(g.root.repo)}/issues/${g.root.number}`,
+								transitBranch: g.transitBranch,
+								worktree,
+								eventsPath,
+								daemonLogPath: daemonLogPath(options.dataDir, agendaId),
+								problems: describeProblems(state),
+								items: describeTree(state),
+								decisions: describeDecisions(state),
+								rootBody: g.rootBody ?? "",
+							}),
+						seatContext: async () =>
+							JSON.stringify({
+								role,
+								rootKey: g.rootKey,
+								transitBranch: g.transitBranch,
+								problems: openProblems(state),
+								items: Object.values(state.items).map(({ key, stage, prUrl, lastError, guidance }) => ({
+									key,
+									stage,
+									prUrl,
+									lastError,
+									guidance,
+								})),
+								transit: { key: state.transit.key, stage: state.transit.stage, lastError: state.transit.lastError },
+								waitingOn: state.waitingOn,
+								decisions: state.lead.decisions,
+								resources: state.resources,
+								heldResources: [...currentlyHeldResourceNames],
+								workspace: rootEffectiveLaunch.workspace,
+								eventsPath,
+							}),
+						onDirect: directFor(g),
+						submitRefusal: () => {
+							const undecided = openProblems(state).filter((p) => !pendingDirections.some((d) => d.targetKey === p.targetKey));
+							return undecided.length === 0
+								? null
+								: `These problems are still undecided; call tally_direct for each: ${undecided.map((p) => `${p.targetKey} (${p.reason})`).join("; ")}`;
+						},
+						onFileIssue: fileIssueFor(targetKey, role, primaryRepo, g.isTree ? g.plannedRepos : [primaryRepo], g.root, g),
+						onFileUpstreamIssue: fileUpstreamIssueFor(targetKey, role, primaryRepo, g),
+						onVerdict: refuse("Lead seat cannot submit review verdicts"),
+						onRecordEvidence: refuse("Lead seat does not record evidence"),
+						onAcquireResource: acquireResourceFor(targetKey, g),
+					},
+				};
+			}
 			if (role === "review" && targetKey === s.transit.key) {
 				const reviewing = s.transit.stage;
 				if (reviewing.kind !== "reviewing_evidence") {
@@ -2133,7 +2367,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 				const seatPolicy = policyWithLaunch(basePolicy, seatLaunch);
 				const harness = harnessForRole(seatPolicy, role);
 				const template = await loadPromptTemplate(role, seatPolicy.routing.promptsDir);
-				const context = transit.lastError === null ? reason : `${reason}\n\n上一轮：${transit.lastError}`;
+				const context = withGuidance(transit.lastError === null ? reason : `${reason}\n\n上一轮：${transit.lastError}`, transit.guidance);
 				const rootUrl = `https://github.com/${repoKey(g.root.repo)}/issues/${g.root.number}`;
 
 				if (role === "conflict_fix") {
@@ -2442,7 +2676,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 							stage: item.stage.kind,
 							prSummary: item.prRef !== null ? `${prKey} (${prUrl})` : "none yet",
 							issueBody: mat.body,
-							context: `${context}${formatMaterialized(mat.materialized, mat.warning)}`,
+							context: `${withGuidance(context, item.guidance)}${formatMaterialized(mat.materialized, mat.warning)}`,
 							worktree,
 						});
 					},
@@ -2545,7 +2779,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 						return done(
 							[
 								...failed.map((f) => `${f.sourceRecordId}: ${f.error}`),
-								...report.manual.map((m) => `结果 ${m.outcomeId} 需人工重采：${m.reason}`),
+								...report.manual.map((m) => `结果 ${m.outcomeId} 不能回放，需重新采集：${m.reason}`),
 							].join("；") || "回放后证据仍不齐全",
 						);
 					};
@@ -2889,6 +3123,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 			const isPause = stopMode === "pause";
 			await options.seatHost.cancelAll(isPause ? "" : "daemon received stop signal");
 			state = applyPendingPrOpens(state);
+			for (const direction of pendingDirections.splice(0)) state = applyDirection(state, direction, now());
 			for (const result of results.splice(0)) state = applyResult(state, normalizeEffectResult(result), now());
 			if (graph !== null) {
 				await releaseHeldTransitLocks(state, graph);
@@ -2901,7 +3136,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 					await emit("claim_release_failed", message(error), rootKey);
 				}
 			}
-			state = isPause ? pauseAgenda(state, now()) : stopAgenda(state, now());
+			state = { ...(isPause ? pauseAgenda(state, now()) : stopAgenda(state, now())), heldBy: undefined };
 			currentlyHeldResourceNames.clear();
 			dynamicHeldByTarget.clear();
 			await persist(state);
@@ -2956,9 +3191,53 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 			return next;
 		};
 
+		const claimStallMs = (basePolicy.queueWaitStallTimeoutSeconds ?? 7200) * 1000;
+		const claimStalled = ({ since }: ClaimWait): boolean => now() - since >= claimStallMs;
+
+		const noteHolder = async (claim: Claim): Promise<ClaimWait> => {
+			if (state.heldBy?.id === claim.id) return state.heldBy;
+			const heldBy: ClaimWait = { id: claim.id, holder: describeClaim(claim), since: now() };
+			state = { ...state, heldBy };
+			await persist(state);
+			await emit("claim_held", heldBy.holder, rootKey);
+			return heldBy;
+		};
+
+		const recheckHolder = async (): Promise<void> => {
+			try {
+				const claim = await contract.readClaim(options.rootRef);
+				if (claim !== null && !sameHolder(claim.holder, claimHolder) && (await contract.issueState(options.rootRef)) !== "CLOSED") {
+					await noteHolder(claim);
+					return;
+				}
+				state = { ...state, heldBy: undefined };
+				needGraphReload = true;
+			} catch (error) {
+				await emit("claim_check_failed", message(error), rootKey);
+			}
+		};
+
 		for (;;) {
 			wakeup = Promise.withResolvers<void>();
 			if (stopMode !== "none") return await handleStopOrPause();
+			for (const direction of pendingDirections.splice(0)) {
+				state = applyDirection(state, direction, now());
+				readFailures.delete(direction.targetKey);
+				reloadGraphNextTick = true;
+				if (direction.targetKey === graphKey(rootKey)) {
+					graphUnverified = true;
+					if (state.heldBy !== undefined) state = { ...state, heldBy: { ...state.heldBy, since: now() } };
+				}
+				if (!(direction.targetKey in state.items)) dirtyTransit = true;
+			}
+			if (reloadGraphNextTick) needGraphReload = true;
+			reloadGraphNextTick = false;
+			if (state.heldBy !== undefined && !options.once) await recheckHolder();
+			if (state.heldBy !== undefined && !options.once && !claimStalled(state.heldBy)) {
+				await Promise.race([wakeup.promise, Bun.sleep(basePolicy.recomputeIntervalSeconds * 1000)]);
+				continue;
+			}
+			if (state.lead.retryAt !== null && state.lead.retryAt <= now()) state = { ...state, lead: { ...state.lead, retryAt: null } };
 
 			const fromExternalTimer = wokeFromExternalTimer;
 			wokeFromExternalTimer = false;
@@ -2978,7 +3257,13 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 						const outcome = await contract.acquireClaim(options.rootRef, claimHolder);
 						ownsClaim = outcome.kind === "acquired" || outcome.kind === "already";
 						if (outcome.kind === "acquired") await emit("claim_acquired", describeClaim(outcome.claim), loadedGraph.rootKey);
-						if (outcome.kind === "held") claimErrors.push(`已被占用：${describeClaim(outcome.claim)}`);
+						if (outcome.kind === "held") {
+							if (!claimStalled(await noteHolder(outcome.claim))) {
+								reloadGraphNextTick = true;
+								continue;
+							}
+							claimErrors.push(`中转根仍被占用，已等待超过 ${claimStallMs / 1000} 秒：${describeClaim(outcome.claim)}`);
+						}
 						if (outcome.kind === "changed") throw new Error(`claim on ${rootKey} changed while acquiring it`);
 					}
 					if (claimErrors.length === 0 && loadedGraph.lintErrors.length === 0 && loadedGraph.rootState !== "CLOSED") {
@@ -3070,6 +3355,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 					graph = effectiveGraph;
 					needInitialSync = false;
 					needGraphReload = false;
+					graphUnverified = false;
 					const graphRepoDefaults =
 						configErrors.length === 0
 							? mergeNormalizedResources(
@@ -3082,15 +3368,18 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 							? mergeNormalizedResources(state.resources, options.resources, rootMetaResources, graphRepoDefaults)
 							: state.resources;
 					const activePolicy = policyWithLaunch(basePolicy, rootEffectiveLaunch);
+					const learnedResources = nextResources.some((spec) => !state.resources.includes(spec));
 					state = applyLoadedGraph(
 						{ ...state, launch: rootEffectiveLaunch, cliLaunch: effectiveCliLaunch, resources: nextResources },
 						effectiveGraph,
 						activePolicy,
 						isBootSync,
 					);
+					if (learnedResources && !options.once) await syncPoolEntry([], "add");
 				} catch (error) {
 					unreadable += 1;
 					if (await recordGitHubError(error, "graph_error")) rateLimitHitThisTick = true;
+					if (graph === null && unreadableTargets.length > 0) graph = unreadableGraph(options.rootRef);
 				}
 			}
 
@@ -3115,6 +3404,22 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 				for (const result of drained) {
 					const effectiveResult = normalizeEffectResult(result);
 					s = applyResult(s, effectiveResult, now());
+					if (result.targetKey === s.lead.key) {
+						seatFiledIssue.delete(result.targetKey);
+						reloadGraphNextTick = true;
+						triggerWake();
+						if (s.lead.rounds >= LEAD_STUCK_ROUNDS) {
+							const next = s.lead.retryAt === null ? "" : `，${new Date(s.lead.retryAt).toISOString()} 再次处理`;
+							await emit(
+								"lead_stuck",
+								`主席位已连续处理 ${s.lead.rounds} 轮，同样的问题仍未解决${next}：${openProblems(s)
+									.map((p) => `${p.targetKey}：${p.reason}`)
+									.join("；")}`,
+								s.lead.key,
+							);
+						}
+						continue;
+					}
 					if (result.kind === "seat_finished") {
 						const filedViaTool = seatFiledIssue.delete(result.targetKey);
 						if (result.targetKey === s.transit.key) {
@@ -3196,7 +3501,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 									...s,
 									transit: {
 										...s.transit,
-										stage: { kind: "awaiting_human", reason: breakReason },
+										stage: { kind: "blocked", reason: breakReason },
 										resourceHeldSince: null,
 										revision: s.transit.revision + 1,
 										updatedAt: now(),
@@ -3245,6 +3550,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 						}
 						graph = loadedGraph;
 						needGraphReload = false;
+						graphUnverified = false;
 						s = applyLoadedGraph(s, graph, activePolicy, false);
 					} catch (error) {
 						unreadable += 1;
@@ -3385,7 +3691,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 					if (item === undefined) continue;
 					if (item.stage.kind === "done" || item.stage.kind === "merged_to_transit" || node.state === "CLOSED") continue;
 					if (rootExternalWaiting.length > 0) {
-						if (item.stage.kind !== "blocked" && item.stage.kind !== "awaiting_human" && item.stage.kind !== "waiting_external_deps") {
+						if (item.stage.kind !== "blocked" && item.stage.kind !== "waiting_external_deps") {
 							const stage: ItemStage = {
 								kind: "waiting_external_deps",
 								waitingOn: rootExternalWaiting,
@@ -3399,7 +3705,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 					}
 					const split = partitionDependencies(node, items, inTreeKeys, closedExternalKeys);
 					if (split.external.length > 0) {
-						if (item.stage.kind !== "blocked" && item.stage.kind !== "awaiting_human" && item.stage.kind !== "waiting_external_deps") {
+						if (item.stage.kind !== "blocked" && item.stage.kind !== "waiting_external_deps") {
 							const stage: ItemStage = {
 								kind: "waiting_external_deps",
 								waitingOn: split.external,
@@ -3443,11 +3749,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 				s = { ...s, items, waitingOn: nextWaitingOn };
 
 				if (rootExternalWaiting.length > 0 && s.transit.stage.kind !== "done") {
-					if (
-						s.transit.stage.kind !== "blocked" &&
-						s.transit.stage.kind !== "awaiting_human" &&
-						s.transit.stage.kind !== "waiting_external_deps"
-					) {
+					if (s.transit.stage.kind !== "blocked" && s.transit.stage.kind !== "waiting_external_deps") {
 						s = {
 							...s,
 							waitingOn: mergeWaitingKeys(s.waitingOn, rootExternalWaiting),
@@ -3486,11 +3788,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 					const stateExternal = s.waitingOn.filter((k) => !inTreeLower.has(k.toLowerCase()) && !isExternalClosed(k));
 					const transitExternal = mergeWaitingKeys(integrationExternal, stateExternal);
 					if (transitExternal.length > 0 && graph.rootState !== "CLOSED" && s.transit.stage.kind !== "done") {
-						if (
-							s.transit.stage.kind !== "blocked" &&
-							s.transit.stage.kind !== "awaiting_human" &&
-							s.transit.stage.kind !== "waiting_external_deps"
-						) {
+						if (s.transit.stage.kind !== "blocked" && s.transit.stage.kind !== "waiting_external_deps") {
 							s = {
 								...s,
 								waitingOn: mergeWaitingKeys(s.waitingOn, transitExternal),
@@ -3568,7 +3866,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 								s = { ...s, transit: nextTransit };
 								if (
 									breakReason !== null &&
-									(nextTransit.stage.kind === "awaiting_human" || nextTransit.stage.kind === "releasing_queue_transaction")
+									(nextTransit.stage.kind === "blocked" || nextTransit.stage.kind === "releasing_queue_transaction")
 								) {
 									const breakKey = `${s.transit.acceptanceCycles}:${s.transit.dynamicFindings}:${breakReason}`;
 									if (circuitBreakEmittedForKey !== breakKey) {
@@ -3647,10 +3945,28 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 						}
 					}
 				}
-				const status = deriveAgendaStatus(s, graph, activePolicy, inflight);
-				const unsettled = unreadable > 0 || results.length > 0 || pendingFiledNodes.length > 0 || pendingPrOpens.length > 0;
-				const keepRunning = (status === "blocked" || status === "waiting_external_deps") && unsettled && s.graphErrors.length === 0;
-				s = { ...s, status: keepRunning ? "running" : status };
+				if (unreadable === 0) readFailures.clear();
+				s = applyUnreadableTargets(s);
+				let status = deriveAgendaStatus(s, graph, activePolicy, inflight);
+				const unsettled =
+					unreadable > 0 || results.length > 0 || pendingFiledNodes.length > 0 || pendingPrOpens.length > 0 || pendingDirections.length > 0;
+				if (!unsettled && !options.once) {
+					if (status === "waiting_external_deps") {
+						const stranded = await strandedWait(s, graph);
+						if (stranded === "closed_meanwhile") {
+							status = "running";
+							reloadGraphNextTick = true;
+							triggerWake();
+						} else if (stranded !== null) {
+							const waitingOn = s.waitingOn.filter((key) => key !== stranded.waitKey);
+							s = { ...blockTarget(s, stranded.targetKey, stranded.reason, now()), waitingOn };
+							status = "running";
+						}
+					} else if (status === "idle") {
+						s = blockTarget(s, s.transit.key, "没有任何可执行的步骤，也没有正在等待的对象", now());
+					}
+				}
+				s = { ...s, status: status === "idle" || (status === "waiting_external_deps" && unsettled) ? "running" : status };
 				if (s.status === "running" && !unsettled && !options.once) {
 					const stall = detectWaitStall(s, graph, activePolicy, inflight, now());
 					if (stall !== null) {
@@ -3690,7 +4006,6 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 								transit: s.transit.resourceHeldSince !== null ? { ...s.transit, resourceHeldSince: null } : s.transit,
 							};
 							currentlyHeldResourceNames.clear();
-							state = s;
 							await emit("wait_stalled", stall.reason, stall.targetKey, {
 								stage: stall.stage,
 								prs: stall.prs,
@@ -3699,17 +4014,36 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 								thresholdSeconds: stall.thresholdSeconds,
 								lastProgressAt: stall.lastProgressAt,
 							});
-							await releaseHeldTransitLocks(s, graph);
-							await persist(s);
-							await emit("daemon_blocked", `agenda ${rootKey} blocked after wait stall (${stall.stage})`);
-							terminalHistory = { state: s, outcome: "blocked", reason: stall.reason };
-							return { ok: true, value: { state: s, exitCode: 1 } };
 						}
 					}
 				}
 				state = s;
+				armLeadTimer(s.lead.retryAt);
+				const problems = openProblems(s);
+				for (const key of [...announcedProblems.keys()]) {
+					if (!problems.some((p) => p.targetKey === key)) announcedProblems.delete(key);
+				}
+				for (const { targetKey, reason } of problems) {
+					if (announcedProblems.get(targetKey) === reason) continue;
+					announcedProblems.set(targetKey, reason);
+					await emit("problem_opened", reason, targetKey);
+				}
+				const problemKeys = problems.length === 0 ? null : problems.map((p) => p.targetKey).join(",");
+				if (problemKeys !== null && problemKeys !== locksReleasedFor && !options.once) await releaseHeldTransitLocks(s, graph);
+				locksReleasedFor = problemKeys;
 				if (stopMode !== "none") return await handleStopOrPause();
 				if (s.status === "completed") {
+					await options.seatHost.cancelAll("agenda completed");
+					discarded = await options.seatHost.discardAgenda(agendaId).catch((error) => ({ unpublished: [], failures: [message(error)] }));
+					if (discarded.unpublished.length > 0) {
+						for (const kept of discarded.unpublished) await emit("seat_unpublished", describeUnpublished(kept));
+						await reportStopFailures(discarded.failures);
+						const reason = discarded.unpublished.map((kept) => describeBlocked(kept, false)).join("；");
+						state = { ...markUnpublished(s, s.transit.key, reason), status: "running" };
+						await persist(state);
+						if (options.once) return { ok: true, value: { state, exitCode: 1 } };
+						continue;
+					}
 					currentlyHeldResourceNames.clear();
 					try {
 						await contract.clearClosedClaim(options.rootRef);
@@ -3721,7 +4055,6 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 					terminalHistory = { state: s, outcome: "completed", reason: null };
 					return { ok: true, value: { state: s, exitCode: 0 } };
 				}
-				if (s.graphErrors.length > 0) await emit("graph_invalid", s.graphErrors.join("；"));
 				if (s.status === "waiting_external_deps") {
 					currentlyHeldResourceNames.clear();
 					s = {
@@ -3731,7 +4064,10 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 					state = s;
 					if (!options.once) {
 						await releaseHeldTransitLocks(s, graph);
-						if (s.waitingOn.length > 0) await syncPoolForWaitingExternal(s.waitingOn, false);
+						const waits = [...Object.values(s.items), s.transit].flatMap((t) =>
+							t.stage.kind === "waiting_external_deps" ? t.stage.waitingOn : [],
+						);
+						await syncPoolEntry(mergeWaitingKeys(s.waitingOn, waits), "replace");
 					}
 					await persist(s);
 					await emit(
@@ -3743,29 +4079,15 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 					exitedWaitingExternalDeps = !options.once;
 					return { ok: true, value: { state: s, exitCode: 0 } };
 				}
-				if (s.status === "blocked") {
-					currentlyHeldResourceNames.clear();
-					s = {
-						...s,
-						transit: s.transit.resourceHeldSince !== null ? { ...s.transit, resourceHeldSince: null } : s.transit,
-					};
-					state = s;
-					if (!options.once) await releaseHeldTransitLocks(s, graph);
-					await persist(s);
-					await emit("daemon_blocked", `agenda ${rootKey} blocked with no runnable work`);
-					if (!options.once) {
-						terminalHistory = { state: s, ...classifyTerminalBlockedOutcome(s) };
-					}
-					return { ok: true, value: { state: s, exitCode: 1 } };
-				}
 				if (options.once) {
 					await persist(s);
-					return { ok: true, value: { state: s, exitCode: 0 } };
+					return { ok: true, value: { state: s, exitCode: problems.length > 0 ? 1 : 0 } };
 				}
 				const stale = new Set(results.map((r) => r.targetKey));
-				const plannedEffects = rateLimitHitThisTick
-					? []
-					: planEffects(s, graph, activePolicy, inflight).filter((e) => !stale.has(e.targetKey));
+				const plannedEffects =
+					rateLimitHitThisTick || graphUnverified
+						? []
+						: planEffects(s, graph, activePolicy, inflight).filter((e) => !stale.has(e.targetKey));
 				const hasBeginQueueTx = plannedEffects.some((e) => e.kind === "begin_queue_transaction");
 				let peekFailed = false;
 				if (
@@ -3926,7 +4248,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 				const hasTransitExternalWait =
 					(state.transit.stage.kind === "waiting_ci" || state.transit.stage.kind === "waiting_merge_queue") &&
 					!inflight.has(state.transit.key);
-				const needRetry = graph === null || needInitialSync || needGraphReload || lastTickUnreadable > 0;
+				const needRetry = graph === null || needInitialSync || needGraphReload || lastTickUnreadable > 0 || state.heldBy !== undefined;
 				const needsHoldWarnWatch = state.transit.resourceHeldSince !== null && resourceHoldWarnedAt !== state.transit.resourceHeldSince;
 				const rateLimitRemainingMs = Math.max(0, rateLimitUntilMs - now());
 				if (rateLimitRemainingMs > 0) {
@@ -4020,15 +4342,11 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 		process.off("SIGUSR1", onPauseSignal);
 		process.off("SIGINT", onStopSignal);
 		process.off("SIGTERM", onStopSignal);
+		armLeadTimer(null);
 		await options.seatHost.dispose().catch(() => {});
 		await saveChain.catch(() => {});
-		const left: FolderReport = completed
-			? await options.seatHost.discardAgenda(agendaId).catch((error) => ({ unpublished: [], failures: [message(error)] }))
-			: { unpublished: [], failures: [] };
-		purging = completed && left.unpublished.length === 0;
-		if (completed && terminalHistory !== null) await persist(terminalHistory.state);
-		await reportStopFailures(left.failures);
-		for (const kept of left.unpublished) await emit("seat_unpublished", describeUnpublished(kept));
+		if (completed) await reportStopFailures(discarded.failures);
+		purging = completed;
 		if (terminalHistory !== null) {
 			const knownRepos = graph !== null ? [...(graph.repos ?? []), ...(graph.plannedRepos ?? [])].map(repoKey) : undefined;
 			await recordAgendaHistory({
@@ -4038,7 +4356,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 				reason: terminalHistory.reason,
 				finishedAt: terminalHistory.state.updatedAt,
 				...(knownRepos !== undefined ? { knownRepos } : {}),
-				stopFailures: describeReport(left),
+				stopFailures: completed ? discarded.failures : [],
 			}).catch(() => {});
 		}
 		if (purging) await purgeAgenda(options.dataDir, agendaId).catch(() => {});

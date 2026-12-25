@@ -1,0 +1,460 @@
+import { afterAll, describe, expect, setDefaultTimeout, test } from "bun:test";
+import { mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { join } from "node:path";
+import { type Claim, type IssueData, type Ref, refKey, sameHolder, type TallyGraph } from "../../skills/gh-contract/src/contract/index.ts";
+import { DEFAULT_POLICY } from "../src/domain/dsl.ts";
+import { applyDirection, applyResult, initAgenda, planEffects } from "../src/domain/machine.ts";
+import type { ActiveSeat, AgendaState, ConductorPolicy } from "../src/domain/types.ts";
+import type { FolderReport } from "../src/ports/kept-seats.ts";
+import type { SeatHost, SeatLaunchRequest, SeatOutcome } from "../src/ports/seat-host.ts";
+import type { TallyContractPort } from "../src/ports/tally-contract.ts";
+import { runAgendaDaemon } from "../src/runtime/daemon.ts";
+import { enqueuePoolEntry, loadPoolState } from "../src/runtime/pool.ts";
+import type { AgendaEvent } from "../src/runtime/store.ts";
+import { child, contract, issueData, node, ref, standaloneGraph, treeGraph } from "./fixtures.ts";
+
+setDefaultTimeout(20_000);
+
+const root = realpathSync(mkdtempSync("/tmp/tally-conductor-lead-"));
+afterAll(() => rmSync(root, { recursive: true, force: true }));
+
+const policy: ConductorPolicy = { ...DEFAULT_POLICY, recomputeIntervalSeconds: 0.02, ciPollSeconds: 1 };
+const spec = node(7);
+const graph = standaloneGraph(spec);
+const leadTarget = "lead:acme/app#7";
+const clean: FolderReport = { unpublished: [], failures: [] };
+const merged = { kind: "merged_to_transit", mergeCommit: "abc", prNumber: 12, mergedAt: "2026-12-01T00:00:00Z" } as const;
+const handedOff: SeatOutcome = { kind: "handed_off", handoff: { kind: "submit", prRef: null, summary: "done" }, sessionId: null };
+const escalated = (reason: string): SeatOutcome => ({ kind: "escalated", reason, sessionId: null });
+
+type Seat = (req: SeatLaunchRequest) => Promise<SeatOutcome>;
+
+function host(seat: Seat, discard: () => FolderReport = () => clean): SeatHost {
+	let launched = 0;
+	return {
+		async launch(req, onDone) {
+			launched += 1;
+			const active: ActiveSeat = {
+				seatId: `seat-${launched}`,
+				targetKey: req.targetKey,
+				role: req.role,
+				harness: req.harness,
+				repo: "acme/app",
+				folder: "/seat",
+				worktree: "/seat/app",
+				sessionId: null,
+				pid: null,
+				revision: req.revision,
+				startedAt: Date.now(),
+			};
+			setImmediate(() => void seat(req).then((outcome) => onDone(active, outcome)));
+			return { ok: true, value: active };
+		},
+		reclaim: async () => clean,
+		discardAgenda: async () => discard(),
+		cancelAll: async () => {},
+		dispose: async () => {},
+	};
+}
+
+async function run(
+	name: string,
+	port: TallyContractPort,
+	seatHost: SeatHost,
+	rootRef: Ref = spec.ref,
+	runPolicy: ConductorPolicy = policy,
+) {
+	const events: AgendaEvent[] = [];
+	const dataDir = join(root, name);
+	const res = await runAgendaDaemon({
+		rootRef,
+		dataDir,
+		policy: runPolicy,
+		contract: port,
+		seatHost,
+		log: () => {},
+		onEvent: (ev) => events.push(ev),
+	});
+	if (!res.ok) throw new Error(res.error);
+	return { ...res.value, events, dataDir, kinds: events.map((e) => e.kind) };
+}
+
+const problemsOf = async (req: SeatLaunchRequest): Promise<readonly { readonly targetKey: string; readonly reason: string }[]> =>
+	JSON.parse(await req.seatContext()).problems;
+
+const decideAll =
+	(instruction: string): Seat =>
+	async (req) => {
+		for (const { targetKey } of await problemsOf(req)) {
+			const directed = await req.onDirect!({ target: targetKey, instruction, waitFor: [], takeOverClaim: false });
+			if (!directed.ok) throw new Error(directed.error);
+		}
+		return handedOff;
+	};
+
+describe("the lead solves what the seats cannot", () => {
+	test("an escalated deliver seat goes to the lead, whose instruction reaches the next deliver seat, and the agenda completes", async () => {
+		const briefs: string[] = [];
+		const undecided: (string | null)[] = [];
+		let delivered = false;
+		const seat: Seat = async (req) => {
+			if (req.role === "lead") {
+				expect(await req.brief("/lead", {})).toContain("the hook rejects every push");
+				undecided.push(req.submitRefusal!());
+				const outcome = await decideAll("split the work into three commits")(req);
+				undecided.push(req.submitRefusal!());
+				return outcome;
+			}
+			const brief = await req.brief("/deliver", {});
+			briefs.push(brief);
+			if (!brief.includes("split the work into three commits")) return escalated("the hook rejects every push");
+			delivered = true;
+			return handedOff;
+		};
+		const result = await run(
+			"escalated",
+			contract({
+				loadGraph: async () => graph,
+				assessItem: async () => (delivered ? merged : { kind: "needs_implementation", pr: null, reason: "no PR" }),
+				assessTransit: async () => ({ kind: "closed" }),
+			}),
+			host(seat),
+		);
+		expect(result.state.status).toBe("completed");
+		expect(briefs).toHaveLength(2);
+		expect(undecided[0]).toContain(spec.key);
+		expect(undecided[1]).toBeNull();
+		expect(result.events.find((e) => e.kind === "lead_directed")?.target).toBe(spec.key);
+	});
+
+	test("a lead that ends without deciding is sent out again", async () => {
+		let leads = 0;
+		let delivered = false;
+		const seat: Seat = async (req) => {
+			if (req.role === "lead") {
+				leads += 1;
+				return leads === 1 ? escalated("process exited") : decideAll("try again")(req);
+			}
+			delivered = leads > 0;
+			return delivered ? handedOff : escalated("stuck");
+		};
+		const result = await run(
+			"lead-again",
+			contract({
+				loadGraph: async () => graph,
+				assessItem: async () => (delivered ? merged : { kind: "needs_implementation", pr: null, reason: "no PR" }),
+				assessTransit: async () => ({ kind: "closed" }),
+			}),
+			host(seat),
+		);
+		expect(result.state.status).toBe("completed");
+		expect(leads).toBe(2);
+	});
+
+	test("an issue tree that fails lint is repaired by the lead and read again", async () => {
+		let repaired = false;
+		const roles: string[] = [];
+		const seat: Seat = async (req) => {
+			roles.push(req.role);
+			expect(await problemsOf(req)).toEqual([{ targetKey: "graph:acme/app#7", reason: "结果 1 没有声明面" }]);
+			repaired = true;
+			return decideAll("the issue now declares its faces")(req);
+		};
+		const result = await run(
+			"lint",
+			contract({
+				loadGraph: async () => standaloneGraph(spec, repaired ? [] : ["结果 1 没有声明面"]),
+				assessItem: async () => merged,
+				assessTransit: async () => ({ kind: "closed" }),
+			}),
+			host(seat),
+		);
+		expect(result.state.status).toBe("completed");
+		expect(roles).toEqual(["lead"]);
+	});
+
+	test("an issue tree that cannot be read is handed to the lead and the agenda recovers once it can", async () => {
+		let readable = false;
+		const seat: Seat = async (req) => {
+			expect((await problemsOf(req))[0]?.reason).toContain("HTTP 404");
+			readable = true;
+			return decideAll("the repository was renamed back")(req);
+		};
+		const result = await run(
+			"unreadable",
+			contract({
+				loadGraph: async () => {
+					if (!readable) throw new Error("gh: HTTP 404 Not Found");
+					return graph;
+				},
+				assessItem: async () => merged,
+				assessTransit: async () => ({ kind: "closed" }),
+			}),
+			host(seat),
+		);
+		expect(result.state.status).toBe("completed");
+		expect(result.kinds.filter((k) => k === "graph_error")).toHaveLength(policy.maxRunsWithoutProgress);
+	});
+
+	test("items that wait for each other inside the tree become a problem instead of an exit", async () => {
+		let repaired = false;
+		const seat: Seat = async (req) => {
+			if (req.role === "lead") {
+				repaired = true;
+				return decideAll("removed the wrong dependency")(req);
+			}
+			return handedOff;
+		};
+		const looped = (): TallyGraph =>
+			treeGraph([child(2, { dependsOn: [ref(3)] }), child(3, { dependsOn: repaired ? [] : [ref(2)] })], null);
+		const result = await run(
+			"in-tree-loop",
+			contract({
+				loadGraph: async () => looped(),
+				assessItem: async () => merged,
+				assessTransit: async () => ({ kind: "closed" }),
+			}),
+			host(seat),
+			ref(1),
+		);
+		expect(result.state.status).toBe("completed");
+	});
+
+	test("work that cannot be pushed keeps a finished tree open until the lead has dealt with it", async () => {
+		let pushed = false;
+		const kept = { folder: "/seats/a", path: "/seats/a/app", repo: "acme/app", branch: "tally/acme-app-7", reason: "hook rejected it" };
+		const seat: Seat = async (req) => {
+			expect((await problemsOf(req))[0]).toMatchObject({ targetKey: "transit:acme/app#7", reason: expect.stringContaining(kept.path) });
+			pushed = true;
+			return decideAll("pushed the leftover commit")(req);
+		};
+		const result = await run(
+			"unpublished-at-end",
+			contract({
+				loadGraph: async () => graph,
+				assessItem: async () => merged,
+				assessTransit: async () => ({ kind: "closed" }),
+			}),
+			host(seat, () => (pushed ? clean : { unpublished: [kept], failures: [] })),
+		);
+		expect(result.state.status).toBe("completed");
+		expect(result.kinds).toContain("seat_unpublished");
+	});
+});
+
+describe("waiting for other trees", () => {
+	const waiting = node(7, { dependsOn: [ref(90)] });
+	const other = (r: Ref): IssueData => issueData(r);
+	const port = (): TallyContractPort =>
+		contract({ loadGraph: async () => standaloneGraph(waiting), assessItem: async () => merged, getIssue: async (r) => other(r) });
+
+	test("an issue nobody works on is a problem; a wait the lead decides on parks the agenda in the pool", async () => {
+		const seat: Seat = async (req) => {
+			const [problem] = await problemsOf(req);
+			expect(problem).toMatchObject({ targetKey: spec.key, reason: expect.stringContaining("acme/app#90") });
+			const directed = await req.onDirect!({
+				target: spec.key,
+				instruction: "another team lands #90 today",
+				waitFor: [ref(90)],
+				takeOverClaim: false,
+			});
+			expect(directed.ok).toBe(true);
+			return handedOff;
+		};
+		const result = await run("stranded", port(), host(seat));
+		expect(result.state.status).toBe("waiting_external_deps");
+		expect(result.state.lead.acceptedWaits).toEqual(["acme/app#90"]);
+		const pool = await loadPoolState(result.dataDir);
+		expect(pool.ok && pool.value.entries.map(({ rootKey, after }) => ({ rootKey, after }))).toEqual([
+			{ rootKey: spec.key, after: ["acme/app#90"] },
+		]);
+	});
+
+	test("two trees that wait for each other reach the lead, which cannot answer with the same wait", async () => {
+		await enqueuePoolEntry({ dataDir: join(root, "cycle"), reference: "acme/app#90", after: [spec.key] });
+		let refused = "";
+		let broken = false;
+		const seat: Seat = async (req) => {
+			expect((await problemsOf(req))[0]?.reason).toContain("acme/app#7 -> acme/app#90");
+			const again = await req.onDirect!({ target: spec.key, instruction: "wait", waitFor: [ref(90)], takeOverClaim: false });
+			refused = again.ok ? "" : again.error;
+			broken = true;
+			return decideAll("verify against the other tree's branch")(req);
+		};
+		const result = await run(
+			"cycle",
+			contract({
+				loadGraph: async () => standaloneGraph(broken ? node(7) : waiting),
+				assessItem: async () => merged,
+				assessTransit: async () => ({ kind: "closed" }),
+			}),
+			host(seat),
+		);
+		expect(refused).toContain("Circular upstream dependency");
+		expect(result.state.status).toBe("completed");
+	});
+
+	test("a prerequisite that closed while the tree was busy does not cost a lead round", async () => {
+		let reads = 0;
+		const result = await run(
+			"closed-meanwhile",
+			contract({
+				loadGraph: async () => standaloneGraph(waiting),
+				issueState: async () => {
+					reads += 1;
+					return reads === 1 ? "OPEN" : "CLOSED";
+				},
+				assessItem: async () => merged,
+				assessTransit: async () => ({ kind: "closed" }),
+			}),
+			host(async () => {
+				throw new Error("no seat is needed");
+			}),
+		);
+		expect(result.state.status).toBe("completed");
+	});
+});
+
+describe("a root that somebody else holds", () => {
+	const holder = { kind: "agent", host: "h", harness: "omp", session: "other-session" } as const;
+	const claim: Claim = { root: spec.ref, id: "c".repeat(40), holder, claimedAt: "2026-12-01T00:00:00Z" };
+	const heldPort = (current: () => Claim | null, over: Partial<TallyContractPort> = {}): TallyContractPort =>
+		contract({
+			loadGraph: async () => graph,
+			readClaim: async () => current(),
+			acquireClaim: async (_root, own) => {
+				const now = current();
+				return now === null || sameHolder(now.holder, own)
+					? { kind: "acquired", claim: { ...claim, holder: own } }
+					: { kind: "held", claim: now };
+			},
+			assessItem: async () => merged,
+			assessTransit: async () => ({ kind: "closed" }),
+			...over,
+		});
+
+	test("is waited for without any seat, and work starts by itself once the holder releases it", async () => {
+		let checks = 0;
+		const result = await run(
+			"held-released",
+			heldPort(() => (checks < 3 ? claim : null), {
+				readClaim: async () => {
+					checks += 1;
+					return checks < 3 ? claim : null;
+				},
+			}),
+			host(async () => {
+				throw new Error("no seat is needed");
+			}),
+		);
+		expect(result.state.status).toBe("completed");
+		expect(result.kinds.filter((k) => k === "claim_held")).toHaveLength(1);
+		expect(result.kinds).not.toContain("problem_opened");
+	});
+
+	test("goes to the lead after the wait limit, and is taken over when the lead found that the holder ended", async () => {
+		let current: Claim | null = claim;
+		const taken: string[] = [];
+		const seat: Seat = async (req) => {
+			expect(req.role).toBe("lead");
+			expect((await problemsOf(req))[0]).toMatchObject({ targetKey: "graph:acme/app#7", reason: expect.stringContaining("other-session") });
+			const directed = await req.onDirect!({
+				target: "graph:acme/app#7",
+				instruction: "its process is gone",
+				waitFor: [],
+				takeOverClaim: true,
+			});
+			expect(directed.ok).toBe(true);
+			return handedOff;
+		};
+		const result = await run(
+			"held-stale",
+			heldPort(() => current, {
+				takeOverClaim: async (_root, own, expected) => {
+					taken.push(expected);
+					current = { ...claim, id: "d".repeat(40), holder: own };
+					return { kind: "acquired", claim: current };
+				},
+			}),
+			host(seat),
+			spec.ref,
+			{ ...policy, queueWaitStallTimeoutSeconds: 0 },
+		);
+		expect(result.state.status).toBe("completed");
+		expect(taken).toEqual([claim.id]);
+	});
+
+	test("is waited for again when the lead found that the holder still works", async () => {
+		let current: Claim | null = claim;
+		const seat: Seat = async (req) => {
+			const refused = await req.onDirect!({ target: spec.key, instruction: "x", waitFor: [], takeOverClaim: true });
+			expect(refused.ok).toBe(false);
+			const outcome = await decideAll("the holder pushed two minutes ago")(req);
+			current = null;
+			return outcome;
+		};
+		const result = await run(
+			"held-active",
+			heldPort(() => current),
+			host(seat),
+			spec.ref,
+			{ ...policy, queueWaitStallTimeoutSeconds: 0 },
+		);
+		expect(result.state.status).toBe("completed");
+		expect(result.kinds).not.toContain("claim_taken_over");
+	});
+});
+
+describe("lead rounds", () => {
+	const problem = (state: AgendaState): AgendaState =>
+		applyResult(state, { kind: "action_blocked", targetKey: spec.key, reason: "stuck" }, 1);
+	const endRound = (state: AgendaState, at: number): AgendaState => {
+		const [effect] = planEffects(state, graph, policy, new Map());
+		if (effect?.kind !== "launch_seat" || effect.role !== "lead") throw new Error("no lead planned");
+		return applyResult(state, { kind: "launch_failed", targetKey: leadTarget, mark: effect.mark, error: "gateway down" }, at);
+	};
+
+	test("rounds on an unchanged problem back off up to 30 minutes and never stop, and a new head starts over", () => {
+		let state = problem(initAgenda("a", graph, 0));
+		const delays: (number | null)[] = [];
+		for (let round = 0; round < 8; round += 1) {
+			state = endRound(state, 1_000);
+			delays.push(state.lead.retryAt === null ? null : state.lead.retryAt - 1_000);
+			expect(planEffects(state, graph, policy, new Map())).toHaveLength(state.lead.retryAt === null ? 1 : 0);
+			state = { ...state, lead: { ...state.lead, retryAt: null } };
+		}
+		expect(delays).toEqual([null, 60_000, 120_000, 240_000, 480_000, 960_000, 1_800_000, 1_800_000]);
+
+		const moved = { ...state, items: { ...state.items, [spec.key]: { ...state.items[spec.key]!, prHead: "f".repeat(40) } } };
+		expect(endRound(moved, 2_000).lead).toMatchObject({ rounds: 1, retryAt: null });
+	});
+
+	test("the lead has its own seat and does not take one from the issues", () => {
+		const a = node(7);
+		const b = node(8);
+		const two = { ...graph, nodes: [a, b] };
+		let state = problem(initAgenda("a", two, 0));
+		state = {
+			...state,
+			items: { ...state.items, [b.key]: { ...state.items[b.key]!, stage: { kind: "implementing", prKey: null, reason: "x" } } },
+		};
+		const roles = planEffects(state, two, { ...policy, maxConcurrentSeats: 1 }, new Map()).map((e) =>
+			e.kind === "launch_seat" ? e.role : e.kind,
+		);
+		expect(roles).toEqual(["lead", "deliver"]);
+		const busy = planEffects(state, two, { ...policy, maxConcurrentSeats: 1 }, new Map([[leadTarget, "launch_seat" as const]]));
+		expect(busy.map((e) => e.targetKey)).toEqual([refKey(b.ref)]);
+	});
+
+	test("a decision clears the exhausted limits of its target only", () => {
+		let state = problem(initAgenda("a", graph, 0));
+		state = {
+			...state,
+			items: { ...state.items, [spec.key]: { ...state.items[spec.key]!, reviewCycles: 4, runs: { mark: "m", count: 3 } } },
+			transit: { ...state.transit, ciFixCycles: 2 },
+		};
+		const directed = applyDirection(state, { targetKey: spec.key, instruction: "go", waitingOn: null }, 5);
+		expect(directed.items[spec.key]).toMatchObject({ stage: { kind: "pending_deps" }, reviewCycles: 0, runs: null, guidance: "go" });
+		expect(directed.transit.ciFixCycles).toBe(2);
+	});
+});

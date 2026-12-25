@@ -1,16 +1,21 @@
 import { dirname } from "node:path";
 import type { Ref, Repo } from "../../../skills/gh-contract/src/contract/index.ts";
+import { newLead } from "../domain/machine.ts";
 import {
 	type ActiveSeat,
 	AGENDA_STATE_VERSION,
 	type AgendaLaunch,
 	type AgendaState,
 	type AgendaStatus,
+	type ClaimWait,
 	type HarnessSpec,
 	type ItemRecord,
 	type ItemStage,
+	type LeadDecision,
+	type LeadRecord,
 	type Result,
 	type RunMark,
+	SEAT_ROLES,
 	type SeatConversation,
 	type SeatConversations,
 	type SeatRole,
@@ -97,7 +102,6 @@ function itemStage(v: unknown, path: string): ItemStage {
 		"landing",
 		"merged_to_transit",
 		"done",
-		"awaiting_human",
 		"blocked",
 	]);
 	switch (kind) {
@@ -123,7 +127,6 @@ function itemStage(v: unknown, path: string): ItemStage {
 			return { kind, mergeCommit: str(r.mergeCommit, `${path}.mergeCommit`), prNumber: int(r.prNumber, `${path}.prNumber`) };
 		case "done":
 			return { kind };
-		case "awaiting_human":
 		case "blocked":
 			return { kind, reason: str(r.reason, `${path}.reason`) };
 	}
@@ -148,7 +151,6 @@ function transitStage(v: unknown, path: string): TransitStage {
 		"waiting_merge_queue",
 		"waiting_external_deps",
 		"done",
-		"awaiting_human",
 		"blocked",
 	]);
 	switch (kind) {
@@ -210,7 +212,6 @@ function transitStage(v: unknown, path: string): TransitStage {
 			return { kind, waitingOn: strings(r.waitingOn, `${path}.waitingOn`), reason: str(r.reason, `${path}.reason`) };
 		case "done":
 			return { kind };
-		case "awaiting_human":
 		case "blocked":
 			return { kind, reason: str(r.reason, `${path}.reason`) };
 	}
@@ -222,6 +223,7 @@ function item(v: unknown, path: string): ItemRecord {
 		key: str(r.key, `${path}.key`),
 		stage: itemStage(r.stage, `${path}.stage`),
 		...(r.unpublished === undefined ? {} : { unpublished: str(r.unpublished, `${path}.unpublished`) }),
+		...(r.guidance === undefined ? {} : { guidance: str(r.guidance, `${path}.guidance`) }),
 		prRef: r.prRef === null ? null : ref(r.prRef, `${path}.prRef`),
 		prUrl: strOrNull(r.prUrl, `${path}.prUrl`),
 		prHead: strOrNull(r.prHead, `${path}.prHead`),
@@ -242,11 +244,12 @@ function transit(v: unknown, path: string): TransitRecord {
 		key: str(r.key, `${path}.key`),
 		stage: transitStage(r.stage, `${path}.stage`),
 		...(r.unpublished === undefined ? {} : { unpublished: str(r.unpublished, `${path}.unpublished`) }),
+		...(r.guidance === undefined ? {} : { guidance: str(r.guidance, `${path}.guidance`) }),
 		revision: int(r.revision, `${path}.revision`),
 		ciFixCycles: int(r.ciFixCycles, `${path}.ciFixCycles`),
 		lastFailedHead: strOrNull(r.lastFailedHead, `${path}.lastFailedHead`),
 		conflictFixCycles: r.conflictFixCycles === undefined ? 0 : int(r.conflictFixCycles, `${path}.conflictFixCycles`),
-		lastConflictHead: r.lastConflictHead === undefined ? null : strOrNull(r.lastConflictHead, `${path}.lastConflictHead`),
+		conflictHeadsByPr: r.conflictHeadsByPr === undefined ? {} : keyed(r.conflictHeadsByPr, `${path}.conflictHeadsByPr`, strings),
 		openPrHeads: r.openPrHeads === undefined ? null : strOrNull(r.openPrHeads, `${path}.openPrHeads`),
 		acceptanceCycles: r.acceptanceCycles === undefined ? 0 : nonNegInt(r.acceptanceCycles, `${path}.acceptanceCycles`),
 		evidenceReviewCycles: r.evidenceReviewCycles === undefined ? 0 : nonNegInt(r.evidenceReviewCycles, `${path}.evidenceReviewCycles`),
@@ -270,8 +273,6 @@ function harness(v: unknown, path: string): HarnessSpec {
 	return decoded.value;
 }
 
-const SEAT_ROLES: readonly SeatRole[] = ["deliver", "review", "ci_fix", "conflict_fix", "acceptance"];
-
 function conversation(v: unknown, path: string): SeatConversation {
 	const r = rec(v, path);
 	return {
@@ -291,6 +292,36 @@ function conversations(v: unknown, path: string): SeatConversations {
 		out[role] = conversation(value, `${path}.${role}`);
 	}
 	return out;
+}
+
+function decision(v: unknown, path: string): LeadDecision {
+	const r = rec(v, path);
+	return {
+		at: int(r.at, `${path}.at`),
+		targetKey: str(r.targetKey, `${path}.targetKey`),
+		problem: str(r.problem, `${path}.problem`),
+		instruction: str(r.instruction, `${path}.instruction`),
+	};
+}
+
+function lead(v: unknown, path: string): LeadRecord {
+	const r = rec(v, path);
+	return {
+		key: str(r.key, `${path}.key`),
+		conversations: conversations(r.conversations, `${path}.conversations`),
+		revision: int(r.revision, `${path}.revision`),
+		rounds: nonNegInt(r.rounds, `${path}.rounds`),
+		roundMark: strOrNull(r.roundMark, `${path}.roundMark`),
+		retryAt: intOrNull(r.retryAt, `${path}.retryAt`),
+		lastError: strOrNull(r.lastError, `${path}.lastError`),
+		decisions: list(r.decisions, `${path}.decisions`, decision),
+		acceptedWaits: strings(r.acceptedWaits, `${path}.acceptedWaits`),
+	};
+}
+
+function claimWait(v: unknown, path: string): ClaimWait {
+	const r = rec(v, path);
+	return { id: str(r.id, `${path}.id`), holder: str(r.holder, `${path}.holder`), since: int(r.since, `${path}.since`) };
 }
 
 function seat(v: unknown, path: string): ActiveSeat {
@@ -343,23 +374,18 @@ export function parseAgendaState(raw: unknown): Result<AgendaState, string> {
 				version: AGENDA_STATE_VERSION,
 				agendaId: str(r.agendaId, "state.agendaId"),
 				rootKey: str(r.rootKey, "state.rootKey"),
-				status: oneOf<AgendaStatus>(r.status, "state.status", [
-					"running",
-					"paused",
-					"completed",
-					"blocked",
-					"stopped",
-					"waiting_external_deps",
-				]),
+				status: oneOf<AgendaStatus>(r.status, "state.status", ["running", "paused", "completed", "stopped", "waiting_external_deps"]),
 				launch: launch(r.launch, "state.launch"),
 				...(r.cliLaunch === undefined ? {} : { cliLaunch: launch(r.cliLaunch, "state.cliLaunch") }),
 				resources: r.resources === undefined ? [] : strings(r.resources, "state.resources"),
 				pausedAt: intOrNull(r.pausedAt, "state.pausedAt"),
 				pausedForResource: r.pausedForResource === undefined ? null : strOrNull(r.pausedForResource, "state.pausedForResource"),
 				graphErrors: strings(r.graphErrors, "state.graphErrors"),
+				...(r.heldBy === undefined ? {} : { heldBy: claimWait(r.heldBy, "state.heldBy") }),
 				waitingOn: r.waitingOn === undefined ? [] : strings(r.waitingOn, "state.waitingOn"),
 				items: keyed(r.items, "state.items", item),
 				transit: transit(r.transit, "state.transit"),
+				lead: r.lead === undefined ? newLead(str(r.rootKey, "state.rootKey")) : lead(r.lead, "state.lead"),
 				activeSeats: keyed(r.activeSeats, "state.activeSeats", seat),
 				createdAt: int(r.createdAt, "state.createdAt"),
 				updatedAt: int(r.updatedAt, "state.updatedAt"),

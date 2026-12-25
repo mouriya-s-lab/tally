@@ -3,6 +3,7 @@ import type { ItemAssessment, TransitAssessment } from "../../skills/gh-contract
 import { continuableConversation, DEFAULT_POLICY } from "../src/domain/dsl.ts";
 import {
 	acceptanceCircuitBreakReason,
+	applyDirection,
 	applyResult,
 	clearAgendaExternalWait,
 	deriveAgendaStatus,
@@ -14,6 +15,7 @@ import {
 	initPendingAgenda,
 	lastProgressAt,
 	markItemConflict,
+	openProblems,
 	parkAgendaForExternalDeps,
 	partitionDependencies,
 	pauseAgenda,
@@ -103,8 +105,8 @@ describe("item budgets", () => {
 			state = withItem(state, reconcileItem(state.items[spec.key]!, assessed(implement(H1)), policy, 3));
 		}
 		expect(state.items[spec.key]!.stage.kind).toBe("blocked");
-		expect(planEffects(state, graph, policy, none)).toEqual([]);
-		expect(deriveAgendaStatus(state, graph, policy, none)).toBe("blocked");
+		expect(seatsOf(planEffects(state, graph, policy, none))).toEqual([{ targetKey: "lead:acme/app#7", role: "lead" }]);
+		expect(deriveAgendaStatus(state, graph, policy, none)).toBe("running");
 
 		const progressed = reconcileItem(
 			{ ...state.items[spec.key]!, stage: { kind: "waiting_mergeable", prKey: "acme/app#12" } },
@@ -124,12 +126,6 @@ describe("item routing", () => {
 		expect(planEffects(state, graph, DEFAULT_POLICY, none)).toEqual([
 			{ kind: "land_pr", targetKey: spec.key, prRef: ref(12), issueRef: spec.ref, mark: stageMark(state.items[spec.key]!.stage, H1) },
 		]);
-
-		const manual = { ...DEFAULT_POLICY, autoLand: false };
-		const held = withItem(fresh(), reconcileItem(fresh().items[spec.key]!, assessed(ready), manual, 1));
-		expect(held.items[spec.key]!.stage.kind).toBe("awaiting_human");
-		expect(planEffects(held, graph, manual, none)).toEqual([]);
-		expect(deriveAgendaStatus(held, graph, manual, none)).toBe("blocked");
 	});
 
 	test("a PR whose mergeability is still being computed waits without dispatching anything", () => {
@@ -180,14 +176,14 @@ describe("item routing", () => {
 		expect(unsatisfiedDependencies(b, done.items)).toEqual([]);
 	});
 
-	test("issue lint errors stop every dispatch", () => {
+	test("issue lint errors dispatch nothing but the lead", () => {
 		const g = standaloneGraph(spec, ["结果 1 缺少面"]);
 		const state = withItem(
 			initAgenda("x", g, 0),
 			reconcileItem(fresh().items[spec.key]!, assessed({ kind: "needs_implementation", pr: null, reason: "x" }), DEFAULT_POLICY, 1),
 		);
-		expect(planEffects(state, g, DEFAULT_POLICY, none)).toEqual([]);
-		expect(deriveAgendaStatus(state, g, DEFAULT_POLICY, none)).toBe("blocked");
+		expect(seatsOf(planEffects(state, g, DEFAULT_POLICY, none))).toEqual([{ targetKey: "lead:acme/app#7", role: "lead" }]);
+		expect(deriveAgendaStatus(state, g, DEFAULT_POLICY, none)).toBe("running");
 	});
 
 	test("deriveAgendaStatus returns completed even when graphErrors is non-empty once all items are settled and transit is done", () => {
@@ -307,7 +303,7 @@ describe("transit closure", () => {
 		expect(state.transit.stage.kind).toBe("collecting_evidence");
 		state = step(state, failed(9), 6, policy);
 		expect(state.transit.stage).toEqual({
-			kind: "awaiting_human",
+			kind: "blocked",
 			reason: "证据审查 FAIL 3 轮，超过上限 2：https://github.com/acme/app/issues/4#issuecomment-9",
 		});
 
@@ -316,23 +312,17 @@ describe("transit closure", () => {
 		expect(reset.transit.lastEvidenceFailVerdict).toBeNull();
 	});
 
-	test("autoPublishEvidence=false and autoLand=false hold the transit for a human", () => {
-		const manual = { ...DEFAULT_POLICY, autoPublishEvidence: false, autoLand: false };
+	test("blocking problems go to the lead, whose decision lets the transit be assessed again", () => {
 		const base = settleItems(initAgenda("t", tree, 0));
-		const publish = step(base, { kind: "needs_evidence_publish", target: ref(4), reason: "证据齐全" }, 1, manual);
-		expect(publish.transit.stage.kind).toBe("awaiting_human");
-		expect(planEffects(publish, tree, manual, none)).toEqual([]);
-		const land = step(base, { kind: "ready_to_land", treePrs: [{ repo, pr: ref(30) }], repos: [repo] }, 1, manual);
-		expect(land.transit.stage.kind).toBe("awaiting_human");
-		expect(planEffects(land, tree, manual, none)).toEqual([]);
-		expect(deriveAgendaStatus(land, tree, manual, none)).toBe("blocked");
-	});
-
-	test("blocking problems wait for a human and clear when the assessment recovers", () => {
-		const base = settleItems(initAgenda("t", tree, 0));
-		const human = step(base, { kind: "blocked", problems: [{ severity: "error", where: "acme/app#30", message: "test：failure" }] }, 1);
-		expect(human.transit.stage).toEqual({ kind: "awaiting_human", reason: "acme/app#30: test：failure" });
-		const recovered = step(human, { kind: "ready_to_land", treePrs: [{ repo, pr: ref(30) }], repos: [repo] }, 2);
+		const stuck = step(base, { kind: "blocked", problems: [{ severity: "error", where: "acme/app#30", message: "test：failure" }] }, 1);
+		expect(openProblems(stuck)).toEqual([{ targetKey: treeKey, reason: "acme/app#30: test：failure" }]);
+		const directed = applyDirection(stuck, { targetKey: treeKey, instruction: "rerun the check", waitingOn: null }, 2);
+		expect(openProblems(directed)).toEqual([]);
+		expect(directed.transit.guidance).toBe("rerun the check");
+		expect(directed.lead.decisions).toEqual([
+			{ at: 2, targetKey: treeKey, problem: "acme/app#30: test：failure", instruction: "rerun the check" },
+		]);
+		const recovered = step(directed, { kind: "ready_to_land", treePrs: [{ repo, pr: ref(30) }], repos: [repo] }, 3);
 		expect(recovered.transit.stage.kind).toBe("landing");
 	});
 
@@ -400,7 +390,7 @@ describe("transit closure", () => {
 		}
 		expect(state.transit.stage.kind).toBe("blocked");
 		expect(state.transit.conversations).toEqual({ acceptance: conversation("sess") });
-		expect(planEffects(state, graph, policy, none)).toEqual([]);
+		expect(planEffects(state, graph, policy, none)).toMatchObject([{ kind: "launch_seat", role: "lead" }]);
 	});
 
 	test("waiting_merge_queue preserves runs, clears lastError, plans no effects, and keeps the agenda running", () => {
@@ -532,7 +522,7 @@ describe("transit closure", () => {
 		expect(stuck.transit.stage.kind).toBe("blocked");
 	});
 
-	test("blocked with releaseQueuePrs plans release_queue_transaction before awaiting_human and bounds retries on failure", () => {
+	test("blocked with releaseQueuePrs plans release_queue_transaction before it becomes a problem and bounds retries on failure", () => {
 		const policy = { ...DEFAULT_POLICY, maxRunsWithoutProgress: 2 };
 		const libPr = { repo: { owner: "acme", name: "lib" }, number: 31 };
 		const blockedWithLocks: TransitAssessment = {
@@ -562,9 +552,9 @@ describe("transit closure", () => {
 			3,
 			policy,
 		);
-		expect(state.transit.stage).toEqual({ kind: "awaiting_human", reason: "acme/app#30: mergeable = CONFLICTING" });
-		expect(planEffects(state, tree, policy, none)).toEqual([]);
-		expect(deriveAgendaStatus(state, tree, policy, none)).toBe("blocked");
+		expect(state.transit.stage).toEqual({ kind: "blocked", reason: "acme/app#30: mergeable = CONFLICTING" });
+		expect(seatsOf(planEffects(state, tree, policy, none))).toEqual([{ targetKey: "lead:acme/app#1", role: "lead" }]);
+		expect(deriveAgendaStatus(state, tree, policy, none)).toBe("running");
 
 		let stuck = step(settleItems(initAgenda("t", tree, 0)), blockedWithLocks, 10, policy);
 		for (let i = 0; i < 2; i += 1) {
@@ -631,17 +621,17 @@ describe("transit CI repair", () => {
 
 		state = step(state, ciFailed(head(H3)), 11);
 		expect(state.transit.ciFixCycles).toBe(3);
-		expect(state.transit.stage.kind).toBe("awaiting_human");
-		if (state.transit.stage.kind === "awaiting_human") {
+		expect(state.transit.stage.kind).toBe("blocked");
+		if (state.transit.stage.kind === "blocked") {
 			expect(state.transit.stage.reason).toContain("test");
 			expect(state.transit.stage.reason).toContain(head(H3));
 		}
-		expect(planEffects(state, graph, DEFAULT_POLICY, none)).toEqual([]);
-		expect(deriveAgendaStatus(state, graph, DEFAULT_POLICY, none)).toBe("blocked");
+		expect(seatsOf(planEffects(state, graph, DEFAULT_POLICY, none))).toEqual([{ targetKey: "lead:acme/app#7", role: "lead" }]);
+		expect(deriveAgendaStatus(state, graph, DEFAULT_POLICY, none)).toBe("running");
 
 		state = step(state, ciFailed(head(H3)), 12);
 		expect(state.transit.ciFixCycles).toBe(3);
-		expect(state.transit.stage.kind).toBe("awaiting_human");
+		expect(state.transit.stage.kind).toBe("blocked");
 	});
 
 	test("a CI repair seat that leaves the same failing HEAD standing blocks after maxRunsWithoutProgress", () => {
@@ -667,13 +657,13 @@ describe("transit CI repair", () => {
 		}
 		expect(state.transit.stage.kind).toBe("blocked");
 		expect(state.transit.ciFixCycles).toBe(1);
-		expect(planEffects(state, graph, policy, none)).toEqual([]);
+		expect(seatsOf(planEffects(state, graph, policy, none))).toEqual([{ targetKey: "lead:acme/app#7", role: "lead" }]);
 	});
 
-	test("retry clears the CI budget, the failing HEAD memory and a human hold on the transit", () => {
+	test("retry clears the CI budget, the failing HEAD memory and the open problem of the transit", () => {
 		let state = settleItems(fresh());
 		for (const sha of [H1, H2, H3]) state = step(state, ciFailed(head(sha)), 1);
-		expect(state.transit.stage.kind).toBe("awaiting_human");
+		expect(state.transit.stage.kind).toBe("blocked");
 		state = retryAgenda(state, 2);
 		expect(state.transit).toMatchObject({
 			stage: { kind: "waiting_items", unmerged: [] },
@@ -980,9 +970,8 @@ describe("wait-state stall detection and lastProgressAt", () => {
 		expect(mqStall?.thresholdSeconds).toBe(180);
 		expect(mqStall?.lastProgressAt).toBe(10_000);
 		const blockedMq = escalateWaitStall(mq, mqStall!, 190_000);
-		expect(blockedMq.status).toBe("blocked");
 		expect(blockedMq.transit.stage.kind).toBe("blocked");
-		expect(deriveAgendaStatus(blockedMq, tree, stallPolicy, none)).toBe("blocked");
+		expect(deriveAgendaStatus(blockedMq, tree, stallPolicy, none)).toBe("running");
 
 		const resumedMq = resumeWaitTimestamps(mq, 185_000);
 		expect(detectWaitStall(resumedMq, tree, stallPolicy, none, 190_000)).toBeNull();
@@ -1000,7 +989,6 @@ describe("wait-state stall detection and lastProgressAt", () => {
 		expect(wmStall?.stage).toBe("waiting_mergeable");
 		expect(wmStall?.prs).toEqual(["acme/app#12"]);
 		const blockedWm = escalateWaitStall(wm, wmStall!, 70_000);
-		expect(blockedWm.status).toBe("blocked");
 		expect(blockedWm.items[spec.key]!.stage.kind).toBe("blocked");
 	});
 });
@@ -1091,11 +1079,24 @@ describe("autonomous transit conflict resolution and delivery land conflicts", (
 			expect(stuck.transit.conflictFixCycles).toBe(i + 1);
 		}
 		stuck = step(stuck, { kind: "needs_conflict_resolution", head: `acme/app@${H4}`, conflicts: [conflictFor(repo, 30, H4)] }, 25);
-		expect(stuck.transit.stage.kind).toBe("awaiting_human");
-		expect(deriveAgendaStatus(stuck, tree, DEFAULT_POLICY, none)).toBe("blocked");
+		expect(stuck.transit.stage.kind).toBe("blocked");
+		expect(deriveAgendaStatus(stuck, tree, DEFAULT_POLICY, none)).toBe("running");
 	});
 
-	test("conflicts of one PR that return after each push and re-queue still end at a human", () => {
+	test("two PRs that conflict in turn each reach their own limit", () => {
+		let state = settleItems(initAgenda("t", tree, 0));
+		for (const [i, head] of [H1, H2, H3].entries()) {
+			for (const [j, other] of [repo, libRepo].entries()) {
+				const conflict = conflictFor(other, 30 + j, head);
+				state = step(state, { kind: "needs_conflict_resolution", head: `${other.name}@${head}`, conflicts: [conflict] }, 2 * i + j);
+				expect(state.transit.stage).toMatchObject({ kind: "resolving_conflicts", cycle: i + 1 });
+			}
+		}
+		state = step(state, { kind: "needs_conflict_resolution", head: `app@${H4}`, conflicts: [conflictFor(repo, 30, H4)] }, 9);
+		expect(state.transit.stage.kind).toBe("blocked");
+	});
+
+	test("conflicts of one PR that return after each push and re-queue still end at the lead", () => {
 		let state = settleItems(initAgenda("t", tree, 0));
 		const stages: string[] = [];
 		for (const [i, head] of [H1, H2, H3, H4].entries()) {
@@ -1104,7 +1105,7 @@ describe("autonomous transit conflict resolution and delivery land conflicts", (
 			state = step(state, { kind: "needs_conflict_resolution", head: `acme/app@${head}`, conflicts: [conflict] }, 21 + 2 * i);
 			stages.push(state.transit.stage.kind);
 		}
-		expect(stages).toEqual(["resolving_conflicts", "resolving_conflicts", "resolving_conflicts", "awaiting_human"]);
+		expect(stages).toEqual(["resolving_conflicts", "resolving_conflicts", "resolving_conflicts", "blocked"]);
 	});
 
 	test("markItemConflict transitions a conflicting delivery item directly to implementing while keeping prRef/prHead/prBranch and bounding retries", () => {
@@ -1309,7 +1310,7 @@ describe("fail-closed dependency partitioning and waiting_external_deps transiti
 		});
 		state = {
 			...state,
-			status: "blocked",
+			status: "stopped",
 			transit: {
 				...state.transit,
 				stage: { kind: "blocked", reason: "transit blocked" },
@@ -1358,16 +1359,16 @@ describe("fail-closed dependency partitioning and waiting_external_deps transiti
 		expect(cleared.transit.conversations).toEqual({ acceptance: conversation("sess-t") });
 	});
 
-	test("deriveAgendaStatus prioritizes blocked/awaiting_human/graphErrors over waiting_external_deps, and retryAgenda clears external wait", () => {
+	test("an open problem keeps the agenda running even while it waits on external deps, and retryAgenda clears external wait", () => {
 		const parked = parkAgendaForExternalDeps(initAgenda("t", tree, 10), [extKey], "waiting", 20);
 		const withBlockedItem = withItem(parked, {
 			...parked.items[c2.key]!,
 			stage: { kind: "blocked", reason: "real failure" },
 		});
-		expect(deriveAgendaStatus(withBlockedItem, tree, DEFAULT_POLICY, none)).toBe("blocked");
+		expect(deriveAgendaStatus(withBlockedItem, tree, DEFAULT_POLICY, none)).toBe("running");
 
 		const withGraphError = { ...parked, graphErrors: ["lint error"] };
-		expect(deriveAgendaStatus(withGraphError, tree, DEFAULT_POLICY, none)).toBe("blocked");
+		expect(deriveAgendaStatus(withGraphError, tree, DEFAULT_POLICY, none)).toBe("running");
 
 		const retried = retryAgenda(parked, 30);
 		expect(retried.status).toBe("running");
@@ -1515,27 +1516,28 @@ describe("dynamic findings observability and acceptance circuit breaker", () => 
 			},
 		]);
 
-		const bugAwaitingHuman = reconcileTransit(bugBrokenWithLocks, replayable, policy, 7, {
+		const bugBroken = reconcileTransit(bugBrokenWithLocks, replayable, policy, 7, {
 			isStandaloneBug: true,
 			releaseQueuePrs: [],
 		});
-		expect(bugAwaitingHuman.stage.kind).toBe("awaiting_human");
-		expect(deriveAgendaStatus({ ...state, transit: bugAwaitingHuman }, tree, policy, none)).toBe("blocked");
+		expect(bugBroken.stage.kind).toBe("blocked");
+		expect(deriveAgendaStatus({ ...state, transit: bugBroken }, tree, policy, none)).toBe("running");
 
 		state = recordDynamicFinding(state, "acme/d", true, 8).state;
 		expect(state.transit.acceptanceCycles).toBe(4);
 		const treeBroken = reconcileTransit(state.transit, needsEvidence, policy, 9);
-		expect(treeBroken.stage.kind).toBe("awaiting_human");
+		expect(treeBroken.stage.kind).toBe("blocked");
 
+		const overLimit = state.transit;
 		const readyToLand: TransitAssessment = { kind: "ready_to_land", treePrs: [{ repo, pr: ref(30) }], repos: [repo] };
-		expect(reconcileTransit(treeBroken, readyToLand, policy, 10, { isStandaloneBug: true }).stage.kind).toBe("landing");
+		expect(reconcileTransit(overLimit, readyToLand, policy, 10, { isStandaloneBug: true }).stage.kind).toBe("landing");
 		expect(
-			reconcileTransit(treeBroken, { kind: "waiting_merge_queue", prs: [{ pr: ref(30), mode: "label", state: "ready" }] }, policy, 11, {
+			reconcileTransit(overLimit, { kind: "waiting_merge_queue", prs: [{ pr: ref(30), mode: "label", state: "ready" }] }, policy, 11, {
 				isStandaloneBug: true,
 			}).stage.kind,
 		).toBe("waiting_merge_queue");
 		expect(
-			reconcileTransit(treeBroken, { kind: "needs_evidence_publish", target: ref(4), reason: "齐全" }, policy, 12, {
+			reconcileTransit(overLimit, { kind: "needs_evidence_publish", target: ref(4), reason: "齐全" }, policy, 12, {
 				isStandaloneBug: true,
 			}).stage.kind,
 		).toBe("publishing_evidence");
@@ -1549,8 +1551,8 @@ describe("dynamic findings observability and acceptance circuit breaker", () => 
 		expect(repoState.transit.acceptanceCycles).toBe(0);
 		expect(repoState.transit.dynamicFindingsByRepo).toEqual({ "acme/app": 3 });
 		const repoBroken = reconcileTransit(repoState.transit, needsEvidence, policy, 4);
-		expect(repoBroken.stage.kind).toBe("awaiting_human");
-		if (repoBroken.stage.kind === "awaiting_human") {
+		expect(repoBroken.stage.kind).toBe("blocked");
+		if (repoBroken.stage.kind === "blocked") {
 			expect(repoBroken.stage.reason).toContain("acme/app=3");
 		}
 
@@ -1657,6 +1659,6 @@ describe("resource deferral pause resets runs without relaxing real no-progress 
 		}
 		stuckState = step(stuckState, beginAssessment, 50, policy);
 		expect(stuckState.transit.stage.kind).toBe("blocked");
-		expect(deriveAgendaStatus(stuckState, graph, policy, none)).toBe("blocked");
+		expect(deriveAgendaStatus(stuckState, graph, policy, none)).toBe("running");
 	});
 });

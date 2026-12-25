@@ -206,12 +206,12 @@ describe("webhook notifier", () => {
 				onLog: (entry) => logs.push(entry),
 			});
 			signedNotifier.enqueue({
-				event: "daemon_blocked",
+				event: "lead_stuck",
 				severity: "critical",
-				groupKey: "daemon_blocked",
-				dedupeKey: "daemon_blocked:acme/app#1",
+				groupKey: "lead_stuck",
+				dedupeKey: "lead_stuck:acme/app#1",
 				target: "acme/app#1",
-				title: "[tally] daemon_blocked: acme/app#1",
+				title: "[tally] lead_stuck: acme/app#1",
 				detail: "agenda acme/app#1 blocked with no runnable work",
 			});
 			await signedNotifier.close();
@@ -230,9 +230,9 @@ describe("webhook notifier", () => {
 			expect(req.headers["x-webhook-signature-v2"]).toBe(expectedSig);
 
 			expect(req.payload).toEqual({
-				event: "daemon_blocked",
+				event: "lead_stuck",
 				severity: "critical",
-				title: "[tally] daemon_blocked: acme/app#1",
+				title: "[tally] lead_stuck: acme/app#1",
 				text: "acme/app#1: agenda acme/app#1 blocked with no runnable work",
 				count: 1,
 				targets: ["acme/app#1"],
@@ -266,7 +266,7 @@ describe("webhook notifier", () => {
 		}
 	});
 
-	test("coalesces 5 concurrent daemon_blocked signals into 1 delivery and suppresses duplicates within cooldown", async () => {
+	test("coalesces 5 concurrent lead_stuck signals into 1 delivery and suppresses duplicates within cooldown", async () => {
 		const receiver = await startWebhookReceiver();
 		try {
 			let clock = 1_700_000_000_000;
@@ -283,22 +283,22 @@ describe("webhook notifier", () => {
 
 			for (let i = 1; i <= 5; i += 1) {
 				notifier.enqueue({
-					event: "daemon_blocked",
+					event: "lead_stuck",
 					severity: "critical",
-					groupKey: "daemon_blocked",
-					dedupeKey: `daemon_blocked:acme/app#${i}`,
+					groupKey: "lead_stuck",
+					dedupeKey: `lead_stuck:acme/app#${i}`,
 					target: `acme/app#${i}`,
-					title: `[tally] daemon_blocked: acme/app#${i}`,
+					title: `[tally] lead_stuck: acme/app#${i}`,
 					detail: `upstream outage on acme/app#${i}`,
 				});
 			}
 			notifier.enqueue({
-				event: "daemon_blocked",
+				event: "lead_stuck",
 				severity: "critical",
-				groupKey: "daemon_blocked",
-				dedupeKey: "daemon_blocked:acme/app#1",
+				groupKey: "lead_stuck",
+				dedupeKey: "lead_stuck:acme/app#1",
 				target: "acme/app#1",
-				title: "[tally] daemon_blocked: acme/app#1",
+				title: "[tally] lead_stuck: acme/app#1",
 				detail: "duplicate within cooldown",
 			});
 
@@ -306,21 +306,21 @@ describe("webhook notifier", () => {
 			await Bun.sleep(120);
 			expect(receiver.requests).toHaveLength(1);
 			const batch = receiver.requests[0]!.payload;
-			expect(batch.event).toBe("daemon_blocked");
+			expect(batch.event).toBe("lead_stuck");
 			expect(batch.severity).toBe("critical");
 			expect(batch.count).toBe(5);
 			expect(batch.targets).toEqual(["acme/app#1", "acme/app#2", "acme/app#3", "acme/app#4", "acme/app#5"]);
-			expect(batch.text).toContain("5 daemon_blocked alerts");
+			expect(batch.text).toContain("5 lead_stuck alerts");
 			expect(batch.text).toContain("acme/app#5");
 
 			clock += 300_000;
 			notifier.enqueue({
-				event: "daemon_blocked",
+				event: "lead_stuck",
 				severity: "critical",
-				groupKey: "daemon_blocked",
-				dedupeKey: "daemon_blocked:acme/app#1",
+				groupKey: "lead_stuck",
+				dedupeKey: "lead_stuck:acme/app#1",
 				target: "acme/app#1",
-				title: "[tally] daemon_blocked: acme/app#1",
+				title: "[tally] lead_stuck: acme/app#1",
 				detail: "still within 1800s cooldown",
 			});
 			await notifier.flush();
@@ -328,12 +328,12 @@ describe("webhook notifier", () => {
 
 			clock += 1_800_001;
 			notifier.enqueue({
-				event: "daemon_blocked",
+				event: "lead_stuck",
 				severity: "critical",
-				groupKey: "daemon_blocked",
-				dedupeKey: "daemon_blocked:acme/app#1",
+				groupKey: "lead_stuck",
+				dedupeKey: "lead_stuck:acme/app#1",
 				target: "acme/app#1",
-				title: "[tally] daemon_blocked: acme/app#1",
+				title: "[tally] lead_stuck: acme/app#1",
 				detail: "cooldown expired",
 			});
 			await notifier.flush();
@@ -361,12 +361,12 @@ describe("webhook notifier", () => {
 				onLog: (entry) => logs.push(entry),
 			});
 			notifier.enqueue({
-				event: "daemon_blocked",
+				event: "lead_stuck",
 				severity: "critical",
-				groupKey: "daemon_blocked",
-				dedupeKey: "daemon_blocked:acme/app#99",
+				groupKey: "lead_stuck",
+				dedupeKey: "lead_stuck:acme/app#99",
 				target: "acme/app#99",
-				title: "[tally] daemon_blocked: acme/app#99",
+				title: "[tally] lead_stuck: acme/app#99",
 				detail: "blocked",
 			});
 			await notifier.close();
@@ -388,12 +388,12 @@ describe("webhook notifier", () => {
 			requestTimeoutMs: 1_000,
 		});
 		deadNotifier.enqueue({
-			event: "daemon_blocked",
+			event: "lead_stuck",
 			severity: "critical",
-			groupKey: "daemon_blocked",
-			dedupeKey: "daemon_blocked:acme/app#100",
+			groupKey: "lead_stuck",
+			dedupeKey: "lead_stuck:acme/app#100",
 			target: "acme/app#100",
-			title: "[tally] daemon_blocked: acme/app#100",
+			title: "[tally] lead_stuck: acme/app#100",
 			detail: "blocked",
 		});
 		await deadNotifier.close();
@@ -409,7 +409,7 @@ describe("serveLauncher resident alert monitor", () => {
 
 		await saveAgendaState(dataDir, initPendingAgenda("acme__app__1", "acme/app#1", 10));
 		await appendAgendaEvent(dataDir, "acme__app__1", {
-			kind: "daemon_blocked",
+			kind: "lead_stuck",
 			detail: "HISTORICAL pre-startup failure that must never be replayed",
 		});
 		await appendAgendaEvent(dataDir, "acme__app__1", {
@@ -454,7 +454,7 @@ describe("serveLauncher resident alert monitor", () => {
 			expect(preAppendText).not.toContain("HISTORICAL");
 
 			await appendAgendaEvent(dataDir, "acme__app__1", {
-				kind: "daemon_blocked",
+				kind: "lead_stuck",
 				detail: "LIVE block after launcher boot",
 			});
 			await appendAgendaEvent(dataDir, "acme__app__2", {
@@ -485,7 +485,7 @@ describe("serveLauncher resident alert monitor", () => {
 
 			const expectedEvents = new Set([
 				"dependency_cycle",
-				"daemon_blocked",
+				"lead_stuck",
 				"wait_stalled",
 				"resource_hold_warning",
 				"acceptance_circuit_broken",
@@ -499,7 +499,7 @@ describe("serveLauncher resident alert monitor", () => {
 			const byEvent = new Map(receiver.requests.map((r) => [r.payload.event, r]));
 			expect(byEvent.has("daemon_completed")).toBe(false);
 
-			const blocked = byEvent.get("daemon_blocked");
+			const blocked = byEvent.get("lead_stuck");
 			expect(blocked).toBeDefined();
 			expect(blocked!.payload.severity).toBe("critical");
 			expect(blocked!.payload.targets).toEqual(["acme/app#1"]);
@@ -514,8 +514,8 @@ describe("serveLauncher resident alert monitor", () => {
 
 			expect(byEvent.get("wait_stalled")?.payload.severity).toBe("warning");
 			expect(byEvent.get("resource_hold_warning")?.payload.severity).toBe("warning");
-			expect(byEvent.get("acceptance_circuit_broken")?.payload.severity).toBe("critical");
-			expect(byEvent.get("seat_unpublished")?.payload.severity).toBe("critical");
+			expect(byEvent.get("acceptance_circuit_broken")?.payload.severity).toBe("warning");
+			expect(byEvent.get("seat_unpublished")?.payload.severity).toBe("warning");
 
 			for (const req of receiver.requests) {
 				const ts = req.headers["x-webhook-timestamp"];
@@ -666,7 +666,7 @@ describe("serveLauncher resident alert monitor", () => {
 		try {
 			await server.triggerPool();
 			await appendAgendaEvent(dataDir, "acme__app__20", {
-				kind: "daemon_blocked",
+				kind: "lead_stuck",
 				detail: "blocked while notifications disabled",
 			});
 			await Bun.sleep(150);

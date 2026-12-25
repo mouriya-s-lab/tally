@@ -113,7 +113,7 @@ export const DEFAULT_LEASE_MINUTES = 75;
 const OWNER_RE = /^[A-Za-z0-9_.-]+$/;
 const TREE_FIRST_LINE_RE = /^Tree\s+(\S+)\s*$/;
 const CLOSES_FIRST_LINE_RE = /^(?:Closes|Fixes|Resolves)\s+([^\s（(,，;；。]+)/i;
-const TERMINAL_AGENDA_STATUSES = new Set(["completed", "stopped", "blocked", "awaiting_human", "paused"]);
+const TERMINAL_AGENDA_STATUSES = new Set(["completed", "stopped", "paused"]);
 
 export function defaultConductorDir(): string {
   const xdg = process.env.XDG_STATE_HOME;

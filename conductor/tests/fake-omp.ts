@@ -2,7 +2,7 @@
 import { appendFileSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
-export type FakeRole = "deliver" | "review" | "ci_fix" | "conflict_fix" | "acceptance";
+export type FakeRole = "lead" | "deliver" | "review" | "ci_fix" | "conflict_fix" | "acceptance";
 export type FakeLogEntry = {
 	readonly pid: number;
 	readonly role: FakeRole;
@@ -27,7 +27,8 @@ export type FakeScenario =
 	| "stall_forever"
 	| "acceptance_evidence"
 	| "resolve_conflict"
-	| "escalate";
+	| "escalate"
+	| "escalate_until_led";
 
 type FakeCall = { readonly tool: string; readonly args: Readonly<Record<string, unknown>> };
 type FakePlan = { readonly kind: "calls"; readonly calls: readonly FakeCall[]; readonly delayMs?: number } | { readonly kind: "stall" };
@@ -106,7 +107,18 @@ function envHolding(tokenFile: string | undefined): readonly string[] {
 	return Object.keys(process.env).filter((name) => process.env[name]?.includes(token));
 }
 
-function plan(scenario: FakeScenario, role: FakeRole, cwd: string, argv: readonly string[]): FakePlan {
+function plan(scenario: FakeScenario, role: FakeRole, cwd: string, argv: readonly string[], brief: string): FakePlan {
+	if (role === "lead") {
+		const problems = brief.slice(brief.indexOf("## Open Problems"), brief.indexOf("## Tree State"));
+		const targets = [...problems.matchAll(/^- `([^`]+)`：/gm)].map((match) => match[1]!);
+		return {
+			kind: "calls",
+			calls: [
+				...targets.map((target) => ({ tool: "tally_direct", args: { target, instruction: `lead decision for ${target}` } })),
+				{ tool: "tally_submit", args: { summary: "every problem decided" } },
+			],
+		};
+	}
 	if (role === "review") return { kind: "calls", calls: [{ tool: "tally_verdict", args: { result: "PASS", body: "Looks right" } }] };
 	switch (scenario) {
 		case "submit":
@@ -201,10 +213,12 @@ function plan(scenario: FakeScenario, role: FakeRole, cwd: string, argv: readonl
 			git(cwd, "push", "--quiet", "--force-with-lease", "origin", `HEAD:refs/heads/${branch}`);
 			return { kind: "calls", calls: [{ tool: "tally_submit", args: { summary: "rebased and resolved conflict" } }] };
 		}
+		case "escalate_until_led":
+			return brief.includes("lead decision for") ? plan("push", role, cwd, argv, brief) : plan("escalate", role, cwd, argv, brief);
 		case "escalate":
 			return {
 				kind: "calls",
-				calls: [{ tool: "tally_escalate", args: { reason: "cannot proceed without human intervention" } }],
+				calls: [{ tool: "tally_escalate", args: { reason: "cannot proceed in this seat" } }],
 			};
 	}
 }
@@ -232,15 +246,17 @@ if (import.meta.main) {
 	let nextTool = 0;
 
 	const roleOf = (text: string): FakeRole =>
-		text.includes("Review Seat")
-			? "review"
-			: text.includes("CI Fix Seat")
-				? "ci_fix"
-				: text.includes("Conflict Resolution Seat")
-					? "conflict_fix"
-					: text.includes("Acceptance Seat")
-						? "acceptance"
-						: "deliver";
+		text.includes("Tally Lead Seat")
+			? "lead"
+			: text.includes("Review Seat")
+				? "review"
+				: text.includes("CI Fix Seat")
+					? "ci_fix"
+					: text.includes("Conflict Resolution Seat")
+						? "conflict_fix"
+						: text.includes("Acceptance Seat")
+							? "acceptance"
+							: "deliver";
 
 	const handleBuiltinWt = (id: string, branch: string): void => {
 		const wtBase = process.env.OMP_WORKTREE_DIR;
@@ -273,7 +289,7 @@ if (import.meta.main) {
 		const role = roleOf(brief);
 		const cwd = currentCwd;
 		const head = git(cwd, "rev-parse", "HEAD");
-		const next = plan(scenario, role, cwd, argv);
+		const next = plan(scenario, role, cwd, argv, brief);
 		const parentEntries = (() => {
 			try {
 				return readdirSync(dirname(cwd)).sort();

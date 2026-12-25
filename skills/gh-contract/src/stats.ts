@@ -47,7 +47,7 @@ export type RepoDeliveryStats = {
   readonly rework: ReworkCounts;
 };
 
-export type ConductorRoleName = "deliver" | "review" | "ci_fix" | "conflict_fix" | "acceptance";
+export type ConductorRoleName = "lead" | "deliver" | "review" | "ci_fix" | "conflict_fix" | "acceptance";
 
 export type ConductorRoleTokenSummary = {
   readonly seatRuns: number;
@@ -160,7 +160,7 @@ const DIFF_GATE_FAIL_RE = /^Gate\s+结论\s*·\s*(?!evidence\b).*\bFAIL\b/;
 const EVIDENCE_GATE_FAIL_RE = /^Gate\s+结论\s*·\s*evidence\s*·\s*FAIL\b/;
 const QUEUE_CONFLICT_RE = /<!--\s*merge-queue:conflict\b/i;
 const QUEUE_EVICTED_RE = /<!--\s*merge-queue:evicted\b/i;
-const CONDUCTOR_ROLES: readonly ConductorRoleName[] = ["deliver", "review", "ci_fix", "conflict_fix", "acceptance"];
+const CONDUCTOR_ROLES: readonly ConductorRoleName[] = ["lead", "deliver", "review", "ci_fix", "conflict_fix", "acceptance"];
 
 const UNIT_MS: Readonly<Record<string, number>> = {
   m: 60_000,

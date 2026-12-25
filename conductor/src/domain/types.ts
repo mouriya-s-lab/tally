@@ -4,7 +4,9 @@ export type Millis = number;
 
 export type Result<T, E> = { readonly ok: true; readonly value: T } | { readonly ok: false; readonly error: E };
 
-export type SeatRole = "deliver" | "review" | "ci_fix" | "conflict_fix" | "acceptance";
+export const SEAT_ROLES = ["lead", "deliver", "review", "ci_fix", "conflict_fix", "acceptance"] as const;
+
+export type SeatRole = (typeof SEAT_ROLES)[number];
 
 export type HarnessSpec =
 	| { readonly kind: "omp"; readonly profile: string; readonly model?: string; readonly effort?: string }
@@ -52,8 +54,6 @@ export type ConductorPolicy = {
 	readonly maxBugAcceptanceCycles: number;
 	readonly maxDynamicFindingsPerRepo: number;
 	readonly autoReplayEvidence: boolean;
-	readonly autoPublishEvidence: boolean;
-	readonly autoLand: boolean;
 	readonly routing: RoutingConfig;
 };
 
@@ -69,7 +69,6 @@ export type ItemStage =
 	| { readonly kind: "landing"; readonly prKey: string }
 	| { readonly kind: "merged_to_transit"; readonly mergeCommit: string; readonly prNumber: number }
 	| { readonly kind: "done" }
-	| { readonly kind: "awaiting_human"; readonly reason: string }
 	| { readonly kind: "blocked"; readonly reason: string };
 
 export type TransitStage =
@@ -110,13 +109,13 @@ export type TransitStage =
 	| { readonly kind: "waiting_merge_queue"; readonly prs: readonly string[] }
 	| { readonly kind: "waiting_external_deps"; readonly waitingOn: readonly string[]; readonly reason: string }
 	| { readonly kind: "done" }
-	| { readonly kind: "awaiting_human"; readonly reason: string }
 	| { readonly kind: "blocked"; readonly reason: string };
 
 export type ItemRecord = {
 	readonly key: string;
 	readonly stage: ItemStage;
 	readonly unpublished?: string;
+	readonly guidance?: string;
 	readonly prRef: Ref | null;
 	readonly prUrl: string | null;
 	readonly prHead: string | null;
@@ -134,11 +133,12 @@ export type TransitRecord = {
 	readonly key: string;
 	readonly stage: TransitStage;
 	readonly unpublished?: string;
+	readonly guidance?: string;
 	readonly revision: number;
 	readonly ciFixCycles: number;
 	readonly lastFailedHead: string | null;
 	readonly conflictFixCycles?: number;
-	readonly lastConflictHead?: string | null;
+	readonly conflictHeadsByPr?: Readonly<Record<string, readonly string[]>>;
 	readonly openPrHeads?: string | null;
 	readonly acceptanceCycles: number;
 	readonly evidenceReviewCycles: number;
@@ -151,6 +151,25 @@ export type TransitRecord = {
 	readonly lastError: string | null;
 	readonly conversations: SeatConversations;
 	readonly updatedAt: Millis;
+};
+
+export type LeadDecision = {
+	readonly at: Millis;
+	readonly targetKey: string;
+	readonly problem: string;
+	readonly instruction: string;
+};
+
+export type LeadRecord = {
+	readonly key: string;
+	readonly conversations: SeatConversations;
+	readonly revision: number;
+	readonly rounds: number;
+	readonly roundMark: string | null;
+	readonly retryAt: Millis | null;
+	readonly lastError: string | null;
+	readonly decisions: readonly LeadDecision[];
+	readonly acceptedWaits: readonly string[];
 };
 
 export const AGENDA_STATE_VERSION = 3 as const;
@@ -197,7 +216,9 @@ export type AgendaEventKind =
 	| "resource_deferred"
 	| "acceptance_circuit_broken";
 
-export type AgendaStatus = "running" | "paused" | "completed" | "blocked" | "stopped" | "waiting_external_deps";
+export type AgendaStatus = "running" | "paused" | "completed" | "stopped" | "waiting_external_deps";
+
+export type ClaimWait = { readonly id: string; readonly holder: string; readonly since: Millis };
 
 export type AgendaState = {
 	readonly version: typeof AGENDA_STATE_VERSION;
@@ -210,9 +231,11 @@ export type AgendaState = {
 	readonly pausedAt: Millis | null;
 	readonly pausedForResource: string | null;
 	readonly graphErrors: readonly string[];
+	readonly heldBy?: ClaimWait | undefined;
 	readonly waitingOn: readonly string[];
 	readonly items: Readonly<Record<string, ItemRecord>>;
 	readonly transit: TransitRecord;
+	readonly lead: LeadRecord;
 	readonly activeSeats: Readonly<Record<string, ActiveSeat>>;
 	readonly createdAt: Millis;
 	readonly updatedAt: Millis;

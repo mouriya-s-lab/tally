@@ -31,7 +31,6 @@ const ITEM_STAGES: Record<ItemStage["kind"], ItemStage> = {
 	landing: { kind: "landing", prKey: "acme/app#12" },
 	merged_to_transit: { kind: "merged_to_transit", mergeCommit: "f".repeat(40), prNumber: 12 },
 	done: { kind: "done" },
-	awaiting_human: { kind: "awaiting_human", reason: "autoLand=false" },
 	blocked: { kind: "blocked", reason: "no progress" },
 };
 
@@ -72,11 +71,10 @@ const TRANSIT_STAGES: Record<TransitStage["kind"], TransitStage> = {
 	waiting_merge_queue: { kind: "waiting_merge_queue", prs: ["acme/app#30 (native:QUEUED)", "acme/lib#31 (label:processing)"] },
 	waiting_external_deps: { kind: "waiting_external_deps", waitingOn: ["acme/upstream#9", "acme/lib#4"], reason: "upstream open" },
 	done: { kind: "done" },
-	awaiting_human: { kind: "awaiting_human", reason: "3 个不同 HEAD 仍红" },
 	blocked: { kind: "blocked", reason: "no progress" },
 };
 
-const ROLES: Record<SeatRole, null> = { deliver: null, review: null, ci_fix: null, conflict_fix: null, acceptance: null };
+const ROLES: Record<SeatRole, null> = { lead: null, deliver: null, review: null, ci_fix: null, conflict_fix: null, acceptance: null };
 
 function base(): AgendaState {
 	return initAgenda("acme__app__1", treeGraph([child(2)], null), 1);
@@ -138,7 +136,8 @@ describe("state.json through the store", () => {
 					ciFixCycles: 2,
 					lastFailedHead: "acme/app@abc",
 					conflictFixCycles: 1,
-					lastConflictHead: "acme/app#30@abc",
+					conflictHeadsByPr: { "acme/app#30": ["abc"] },
+					guidance: "rebase first",
 					openPrHeads: "acme/app@abc",
 					acceptanceCycles: 2,
 					dynamicFindings: 3,
@@ -151,6 +150,16 @@ describe("state.json through the store", () => {
 						review: conversation("sess-r", { harness: { kind: "dim", model: "anthropic/m", effort: "low" } }),
 						acceptance: conversation("sess-a"),
 					},
+				},
+				lead: {
+					...b.lead,
+					conversations: { lead: conversation("sess-l") },
+					rounds: 2,
+					roundMark: "mark",
+					retryAt: 99,
+					lastError: "crashed",
+					decisions: [{ at: 7, targetKey: "acme/app#2", problem: "timed out", instruction: "commit each step" }],
+					acceptedWaits: ["acme/upstream#9"],
 				},
 			};
 			await saveAgendaState(dataDir, state);
@@ -208,7 +217,8 @@ describe("state.json through the store", () => {
 
 		const withoutConflictFields = JSON.parse(JSON.stringify(b));
 		delete withoutConflictFields.transit.conflictFixCycles;
-		delete withoutConflictFields.transit.lastConflictHead;
+		delete withoutConflictFields.transit.conflictHeadsByPr;
+		delete withoutConflictFields.lead;
 		delete withoutConflictFields.transit.openPrHeads;
 		delete withoutConflictFields.transit.acceptanceCycles;
 		delete withoutConflictFields.transit.dynamicFindings;
@@ -225,7 +235,8 @@ describe("state.json through the store", () => {
 			expect(parsedCompat.value.waitingOn).toEqual([]);
 			expect(parsedCompat.value.pausedForResource).toBeNull();
 			expect(parsedCompat.value.transit.conflictFixCycles).toBe(0);
-			expect(parsedCompat.value.transit.lastConflictHead).toBeNull();
+			expect(parsedCompat.value.transit.conflictHeadsByPr).toEqual({});
+			expect(parsedCompat.value.lead).toEqual(b.lead);
 			expect(parsedCompat.value.transit.openPrHeads).toBeNull();
 			expect(parsedCompat.value.transit.acceptanceCycles).toBe(0);
 			expect(parsedCompat.value.transit.dynamicFindings).toBe(0);

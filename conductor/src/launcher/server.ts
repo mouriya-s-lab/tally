@@ -117,9 +117,9 @@ const DEFAULT_EVENT_POLL_INTERVAL_MS = 2_000;
 const EVENT_SCAN_DEBOUNCE_MS = 50;
 
 const AGENDA_ALERT_EVENTS: Readonly<Record<string, AlertSeverity>> = {
-	daemon_blocked: "critical",
-	seat_unpublished: "critical",
-	acceptance_circuit_broken: "critical",
+	lead_stuck: "critical",
+	seat_unpublished: "warning",
+	acceptance_circuit_broken: "warning",
 	wait_stalled: "warning",
 	resource_hold_warning: "warning",
 };

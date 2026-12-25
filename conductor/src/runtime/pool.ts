@@ -38,7 +38,7 @@ export type PoolReservation = {
 	readonly reservedAt: Millis;
 };
 
-export type PoolEntryStatus = "queued" | "running" | "paused_for_resource" | "paused" | "blocked" | "stopped" | "waiting_external_deps";
+export type PoolEntryStatus = "queued" | "running" | "paused_for_resource" | "paused" | "stopped" | "waiting_external_deps";
 
 export type PoolEntry = {
 	readonly rootKey: string;
@@ -140,7 +140,6 @@ const POOL_STATUSES: readonly PoolEntryStatus[] = [
 	"running",
 	"paused_for_resource",
 	"paused",
-	"blocked",
 	"stopped",
 	"waiting_external_deps",
 ];
@@ -507,10 +506,10 @@ export async function enqueuePoolEntry(options: {
 			if (
 				persisted.ok &&
 				persisted.value !== null &&
-				(persisted.value.status === "blocked" || persisted.value.status === "stopped" || persisted.value.status === "waiting_external_deps")
+				(persisted.value.status === "stopped" || persisted.value.status === "waiting_external_deps")
 			) {
 				const parked = await mutateStoppedAgendaState(options.dataDir, ref, (latest) =>
-					latest.status === "blocked" || latest.status === "stopped" || latest.status === "waiting_external_deps"
+					latest.status === "stopped" || latest.status === "waiting_external_deps"
 						? parkAgendaForExternalDeps(latest, after.value, "queued via --after", ts)
 						: null,
 				);
@@ -669,7 +668,7 @@ export function isHoldingResource(spec: ResourceSpec, state: AgendaState | null)
 		);
 	}
 	if (spec.mode === "transit") {
-		return kind !== "waiting_items" && kind !== "done" && kind !== "blocked" && kind !== "awaiting_human";
+		return kind !== "waiting_items" && kind !== "done" && kind !== "blocked";
 	}
 	return kind === spec.stage;
 }
@@ -1572,15 +1571,12 @@ export async function reconcilePool(options: PoolReconcileOptions): Promise<Resu
 				refsToCheck.set(entry.rootKey, ref);
 			}
 			const hasLocalBlocker = entry.after.some((depKey) => localActiveRootKeysSnap.has(depKey));
-			const isStoppedNonWait =
-				summary !== null && (summary.status === "blocked" || summary.status === "paused" || summary.status === "stopped");
+			const isStoppedNonWait = summary !== null && (summary.status === "paused" || summary.status === "stopped");
 			const isWaitCandidate =
 				!isStoppedNonWait &&
 				(entry.status === "queued" || entry.status === "waiting_external_deps" || summary?.status === "waiting_external_deps");
-			const isBlockedPromotionCandidate =
-				checkClosedRoots && (entry.status === "blocked" || summary?.status === "blocked") && entry.after.length > 0;
 			const hasFreeSlotForEntry = aliveSnap.size < slotLimitFor(entry, snap.value.maxParallel);
-			if (!alive && !hasLocalBlocker && ((isWaitCandidate && hasFreeSlotForEntry) || isBlockedPromotionCandidate)) {
+			if (!alive && !hasLocalBlocker && isWaitCandidate && hasFreeSlotForEntry) {
 				for (const depKey of entry.after) {
 					const depRef = parseRef(depKey);
 					if (depRef !== null) refsToCheck.set(depKey, depRef);
@@ -1682,8 +1678,13 @@ export async function reconcilePool(options: PoolReconcileOptions): Promise<Resu
 				if (closed === true) {
 					if ((await agendaLockHolder(options.dataDir, agendaId).catch(() => null)) === null) {
 						const { workRemains } = await discardFolders(agendaId, entry.rootKey);
-						if (workRemains && agendaState !== null) await saveAgendaState(options.dataDir, { ...agendaState, status: "completed" });
-						else await purgeAgenda(options.dataDir, agendaId).catch(() => {});
+						if (workRemains && agendaState !== null) {
+							if (agendaState.status !== "paused" && agendaState.status !== "stopped") {
+								kept.push({ entry, ref, agendaId, alive, agendaState });
+								continue;
+							}
+							await saveAgendaState(options.dataDir, { ...agendaState, status: "completed" });
+						} else await purgeAgenda(options.dataDir, agendaId).catch(() => {});
 					}
 					emit({ kind: "removed", rootKey: entry.rootKey, reason: "issue_closed" });
 					continue;
@@ -1696,9 +1697,8 @@ export async function reconcilePool(options: PoolReconcileOptions): Promise<Resu
 			if (!(await discardFolders(agendaId, rootKey)).workRemains) await purgeAgenda(options.dataDir, agendaId).catch(() => {});
 		}
 
-		const localSurvivingRootKeys = new Set(kept.map((item) => item.entry.rootKey));
 		const surviving: PoolEntry[] = [];
-		for (const { entry, ref, agendaId, alive, agendaState } of kept) {
+		for (const { entry, alive, agendaState } of kept) {
 			if (alive) {
 				if (entry.status === "paused_for_resource") {
 					surviving.push(entry);
@@ -1736,7 +1736,7 @@ export async function reconcilePool(options: PoolReconcileOptions): Promise<Resu
 							ts,
 						),
 					);
-				} else if (agendaState !== null && (agendaState.status === "blocked" || agendaState.status === "stopped")) {
+				} else if (agendaState !== null && agendaState.status === "stopped") {
 					surviving.push(
 						updateEntry(
 							entry,
@@ -1771,45 +1771,6 @@ export async function reconcilePool(options: PoolReconcileOptions): Promise<Resu
 							ts,
 						),
 					);
-				} else if (agendaState.status === "blocked") {
-					let promoted = false;
-					if (entry.after.length > 0) {
-						const openDeps: string[] = [];
-						for (const depKey of entry.after) {
-							if (localSurvivingRootKeys.has(depKey)) openDeps.push(depKey);
-						}
-						if (openDeps.length === 0 && checkClosedRoots) {
-							for (const depKey of entry.after) {
-								const depRef = parseRef(depKey);
-								if (depRef === null) continue;
-								if ((await checkClosed(depRef)) === false) openDeps.push(depKey);
-							}
-						}
-						if (openDeps.length > 0) {
-							const parked = await mutateStoppedAgendaState(options.dataDir, ref, (latest) =>
-								latest.status === "blocked" ? parkAgendaForExternalDeps(latest, openDeps, "waiting on external prerequisites", ts) : null,
-							);
-							if (parked !== null && parked.status === "waiting_external_deps") {
-								agendaStates.set(agendaId, parked);
-								promoted = true;
-								surviving.push(
-									updateEntry(
-										entry,
-										{
-											status: "waiting_external_deps",
-											pausedForResource: null,
-											pausedForResourceAt: null,
-											lastReason: `waiting on external prerequisites: ${openDeps.join(", ")}`,
-										},
-										ts,
-									),
-								);
-							}
-						}
-					}
-					if (!promoted) {
-						surviving.push(updateEntry(entry, { status: "blocked", lastReason: "agenda blocked" }, ts));
-					}
 				} else if (agendaState.status === "paused") {
 					if (agendaState.pausedForResource !== null) {
 						const parsedSpec = parseResourceSpec(agendaState.pausedForResource);
@@ -2006,6 +1967,18 @@ export async function reconcilePool(options: PoolReconcileOptions): Promise<Resu
 			entries[i] = prevEntry !== undefined && !entryDiffers(prevEntry, updated) ? prevEntry : updated;
 		}
 
+		const cycleBreakers = new Set<string>();
+		const cyclesSeen = new Set<string>();
+		for (const { rootKey } of entries) {
+			const cycle = dependencyCycles.get(rootKey);
+			if (cycle === undefined || cyclesSeen.has(rootKey)) continue;
+			for (const member of cycle) cyclesSeen.add(member);
+			const members = entries.filter((e) => cycle.includes(e.rootKey));
+			if (members.some((e) => e.status === "running")) continue;
+			const breaker = members.find((e) => e.status === "queued" || e.status === "waiting_external_deps");
+			if (breaker !== undefined) cycleBreakers.add(breaker.rootKey);
+		}
+
 		const localActiveRootKeys = new Set(entries.map((e) => e.rootKey));
 		for (const tierPriority of [true, false]) {
 			const pausedCandidates = entries
@@ -2020,7 +1993,6 @@ export async function reconcilePool(options: PoolReconcileOptions): Promise<Resu
 
 			for (const { idx } of pausedCandidates) {
 				const entry = entries[idx]!;
-				if (dependencyCycles.has(entry.rootKey)) continue;
 				const ref = parseRef(entry.rootKey);
 				if (ref === null) continue;
 				const agendaId = agendaIdForRef(ref);
@@ -2105,7 +2077,9 @@ export async function reconcilePool(options: PoolReconcileOptions): Promise<Resu
 
 			for (const { idx } of launchCandidates) {
 				const entry = entries[idx]!;
-				if (dependencyCycles.has(entry.rootKey)) continue;
+				const breaksCycle = cycleBreakers.has(entry.rootKey);
+				if (dependencyCycles.has(entry.rootKey) && !breaksCycle) continue;
+				const after = breaksCycle ? [] : entry.after;
 				const ref = parseRef(entry.rootKey);
 				if (ref === null) continue;
 				const agendaId = agendaIdForRef(ref);
@@ -2117,7 +2091,7 @@ export async function reconcilePool(options: PoolReconcileOptions): Promise<Resu
 					continue;
 				}
 
-				const localWaitingAfter = entry.after.filter((depKey) => localActiveRootKeys.has(depKey));
+				const localWaitingAfter = after.filter((depKey) => localActiveRootKeys.has(depKey));
 				if (localWaitingAfter.length > 0) {
 					entries[idx] = updateEntry(entry, { lastReason: `waiting on after: ${localWaitingAfter.join(", ")}` }, ts);
 					continue;
@@ -2125,7 +2099,7 @@ export async function reconcilePool(options: PoolReconcileOptions): Promise<Resu
 
 				const waitingAfter: string[] = [];
 				let afterError = false;
-				for (const depKey of entry.after) {
+				for (const depKey of after) {
 					const depRef = parseRef(depKey);
 					if (depRef === null) continue;
 					const closed = await checkClosed(depRef);
@@ -2159,9 +2133,9 @@ export async function reconcilePool(options: PoolReconcileOptions): Promise<Resu
 					continue;
 				}
 
-				if (agendaState !== null && (agendaState.status === "waiting_external_deps" || agendaState.status === "blocked")) {
+				if (!breaksCycle && agendaState !== null && agendaState.status === "waiting_external_deps") {
 					const cleared = await mutateStoppedAgendaState(options.dataDir, ref, (latest) =>
-						latest.status === "waiting_external_deps" || latest.status === "blocked" ? clearAgendaExternalWait(latest, ts) : null,
+						latest.status === "waiting_external_deps" ? clearAgendaExternalWait(latest, ts) : null,
 					);
 					if (cleared === null) {
 						entries[idx] = updateEntry(entry, { lastReason: "failed to acquire agenda lock to clear external wait" }, ts);

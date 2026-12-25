@@ -15,6 +15,7 @@ import { HARNESSES } from "../src/harness/index.ts";
 import { createOmpStrategy } from "../src/harness/omp.ts";
 import type { HarnessTable } from "../src/harness/strategy.ts";
 import type { TallyContractPort } from "../src/ports/tally-contract.ts";
+import type { AgendaEvent } from "../src/runtime/store.ts";
 import { configDirEnv, dropProviderKeys, removeAtExit, startFakeGateway, writeOmpProfile } from "./fake-gateway.ts";
 
 export const repo = { owner: "acme", name: "app" };
@@ -32,6 +33,10 @@ writeOmpProfile(ompRoot, "tally", { config: "modelRoles:\n  default: anthropic/c
 export const ompConfigDir = configDirEnv(ompRoot);
 process.env.PI_CONFIG_DIR = ompConfigDir;
 dropProviderKeys();
+
+export const pauseAtProblem = (event: AgendaEvent): void => {
+	if (event.kind === "problem_opened") process.emit("SIGUSR1");
+};
 
 export const withOmp = (bin: string): HarnessTable => ({ ...HARNESSES, omp: createOmpStrategy({ bin }) });
 
@@ -192,6 +197,7 @@ export function contract(over: Partial<TallyContractPort>): TallyContractPort {
 		loadGraph: unexpected("loadGraph"),
 		readClaim: async () => null,
 		acquireClaim: async (root, holder) => ({ kind: "acquired", claim: { root, id: P1, holder, claimedAt: "2026-12-01T00:00:00Z" } }),
+		takeOverClaim: unexpected("takeOverClaim"),
 		releaseClaim: async () => ({ kind: "none" }),
 		clearClosedClaim: async () => ({ kind: "none" }),
 		getIssue: async (r) => issueData(r),

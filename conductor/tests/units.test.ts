@@ -530,7 +530,6 @@ describe("state.json codec", () => {
 			{ kind: "publishing_evidence", target: "acme/app#4", reason: "齐全" },
 			{ kind: "landing", treePrs: ["acme/app#30"] },
 			{ kind: "done" },
-			{ kind: "awaiting_human", reason: "等待" },
 			{ kind: "blocked", reason: "受阻" },
 		];
 		for (const stage of stages) {

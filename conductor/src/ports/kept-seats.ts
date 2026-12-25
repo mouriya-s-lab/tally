@@ -26,8 +26,8 @@ export function describeUnpublished({ path, branch, reason }: KeptCheckout): str
 
 export function describeBlocked(kept: KeptCheckout, sameSeatContinues: boolean): string {
 	const next = sameSeatContinues
-		? "Run `tally-conductor retry` to let the same seat continue there, or fix it there yourself first"
-		: "Fix the cause in that folder, or commit and push its work yourself, then run `tally-conductor retry`";
+		? "The same seat can continue in that folder once the lead directs this target"
+		: "No seat can continue in that folder: the lead fixes the cause there, or commits and pushes its work, before directing this target";
 	return `${describeUnpublished(kept)}. ${next}`;
 }
 

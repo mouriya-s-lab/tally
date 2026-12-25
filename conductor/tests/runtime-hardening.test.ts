@@ -53,7 +53,7 @@ import {
 	tryClaimOrDeferResources,
 } from "../src/runtime/pool.ts";
 import { type AgendaEvent, acquireAgendaLock, agendaIdForRef, loadAgendaState, saveAgendaState } from "../src/runtime/store.ts";
-import { check, gateway, issueData, contract as makeContractPort, prSnap, withOmp } from "./fixtures.ts";
+import { check, gateway, issueData, contract as makeContractPort, pauseAtProblem, prSnap, withOmp } from "./fixtures.ts";
 
 const rootTmp = mkdtempSync(join(tmpdir(), "tally-runtime-hardening-"));
 afterAll(() => {
@@ -481,7 +481,10 @@ describe("P0-2a: SIGUSR1 pause and default haltAgenda pause release held transit
 			contract: port,
 			seatHost: noopSeatHost,
 			log: () => {},
-			onEvent: (ev) => events.push(ev),
+			onEvent: (ev) => {
+				events.push(ev);
+				pauseAtProblem(ev);
+			},
 		});
 		expect(res.ok).toBe(true);
 		if (!res.ok) return;
@@ -829,7 +832,10 @@ describe("P0-3: waitUpstreamFor resolves child issues to rootOwner and rejects c
 			contract: port,
 			seatHost,
 			log: () => {},
-			onEvent: (ev) => events.push(ev),
+			onEvent: (ev) => {
+				events.push(ev);
+				pauseAtProblem(ev);
+			},
 		});
 		expect(res.ok).toBe(true);
 		if (!res.ok) return;
@@ -914,7 +920,10 @@ describe("P1-2b: rate-limit backoff in actions, low remaining throttling, and li
 			rateLimitBaseBackoffMs: 15,
 			rateLimitMaxBackoffMs: 40,
 			log: () => {},
-			onEvent: (ev) => events.push(ev),
+			onEvent: (ev) => {
+				events.push(ev);
+				pauseAtProblem(ev);
+			},
 		});
 		expect(res.ok).toBe(true);
 		if (!res.ok) return;
@@ -970,7 +979,10 @@ describe("P1-2b: rate-limit backoff in actions, low remaining throttling, and li
 			rateLimitRemaining: () => 120,
 			lowRateLimitThreshold: 400,
 			log: () => {},
-			onEvent: (ev) => events.push(ev),
+			onEvent: (ev) => {
+				events.push(ev);
+				pauseAtProblem(ev);
+			},
 		});
 		expect(res.ok).toBe(true);
 		if (!res.ok) return;
@@ -1051,7 +1063,10 @@ describe("P2-2a/b: wait_stalled active-holder awareness and multi-repo 2PL fast 
 				seatHost: noopSeatHost,
 				now: () => clock,
 				log: () => {},
-				onEvent: (ev) => events.push(ev),
+				onEvent: (ev) => {
+					events.push(ev);
+					pauseAtProblem(ev);
+				},
 			});
 			expect(res.ok).toBe(true);
 			if (!res.ok) return;
@@ -1109,12 +1124,15 @@ describe("P2-2a/b: wait_stalled active-holder awareness and multi-repo 2PL fast 
 			seatHost: noopSeatHost,
 			now: () => clock,
 			log: () => {},
-			onEvent: (ev) => events.push(ev),
+			onEvent: (ev) => {
+				events.push(ev);
+				pauseAtProblem(ev);
+			},
 		});
 		expect(res.ok).toBe(true);
 		if (!res.ok) return;
-		expect(res.value.exitCode).toBe(1);
-		expect(res.value.state.status).toBe("blocked");
+		expect(res.value.exitCode).toBe(0);
+		expect(res.value.state.status).toBe("paused");
 		expect(events.some((e) => e.kind === "wait_stall_deferred")).toBe(false);
 		expect(events.some((e) => e.kind === "wait_stalled")).toBe(true);
 	});
@@ -2393,10 +2411,11 @@ describe("workspace .tally/conductor.yml config, host-key rejection, and precede
 			}),
 			seatHost: makeHost(firstSeats, "submit"),
 			log: () => {},
+			onEvent: pauseAtProblem,
 		});
 		expect(firstRun.ok).toBe(true);
 		if (!firstRun.ok) throw new Error(firstRun.error);
-		expect(firstRun.value.state.status).toBe("blocked");
+		expect(firstRun.value.state.status).toBe("paused");
 		expect(firstRun.value.state.resources).toEqual(["testbed:acceptance"]);
 		expect(firstRun.value.state.resources).not.toContain("legacy:acceptance");
 		expect(firstRun.value.state.cliLaunch).toEqual(EMPTY_LAUNCH);
@@ -2471,6 +2490,7 @@ describe("workspace .tally/conductor.yml config, host-key rejection, and precede
 			}),
 			seatHost: makeHost(retrySeats, "escalate"),
 			log: () => {},
+			onEvent: pauseAtProblem,
 		});
 		expect(retryRun.ok).toBe(true);
 		if (!retryRun.ok) throw new Error(retryRun.error);
@@ -2544,12 +2564,15 @@ describe("workspace .tally/conductor.yml config, host-key rejection, and precede
 					dispose: async () => {},
 				},
 				log: () => {},
-				onEvent: (ev) => events.push(ev),
+				onEvent: (ev) => {
+					events.push(ev);
+					pauseAtProblem(ev);
+				},
 			});
 			expect(res.ok).toBe(true);
 			if (!res.ok) throw new Error(res.error);
-			expect(res.value.exitCode).toBe(1);
-			expect(res.value.state.status).toBe("blocked");
+			expect(res.value.exitCode).toBe(0);
+			expect(res.value.state.status).toBe("paused");
 			expect(res.value.state.graphErrors.length).toBeGreaterThan(0);
 			expect(events.some((e) => e.kind === "meta_error")).toBe(true);
 			expect(seatLaunches).toBe(0);
@@ -2633,12 +2656,15 @@ describe("workspace .tally/conductor.yml config, host-key rejection, and precede
 				dispose: async () => {},
 			},
 			log: () => {},
-			onEvent: (ev) => childEvents.push(ev),
+			onEvent: (ev) => {
+				childEvents.push(ev);
+				pauseAtProblem(ev);
+			},
 		});
 		expect(childRes.ok).toBe(true);
 		if (!childRes.ok) throw new Error(childRes.error);
-		expect(childRes.value.exitCode).toBe(1);
-		expect(childRes.value.state.status).toBe("blocked");
+		expect(childRes.value.exitCode).toBe(0);
+		expect(childRes.value.state.status).toBe("paused");
 		expect(childSeatLaunches).toBe(0);
 		expect(childEvents.some((e) => e.kind === "seat_launch_failed" && e.detail.includes("launcher"))).toBe(true);
 
@@ -2678,11 +2704,12 @@ describe("workspace .tally/conductor.yml config, host-key rejection, and precede
 				dispose: async () => {},
 			},
 			log: () => {},
+			onEvent: pauseAtProblem,
 		});
 		expect(replayRes.ok).toBe(true);
 		if (!replayRes.ok) throw new Error(replayRes.error);
-		expect(replayRes.value.exitCode).toBe(1);
-		expect(replayRes.value.state.status).toBe("blocked");
+		expect(replayRes.value.exitCode).toBe(0);
+		expect(replayRes.value.state.status).toBe("paused");
 		expect(replayInvoked).toBe(0);
 		expect(replayRes.value.state.transit.stage.kind).toBe("blocked");
 	});

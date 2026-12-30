@@ -70,7 +70,13 @@ import {
 	withActiveSeats,
 } from "../domain/machine.ts";
 import { loadPromptTemplate, renderTemplate } from "../domain/prompts.ts";
-import { normalizeResources, parseResourceSpec, type ResourceSpec, validateResourceScopesAcrossPool } from "../domain/resources.ts";
+import {
+	isAcceptanceScoped,
+	normalizeResources,
+	parseResourceSpec,
+	type ResourceSpec,
+	validateResourceScopesAcrossPool,
+} from "../domain/resources.ts";
 import {
 	type ActiveSeat,
 	type AgendaLaunch,
@@ -112,7 +118,6 @@ import { type AgendaHistoryOutcome, recordAgendaHistory } from "./history.ts";
 import {
 	activeReservedResourceSpecsForRoot,
 	enqueuePoolEntry,
-	isAcceptanceScopedSpec,
 	isHoldingResource,
 	loadPoolState,
 	markPoolEntryPausedForResource,
@@ -123,6 +128,7 @@ import {
 	tryAcquireDynamicResources,
 	tryClaimOrDeferResources,
 } from "./pool.ts";
+import { appendSharedNote, describeSharedNotes, publishSharedNotes, readSharedNotes, visibleNotes } from "./shared-notes.ts";
 import {
 	type AgendaEvent,
 	acquireAgendaLock,
@@ -566,6 +572,9 @@ function seatResult(outcome: SeatOutcome): Extract<EffectResult, { readonly kind
 			}
 			if (outcome.handoff.kind === "acquire_resource_wait") {
 				return { kind: "aborted", reason: "" };
+			}
+			if (outcome.handoff.kind === "request_environment") {
+				return { kind: "environment_rejected", reason: outcome.handoff.reason };
 			}
 			return {
 				kind: "handed_off",
@@ -1110,6 +1119,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 	let reloadGraphNextTick = false;
 	let leadTimer: { readonly at: Millis; readonly timer: ReturnType<typeof setTimeout> } | null = null;
 	let discarded: FolderReport = { unpublished: [], failures: [] };
+	let notesFailure: string | null = null;
 	const knownPrByTarget = new Map<string, { readonly prRef: Ref; readonly prUrl: string; readonly prBranch: string }>();
 	const landConflictDispatchedHead = new Map<string, string>();
 	const seatFiledIssue = new Set<string>();
@@ -1609,7 +1619,11 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 						body: input.body,
 					});
 					seatFiledIssue.add(seatTargetKey);
-					pendingFiledNodes.push({ node: created.node, repo: repoKey(targetRepo), fromAcceptance: role === "acceptance" });
+					pendingFiledNodes.push({
+						node: created.node,
+						repo: repoKey(targetRepo),
+						fromAcceptance: role === "env_prep" || role === "acceptance",
+					});
 					await emit("child_issue_filed", created.node.key, seatTargetKey, {
 						url: created.node.url,
 						title: created.node.title,
@@ -1648,7 +1662,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 				}
 				if (plannedRepos.some((r) => sameRepo(r, input.repo))) {
 					const guidance =
-						role === "ci_fix" || role === "acceptance" || role === "lead"
+						role === "ci_fix" || role === "env_prep" || role === "acceptance" || role === "lead"
 							? "file a same-tree finding via tally_file_issue instead of tally_file_upstream_issue"
 							: "wait on in-tree sibling dependencies or call tally_escalate for cross-unit contract gaps instead of tally_file_upstream_issue";
 					return {
@@ -2357,10 +2371,10 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 					},
 				};
 			}
-			if (role === "ci_fix" || role === "conflict_fix" || role === "acceptance") {
+			if (role === "ci_fix" || role === "conflict_fix" || role === "env_prep" || role === "acceptance") {
 				const transit = s.transit;
 				if (targetKey !== transit.key) return { ok: false, error: `Unknown transit target ${targetKey}` };
-				const targetBody = role === "acceptance" ? g.integrationNode?.body : undefined;
+				const targetBody = role === "env_prep" || role === "acceptance" ? g.integrationNode?.body : undefined;
 				const seatLaunchRes = await resolveLaunchForBody(targetBody, targetKey);
 				if (!seatLaunchRes.ok) return seatLaunchRes;
 				const seatLaunch = seatLaunchRes.value;
@@ -2505,8 +2519,11 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 				}
 
 				const collecting = transit.stage;
-				if (collecting.kind !== "collecting_evidence") {
-					return { ok: false, error: `Transit stage ${collecting.kind} is not collecting evidence` };
+				if (
+					(collecting.kind !== "preparing_environment" && collecting.kind !== "collecting_evidence") ||
+					(collecting.kind === "preparing_environment") !== (role === "env_prep")
+				) {
+					return { ok: false, error: `Transit stage ${collecting.kind} has no work for a ${role} seat` };
 				}
 				const recordIssue = g.integrationNode ?? g.nodes.find((n) => n.key === g.rootKey);
 				if (recordIssue === undefined) return { ok: false, error: `No issue records evidence for ${g.rootKey}` };
@@ -2560,8 +2577,11 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 							}),
 						onFileIssue: fileIssueFor(targetKey, role, primaryRepo, g.isTree ? g.plannedRepos : [rootCodeRepoOf(g)], g.root, g),
 						onFileUpstreamIssue: fileUpstreamIssueFor(targetKey, role, primaryRepo, g),
-						onVerdict: refuse("Acceptance seat cannot submit review verdicts"),
-						onRecordEvidence: recordEvidenceOn(recordIssue.ref, seatLaunch.env),
+						onVerdict: refuse(`${role} seat cannot submit review verdicts`),
+						onRecordEvidence:
+							role === "acceptance"
+								? recordEvidenceOn(recordIssue.ref, seatLaunch.env)
+								: refuse("Environment preparation seat does not record evidence; the acceptance seat does"),
 						onWaitUpstream: waitUpstreamFor(g),
 						onAcquireResource: acquireResourceFor(targetKey, g),
 					},
@@ -2895,6 +2915,23 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 			}
 		};
 
+		const withSharedNotes = (request: SeatLaunchRequest): SeatLaunchRequest => ({
+			...request,
+			brief: async (worktree, companions) =>
+				`${await request.brief(worktree, companions)}\n\n${describeSharedNotes(await readSharedNotes(options.dataDir, agendaId), request.role)}\n`,
+			seatContext: async () =>
+				JSON.stringify({
+					...(JSON.parse(await request.seatContext()) as Record<string, unknown>),
+					sharedNotes: visibleNotes(await readSharedNotes(options.dataDir, agendaId), request.role),
+				}),
+			onShare: async (text) => {
+				const { role, targetKey } = request;
+				const saved = await appendSharedNote(options.dataDir, agendaId, { at: now(), role, targetKey, text });
+				if (saved.ok) await emit("note_shared", text, targetKey, { role });
+				return saved;
+			},
+		});
+
 		const dispatch = async (
 			g: TallyGraph,
 			effect: ConductorEffect,
@@ -2960,7 +2997,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 				return;
 			}
 			const launched = await options.seatHost
-				.launch(built.value, (seat, outcome, stopFailures = []) => {
+				.launch(withSharedNotes(built.value), (seat, outcome, stopFailures = []) => {
 					seats.delete(seat.seatId);
 					dynamicHeldByTarget.delete(effect.targetKey);
 					inflight.delete(effect.targetKey);
@@ -3428,7 +3465,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 									if (result.role === "ci_fix") needGraphReload = true;
 									dirtyTransit = true;
 								}
-							} else if (result.result.kind === "aborted") {
+							} else if (result.result.kind === "aborted" || result.result.kind === "environment_rejected") {
 								dirtyTransit = true;
 							} else if (result.result.kind === "waiting_external_deps") {
 								dirtyTransit = false;
@@ -4045,6 +4082,13 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 						continue;
 					}
 					currentlyHeldResourceNames.clear();
+					notesFailure = await publishSharedNotes({
+						dataDir: options.dataDir,
+						agendaId,
+						root: options.rootRef,
+						post: contract.postComment,
+					});
+					if (notesFailure !== null) await emit("shared_notes_unpublished", notesFailure, rootKey);
 					try {
 						await contract.clearClosedClaim(options.rootRef);
 					} catch (error) {
@@ -4094,9 +4138,9 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 					hasBeginQueueTx &&
 					Object.values(s.items).length > 0 &&
 					unsettledItems(s).length === 0 &&
-					parseResourcesSilent(s.resources).some(isAcceptanceScopedSpec)
+					parseResourcesSilent(s.resources).some(isAcceptanceScoped)
 				) {
-					const peek = await peekActiveResourceHolder(options.dataDir, rootKey, s.resources, isAcceptanceScopedSpec, now());
+					const peek = await peekActiveResourceHolder(options.dataDir, rootKey, s.resources, isAcceptanceScoped, now());
 					if (!peek.ok) {
 						peekFailed = true;
 						await emit("resource_claim_error", peek.error, s.transit.key, {
@@ -4356,7 +4400,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 				reason: terminalHistory.reason,
 				finishedAt: terminalHistory.state.updatedAt,
 				...(knownRepos !== undefined ? { knownRepos } : {}),
-				stopFailures: completed ? discarded.failures : [],
+				stopFailures: completed ? [...discarded.failures, ...(notesFailure === null ? [] : [notesFailure])] : [],
 			}).catch(() => {});
 		}
 		if (purging) await purgeAgenda(options.dataDir, agendaId).catch(() => {});

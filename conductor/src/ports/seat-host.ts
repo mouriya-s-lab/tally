@@ -40,6 +40,7 @@ export type SeatLaunchRequest = {
 	readonly brief: (worktree: string, companions: Readonly<Record<string, string>>) => string | Promise<string>;
 	readonly priorConversation?: SeatConversation | null;
 	readonly seatContext: () => Promise<string>;
+	readonly onShare?: (text: string) => Promise<Result<null, string>>;
 	readonly onDirect?: (input: DirectInput) => Promise<Result<string, string>>;
 	readonly submitRefusal?: () => string | null;
 	readonly onOpenPr?: (input: { readonly title: string; readonly body: string }) => Promise<Result<string, string>>;
@@ -434,6 +435,10 @@ export function createSeatHost(options: SeatHostOptions): SeatHost {
 					if (unfinished !== null) return { ok: false, error: unfinished };
 					const refused = refuseTool() ?? (await publishForTool("tally_submit", submitCommitMessage(input.summary)));
 					if (refused !== null) return refused;
+					if (req.role === "env_prep") {
+						const shared = await req.onShare?.(input.summary);
+						if (shared !== undefined && !shared.ok) return shared;
+					}
 					markHandoff({ kind: "submit", prRef: input.prRef, summary: input.summary });
 					return { ok: true, value: JSON.stringify({ ok: true, accepted: "submit" }) };
 				},
@@ -518,6 +523,19 @@ export function createSeatHost(options: SeatHostOptions): SeatHost {
 							message: decision.value.message,
 						}),
 					};
+				},
+				async requestEnvironment(input) {
+					const refused = refuseTool();
+					if (refused !== null) return refused;
+					const shared = await req.onShare?.(input.reason);
+					if (shared !== undefined && !shared.ok) return shared;
+					markHandoff({ kind: "request_environment", reason: input.reason });
+					return { ok: true, value: JSON.stringify({ ok: true, accepted: "request_environment" }) };
+				},
+				async share(input) {
+					if (req.onShare === undefined) return { ok: false, error: "tally_share is not available for this seat" };
+					const shared = await req.onShare(input.text);
+					return shared.ok ? { ok: true, value: JSON.stringify({ ok: true, shared: true }) } : shared;
 				},
 				async escalate(input) {
 					if (handoff !== null) return { ok: false, error: "Seat has already handed off" };

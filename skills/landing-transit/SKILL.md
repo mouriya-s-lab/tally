@@ -5,7 +5,7 @@ description: 中转分支收口路由：中转根（单个 issue 或 Issue 树�
 
 # landing-transit：中转分支收口
 
-接 `../delivering-issues/SKILL.md`：中转根的交付 PR 已全部经 diff 审查合入中转分支 `tree/<owner>-<repo>-<编号>`；中转根是单个 issue 自身或树根。本阶段把标签驱动合并队列（`mouriya-devops/merge-queue`）当作默认分支的串行事务锁，按全局仓库有序两阶段锁（Ordered 2PL）推进，前一步没完成不做下一步（由 `conductor/` 驱动时，`conflict_fix` 席位在持锁状态下解决中转分支冲突、`ci_fix` 席位做 CI 修复、`acceptance` 席位做采证、`review` 席位做证据审查，开中转 PR、有序开启/释放队列事务、回放与发布证据包、`ghc land --tree` 租约续期与突发提交/落盘及 `waiting_merge_queue` 等待由 daemon 执行）：
+接 `../delivering-issues/SKILL.md`：中转根的交付 PR 已全部经 diff 审查合入中转分支 `tree/<owner>-<repo>-<编号>`；中转根是单个 issue 自身或树根。本阶段把标签驱动合并队列（`mouriya-devops/merge-queue`）当作默认分支的串行事务锁，按全局仓库有序两阶段锁（Ordered 2PL）推进，前一步没完成不做下一步（由 `conductor/` 驱动时，`conflict_fix` 席位在持锁状态下解决中转分支冲突、`ci_fix` 席位做 CI 修复、`env_prep` 席位在采证前疏通测试环境、`acceptance` 席位做采证、`review` 席位做证据审查，开中转 PR、有序开启/释放队列事务、回放与发布证据包、`ghc land --tree` 租约续期与突发提交/落盘及 `waiting_merge_queue` 等待由 daemon 执行）：
 
 开始前运行 `ghc claim <中转根>`：退出 1 表示由其他会话或 conductor 持有，报告持有者并停止；中转根落盘后锁由 `ghc land <中转根> --tree` 清除。
 

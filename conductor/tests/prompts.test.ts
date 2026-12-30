@@ -2,8 +2,8 @@ import { describe, expect, test } from "bun:test";
 import { loadPromptTemplate, renderTemplate } from "../src/domain/prompts.ts";
 import type { SeatRole } from "../src/domain/types.ts";
 
-const ALL_ROLES: readonly SeatRole[] = ["lead", "acceptance", "deliver", "ci_fix", "conflict_fix", "review"];
-const WAIT_UPSTREAM_ROLES: readonly SeatRole[] = ["acceptance", "deliver", "ci_fix", "conflict_fix"];
+const ALL_ROLES: readonly SeatRole[] = ["lead", "env_prep", "acceptance", "deliver", "ci_fix", "conflict_fix", "review"];
+const WAIT_UPSTREAM_ROLES: readonly SeatRole[] = ["env_prep", "acceptance", "deliver", "ci_fix", "conflict_fix"];
 const FORBIDDEN_PROJECT_TERMS: readonly string[] = [
 	["pep", "gent"].join(""),
 	["soro", "ic"].join(""),
@@ -34,6 +34,16 @@ const SAMPLE_VARS: Readonly<Record<SeatRole, Readonly<Record<string, string>>>> 
 		items: "- acme/app#2 [blocked]",
 		decisions: "none",
 		rootBody: "Root body",
+	},
+	env_prep: {
+		rootKey: "acme/app#1",
+		targetKey: "acme/app#1",
+		recordIssueKey: "acme/app#2",
+		transitBranch: "tree/acme-app-1",
+		items: "acme/app#2",
+		worktree: "/tmp/wt-env-prep",
+		context: "Transit context",
+		issueBody: "Acceptance body",
 	},
 	acceptance: {
 		rootKey: "acme/app#1",
@@ -123,7 +133,7 @@ describe("built-in seat prompt contracts", () => {
 		}
 	});
 
-	test("all four non-review seats render cleanly with uniform blocker and escalation rules", async () => {
+	test("all seats that can wait upstream render cleanly with uniform blocker and escalation rules", async () => {
 		const blockerSections: string[] = [];
 
 		for (const role of WAIT_UPSTREAM_ROLES) {

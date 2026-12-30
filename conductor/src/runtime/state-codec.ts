@@ -8,6 +8,7 @@ import {
 	type AgendaState,
 	type AgendaStatus,
 	type ClaimWait,
+	type EnvironmentRecord,
 	type HarnessSpec,
 	type ItemRecord,
 	type ItemStage,
@@ -143,6 +144,7 @@ function transitStage(v: unknown, path: string): TransitStage {
 		"resolving_conflicts",
 		"waiting_ci",
 		"fixing_ci",
+		"preparing_environment",
 		"replaying_evidence",
 		"collecting_evidence",
 		"publishing_evidence",
@@ -186,6 +188,8 @@ function transitStage(v: unknown, path: string): TransitStage {
 				prs: strings(r.prs, `${path}.prs`),
 				cycle: int(r.cycle, `${path}.cycle`),
 			};
+		case "preparing_environment":
+			return { kind, target: str(r.target, `${path}.target`) };
 		case "replaying_evidence":
 			return { kind, target: str(r.target, `${path}.target`), runnableCount: int(r.runnableCount, `${path}.runnableCount`) };
 		case "collecting_evidence":
@@ -238,6 +242,11 @@ function item(v: unknown, path: string): ItemRecord {
 	};
 }
 
+function environment(v: unknown, path: string): EnvironmentRecord {
+	const r = rec(v, path);
+	return { head: strOrNull(r.head, `${path}.head`), ready: bool(r.ready, `${path}.ready`), runs: nonNegInt(r.runs, `${path}.runs`) };
+}
+
 function transit(v: unknown, path: string): TransitRecord {
 	const r = rec(v, path);
 	return {
@@ -260,6 +269,7 @@ function transit(v: unknown, path: string): TransitRecord {
 			r.dynamicFindingsByRepo === undefined ? {} : keyed(r.dynamicFindingsByRepo, `${path}.dynamicFindingsByRepo`, nonNegInt),
 		upstreamIssuesFiled: r.upstreamIssuesFiled === undefined ? 0 : nonNegInt(r.upstreamIssuesFiled, `${path}.upstreamIssuesFiled`),
 		resourceHeldSince: r.resourceHeldSince === undefined ? null : intOrNull(r.resourceHeldSince, `${path}.resourceHeldSince`),
+		...(r.environment === undefined ? {} : { environment: environment(r.environment, `${path}.environment`) }),
 		runs: runs(r.runs, `${path}.runs`),
 		lastError: strOrNull(r.lastError, `${path}.lastError`),
 		conversations: conversations(r.conversations, `${path}.conversations`),

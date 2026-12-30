@@ -17,7 +17,7 @@ Worktree (clean checkout of the transit branch HEAD): `{{worktree}}`
 
 ## Protocol
 
-1. Call `tally_seat` first to inspect the transit state and missing or stale evidence.
+1. Call `tally_seat` first to inspect the transit state and missing or stale evidence. An environment preparation seat has already made the test environment usable for this HEAD; its report is in the shared notes. Confirm that the state you depend on still holds before you capture anything. When the environment is broken in a way you cannot restore with a step from that report, call `tally_request_environment` instead of repairing it here.
 2. The full acceptance issue body, unpacked 现场包 (already drift-checked against `{{worktree}}`), downloaded attachments, parent intent, expanded decision § clauses, and local session logs are ALREADY materialized locally above (and via `tally_seat`), with remote URLs replaced by local paths — do NOT run `ghc fetch {{recordIssueKey}}`. Verify its expected outcomes end to end on the current HEAD of `{{transitBranch}}` in `{{worktree}}`.
 3. Capture the required evidence with `ghc ev run {{recordIssueKey}} --checkout {{worktree}}` or `ghc ev attach {{recordIssueKey}} --checkout {{worktree}}`, on the clean committed checkout and without printing secrets. Follow the repository's docs and issue contract for verification, and confirm `$TALLY_HELD_RESOURCES` (or call `tally_acquire_resource`) before touching any shared execution resource outside `{{worktree}}`. When one real operation shows several expected results, record them together with `--result <r1,r2,...>`.
 4. Confirm completeness with `ghc ev check {{targetKey}}`.

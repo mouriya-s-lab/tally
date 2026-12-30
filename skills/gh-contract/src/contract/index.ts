@@ -15,6 +15,7 @@ export {
 } from "../claim.ts";
 export { evAttach, evRun } from "../evidence/capture.ts";
 export type { ReplayOptions, ReplayReport } from "../evidence/replay.ts";
+export { scanSecrets } from "../evidence/secrets.ts";
 export {
   type AttachmentReport,
   type ContractRefReport,

@@ -21,6 +21,8 @@ function promptFilename(kind: PromptKind): string {
 			return "ci-fix.md";
 		case "conflict_fix":
 			return "conflict-fix.md";
+		case "env_prep":
+			return "env-prep.md";
 		case "acceptance":
 			return "acceptance.md";
 	}

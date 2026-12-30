@@ -18,6 +18,7 @@ import {
 	type ConductorPolicy,
 	type EffectResult,
 	EMPTY_LAUNCH,
+	type EnvironmentRecord,
 	type ItemRecord,
 	type ItemStage,
 	type LeadRecord,
@@ -335,6 +336,7 @@ function isTransitAction(stage: TransitStage): boolean {
 		case "releasing_queue_transaction":
 		case "resolving_conflicts":
 		case "fixing_ci":
+		case "preparing_environment":
 		case "collecting_evidence":
 		case "publishing_evidence":
 		case "reviewing_evidence":
@@ -511,6 +513,24 @@ export function acceptanceCircuitBreakReason(
 	return `${reasons.join("；")}，触发熔断`;
 }
 
+function environmentAt(rec: TransitRecord, head: string | null): EnvironmentRecord {
+	return rec.environment !== undefined && rec.environment.head === head ? rec.environment : { head, ready: false, runs: 0 };
+}
+
+function environmentPrepared(rec: TransitRecord, mark: string): TransitRecord {
+	const head = rec.openPrHeads ?? null;
+	if (rec.stage.kind !== "preparing_environment" || stageMark(rec.stage, head) !== mark) return rec;
+	return { ...rec, environment: { head, ready: true, runs: environmentAt(rec, head).runs + 1 } };
+}
+
+function environmentGate(rec: TransitRecord, target: string, head: string | null, policy: ConductorPolicy): TransitStage | null {
+	const { ready, runs } = environmentAt(rec, head);
+	if (ready) return null;
+	if (runs < policy.maxRunsWithoutProgress) return { kind: "preparing_environment", target };
+	const detail = rec.lastError === null ? "" : `：${rec.lastError}`;
+	return { kind: "blocked", reason: `测试环境在同一中转 HEAD 上已疏通 ${runs} 次，采证时仍不可用${detail}` };
+}
+
 export function reconcileTransit(
 	rec: TransitRecord,
 	assessment: TransitAssessment,
@@ -678,6 +698,10 @@ export function reconcileTransit(
 					? { kind: "landing", treePrs: assessment.treePrs.map((t) => refKey(t.pr)) }
 					: { kind: "blocked", reason: rec.unpublished };
 			break;
+	}
+
+	if (next.kind === "replaying_evidence" || next.kind === "collecting_evidence") {
+		next = environmentGate(rec, next.target, openPrHeads, policy) ?? next;
 	}
 
 	if (isTransitAction(next)) {
@@ -898,9 +922,14 @@ function applySeatResult(state: AgendaState, result: Extract<EffectResult, { rea
 					: base;
 			return updateTarget(recordRun(nextBase, result.targetKey, result.mark, null, now), result.targetKey, {
 				item: (i) => ({ ...i, prRef: seat.submittedPr ?? i.prRef }),
-				transit: (t) => t,
+				transit: (t) => (result.role === "env_prep" ? environmentPrepared(t, result.mark) : t),
 			});
 		}
+		case "environment_rejected":
+			return updateTarget(recordRun(base, result.targetKey, result.mark, `采集者退回测试环境：${seat.reason}`, now), result.targetKey, {
+				item: (i) => i,
+				transit: (t) => (t.environment === undefined ? t : { ...t, environment: { ...t.environment, ready: false } }),
+			});
 		case "waiting_external_deps": {
 			const waitingOn = mergeWaitingOn([], seat.waitingOn);
 			const stage = { kind: "waiting_external_deps" as const, waitingOn, reason: seat.reason };
@@ -1113,7 +1142,7 @@ function resetItem(item: ItemRecord, now: Millis): ItemRecord {
 	};
 }
 
-function resetTransit(transit: TransitRecord, now: Millis): TransitRecord {
+function resetTransit({ environment: _, ...transit }: TransitRecord, now: Millis): TransitRecord {
 	const stuck = transit.stage.kind === "blocked" || transit.stage.kind === "waiting_external_deps";
 	return {
 		...transit,
@@ -1251,6 +1280,7 @@ export function planEffects(
 			case "waiting_external_deps":
 			case "resolving_conflicts":
 			case "fixing_ci":
+			case "preparing_environment":
 			case "collecting_evidence":
 			case "reviewing_evidence":
 			case "done":
@@ -1328,6 +1358,16 @@ export function planEffects(
 					role: "ci_fix",
 					revision: transit.revision,
 					reason: `CI 失败（${transit.stage.head}）：${transit.stage.failedChecks.join(", ")}`,
+					mark,
+				});
+				break;
+			case "preparing_environment":
+				effects.push({
+					kind: "launch_seat",
+					targetKey: transit.key,
+					role: "env_prep",
+					revision: transit.revision,
+					reason: `为 ${transit.stage.target} 采证前疏通测试环境`,
 					mark,
 				});
 				break;

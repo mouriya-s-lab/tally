@@ -37,6 +37,7 @@ import {
 	type PrLightProbeDelta,
 	type PrQueueWatch,
 	type PublishEvidenceResult,
+	postComment,
 	postEvidenceVerdict,
 	postReviewVerdict,
 	prLabelsRest,
@@ -109,6 +110,7 @@ export type TallyContractPort = {
 	beginTransitTransaction(prs: readonly Ref[]): Promise<void>;
 	releaseTransitTransaction(prs: readonly Ref[]): Promise<void>;
 	openHeldTransitPrs(graph: TallyGraph): Promise<readonly Ref[]>;
+	postComment(target: Ref, body: string): Promise<string>;
 	recordRunEvidence: typeof evRun;
 	recordAttachEvidence: typeof evAttach;
 	materializeIssue?: (input: MaterializeIssueInput) => Promise<MaterializedIssueContext>;
@@ -147,6 +149,7 @@ export function createLiveTallyContractPort(): TallyContractPort {
 		beginTransitTransaction,
 		releaseTransitTransaction,
 		openHeldTransitPrs,
+		postComment,
 		recordRunEvidence: evRun,
 		recordAttachEvidence: evAttach,
 		materializeIssue: (input) => materializeIssueContext(input),

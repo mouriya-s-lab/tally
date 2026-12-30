@@ -56,6 +56,20 @@ const step = (state: AgendaState, assessment: TransitAssessment, now: number, po
 	...state,
 	transit: reconcileTransit(state.transit, assessment, policy, now),
 });
+const finishSeat = (state: AgendaState, role: SeatRole, result: SeatResult = { kind: "handed_off", submittedPr: null }): AgendaState =>
+	applyResult(
+		state,
+		{
+			kind: "seat_finished",
+			targetKey: state.transit.key,
+			seatId: "s",
+			mark: stageMark(state.transit.stage, state.transit.openPrHeads ?? null),
+			role,
+			conversation: null,
+			result,
+		},
+		2,
+	);
 const settleItems = (state: AgendaState): AgendaState => ({
 	...state,
 	items: Object.fromEntries(
@@ -244,6 +258,13 @@ describe("transit closure", () => {
 			{ kind: "needs_evidence", target: ref(4), reasons: ["结果 1 缺证据"], nextActions: ["ghc ev run acme/app#4"], check: check(false) },
 			4,
 		);
+		expect(state.transit.stage).toEqual({ kind: "preparing_environment", target: "acme/app#4" });
+		expect(seatsOf(planEffects(state, tree, DEFAULT_POLICY, none))).toEqual([{ targetKey: treeKey, role: "env_prep" }]);
+		state = step(
+			finishSeat(state, "env_prep"),
+			{ kind: "needs_evidence", target: ref(4), reasons: ["结果 1 缺证据"], nextActions: ["ghc ev run acme/app#4"], check: check(false) },
+			4,
+		);
 		expect(state.transit.stage).toEqual({
 			kind: "collecting_evidence",
 			target: "acme/app#4",
@@ -282,7 +303,13 @@ describe("transit closure", () => {
 			verdictUrl: `https://github.com/acme/app/issues/4#issuecomment-${n}`,
 			findings: "结果 1：输出是 echo 打印的字面量",
 		});
-		let state = step(settleItems(initAgenda("t", tree, 0)), { kind: "needs_evidence_review", target: ref(4), packUrl }, 1, policy);
+		const prepared = settleItems(initAgenda("t", tree, 0));
+		let state = step(
+			{ ...prepared, transit: { ...prepared.transit, environment: { head: null, ready: true, runs: 1 } } },
+			{ kind: "needs_evidence_review", target: ref(4), packUrl },
+			1,
+			policy,
+		);
 		expect(state.transit.stage).toEqual({ kind: "reviewing_evidence", target: "acme/app#4", packUrl, cycle: 1 });
 		expect(seatsOf(planEffects(state, tree, policy, none))).toEqual([{ targetKey: treeKey, role: "review" }]);
 
@@ -350,6 +377,8 @@ describe("transit closure", () => {
 			check: check(false),
 		};
 		let state = step(settleItems(fresh()), replayable, 1, policy);
+		expect(state.transit.stage).toEqual({ kind: "preparing_environment", target: "acme/app#30" });
+		state = step(finishSeat(state, "env_prep"), replayable, 1, policy);
 		expect(state.transit.stage).toEqual({ kind: "replaying_evidence", target: "acme/app#30", runnableCount: 1 });
 		const [replay] = planEffects(state, graph, policy, none);
 		expect(replay).toEqual({ kind: "replay_evidence", targetKey: key, ref: ref(30), mark: stageMark(state.transit.stage, null) });
@@ -357,6 +386,67 @@ describe("transit closure", () => {
 		state = step(state, replayable, 3, policy);
 		expect(state.transit.stage.kind).toBe("collecting_evidence");
 		expect(seatsOf(planEffects(state, graph, policy, none))).toEqual([{ targetKey: key, role: "acceptance" }]);
+	});
+
+	test("the environment is prepared once per transit HEAD, again after an acceptance seat returns it, and blocks when that never helps", () => {
+		const policy = { ...DEFAULT_POLICY, maxRunsWithoutProgress: 2 };
+		const needsEvidence = (head: string): TransitAssessment => ({
+			kind: "needs_evidence",
+			target: ref(30),
+			reasons: ["结果 1 缺证据"],
+			nextActions: [],
+			check: check(false),
+			openPrHeads: `acme/app@${head}`,
+		});
+		const returned: SeatResult = { kind: "environment_rejected", reason: "port 8080 refuses connections" };
+		let state = step(settleItems(fresh()), needsEvidence(H1), 1, policy);
+		expect(state.transit.stage.kind).toBe("preparing_environment");
+		state = step(finishSeat(state, "env_prep"), needsEvidence(H1), 3, policy);
+		expect(state.transit.stage.kind).toBe("collecting_evidence");
+
+		state = step(finishSeat(state, "acceptance", returned), needsEvidence(H1), 4, policy);
+		expect(state.transit.stage.kind).toBe("preparing_environment");
+		expect(state.transit.lastError).toContain("port 8080 refuses connections");
+		state = step(finishSeat(state, "env_prep"), needsEvidence(H1), 5, policy);
+		expect(state.transit.stage.kind).toBe("collecting_evidence");
+
+		const newHead = step(state, needsEvidence(H2), 6, policy);
+		expect(newHead.transit.stage.kind).toBe("preparing_environment");
+
+		state = step(finishSeat(state, "acceptance", returned), needsEvidence(H1), 7, policy);
+		expect(state.transit.stage).toEqual({
+			kind: "blocked",
+			reason: "测试环境在同一中转 HEAD 上已疏通 2 次，采证时仍不可用：采集者退回测试环境：port 8080 refuses connections",
+		});
+		const directed = applyDirection(state, { targetKey: state.transit.key, instruction: "reboot the testbed", waitingOn: null }, 8);
+		expect(step(directed, needsEvidence(H1), 9, policy).transit.stage.kind).toBe("preparing_environment");
+	});
+
+	test("a preparation that finishes after the transit HEAD moved does not count for the new HEAD", () => {
+		const evidence = (head: string): TransitAssessment => ({
+			kind: "needs_evidence",
+			target: ref(30),
+			reasons: [],
+			nextActions: [],
+			check: check(false),
+			openPrHeads: `acme/app@${head}`,
+		});
+		const before = step(settleItems(fresh()), evidence(H1), 1);
+		const mark = stageMark(before.transit.stage, before.transit.openPrHeads ?? null);
+		const moved = applyResult(
+			step(before, evidence(H2), 2),
+			{
+				kind: "seat_finished",
+				targetKey: before.transit.key,
+				seatId: "s",
+				mark,
+				role: "env_prep",
+				conversation: null,
+				result: { kind: "handed_off", submittedPr: null },
+			},
+			3,
+		);
+		expect(step(moved, evidence(H2), 4).transit.stage.kind).toBe("preparing_environment");
 	});
 
 	test("the same transit action without progress blocks after maxRunsWithoutProgress", () => {
@@ -369,7 +459,7 @@ describe("transit closure", () => {
 			nextActions: [],
 			check: check(false),
 		};
-		let state = step(settleItems(fresh()), needsEvidence, 1, policy);
+		let state = step(finishSeat(step(settleItems(fresh()), needsEvidence, 1, policy), "env_prep"), needsEvidence, 1, policy);
 		for (let run = 0; run < 2; run += 1) {
 			const [effect] = planEffects(state, graph, policy, none);
 			expect(effect?.kind).toBe("launch_seat");
@@ -1490,12 +1580,12 @@ describe("dynamic findings observability and acceptance circuit breaker", () => 
 		state = recordDynamicFinding(state, "acme/a", true, 1).state;
 		state = recordDynamicFinding(state, "acme/b", true, 2).state;
 		expect(acceptanceCircuitBreakReason(state.transit, policy, { isStandaloneBug: true })).toBeNull();
-		expect(reconcileTransit(state.transit, needsEvidence, policy, 3, { isStandaloneBug: true }).stage.kind).toBe("collecting_evidence");
+		expect(reconcileTransit(state.transit, needsEvidence, policy, 3, { isStandaloneBug: true }).stage.kind).toBe("preparing_environment");
 
 		state = recordDynamicFinding(state, "acme/c", true, 4).state;
 		expect(state.transit.acceptanceCycles).toBe(3);
 		const treeStillAllowed = reconcileTransit(state.transit, needsEvidence, policy, 5, { isStandaloneBug: false });
-		expect(treeStillAllowed.stage.kind).toBe("collecting_evidence");
+		expect(treeStillAllowed.stage.kind).toBe("preparing_environment");
 
 		const bugBrokenWithLocks = reconcileTransit(state.transit, needsEvidence, policy, 6, {
 			isStandaloneBug: true,
@@ -1567,7 +1657,9 @@ describe("dynamic findings observability and acceptance circuit breaker", () => 
 		expect(retried.transit.dynamicFindingsByRepo).toEqual({});
 		expect(retried.transit.upstreamIssuesFiled).toBe(0);
 		expect(retried.transit.resourceHeldSince).toBeNull();
-		expect(reconcileTransit(retried.transit, needsEvidence, policy, 21, { isStandaloneBug: true }).stage.kind).toBe("collecting_evidence");
+		expect(reconcileTransit(retried.transit, needsEvidence, policy, 21, { isStandaloneBug: true }).stage.kind).toBe(
+			"preparing_environment",
+		);
 	});
 });
 

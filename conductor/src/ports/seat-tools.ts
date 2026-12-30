@@ -21,6 +21,8 @@ export type SeatToolName =
 	| "tally_record_evidence"
 	| "tally_wait_upstream"
 	| "tally_acquire_resource"
+	| "tally_request_environment"
+	| "tally_share"
 	| "tally_escalate";
 
 export type SeatToolDefinition = {
@@ -34,6 +36,7 @@ export type SeatHandoff =
 	| { readonly kind: "verdict"; readonly verdict: Verdict; readonly body: string; readonly design: string | null }
 	| { readonly kind: "wait_upstream"; readonly issues: readonly Ref[]; readonly reason: string; readonly resources?: readonly string[] }
 	| { readonly kind: "acquire_resource_wait"; readonly resources: readonly string[]; readonly reason: string }
+	| { readonly kind: "request_environment"; readonly reason: string }
 	| { readonly kind: "escalate"; readonly reason: string };
 
 export type DirectInput = {
@@ -73,6 +76,8 @@ export type SeatToolHandlers = {
 		readonly resources?: readonly string[];
 	}): Promise<Result<string, string>>;
 	readonly acquireResource?: (input: { readonly resources: readonly string[]; readonly reason: string }) => Promise<Result<string, string>>;
+	readonly requestEnvironment?: (input: { readonly reason: string }) => Promise<Result<string, string>>;
+	readonly share?: (input: { readonly text: string }) => Promise<Result<string, string>>;
 	escalate(input: { readonly reason: string }): Promise<Result<string, string>>;
 };
 
@@ -276,6 +281,33 @@ const ALL_DEFINITIONS: Readonly<Record<SeatToolName, SeatToolDefinition>> = {
 			additionalProperties: false,
 		},
 	},
+	tally_request_environment: {
+		name: "tally_request_environment",
+		description:
+			"Return the test environment to an environment preparation seat when it is broken or not in the state the evidence needs, and end this seat. Evidence recorded so far is kept; a new acceptance seat continues once the environment is ready again. Not for defects of the product under test.",
+		parameters: {
+			type: "object",
+			properties: {
+				reason: {
+					type: "string",
+					description: "What is unusable, the command and output that show it, and the state the evidence needs.",
+				},
+			},
+			required: ["reason"],
+			additionalProperties: false,
+		},
+	},
+	tally_share: {
+		name: "tally_share",
+		description:
+			"Leave a note for later seats of the same role anywhere in this issue tree; environment preparation and acceptance seats read each other's notes too. Use it for facts worth reusing: a working route, a trap, the state of the environment. Published on the root issue when the tree completes, so never write secrets.",
+		parameters: {
+			type: "object",
+			properties: { text: { type: "string", description: "The fact, how you know it, and when it applies. At most 4000 characters." } },
+			required: ["text"],
+			additionalProperties: false,
+		},
+	},
 	tally_escalate: {
 		name: "tally_escalate",
 		description:
@@ -292,7 +324,15 @@ const ALL_DEFINITIONS: Readonly<Record<SeatToolName, SeatToolDefinition>> = {
 };
 
 const ROLE_TOOLS: Readonly<Record<SeatRole, readonly SeatToolName[]>> = {
-	lead: ["tally_seat", "tally_direct", "tally_file_issue", "tally_file_upstream_issue", "tally_acquire_resource", "tally_submit"],
+	lead: [
+		"tally_seat",
+		"tally_direct",
+		"tally_file_issue",
+		"tally_file_upstream_issue",
+		"tally_acquire_resource",
+		"tally_share",
+		"tally_submit",
+	],
 	deliver: [
 		"tally_seat",
 		"tally_open_pr",
@@ -301,9 +341,10 @@ const ROLE_TOOLS: Readonly<Record<SeatRole, readonly SeatToolName[]>> = {
 		"tally_submit",
 		"tally_wait_upstream",
 		"tally_acquire_resource",
+		"tally_share",
 		"tally_escalate",
 	],
-	review: ["tally_seat", "tally_verdict", "tally_escalate"],
+	review: ["tally_seat", "tally_verdict", "tally_share", "tally_escalate"],
 	ci_fix: [
 		"tally_seat",
 		"tally_file_issue",
@@ -311,6 +352,7 @@ const ROLE_TOOLS: Readonly<Record<SeatRole, readonly SeatToolName[]>> = {
 		"tally_submit",
 		"tally_wait_upstream",
 		"tally_acquire_resource",
+		"tally_share",
 		"tally_escalate",
 	],
 	conflict_fix: [
@@ -320,6 +362,17 @@ const ROLE_TOOLS: Readonly<Record<SeatRole, readonly SeatToolName[]>> = {
 		"tally_submit",
 		"tally_wait_upstream",
 		"tally_acquire_resource",
+		"tally_share",
+		"tally_escalate",
+	],
+	env_prep: [
+		"tally_seat",
+		"tally_file_issue",
+		"tally_file_upstream_issue",
+		"tally_submit",
+		"tally_wait_upstream",
+		"tally_acquire_resource",
+		"tally_share",
 		"tally_escalate",
 	],
 	acceptance: [
@@ -328,8 +381,10 @@ const ROLE_TOOLS: Readonly<Record<SeatRole, readonly SeatToolName[]>> = {
 		"tally_file_upstream_issue",
 		"tally_submit",
 		"tally_record_evidence",
+		"tally_request_environment",
 		"tally_wait_upstream",
 		"tally_acquire_resource",
+		"tally_share",
 		"tally_escalate",
 	],
 };
@@ -540,6 +595,20 @@ export async function dispatchSeatTool(
 				return { ok: false, error: "tally_acquire_resource is not available for this seat" };
 			}
 			return handlers.acquireResource({ resources: resources.value, reason: reason.value });
+		}
+		case "tally_request_environment": {
+			const reason = asString(args.reason, "reason");
+			if (!reason.ok) return reason;
+			if (handlers.requestEnvironment === undefined) {
+				return { ok: false, error: "tally_request_environment is not available for this seat" };
+			}
+			return handlers.requestEnvironment({ reason: reason.value });
+		}
+		case "tally_share": {
+			const text = asString(args.text, "text");
+			if (!text.ok) return text;
+			if (handlers.share === undefined) return { ok: false, error: "tally_share is not available for this seat" };
+			return handlers.share({ text: text.value });
 		}
 		case "tally_escalate": {
 			const reason = asString(args.reason, "reason");

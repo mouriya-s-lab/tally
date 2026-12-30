@@ -53,6 +53,7 @@ const TRANSIT_STAGES: Record<TransitStage["kind"], TransitStage> = {
 	},
 	waiting_ci: { kind: "waiting_ci", reasons: ["acme/app#30 check：pending"] },
 	fixing_ci: { kind: "fixing_ci", head: `acme/app@${"a".repeat(40)}`, failedChecks: ["check", "lint"], prs: ["acme/app#30"], cycle: 2 },
+	preparing_environment: { kind: "preparing_environment", target: "acme/app#4" },
 	replaying_evidence: { kind: "replaying_evidence", target: "acme/app#30", runnableCount: 3 },
 	collecting_evidence: {
 		kind: "collecting_evidence",
@@ -74,7 +75,15 @@ const TRANSIT_STAGES: Record<TransitStage["kind"], TransitStage> = {
 	blocked: { kind: "blocked", reason: "no progress" },
 };
 
-const ROLES: Record<SeatRole, null> = { lead: null, deliver: null, review: null, ci_fix: null, conflict_fix: null, acceptance: null };
+const ROLES: Record<SeatRole, null> = {
+	lead: null,
+	deliver: null,
+	review: null,
+	ci_fix: null,
+	conflict_fix: null,
+	env_prep: null,
+	acceptance: null,
+};
 
 function base(): AgendaState {
 	return initAgenda("acme__app__1", treeGraph([child(2)], null), 1);
@@ -144,6 +153,7 @@ describe("state.json through the store", () => {
 					dynamicFindingsByRepo: { "acme/app": 2, "acme/lib": 1 },
 					upstreamIssuesFiled: 1,
 					resourceHeldSince: stage.kind === "collecting_evidence" ? 1700000000000 : null,
+					...(stage.kind === "collecting_evidence" ? { environment: { head: "acme/app@abc", ready: true, runs: 1 } } : {}),
 					runs: { mark: "m", count: 2 },
 					lastError: "e",
 					conversations: {

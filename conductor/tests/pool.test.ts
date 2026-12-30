@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync
 import { join } from "node:path";
 import { type Ref, refKey, type TallyGraph } from "../../skills/gh-contract/src/contract/index.ts";
 import { initPendingAgenda, newItem, parkAgendaForExternalDeps, pauseAgenda } from "../src/domain/machine.ts";
+import { isAcceptanceScoped } from "../src/domain/resources.ts";
 import { AGENDA_STATE_VERSION, type AgendaState, EMPTY_LAUNCH, type TransitStage } from "../src/domain/types.ts";
 import { serveLauncher } from "../src/launcher/server.ts";
 import { haltAgenda, preflightQueueAdd } from "../src/runtime/cli.ts";
@@ -10,7 +11,6 @@ import {
 	detectPoolDependencyCycles,
 	enqueuePoolEntry,
 	hasResourceWaiters,
-	isAcceptanceScopedSpec,
 	isHoldingResource,
 	loadPoolState,
 	POOL_STATE_VERSION,
@@ -2837,13 +2837,13 @@ describe("pool dependency cycle detection and read-only resource peek", () => {
 
 			const beforeRaw = await Bun.file(poolFilePath(dataDir)).text();
 
-			const peekAcc = await peekActiveResourceHolder(dataDir, "acme/app#11", ["gpu", "testbed:acceptance"], isAcceptanceScopedSpec, 40);
+			const peekAcc = await peekActiveResourceHolder(dataDir, "acme/app#11", ["gpu", "testbed:acceptance"], isAcceptanceScoped, 40);
 			expect(peekAcc).toEqual({
 				ok: true,
 				value: { resourceRaw: "testbed:acceptance", resourceName: "testbed", holder: "acme/app#10" },
 			});
 
-			const peekSelf = await peekActiveResourceHolder(dataDir, "acme/app#10", ["testbed:acceptance"], isAcceptanceScopedSpec, 40);
+			const peekSelf = await peekActiveResourceHolder(dataDir, "acme/app#10", ["testbed:acceptance"], isAcceptanceScoped, 40);
 			expect(peekSelf).toEqual({ ok: true, value: null });
 
 			const afterRaw = await Bun.file(poolFilePath(dataDir)).text();
@@ -2857,7 +2857,7 @@ describe("pool dependency cycle detection and read-only resource peek", () => {
 					50,
 				),
 			);
-			const peekPostAcc = await peekActiveResourceHolder(dataDir, "acme/app#11", ["testbed:acceptance"], isAcceptanceScopedSpec, 60);
+			const peekPostAcc = await peekActiveResourceHolder(dataDir, "acme/app#11", ["testbed:acceptance"], isAcceptanceScoped, 60);
 			expect(peekPostAcc).toEqual({ ok: true, value: null });
 
 			const peekWhole = await peekActiveResourceHolder(dataDir, "acme/app#11", ["gpu"], undefined, 60);

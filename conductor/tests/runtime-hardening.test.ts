@@ -165,6 +165,7 @@ describe("P0-1a: stageMark for replaying_evidence ignores runnableCount", () => 
 		let state = initAgenda("a-replay", graph, 100);
 		state = {
 			...state,
+			transit: { ...state.transit, environment: { head, ready: true, runs: 1 } },
 			items: {
 				[spec.key]: makeItem(spec.key, { kind: "merged_to_transit", mergeCommit: "111", prNumber: 31 }, 100),
 			},
@@ -215,11 +216,27 @@ describe("P0-1b: autoReplayEvidence is orthogonal to shared resources and respec
 		const graph = makeStandaloneGraph(spec);
 		const replayCalls: ReplayOptions[] = [];
 		const launchedRequests: SeatLaunchRequest[] = [];
-		let transitCalls = 0;
 		const seatHost: SeatHost = {
-			launch: async (req) => {
+			launch: async (req, onDone) => {
 				launchedRequests.push(req);
-				return { ok: false, error: "acceptance seat should not launch when replay succeeds" };
+				if (req.role !== "env_prep") return { ok: false, error: "acceptance seat should not launch when replay succeeds" };
+				const seat = {
+					seatId: "seat-prep",
+					targetKey: req.targetKey,
+					role: req.role,
+					harness: req.harness,
+					repo: "acme/app",
+					folder: "/tmp",
+					worktree: "/tmp/wt",
+					sessionId: null,
+					pid: null,
+					revision: req.revision,
+					startedAt: 100,
+				};
+				queueMicrotask(() =>
+					onDone(seat, { kind: "handed_off", handoff: { kind: "submit", prRef: null, summary: "ready" }, sessionId: null }),
+				);
+				return { ok: true, value: seat };
 			},
 			reclaim: async () => ({ unpublished: [], failures: [] }),
 			discardAgenda: async () => ({ unpublished: [], failures: [] }),
@@ -230,8 +247,7 @@ describe("P0-1b: autoReplayEvidence is orthogonal to shared resources and respec
 			loadGraph: async () => graph,
 			assessItem: async () => ({ kind: "merged_to_transit", mergeCommit: "abc", prNumber: 111, mergedAt: "2026-12-01T00:00:00Z" }),
 			assessTransit: async (): Promise<TransitAssessment> => {
-				transitCalls += 1;
-				if (transitCalls === 1) {
+				if (replayCalls.length === 0) {
 					return { kind: "evidence_replayable", target: spec.ref, runnableCount: 3, manualCount: 0, check: check(false) };
 				}
 				return { kind: "closed" };
@@ -267,7 +283,7 @@ describe("P0-1b: autoReplayEvidence is orthogonal to shared resources and respec
 		expect(replayCalls).toHaveLength(1);
 		expect(replayCalls[0]?.env?.TALLY_HELD_RESOURCES).toBe("testbed");
 		expect(replayCalls[0]?.env?.TALLY_AGENDA_ROOT).toBe("acme/app#101");
-		expect(launchedRequests).toHaveLength(0);
+		expect(launchedRequests.map((req) => [req.role, req.heldResources])).toEqual([["env_prep", ["testbed"]]]);
 	});
 
 	test("autoReplayEvidence: true with resources: [testbed:acceptance] defers replay_evidence to paused_for_resource when another agenda holds testbed", async () => {
@@ -402,7 +418,7 @@ describe("P0-1b: autoReplayEvidence is orthogonal to shared resources and respec
 				assessItem: async () => ({ kind: "merged_to_transit", mergeCommit: "abc", prNumber: 113, mergedAt: "2026-12-01T00:00:00Z" }),
 				assessTransit: async (): Promise<TransitAssessment> => {
 					transitCalls += 1;
-					if (transitCalls === 1) {
+					if (transitCalls <= 2) {
 						return { kind: "evidence_replayable", target: spec.ref, runnableCount: 3, manualCount: 0, check: check(false) };
 					}
 					return { kind: "closed" };
@@ -427,9 +443,10 @@ describe("P0-1b: autoReplayEvidence is orthogonal to shared resources and respec
 			expect(res.value.exitCode).toBe(0);
 			expect(res.value.state.status).toBe("completed");
 			expect(replayCalls).toBe(0);
-			expect(launchedRequests).toHaveLength(1);
-			expect(launchedRequests[0]?.role).toBe("acceptance");
-			expect(launchedRequests[0]?.heldResources).toEqual(["testbed"]);
+			expect(launchedRequests.map((req) => [req.role, req.heldResources])).toEqual([
+				["env_prep", ["testbed"]],
+				["acceptance", ["testbed"]],
+			]);
 		};
 
 		await runCase("policy", { policyAutoReplay: false });
@@ -2063,7 +2080,6 @@ describe("workspace .tally/conductor.yml config, host-key rejection, and precede
 			let replayCalls = 0;
 			let replayEnv: Readonly<Record<string, string>> | undefined;
 			const seats: SeatLaunchRequest[] = [];
-			let transitCalls = 0;
 			const seatHost: SeatHost = {
 				launch: async (req, onDone) => {
 					seats.push(req);
@@ -2099,8 +2115,7 @@ describe("workspace .tally/conductor.yml config, host-key rejection, and precede
 				loadGraph: async () => graph,
 				assessItem: async () => ({ kind: "merged_to_transit", mergeCommit: "abc", prNumber: 911, mergedAt: "2026-12-01T00:00:00Z" }),
 				assessTransit: async (): Promise<TransitAssessment> => {
-					transitCalls += 1;
-					if (transitCalls === 1) {
+					if (replayCalls === 0 && !seats.some((req) => req.role === "acceptance")) {
 						return { kind: "evidence_replayable", target: spec.ref, runnableCount: 2, manualCount: 0, check: check(false) };
 					}
 					return { kind: "closed" };
@@ -2135,7 +2150,7 @@ describe("workspace .tally/conductor.yml config, host-key rejection, and precede
 
 		const wsWinsGlobal = await runScenario("ws-over-global", {});
 		expect(wsWinsGlobal.replayCalls).toBe(0);
-		expect(wsWinsGlobal.seats).toHaveLength(1);
+		expect(wsWinsGlobal.seats.map((req) => req.role)).toEqual(["env_prep", "acceptance"]);
 		expect(wsWinsGlobal.seats[0]?.harness).toEqual({ kind: "omp", profile: "from-ws" });
 		expect(wsWinsGlobal.seats[0]?.heldResources).toEqual(["testbed"]);
 		expect(wsWinsGlobal.seats[0]?.env).toEqual({ FROM_GLOBAL: "global", FROM_WS: "ws", SHARED: "ws" });
@@ -2144,7 +2159,7 @@ describe("workspace .tally/conductor.yml config, host-key rejection, and precede
 			rootBody: "<!-- tally-conductor\nautoReplayEvidence: true\nenv:\n  SHARED: issue\n-->",
 		});
 		expect(issueWinsWs.replayCalls).toBe(1);
-		expect(issueWinsWs.seats).toHaveLength(0);
+		expect(issueWinsWs.seats.map((req) => req.role)).toEqual(["env_prep"]);
 		expect(issueWinsWs.replayEnv?.SHARED).toBe("issue");
 		expect(issueWinsWs.replayEnv?.FROM_WS).toBe("ws");
 		expect(issueWinsWs.replayEnv?.TALLY_HELD_RESOURCES).toBe("testbed");
@@ -2159,7 +2174,7 @@ describe("workspace .tally/conductor.yml config, host-key rejection, and precede
 			},
 		});
 		expect(cliWinsIssue.replayCalls).toBe(0);
-		expect(cliWinsIssue.seats).toHaveLength(1);
+		expect(cliWinsIssue.seats.map((req) => req.role)).toEqual(["env_prep", "acceptance"]);
 		expect(cliWinsIssue.seats[0]?.harness).toEqual({ kind: "omp", profile: "from-cli" });
 		expect(cliWinsIssue.seats[0]?.env).toEqual({ FROM_GLOBAL: "global", FROM_WS: "ws", SHARED: "cli" });
 
@@ -2382,7 +2397,7 @@ describe("workspace .tally/conductor.yml config, host-key rejection, and precede
 						: { kind: "needs_implementation", pr: null, reason: "no PR" },
 				assessTransit: async (): Promise<TransitAssessment> => {
 					transitCalls += 1;
-					if (transitCalls === 1) {
+					if (transitCalls <= 2) {
 						return {
 							kind: "evidence_replayable",
 							target: integrationSpec.ref,
@@ -2419,7 +2434,7 @@ describe("workspace .tally/conductor.yml config, host-key rejection, and precede
 		expect(firstRun.value.state.resources).toEqual(["testbed:acceptance"]);
 		expect(firstRun.value.state.resources).not.toContain("legacy:acceptance");
 		expect(firstRun.value.state.cliLaunch).toEqual(EMPTY_LAUNCH);
-		expect(firstSeats).toHaveLength(1);
+		expect(firstSeats.map((req) => req.role)).toEqual(["deliver", "env_prep"]);
 		expect(firstSeats[0]?.harness).toEqual({ kind: "omp", profile: "child-override" });
 		expect(firstSeats[0]?.env).toEqual({ WS_VAR: "v1", SHARED: "child-v1" });
 		expect(firstReplayCalls).toBe(1);
@@ -2498,7 +2513,7 @@ describe("workspace .tally/conductor.yml config, host-key rejection, and precede
 		expect(retryRun.value.state.launch.env).toEqual({ WS_VAR: "v2", SHARED: "ws-v2" });
 		expect(retryReplayCalls).toBe(0);
 		expect(retrySeats).toHaveLength(1);
-		expect(retrySeats[0]?.role).toBe("acceptance");
+		expect(retrySeats[0]?.role).toBe("env_prep");
 		expect(retrySeats[0]?.harness).toEqual({ kind: "omp", profile: "int-v2" });
 		expect(retrySeats[0]?.env).toEqual({ WS_VAR: "v2", SHARED: "int-v2" });
 

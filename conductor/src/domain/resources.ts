@@ -17,6 +17,7 @@ export const TRANSIT_STAGE_KINDS: readonly TransitStage["kind"][] = [
 	"resolving_conflicts",
 	"waiting_ci",
 	"fixing_ci",
+	"preparing_environment",
 	"replaying_evidence",
 	"collecting_evidence",
 	"publishing_evidence",
@@ -27,6 +28,14 @@ export const TRANSIT_STAGE_KINDS: readonly TransitStage["kind"][] = [
 	"done",
 	"blocked",
 ];
+
+export function isAcceptanceStage(kind: TransitStage["kind"]): boolean {
+	return kind === "preparing_environment" || kind === "collecting_evidence" || kind === "replaying_evidence";
+}
+
+export function isAcceptanceScoped(spec: ResourceSpec): boolean {
+	return spec.mode === "acceptance" || (spec.mode === "stage" && isAcceptanceStage(spec.stage));
+}
 
 export function parseResourceSpec(raw: string): Result<ResourceSpec, string> {
 	const trimmed = raw.trim();
@@ -73,20 +82,6 @@ export function normalizeResources(resources: readonly string[]): Result<readonl
 	return { ok: true, value: out };
 }
 
-function isAcceptanceScoped(spec: ResourceSpec): boolean {
-	return (
-		spec.mode === "acceptance" || (spec.mode === "stage" && (spec.stage === "collecting_evidence" || spec.stage === "replaying_evidence"))
-	);
-}
-
-function isBroadScoped(spec: ResourceSpec): boolean {
-	return (
-		spec.mode === "transit" ||
-		spec.mode === "whole" ||
-		(spec.mode === "stage" && spec.stage !== "collecting_evidence" && spec.stage !== "replaying_evidence")
-	);
-}
-
 export function validateResourceScopesAcrossPool(allResources: readonly string[]): Result<void, string> {
 	const scopesByName = new Map<string, { acceptanceRaw: string | null; broadRaw: string | null }>();
 	for (const raw of allResources) {
@@ -95,7 +90,7 @@ export function validateResourceScopesAcrossPool(allResources: readonly string[]
 		const spec = parsed.value;
 		const entry = scopesByName.get(spec.name) ?? { acceptanceRaw: null, broadRaw: null };
 		if (isAcceptanceScoped(spec) && entry.acceptanceRaw === null) entry.acceptanceRaw = spec.raw;
-		if (isBroadScoped(spec) && entry.broadRaw === null) entry.broadRaw = spec.raw;
+		if (!isAcceptanceScoped(spec) && entry.broadRaw === null) entry.broadRaw = spec.raw;
 		scopesByName.set(spec.name, entry);
 		if (entry.acceptanceRaw !== null && entry.broadRaw !== null) {
 			return {

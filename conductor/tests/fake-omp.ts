@@ -2,7 +2,7 @@
 import { appendFileSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
-export type FakeRole = "lead" | "deliver" | "review" | "ci_fix" | "conflict_fix" | "acceptance";
+export type FakeRole = "lead" | "deliver" | "review" | "ci_fix" | "conflict_fix" | "env_prep" | "acceptance";
 export type FakeLogEntry = {
 	readonly pid: number;
 	readonly role: FakeRole;
@@ -120,6 +120,7 @@ function plan(scenario: FakeScenario, role: FakeRole, cwd: string, argv: readonl
 		};
 	}
 	if (role === "review") return { kind: "calls", calls: [{ tool: "tally_verdict", args: { result: "PASS", body: "Looks right" } }] };
+	if (role === "env_prep") return { kind: "calls", calls: [{ tool: "tally_submit", args: { summary: "testbed answers on port 8080" } }] };
 	switch (scenario) {
 		case "submit":
 			return { kind: "calls", calls: [{ tool: "tally_submit", args: { summary: "no change" } }] };
@@ -254,9 +255,11 @@ if (import.meta.main) {
 					? "ci_fix"
 					: text.includes("Conflict Resolution Seat")
 						? "conflict_fix"
-						: text.includes("Acceptance Seat")
-							? "acceptance"
-							: "deliver";
+						: text.includes("Environment Preparation Seat")
+							? "env_prep"
+							: text.includes("Acceptance Seat")
+								? "acceptance"
+								: "deliver";
 
 	const handleBuiltinWt = (id: string, branch: string): void => {
 		const wtBase = process.env.OMP_WORKTREE_DIR;

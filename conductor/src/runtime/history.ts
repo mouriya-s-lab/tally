@@ -442,6 +442,7 @@ function inferRoleFromPromptText(text: string): SeatRole | null {
 	if (text.includes("Review Seat") || text.includes("Evidence Review")) return "review";
 	if (text.includes("CI Fix Seat")) return "ci_fix";
 	if (text.includes("Conflict Resolution Seat")) return "conflict_fix";
+	if (text.includes("Environment Preparation Seat")) return "env_prep";
 	if (text.includes("Acceptance Seat")) return "acceptance";
 	if (text.includes("Deliver Seat")) return "deliver";
 	return null;

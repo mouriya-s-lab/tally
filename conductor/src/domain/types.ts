@@ -4,7 +4,7 @@ export type Millis = number;
 
 export type Result<T, E> = { readonly ok: true; readonly value: T } | { readonly ok: false; readonly error: E };
 
-export const SEAT_ROLES = ["lead", "deliver", "review", "ci_fix", "conflict_fix", "acceptance"] as const;
+export const SEAT_ROLES = ["lead", "deliver", "review", "ci_fix", "conflict_fix", "env_prep", "acceptance"] as const;
 
 export type SeatRole = (typeof SEAT_ROLES)[number];
 
@@ -96,6 +96,7 @@ export type TransitStage =
 			readonly prs: readonly string[];
 			readonly cycle: number;
 	  }
+	| { readonly kind: "preparing_environment"; readonly target: string }
 	| { readonly kind: "replaying_evidence"; readonly target: string; readonly runnableCount: number }
 	| {
 			readonly kind: "collecting_evidence";
@@ -129,6 +130,8 @@ export type ItemRecord = {
 	readonly updatedAt: Millis;
 };
 
+export type EnvironmentRecord = { readonly head: string | null; readonly ready: boolean; readonly runs: number };
+
 export type TransitRecord = {
 	readonly key: string;
 	readonly stage: TransitStage;
@@ -147,6 +150,7 @@ export type TransitRecord = {
 	readonly dynamicFindingsByRepo: Readonly<Record<string, number>>;
 	readonly upstreamIssuesFiled: number;
 	readonly resourceHeldSince: Millis | null;
+	readonly environment?: EnvironmentRecord;
 	readonly runs: RunMark | null;
 	readonly lastError: string | null;
 	readonly conversations: SeatConversations;
@@ -302,6 +306,7 @@ export type SeatResult =
 			readonly waitingOn: readonly string[];
 			readonly reason: string;
 	  }
+	| { readonly kind: "environment_rejected"; readonly reason: string }
 	| { readonly kind: "escalated"; readonly reason: string }
 	| { readonly kind: "unpublished"; readonly reason: string }
 	| { readonly kind: "aborted"; readonly reason: string };

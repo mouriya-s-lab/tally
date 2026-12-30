@@ -1,22 +1,33 @@
 import { type FSWatcher, watch } from "node:fs";
 import { mkdir, open, readFile, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { issueState, parseRef, parseRepo, type Ref, refKey, repoKey } from "../../../skills/gh-contract/src/contract/index.ts";
+import { issueState, parseRef, parseRepo, postComment, type Ref, refKey, repoKey } from "../../../skills/gh-contract/src/contract/index.ts";
 import { launchToCliArgs, mergeAgendaLaunch } from "../domain/issue-meta.ts";
 import { clearAgendaExternalWait, parkAgendaForExternalDeps } from "../domain/machine.ts";
 import {
+	isAcceptanceScoped,
+	isAcceptanceStage,
 	normalizeResources,
 	parseResourceSpec,
 	type ResourceSpec,
 	TRANSIT_STAGE_KINDS,
 	validateResourceScopesAcrossPool,
 } from "../domain/resources.ts";
-import { type AgendaLaunch, type AgendaState, EMPTY_LAUNCH, type HarnessSpec, type Millis, type Result } from "../domain/types.ts";
+import {
+	type ActiveSeat,
+	type AgendaLaunch,
+	type AgendaState,
+	EMPTY_LAUNCH,
+	type HarnessSpec,
+	type Millis,
+	type Result,
+} from "../domain/types.ts";
 import { isProcessAlive, lockExclusive } from "../ports/flock.ts";
 import { agendaHoldsUnpublishedWork, describeReport, discardAgendaFolders } from "../ports/kept-seats.ts";
 import { createWorktreeManager } from "../ports/worktrees.ts";
 import { applyWorkspaceConfigToLaunch, defaultResourcesForRepo, loadWorkspaceConductorConfig, mergeRepoResources } from "./config.ts";
 import { decodeHarnessSpec } from "./harness-codec.ts";
+import { publishSharedNotes } from "./shared-notes.ts";
 import {
 	acquireAgendaLock,
 	agendaIdForRef,
@@ -100,6 +111,7 @@ export type PoolReconcileOptions = {
 	readonly isIssueClosed?: (ref: Ref) => Promise<boolean>;
 	readonly spawn: PoolSpawner;
 	readonly pause: PoolPauser;
+	readonly postComment?: (root: Ref, body: string) => Promise<unknown>;
 	readonly checkClosedRoots?: boolean;
 	readonly knownClosedKeys?: ReadonlySet<string>;
 	readonly reservationTtlMs?: number;
@@ -653,6 +665,10 @@ function parseEntryResources(entry: PoolEntry): readonly ResourceSpec[] {
 	return out;
 }
 
+function isAcceptanceSeat(seat: ActiveSeat): boolean {
+	return seat.role === "env_prep" || seat.role === "acceptance";
+}
+
 export function isHoldingResource(spec: ResourceSpec, state: AgendaState | null): boolean {
 	if (state !== null && Object.values(state.activeSeats).some((seat) => seat.heldResources?.includes(spec.name))) {
 		return true;
@@ -661,11 +677,7 @@ export function isHoldingResource(spec: ResourceSpec, state: AgendaState | null)
 	if (state === null) return false;
 	const kind = state.transit.stage.kind;
 	if (spec.mode === "acceptance") {
-		return (
-			kind === "collecting_evidence" ||
-			kind === "replaying_evidence" ||
-			Object.values(state.activeSeats).some((seat) => seat.role === "acceptance")
-		);
+		return isAcceptanceStage(kind) || Object.values(state.activeSeats).some(isAcceptanceSeat);
 	}
 	if (spec.mode === "transit") {
 		return kind !== "waiting_items" && kind !== "done" && kind !== "blocked";
@@ -678,11 +690,11 @@ function resourceEnteredAt(spec: ResourceSpec, entry: PoolEntry, state: AgendaSt
 	if (spec.mode === "acceptance") {
 		const times: number[] = [];
 		const kind = state.transit.stage.kind;
-		if (kind === "collecting_evidence" || kind === "replaying_evidence") {
+		if (isAcceptanceStage(kind)) {
 			times.push(state.transit.updatedAt);
 		}
 		for (const seat of Object.values(state.activeSeats)) {
-			if (seat.role === "acceptance" || seat.heldResources?.includes(spec.name)) times.push(seat.startedAt);
+			if (isAcceptanceSeat(seat) || seat.heldResources?.includes(spec.name)) times.push(seat.startedAt);
 		}
 		return times.length > 0 ? Math.min(...times) : state.transit.updatedAt;
 	}
@@ -722,7 +734,7 @@ function poolChanged(prev: PoolState, next: PoolState): boolean {
 
 function isPostAcceptanceStage(state: AgendaState | null): boolean {
 	if (state === null) return false;
-	if (Object.values(state.activeSeats).some((seat) => seat.role === "acceptance" || (seat.heldResources?.length ?? 0) > 0)) return false;
+	if (Object.values(state.activeSeats).some((seat) => isAcceptanceSeat(seat) || (seat.heldResources?.length ?? 0) > 0)) return false;
 	const kind = state.transit.stage.kind;
 	return (
 		kind === "publishing_evidence" ||
@@ -730,12 +742,6 @@ function isPostAcceptanceStage(state: AgendaState | null): boolean {
 		kind === "landing" ||
 		kind === "waiting_merge_queue" ||
 		kind === "done"
-	);
-}
-
-export function isAcceptanceScopedSpec(spec: ResourceSpec): boolean {
-	return (
-		spec.mode === "acceptance" || (spec.mode === "stage" && (spec.stage === "collecting_evidence" || spec.stage === "replaying_evidence"))
 	);
 }
 
@@ -751,7 +757,7 @@ export function entryNeedsResourceNow(spec: ResourceSpec, entry: PoolEntry, stat
 	if (spec.mode === "whole") return true;
 	if (entry.status === "paused_for_resource" && entry.pausedForResource === spec.raw) return true;
 	if (state !== null && isHoldingResource(spec, state)) return true;
-	if (isAcceptanceScopedSpec(spec) && isReadyForAcceptanceTransit(state)) return true;
+	if (isAcceptanceScoped(spec) && isReadyForAcceptanceTransit(state)) return true;
 	return false;
 }
 
@@ -789,7 +795,7 @@ async function pruneReservations(
 		if (agendaState !== null && agendaState.status !== "running" && agendaState.status !== "paused") continue;
 		if (agendaState !== null && agendaState.pausedForResource !== null && agendaState.updatedAt > res.reservedAt) continue;
 		const specsForName = parseEntryResources(entry).filter((s) => s.name === name);
-		if (specsForName.length > 0 && specsForName.every(isAcceptanceScopedSpec) && isPostAcceptanceStage(agendaState)) {
+		if (specsForName.length > 0 && specsForName.every(isAcceptanceScoped) && isPostAcceptanceStage(agendaState)) {
 			continue;
 		}
 		out[name] = res;
@@ -1657,6 +1663,14 @@ export async function reconcilePool(options: PoolReconcileOptions): Promise<Resu
 			for (const detail of describeReport(report)) emit({ kind: "error", rootKey, detail });
 			return { workRemains: report.unpublished.length > 0 };
 		};
+		const purgeEnded = async (agendaId: string, rootKey: string): Promise<void> => {
+			const root = parseRef(rootKey);
+			if (root !== null) {
+				const failure = await publishSharedNotes({ dataDir: options.dataDir, agendaId, root, post: options.postComment ?? postComment });
+				if (failure !== null) emit({ kind: "error", rootKey, detail: failure });
+			}
+			await purgeAgenda(options.dataDir, agendaId);
+		};
 		for (const entry of prevPool.entries) {
 			const ref = parseRef(entry.rootKey);
 			if (ref === null) continue;
@@ -1684,7 +1698,7 @@ export async function reconcilePool(options: PoolReconcileOptions): Promise<Resu
 								continue;
 							}
 							await saveAgendaState(options.dataDir, { ...agendaState, status: "completed" });
-						} else await purgeAgenda(options.dataDir, agendaId).catch(() => {});
+						} else await purgeEnded(agendaId, entry.rootKey).catch(() => {});
 					}
 					emit({ kind: "removed", rootKey: entry.rootKey, reason: "issue_closed" });
 					continue;
@@ -1694,7 +1708,7 @@ export async function reconcilePool(options: PoolReconcileOptions): Promise<Resu
 		}
 		for (const { agendaId, rootKey, status, daemonAlive } of summaries) {
 			if (status !== "completed" || daemonAlive || (await agendaHoldsUnpublishedWork({ dataDir: options.dataDir, agendaId }))) continue;
-			if (!(await discardFolders(agendaId, rootKey)).workRemains) await purgeAgenda(options.dataDir, agendaId).catch(() => {});
+			if (!(await discardFolders(agendaId, rootKey)).workRemains) await purgeEnded(agendaId, rootKey).catch(() => {});
 		}
 
 		const surviving: PoolEntry[] = [];

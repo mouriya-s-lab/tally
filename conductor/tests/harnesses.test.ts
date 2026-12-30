@@ -315,7 +315,7 @@ process.exit(2);
 				body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
 			});
 			const listJson = (await listRes.json()) as { result: { tools: Array<{ name: string }> } };
-			expect(listJson.result.tools.map((t) => t.name)).toEqual(["tally_seat", "tally_verdict", "tally_escalate"]);
+			expect(listJson.result.tools.map((t) => t.name)).toEqual(["tally_seat", "tally_verdict", "tally_share", "tally_escalate"]);
 
 			const callRes = await fetch(reg.url, {
 				method: "POST",

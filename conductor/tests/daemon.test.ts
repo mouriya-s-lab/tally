@@ -965,7 +965,12 @@ describe("agenda daemon with real git, store, seat host and an omp rpc peer", ()
 		const acceptance = child(4, { kind: "integration", composed: [ref(2)] });
 		const tree = treeGraph([child(2)], acceptance);
 		const recorded: { issue: string; cwd: string | null; checkouts: readonly string[] | null }[] = [];
+		const published: string[] = [];
 		const port = contract({
+			postComment: async (target, body) => {
+				published.push(`${refKey(target)} ${body}`);
+				return "https://github.com/acme/app/issues/1#issuecomment-9";
+			},
 			loadGraph: async () => tree,
 			assessItem: async () => merged(r),
 			assessTransit: async (): Promise<TransitAssessment> =>
@@ -979,8 +984,14 @@ describe("agenda daemon with real git, store, seat host and an omp rpc peer", ()
 		});
 		const result = await run(r, tree.root, port);
 		expect(result.state.status).toBe("completed");
-		const [seat] = r.entries();
+		const [prep, seat] = r.entries();
+		expect(prep?.role).toBe("env_prep");
+		expect(prep?.head).toBe(transitSha);
 		expect(seat?.role).toBe("acceptance");
+		expect(seat?.brief).toContain("testbed answers on port 8080");
+		expect(published).toHaveLength(1);
+		expect(published[0]).toStartWith("acme/app#1 <!-- tally-shared-notes -->");
+		expect(published[0]).toContain("testbed answers on port 8080");
 		expect(seat?.head).toBe(transitSha);
 		expect(seat?.wtCommands).toEqual([]);
 		expect(r.wtAdds().some((entry) => entry.detach === true && entry.wtPath === seat?.cwd)).toBe(true);
@@ -1006,7 +1017,7 @@ describe("agenda daemon with real git, store, seat host and an omp rpc peer", ()
 		});
 		const result = await run(r, spec.ref, port);
 		expect(result.state.status).toBe("completed");
-		const [seat] = r.entries();
+		const [, seat] = r.entries();
 		expect(seat?.role).toBe("acceptance");
 		expect(seat?.head).toBe(transitSha);
 		expect(seat?.brief).toContain("acme/app#30");
@@ -2535,9 +2546,9 @@ describe("seat supervision", () => {
 		expect(deliverEntry).toBeDefined();
 		expect(reviewEntry).toBeDefined();
 		expect(accEntry).toBeDefined();
-		expect(matCalls).toHaveLength(3);
+		expect(matCalls).toHaveLength(4);
 
-		const [deliverMat, reviewMat, accMat] = matCalls;
+		const [deliverMat, reviewMat, , accMat] = matCalls;
 		expect(deliverMat?.checkouts).toEqual([deliverEntry!.cwd]);
 		expect(reviewMat?.checkouts).toEqual([reviewEntry!.cwd]);
 		expect(accMat?.checkouts).toEqual([accEntry!.cwd]);
@@ -5631,7 +5642,7 @@ for await (const chunk of Bun.stdin.stream()) {
 			assessItem: async () => merged(rAcc),
 			assessTransit: async (): Promise<TransitAssessment> => {
 				aTransitCalls += 1;
-				if (aTransitCalls === 1) {
+				if (aTransitCalls <= 2) {
 					return { kind: "needs_evidence", target: aSpec.ref, reasons: ["need"], nextActions: [], check: check(false) };
 				}
 				return { kind: "closed" };

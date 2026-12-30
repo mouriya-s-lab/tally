@@ -2847,6 +2847,38 @@ describe("pool dependency cycle detection and read-only resource peek", () => {
 		}
 	});
 
+	test("a running tree that still has steps before acceptance does not keep a waiting tree from the free resource", async () => {
+		const dataDir = dir("no-early-resource-gate");
+		const rig = createFakeDaemonRig(dataDir);
+		const tick = () =>
+			reconcilePool({ dataDir, isIssueClosed: async () => false, spawn: rig.spawn, pause: rig.pause, checkClosedRoots: false });
+		const merged = {
+			...newItem("acme/app#1", 100),
+			stage: { kind: "merged_to_transit" as const, mergeCommit: "abc1234", prNumber: 55 },
+		};
+		const running = makeState(1, { status: "running", resources: ["testbed:acceptance"], items: { "acme/app#1": merged } });
+		try {
+			await setPoolMaxParallel({ dataDir, maxParallel: 4 });
+			await enqueuePoolEntry({ dataDir, reference: "acme/app#1", resources: ["testbed:acceptance"] });
+			await tick();
+			await enqueuePoolEntry({ dataDir, reference: "acme/app#2", resources: ["testbed:acceptance"] });
+			await saveAgendaState(dataDir, {
+				...pauseAgenda(makeState(2, { resources: ["testbed:acceptance"] }), 200),
+				pausedForResource: "testbed:acceptance",
+			});
+
+			await saveAgendaState(dataDir, withTransit(running, { kind: "opening_transit_prs", missingRepos: [] }, 300));
+			await tick();
+			expect(rig.spawned).toEqual(["acme/app#1"]);
+
+			await saveAgendaState(dataDir, withTransit(running, { kind: "waiting_ci", reasons: ["ci"] }, 400));
+			await tick();
+			expect(rig.spawned).toEqual(["acme/app#1", "acme/app#2"]);
+		} finally {
+			await rig.cleanup();
+		}
+	});
+
 	test("peekActiveResourceHolder reports active holders and reservations without mutating pool.json", async () => {
 		const dataDir = dir("peek-active-resource");
 		await setPoolMaxParallel({ dataDir, maxParallel: 3, now: () => 10 });

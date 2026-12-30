@@ -745,6 +745,17 @@ function isPostAcceptanceStage(state: AgendaState | null): boolean {
 	);
 }
 
+function hasStepsBeforeAcceptance(state: AgendaState): boolean {
+	const kind = state.transit.stage.kind;
+	return (
+		kind === "resolving_conflicts" ||
+		kind === "waiting_ci" ||
+		kind === "fixing_ci" ||
+		kind === "waiting_external_deps" ||
+		kind === "blocked"
+	);
+}
+
 function isReadyForAcceptanceTransit(state: AgendaState | null): boolean {
 	if (state === null) return false;
 	const items = Object.values(state.items);
@@ -1966,6 +1977,14 @@ export async function reconcilePool(options: PoolReconcileOptions): Promise<Resu
 			return heldResources.get(resourceName) ?? nextReservations[resourceName]?.rootKey ?? inFlightResourceGates.get(resourceName);
 		};
 
+		const resumeBlocker = (resourceName: string): string | undefined => {
+			const holder = effectiveHolder(resourceName);
+			if (holder === undefined || heldResources.has(resourceName) || nextReservations[resourceName] !== undefined) return holder;
+			const ref = parseRef(holder);
+			const state = ref === null ? null : (agendaStates.get(agendaIdForRef(ref)) ?? null);
+			return state !== null && hasStepsBeforeAcceptance(state) ? undefined : holder;
+		};
+
 		const dependencyCycles = detectPoolDependencyCycles(entries);
 		for (let i = 0; i < entries.length; i += 1) {
 			const entry = entries[i]!;
@@ -2019,7 +2038,7 @@ export async function reconcilePool(options: PoolReconcileOptions): Promise<Resu
 				let blocker: { readonly spec: ResourceSpec; readonly holder: string } | null = null;
 				for (const spec of specs) {
 					if (!entryNeedsResourceNow(spec, entry, agendaState)) continue;
-					const holder = effectiveHolder(spec.name);
+					const holder = resumeBlocker(spec.name);
 					if (holder !== undefined && holder.toLowerCase() !== entry.rootKey.toLowerCase()) {
 						blocker = { spec, holder };
 						break;

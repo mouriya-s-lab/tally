@@ -96,7 +96,15 @@ describe("state.json through the store", () => {
 				const key = `acme/app#${i + 2}`;
 				return [
 					key,
-					{ ...newItem(key, 1), stage, prRef: { repo, number: 12 }, prUrl: "https://github.com/acme/app/pull/12", lastError: kind },
+					{
+						...newItem(key, 1),
+						stage,
+						prRef: { repo, number: 12 },
+						prUrl: "https://github.com/acme/app/pull/12",
+						lastError: kind,
+						stuck: { deliver: { count: 6, reasons: ["timed out", "hook failed"] } },
+						attempt: { role: "deliver" as const, subject: "" },
+					},
 				];
 			}),
 		);
@@ -115,6 +123,7 @@ describe("state.json through the store", () => {
 					pid: 1234 + i,
 					revision: 1,
 					startedAt: 2,
+					...(role === "deliver" ? { takeover: true as const } : {}),
 				},
 			]),
 		);
@@ -153,7 +162,9 @@ describe("state.json through the store", () => {
 					dynamicFindingsByRepo: { "acme/app": 2, "acme/lib": 1 },
 					upstreamIssuesFiled: 1,
 					resourceHeldSince: stage.kind === "collecting_evidence" ? 1700000000000 : null,
-					...(stage.kind === "collecting_evidence" ? { environment: { head: "acme/app@abc", ready: true, runs: 1 } } : {}),
+					...(stage.kind === "collecting_evidence" ? { environment: { head: "acme/app@abc", ready: true } } : {}),
+					stuck: { conflict_fix: { count: 1, reasons: ["still conflicts"] } },
+					attempt: { role: "conflict_fix", subject: "acme/app#30" },
 					runs: { mark: "m", count: 2 },
 					lastError: "e",
 					conversations: {

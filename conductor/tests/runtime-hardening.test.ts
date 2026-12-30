@@ -131,6 +131,8 @@ function makeItem(key: string, stage: ItemRecord["stage"], updatedAt = 100): Ite
 		revision: 1,
 		reviewCycles: 0,
 		lastFailVerdict: null,
+		stuck: {},
+		attempt: null,
 		runs: null,
 		lastError: null,
 		conversations: {},
@@ -165,7 +167,7 @@ describe("P0-1a: stageMark for replaying_evidence ignores runnableCount", () => 
 		let state = initAgenda("a-replay", graph, 100);
 		state = {
 			...state,
-			transit: { ...state.transit, environment: { head, ready: true, runs: 1 } },
+			transit: { ...state.transit, environment: { head, ready: true } },
 			items: {
 				[spec.key]: makeItem(spec.key, { kind: "merged_to_transit", mergeCommit: "111", prNumber: 31 }, 100),
 			},

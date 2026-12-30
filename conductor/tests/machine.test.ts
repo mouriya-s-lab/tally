@@ -294,7 +294,7 @@ describe("transit closure", () => {
 	});
 
 	test("a published pack goes to an evidence review seat; each distinct FAIL returns to acceptance until maxReviewCycles is exceeded", () => {
-		const policy = { ...DEFAULT_POLICY, maxReviewCycles: 2 };
+		const policy = { ...DEFAULT_POLICY, maxReviewCycles: 1 };
 		const packUrl = "https://github.com/acme/app/issues/4#issuecomment-5";
 		const failed = (n: number): TransitAssessment => ({
 			kind: "evidence_review_failed",
@@ -305,7 +305,7 @@ describe("transit closure", () => {
 		});
 		const prepared = settleItems(initAgenda("t", tree, 0));
 		let state = step(
-			{ ...prepared, transit: { ...prepared.transit, environment: { head: null, ready: true, runs: 1 } } },
+			{ ...prepared, transit: { ...prepared.transit, environment: { head: null, ready: true } } },
 			{ kind: "needs_evidence_review", target: ref(4), packUrl },
 			1,
 			policy,
@@ -327,11 +327,9 @@ describe("transit closure", () => {
 		state = step(state, { kind: "needs_evidence_review", target: ref(4), packUrl }, 4, policy);
 		expect(state.transit.stage).toMatchObject({ kind: "reviewing_evidence", cycle: 2 });
 		state = step(state, failed(8), 5, policy);
-		expect(state.transit.stage.kind).toBe("collecting_evidence");
-		state = step(state, failed(9), 6, policy);
 		expect(state.transit.stage).toEqual({
 			kind: "blocked",
-			reason: "证据审查 FAIL 3 轮，超过上限 2：https://github.com/acme/app/issues/4#issuecomment-9",
+			reason: "证据审查 FAIL 2 轮，超过上限 1：https://github.com/acme/app/issues/4#issuecomment-8",
 		});
 
 		const reset = retryAgenda(state, 7);
@@ -388,8 +386,8 @@ describe("transit closure", () => {
 		expect(seatsOf(planEffects(state, graph, policy, none))).toEqual([{ targetKey: key, role: "acceptance" }]);
 	});
 
-	test("the environment is prepared once per transit HEAD, again after an acceptance seat returns it, and blocks when that never helps", () => {
-		const policy = { ...DEFAULT_POLICY, maxRunsWithoutProgress: 2 };
+	test("the environment is prepared once per transit HEAD, again after an acceptance seat returns it, by the lead after three returns, and blocks when that never helps", () => {
+		const policy = DEFAULT_POLICY;
 		const needsEvidence = (head: string): TransitAssessment => ({
 			kind: "needs_evidence",
 			target: ref(30),
@@ -413,10 +411,18 @@ describe("transit closure", () => {
 		const newHead = step(state, needsEvidence(H2), 6, policy);
 		expect(newHead.transit.stage.kind).toBe("preparing_environment");
 
+		for (const takeover of [false, true]) {
+			state = step(finishSeat(state, "acceptance", returned), needsEvidence(H1), 7, policy);
+			const [effect] = planEffects(state, graph, policy, none);
+			expect(effect).toMatchObject({ kind: "launch_seat", role: "env_prep" });
+			expect("takeover" in effect!).toBe(takeover);
+			state = step(finishSeat(state, "env_prep"), needsEvidence(H1), 7, policy);
+			expect(state.transit.stage.kind).toBe("collecting_evidence");
+		}
 		state = step(finishSeat(state, "acceptance", returned), needsEvidence(H1), 7, policy);
 		expect(state.transit.stage).toEqual({
 			kind: "blocked",
-			reason: "测试环境在同一中转 HEAD 上已疏通 2 次，采证时仍不可用：采集者退回测试环境：port 8080 refuses connections",
+			reason: "env_prep 已被卡 4 次，主席位接手后仍未完成：采集者退回测试环境：port 8080 refuses connections",
 		});
 		const directed = applyDirection(state, { targetKey: state.transit.key, instruction: "reboot the testbed", waitingOn: null }, 8);
 		expect(step(directed, needsEvidence(H1), 9, policy).transit.stage.kind).toBe("preparing_environment");

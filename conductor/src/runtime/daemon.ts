@@ -77,6 +77,7 @@ import {
 	type ResourceSpec,
 	validateResourceScopesAcrossPool,
 } from "../domain/resources.ts";
+import { describeTakeover, leadTakesOver, planTakeover, type TakeoverStep } from "../domain/takeover.ts";
 import {
 	type ActiveSeat,
 	type AgendaLaunch,
@@ -103,7 +104,7 @@ import type {
 	SeatOutcome,
 	WaitUpstreamCallbackResult,
 } from "../ports/seat-host.ts";
-import type { DirectInput } from "../ports/seat-tools.ts";
+import { type DirectInput, seatToolDefinitions } from "../ports/seat-tools.ts";
 import type { TallyContractPort } from "../ports/tally-contract.ts";
 import { type BranchCheckout, type PreparedWorktree, repoLower, type WorktreeManager, type WorktreeSpec } from "../ports/worktrees.ts";
 import {
@@ -2217,12 +2218,14 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 			revision: number,
 			reason: string,
 			extraHeldNames: readonly string[] = [],
+			takeover = false,
 		): Promise<Result<SeatLaunchRequest, string>> => {
 			const s = state;
+			const leadHarness = harnessForRole(policyWithLaunch(basePolicy, rootEffectiveLaunch), "lead");
 			const seatHeldResources = heldResourcesForSeat(s, targetKey, role, revision, reason, extraHeldNames);
 			if (role === "lead") {
 				const seatPolicy = policyWithLaunch(basePolicy, rootEffectiveLaunch);
-				const harness = harnessForRole(seatPolicy, role);
+				const harness = leadHarness;
 				const template = await loadPromptTemplate(role, seatPolicy.routing.promptsDir);
 				const primaryRepo = rootCodeRepoOf(g);
 				const eventsPath = eventsFilePath(options.dataDir, agendaId);
@@ -2303,7 +2306,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 				if (!seatLaunchRes.ok) return seatLaunchRes;
 				const seatLaunch = seatLaunchRes.value;
 				const seatPolicy = policyWithLaunch(basePolicy, seatLaunch);
-				const harness = harnessForRole(seatPolicy, role);
+				const harness = takeover ? leadHarness : harnessForRole(seatPolicy, role);
 				const template = await loadPromptTemplate("evidence_review", seatPolicy.routing.promptsDir);
 				const context = s.transit.lastError === null ? reason : `${reason}\n\n上一轮：${s.transit.lastError}`;
 				const items = deliveredItems(s);
@@ -2379,7 +2382,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 				if (!seatLaunchRes.ok) return seatLaunchRes;
 				const seatLaunch = seatLaunchRes.value;
 				const seatPolicy = policyWithLaunch(basePolicy, seatLaunch);
-				const harness = harnessForRole(seatPolicy, role);
+				const harness = takeover ? leadHarness : harnessForRole(seatPolicy, role);
 				const template = await loadPromptTemplate(role, seatPolicy.routing.promptsDir);
 				const context = withGuidance(transit.lastError === null ? reason : `${reason}\n\n上一轮：${transit.lastError}`, transit.guidance);
 				const rootUrl = `https://github.com/${repoKey(g.root.repo)}/issues/${g.root.number}`;
@@ -2596,7 +2599,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 			if (!seatLaunchRes.ok) return seatLaunchRes;
 			const seatLaunch = seatLaunchRes.value;
 			const seatPolicy = policyWithLaunch(basePolicy, seatLaunch);
-			const harness = harnessForRole(seatPolicy, role);
+			const harness = takeover ? leadHarness : harnessForRole(seatPolicy, role);
 			const template = await loadPromptTemplate(role, seatPolicy.routing.promptsDir);
 			const prKey = item.prRef !== null ? refKey(item.prRef) : "none";
 			const prUrl = item.prUrl ?? "none";
@@ -2915,6 +2918,27 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 			}
 		};
 
+		const asTakeover = (request: SeatLaunchRequest): SeatLaunchRequest => {
+			const { role, targetKey, worktreeSpec } = request;
+			if (role === "lead") return request;
+			const record = state.items[targetKey] ?? state.transit;
+			const step: TakeoverStep = role === "review" ? { role, of: targetKey === state.transit.key ? "evidence" : "pull_request" } : { role };
+			const takeover = planTakeover({
+				step,
+				targetKey,
+				writableBranch: worktreeSpec.kind === "branch" ? worktreeSpec.branchName : null,
+				tools: seatToolDefinitions(role).map((tool) => tool.name),
+				stuck: record.stuck,
+				executorOf: (next) => (leadTakesOver(record, next) ? "the lead agent, in a new session" : "a separate seat"),
+			});
+			return {
+				...request,
+				priorConversation: null,
+				brief: async (worktree, companions) => `${await request.brief(worktree, companions)}\n\n${describeTakeover(takeover)}\n`,
+				seatContext: async () => JSON.stringify({ ...(JSON.parse(await request.seatContext()) as Record<string, unknown>), takeover }),
+			};
+		};
+
 		const withSharedNotes = (request: SeatLaunchRequest): SeatLaunchRequest => ({
 			...request,
 			brief: async (worktree, companions) =>
@@ -2987,17 +3011,25 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 				dynamicHeldByTarget.delete(effect.targetKey);
 				report(result);
 			};
-			const failed = (error: string): void => notLaunched({ kind: "launch_failed", targetKey: effect.targetKey, mark: effect.mark, error });
-			const built = await buildLaunchRequest(g, effect.targetKey, effect.role, effect.revision, effect.reason, extraHeldNames).catch(
-				(error): Result<SeatLaunchRequest, string> => ({ ok: false, error: message(error) }),
-			);
+			const failed = (error: string): void =>
+				notLaunched({ kind: "launch_failed", targetKey: effect.targetKey, role: effect.role, mark: effect.mark, error });
+			const takeover = effect.takeover === true;
+			const built = await buildLaunchRequest(
+				g,
+				effect.targetKey,
+				effect.role,
+				effect.revision,
+				effect.reason,
+				extraHeldNames,
+				takeover,
+			).catch((error): Result<SeatLaunchRequest, string> => ({ ok: false, error: message(error) }));
 			if (!built.ok) {
 				await emit("seat_launch_failed", built.error, effect.targetKey, { role: effect.role });
 				failed(built.error);
 				return;
 			}
 			const launched = await options.seatHost
-				.launch(withSharedNotes(built.value), (seat, outcome, stopFailures = []) => {
+				.launch(withSharedNotes(takeover ? asTakeover(built.value) : built.value), (seat, outcome, stopFailures = []) => {
 					seats.delete(seat.seatId);
 					dynamicHeldByTarget.delete(effect.targetKey);
 					inflight.delete(effect.targetKey);
@@ -3021,7 +3053,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 						seatId: seat.seatId,
 						mark: effect.mark,
 						role: seat.role,
-						conversation: seatConversation(seat, outcome.sessionId),
+						conversation: takeover ? null : seatConversation(seat, outcome.sessionId),
 						result: seatResult(outcome),
 					});
 				})
@@ -3041,14 +3073,20 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 				built.value.heldResources,
 				dynamicHeldByTarget.get(effect.targetKey),
 			);
-			const trackedSeat: ActiveSeat = initialHeld.length > 0 ? { ...launched.value, heldResources: initialHeld } : launched.value;
+			const trackedSeat: ActiveSeat = {
+				...launched.value,
+				...(initialHeld.length > 0 ? { heldResources: initialHeld } : {}),
+				...(takeover ? { takeover: true as const } : {}),
+			};
 			seats.set(trackedSeat.seatId, trackedSeat);
 			if (stopMode === "none") {
 				state = withActiveSeats(state, seats, now());
 				await persist(state);
 			}
-			await emit("seat_launched", `${effect.role} via ${harnessOf(trackedSeat.harness).label(trackedSeat.harness)}`, effect.targetKey, {
+			const executor = `${takeover ? "lead takeover " : ""}via ${harnessOf(trackedSeat.harness).label(trackedSeat.harness)}`;
+			await emit("seat_launched", `${effect.role} ${executor}`, effect.targetKey, {
 				role: effect.role,
+				...(takeover ? { takeover: true } : {}),
 				seatId: trackedSeat.seatId,
 				pid: trackedSeat.pid,
 				worktree: trackedSeat.worktree,
@@ -3465,16 +3503,16 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 									if (result.role === "ci_fix") needGraphReload = true;
 									dirtyTransit = true;
 								}
-							} else if (result.result.kind === "aborted" || result.result.kind === "environment_rejected") {
+							} else if (result.result.kind !== "waiting_external_deps" && s.transit.stage.kind !== "blocked") {
 								dirtyTransit = true;
 							} else if (result.result.kind === "waiting_external_deps") {
 								dirtyTransit = false;
 								waitingQueuePrs = [];
 							}
-						} else if (result.result.kind === "handed_off" || result.result.kind === "aborted") {
-							dirtyItems.add(result.targetKey);
 						} else if (result.result.kind === "waiting_external_deps") {
 							dirtyItems.delete(result.targetKey);
+						} else if (s.items[result.targetKey]?.stage.kind !== "blocked") {
+							dirtyItems.add(result.targetKey);
 						}
 					} else if (result.kind === "launch_failed") {
 						if (result.targetKey === s.transit.key) dirtyTransit = true;

@@ -112,6 +112,10 @@ export type TransitStage =
 	| { readonly kind: "done" }
 	| { readonly kind: "blocked"; readonly reason: string };
 
+export type StepAttempt = { readonly role: SeatRole; readonly subject: string };
+
+export type StuckSteps = Readonly<Partial<Record<SeatRole, { readonly count: number; readonly reasons: readonly string[] }>>>;
+
 export type ItemRecord = {
 	readonly key: string;
 	readonly stage: ItemStage;
@@ -124,13 +128,15 @@ export type ItemRecord = {
 	readonly revision: number;
 	readonly reviewCycles: number;
 	readonly lastFailVerdict: string | null;
+	readonly stuck: StuckSteps;
+	readonly attempt: StepAttempt | null;
 	readonly runs: RunMark | null;
 	readonly lastError: string | null;
 	readonly conversations: SeatConversations;
 	readonly updatedAt: Millis;
 };
 
-export type EnvironmentRecord = { readonly head: string | null; readonly ready: boolean; readonly runs: number };
+export type EnvironmentRecord = { readonly head: string | null; readonly ready: boolean };
 
 export type TransitRecord = {
 	readonly key: string;
@@ -151,6 +157,8 @@ export type TransitRecord = {
 	readonly upstreamIssuesFiled: number;
 	readonly resourceHeldSince: Millis | null;
 	readonly environment?: EnvironmentRecord;
+	readonly stuck: StuckSteps;
+	readonly attempt: StepAttempt | null;
 	readonly runs: RunMark | null;
 	readonly lastError: string | null;
 	readonly conversations: SeatConversations;
@@ -210,6 +218,7 @@ export type ActiveSeat = {
 	readonly revision: number;
 	readonly startedAt: Millis;
 	readonly heldResources?: readonly string[];
+	readonly takeover?: true;
 };
 
 export type AgendaEventKind =
@@ -253,6 +262,7 @@ export type ConductorEffect =
 			readonly revision: number;
 			readonly reason: string;
 			readonly mark: string;
+			readonly takeover?: true;
 	  }
 	| {
 			readonly kind: "replay_evidence";
@@ -321,7 +331,13 @@ export type EffectResult =
 			readonly conversation: SeatConversation | null;
 			readonly result: SeatResult;
 	  }
-	| { readonly kind: "launch_failed"; readonly targetKey: string; readonly mark: string; readonly error: string }
+	| {
+			readonly kind: "launch_failed";
+			readonly targetKey: string;
+			readonly role: SeatRole;
+			readonly mark: string;
+			readonly error: string;
+	  }
 	| {
 			readonly kind: "action_finished";
 			readonly targetKey: string;

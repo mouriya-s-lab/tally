@@ -8,6 +8,7 @@ import {
 	type TransitAssessment,
 } from "../../../skills/gh-contract/src/contract/index.ts";
 import { harnessOf } from "../harness/index.ts";
+import { addStuck, clearStuck, leadTakesOver, STUCK_BEFORE_TAKEOVER, stepOf, stuckCount, takeoverFailed } from "./takeover.ts";
 import {
 	type ActiveSeat,
 	AGENDA_STATE_VERSION,
@@ -26,6 +27,7 @@ import {
 	type RunMark,
 	type SeatConversation,
 	type SeatRole,
+	type StuckSteps,
 	type TransitRecord,
 	type TransitStage,
 } from "./types.ts";
@@ -62,6 +64,8 @@ export function newItem(key: string, now: Millis): ItemRecord {
 		revision: 1,
 		reviewCycles: 0,
 		lastFailVerdict: null,
+		stuck: {},
+		attempt: null,
 		runs: null,
 		lastError: null,
 		conversations: {},
@@ -90,6 +94,8 @@ export function newTransit(rootKey: string, now: Millis): TransitRecord {
 		dynamicFindingsByRepo: {},
 		upstreamIssuesFiled: 0,
 		resourceHeldSince: null,
+		stuck: {},
+		attempt: null,
 		runs: null,
 		lastError: null,
 		conversations: {},
@@ -357,6 +363,38 @@ function noProgressReason(kind: string, runs: number, head: string | null, lastE
 	return `${kind} 已执行 ${runs} 次仍无进展（PR head ${head === null ? "无" : head.slice(0, 7)}）${lastError === null ? "" : `：${lastError}`}`;
 }
 
+type StepProgress = Pick<ItemRecord, "stuck" | "attempt"> & { readonly failed: string | null };
+
+function trackStep(
+	record: ItemRecord | TransitRecord,
+	next: ItemStage | TransitStage,
+	completed: readonly SeatRole[],
+	rejection: string | null,
+): StepProgress {
+	const step = stepOf(next);
+	const { attempt } = record;
+	const stuck = clearStuck(record.stuck, completed);
+	if (step !== null && rejection !== null) return { stuck: addStuck(stuck, step.role, rejection), attempt: null, failed: rejection };
+	if (attempt === null || completed.includes(attempt.role)) return { stuck, attempt: null, failed: null };
+	if (step === null) return { stuck, attempt, failed: null };
+	if (step.role !== attempt.role || step.subject !== attempt.subject) return { stuck, attempt: null, failed: null };
+	const failed = `席位交接后该步骤仍未完成${"reason" in next ? `：${next.reason}` : record.lastError === null ? "" : `：${record.lastError}`}`;
+	return { stuck: addStuck(stuck, step.role, failed), attempt: null, failed };
+}
+
+function gateStep<S extends ItemStage | TransitStage>(
+	record: ItemRecord | TransitRecord,
+	progress: StepProgress,
+	next: S,
+	capped: S | null,
+): S | { readonly kind: "blocked"; readonly reason: string } {
+	const role = stepOf(next)?.role;
+	if (role === undefined || !leadTakesOver({ ...record, stuck: progress.stuck }, role)) return capped ?? next;
+	return progress.failed !== null && stuckCount(progress.stuck, role) > STUCK_BEFORE_TAKEOVER
+		? { kind: "blocked", reason: takeoverFailed(progress.stuck, role, progress.failed) }
+		: next;
+}
+
 function withItemStage(item: ItemRecord, stage: ItemStage, now: Millis): ItemRecord {
 	return sameJson(item.stage, stage) ? item : { ...item, stage, revision: item.revision + 1, updatedAt: now };
 }
@@ -381,6 +419,9 @@ export function reconcileItem(item: ItemRecord, input: ItemInput, policy: Conduc
 	const head = pr?.headRefOid ?? null;
 	let { reviewCycles, lastFailVerdict } = item;
 	let next: ItemStage;
+	let capped: ItemStage | null = null;
+	let rejection: string | null = null;
+	let completed: readonly SeatRole[] = [];
 	switch (assessment.kind) {
 		case "needs_implementation":
 			next = { kind: "implementing", prKey: pr?.key ?? null, reason: assessment.reason };
@@ -395,27 +436,32 @@ export function reconcileItem(item: ItemRecord, input: ItemInput, policy: Conduc
 			if (assessment.review.verdictUrl !== lastFailVerdict) {
 				reviewCycles += 1;
 				lastFailVerdict = assessment.review.verdictUrl;
+				rejection = `审查退回：${assessment.review.verdictText}（${assessment.review.verdictUrl}）`;
 			}
-			next =
-				reviewCycles > policy.maxReviewCycles
-					? {
-							kind: "blocked",
-							reason: `Review FAIL ${reviewCycles} 轮，超过上限 ${policy.maxReviewCycles}：${assessment.review.verdictText} (${assessment.review.verdictUrl})`,
-						}
-					: {
-							kind: "implementing",
-							prKey: assessment.pr.key,
-							reason: `按 review 结论 ${assessment.review.verdictText} 修复问题：${assessment.review.verdictUrl}`,
-						};
+			completed = ["review"];
+			next = {
+				kind: "implementing",
+				prKey: assessment.pr.key,
+				reason: `按 review 结论 ${assessment.review.verdictText} 修复问题：${assessment.review.verdictUrl}`,
+			};
+			if (reviewCycles > policy.maxReviewCycles) {
+				capped = {
+					kind: "blocked",
+					reason: `Review FAIL ${reviewCycles} 轮，超过上限 ${policy.maxReviewCycles}：${assessment.review.verdictText} (${assessment.review.verdictUrl})`,
+				};
+			}
 			break;
 		case "waiting_mergeable":
+			completed = ["deliver", "review"];
 			next = { kind: "waiting_mergeable", prKey: assessment.pr.key };
 			break;
 		case "ready_to_land":
+			completed = ["deliver", "review"];
 			next = { kind: "landing", prKey: assessment.pr.key };
 			break;
 	}
 	if (item.unpublished !== undefined) {
+		capped = null;
 		next = {
 			kind: "implementing",
 			prKey: pr?.key ?? null,
@@ -426,9 +472,11 @@ export function reconcileItem(item: ItemRecord, input: ItemInput, policy: Conduc
 	if (isItemAction(next)) {
 		const runs = runsAt(item.runs, stageMark(next, head));
 		if (runs >= policy.maxRunsWithoutProgress) {
-			next = { kind: "blocked", reason: noProgressReason(next.kind, runs, head, item.lastError) };
+			capped ??= { kind: "blocked", reason: noProgressReason(next.kind, runs, head, item.lastError) };
 		}
 	}
+	const progress = trackStep(item, next, completed, rejection);
+	next = gateStep<ItemStage>(item, progress, next, capped);
 
 	const prRef = pr?.ref ?? item.prRef;
 	const changed = !sameJson(item.stage, next) || prRef?.number !== item.prRef?.number;
@@ -441,6 +489,8 @@ export function reconcileItem(item: ItemRecord, input: ItemInput, policy: Conduc
 		prBranch: pr?.headRefName ?? item.prBranch,
 		reviewCycles,
 		lastFailVerdict,
+		stuck: progress.stuck,
+		attempt: progress.attempt,
 		revision: changed ? item.revision + 1 : item.revision,
 		updatedAt: changed ? now : item.updatedAt,
 	};
@@ -463,7 +513,7 @@ export function markItemConflict(item: ItemRecord, conflictFiles: readonly strin
 		reason: `PR ${prKey ?? item.key} rebase 冲突（${detail}），需 rebase 到目标分支解决冲突`,
 	};
 	const runs = runsAt(item.runs, stageMark(next, item.prHead));
-	if (runs >= policy.maxRunsWithoutProgress) {
+	if (runs >= policy.maxRunsWithoutProgress && !leadTakesOver(item, "deliver")) {
 		next = { kind: "blocked", reason: noProgressReason(next.kind, runs, item.prHead, item.lastError) };
 	}
 	const changed = !sameJson(item.stage, next);
@@ -514,21 +564,29 @@ export function acceptanceCircuitBreakReason(
 }
 
 function environmentAt(rec: TransitRecord, head: string | null): EnvironmentRecord {
-	return rec.environment !== undefined && rec.environment.head === head ? rec.environment : { head, ready: false, runs: 0 };
+	return rec.environment !== undefined && rec.environment.head === head ? rec.environment : { head, ready: false };
 }
 
 function environmentPrepared(rec: TransitRecord, mark: string): TransitRecord {
 	const head = rec.openPrHeads ?? null;
 	if (rec.stage.kind !== "preparing_environment" || stageMark(rec.stage, head) !== mark) return rec;
-	return { ...rec, environment: { head, ready: true, runs: environmentAt(rec, head).runs + 1 } };
+	return { ...rec, environment: { head, ready: true } };
 }
 
-function environmentGate(rec: TransitRecord, target: string, head: string | null, policy: ConductorPolicy): TransitStage | null {
-	const { ready, runs } = environmentAt(rec, head);
-	if (ready) return null;
-	if (runs < policy.maxRunsWithoutProgress) return { kind: "preparing_environment", target };
-	const detail = rec.lastError === null ? "" : `：${rec.lastError}`;
-	return { kind: "blocked", reason: `测试环境在同一中转 HEAD 上已疏通 ${runs} 次，采证时仍不可用${detail}` };
+const CI_PASSED: readonly TransitAssessment["kind"][] = [
+	"evidence_replayable",
+	"needs_evidence",
+	"needs_evidence_publish",
+	"needs_evidence_review",
+	"evidence_review_failed",
+	"ready_to_land",
+];
+
+function completedTransitSteps(kind: TransitAssessment["kind"]): readonly SeatRole[] {
+	if (kind === "waiting_ci" || kind === "ci_failed") return ["conflict_fix"];
+	if (kind === "ready_to_land") return ["conflict_fix", "ci_fix", "env_prep", "acceptance", "review"];
+	if (kind === "evidence_review_failed") return ["conflict_fix", "ci_fix", "review"];
+	return CI_PASSED.includes(kind) ? ["conflict_fix", "ci_fix"] : [];
 }
 
 export function reconcileTransit(
@@ -546,6 +604,8 @@ export function reconcileTransit(
 	let conflictFixCycles = rec.conflictFixCycles ?? 0;
 	const openPrHeads = transitHeadFingerprint(assessment, rec.openPrHeads ?? null);
 	let next: TransitStage;
+	let capped: TransitStage | null = null;
+	let rejection: string | null = null;
 	switch (assessment.kind) {
 		case "waiting_items":
 			next = { kind: "waiting_items", unmerged: assessment.unmerged };
@@ -567,23 +627,23 @@ export function reconcileTransit(
 			const heads = seenHeads.includes(target.headRefOid) ? seenHeads : [...seenHeads, target.headRefOid];
 			conflictHeadsByPr = { ...conflictHeadsByPr, [targetPrKey]: heads };
 			conflictFixCycles = heads.length;
-			next =
-				conflictFixCycles > policy.maxConflictFixCycles
-					? {
-							kind: "blocked",
-							reason: `中转 PR ${targetPrKey} 在 ${conflictFixCycles} 个不同 HEAD 上仍存在合并冲突，超过上限 ${policy.maxConflictFixCycles}：${target.detail}`,
-						}
-					: {
-							kind: "resolving_conflicts",
-							pr: target.pr,
-							repo: target.repo,
-							baseBranch: target.baseBranch,
-							headRefName: target.headRefName,
-							head: target.headRefOid,
-							detail: target.detail,
-							remainingCount: assessment.conflicts.length,
-							cycle: conflictFixCycles,
-						};
+			next = {
+				kind: "resolving_conflicts",
+				pr: target.pr,
+				repo: target.repo,
+				baseBranch: target.baseBranch,
+				headRefName: target.headRefName,
+				head: target.headRefOid,
+				detail: target.detail,
+				remainingCount: assessment.conflicts.length,
+				cycle: conflictFixCycles,
+			};
+			if (conflictFixCycles > policy.maxConflictFixCycles) {
+				capped = {
+					kind: "blocked",
+					reason: `中转 PR ${targetPrKey} 在 ${conflictFixCycles} 个不同 HEAD 上仍存在合并冲突，超过上限 ${policy.maxConflictFixCycles}：${target.detail}`,
+				};
+			}
 			break;
 		}
 		case "needs_queue_release":
@@ -603,19 +663,19 @@ export function reconcileTransit(
 				ciFixCycles += 1;
 				lastFailedHead = assessment.head;
 			}
-			next =
-				ciFixCycles >= policy.maxCiFixCycles
-					? {
-							kind: "blocked",
-							reason: `中转分支在 ${ciFixCycles} 个不同 HEAD 上 CI 仍失败，达到上限 ${policy.maxCiFixCycles}：${assessment.failedChecks.join(", ")}（HEAD ${assessment.head}）`,
-						}
-					: {
-							kind: "fixing_ci",
-							head: assessment.head,
-							failedChecks: assessment.failedChecks,
-							prs: assessment.prs.map(refKey),
-							cycle: ciFixCycles,
-						};
+			next = {
+				kind: "fixing_ci",
+				head: assessment.head,
+				failedChecks: assessment.failedChecks,
+				prs: assessment.prs.map(refKey),
+				cycle: ciFixCycles,
+			};
+			if (ciFixCycles >= policy.maxCiFixCycles) {
+				capped = {
+					kind: "blocked",
+					reason: `中转分支在 ${ciFixCycles} 个不同 HEAD 上 CI 仍失败，达到上限 ${policy.maxCiFixCycles}：${assessment.failedChecks.join(", ")}（HEAD ${assessment.head}）`,
+				};
+			}
 			break;
 		case "evidence_replayable": {
 			const breakReason = rec.stage.kind === "done" ? null : acceptanceCircuitBreakReason(rec, policy, options);
@@ -667,14 +727,14 @@ export function reconcileTransit(
 			if (assessment.verdictUrl !== lastEvidenceFailVerdict) {
 				evidenceReviewCycles += 1;
 				lastEvidenceFailVerdict = assessment.verdictUrl;
+				rejection = `证据审查退回（${assessment.verdictUrl}）：${assessment.findings}`;
 			}
 			if (evidenceReviewCycles > policy.maxReviewCycles) {
 				const reason = `证据审查 FAIL ${evidenceReviewCycles} 轮，超过上限 ${policy.maxReviewCycles}：${assessment.verdictUrl}`;
-				next =
+				capped =
 					options?.releaseQueuePrs !== undefined && options.releaseQueuePrs.length > 0
 						? { kind: "releasing_queue_transaction", prs: options.releaseQueuePrs, reason }
 						: { kind: "blocked", reason };
-				break;
 			}
 			next = {
 				kind: "collecting_evidence",
@@ -700,16 +760,20 @@ export function reconcileTransit(
 			break;
 	}
 
-	if (next.kind === "replaying_evidence" || next.kind === "collecting_evidence") {
-		next = environmentGate(rec, next.target, openPrHeads, policy) ?? next;
+	const completed = completedTransitSteps(assessment.kind);
+	const evidenceStep = next;
+	if ((next.kind === "replaying_evidence" || next.kind === "collecting_evidence") && !environmentAt(rec, openPrHeads).ready) {
+		next = { kind: "preparing_environment", target: next.target };
 	}
 
 	if (isTransitAction(next)) {
 		const runs = runsAt(rec.runs, stageMark(next, openPrHeads));
 		if (runs >= policy.maxRunsWithoutProgress) {
-			next = { kind: "blocked", reason: noProgressReason(next.kind, runs, openPrHeads, rec.lastError) };
+			capped ??= { kind: "blocked", reason: noProgressReason(next.kind, runs, openPrHeads, rec.lastError) };
 		}
 	}
+	const progress = trackStep(rec, rejection === null ? next : evidenceStep, completed, rejection);
+	next = gateStep<TransitStage>(rec, progress, next, capped);
 
 	const changed = !sameJson(rec.stage, next);
 	const queued = next.kind === "waiting_merge_queue";
@@ -723,6 +787,8 @@ export function reconcileTransit(
 		evidenceReviewCycles,
 		lastEvidenceFailVerdict,
 		openPrHeads,
+		stuck: progress.stuck,
+		attempt: progress.attempt,
 		runs: rec.runs,
 		lastError: queued ? null : rec.lastError,
 		revision: changed ? rec.revision + 1 : rec.revision,
@@ -743,7 +809,7 @@ function updateTarget(state: AgendaState, targetKey: string, update: TargetUpdat
 }
 
 export function seatConversation(seat: ActiveSeat, sessionId: string | null = seat.sessionId): SeatConversation | null {
-	if (sessionId === null || harnessOf(seat.harness).seatFolder !== "kept") return null;
+	if (sessionId === null || seat.takeover === true || harnessOf(seat.harness).seatFolder !== "kept") return null;
 	return { harness: seat.harness, sessionId, repo: seat.repo, folder: seat.folder, worktree: seat.worktree };
 }
 
@@ -769,6 +835,22 @@ function recordRun(state: AgendaState, targetKey: string, mark: string, note: st
 		item: (i) => ({ ...i, runs: bumpRuns(i.runs, mark), lastError: note, updatedAt: now }),
 		transit: (t) => ({ ...t, runs: bumpRuns(t.runs, mark), lastError: note, updatedAt: now }),
 	});
+}
+
+function recordStuck(state: AgendaState, targetKey: string, role: SeatRole, reason: string): AgendaState {
+	return updateTarget(state, targetKey, {
+		item: (i) => ({ ...i, stuck: addStuck(i.stuck, role, reason), attempt: null }),
+		transit: (t) => ({ ...t, stuck: addStuck(t.stuck, role, reason), attempt: null }),
+	});
+}
+
+function stuckOf(state: AgendaState, targetKey: string): StuckSteps {
+	return (state.items[targetKey] ?? state.transit).stuck;
+}
+
+function blockFailedTakeover(state: AgendaState, targetKey: string, role: SeatRole, reason: string, now: Millis): AgendaState {
+	const stuck = stuckOf(state, targetKey);
+	return stuckCount(stuck, role) > STUCK_BEFORE_TAKEOVER ? blockTarget(state, targetKey, takeoverFailed(stuck, role, reason), now) : state;
 }
 
 export type Problem = { readonly targetKey: string; readonly reason: string };
@@ -921,15 +1003,18 @@ function applySeatResult(state: AgendaState, result: Extract<EffectResult, { rea
 					? { ...base, waitingOn: mergeWaitingOn(base.waitingOn, seat.filedUpstream) }
 					: base;
 			return updateTarget(recordRun(nextBase, result.targetKey, result.mark, null, now), result.targetKey, {
-				item: (i) => ({ ...i, prRef: seat.submittedPr ?? i.prRef }),
-				transit: (t) => (result.role === "env_prep" ? environmentPrepared(t, result.mark) : t),
+				item: (i) => ({ ...i, prRef: seat.submittedPr ?? i.prRef, attempt: stepOf(i.stage) }),
+				transit: (t) => (result.role === "env_prep" ? environmentPrepared(t, result.mark) : { ...t, attempt: stepOf(t.stage) }),
 			});
 		}
-		case "environment_rejected":
-			return updateTarget(recordRun(base, result.targetKey, result.mark, `采集者退回测试环境：${seat.reason}`, now), result.targetKey, {
+		case "environment_rejected": {
+			const reason = `采集者退回测试环境：${seat.reason}`;
+			const rejected = updateTarget(recordRun(base, result.targetKey, result.mark, reason, now), result.targetKey, {
 				item: (i) => i,
 				transit: (t) => (t.environment === undefined ? t : { ...t, environment: { ...t.environment, ready: false } }),
 			});
+			return blockFailedTakeover(recordStuck(rejected, result.targetKey, "env_prep", reason), result.targetKey, "env_prep", reason, now);
+		}
 		case "waiting_external_deps": {
 			const waitingOn = mergeWaitingOn([], seat.waitingOn);
 			const stage = { kind: "waiting_external_deps" as const, waitingOn, reason: seat.reason };
@@ -958,10 +1043,19 @@ function applySeatResult(state: AgendaState, result: Extract<EffectResult, { rea
 				},
 			);
 		}
-		case "escalated":
-			return blockTarget(base, result.targetKey, `席位升级：${seat.reason}`, now);
+		case "escalated": {
+			const reason = `席位升级：${seat.reason}`;
+			const counted = recordStuck(base, result.targetKey, result.role, reason);
+			const count = stuckCount(stuckOf(counted, result.targetKey), result.role);
+			if (count < STUCK_BEFORE_TAKEOVER) return blockTarget(counted, result.targetKey, reason, now);
+			if (count > STUCK_BEFORE_TAKEOVER) return blockFailedTakeover(counted, result.targetKey, result.role, reason, now);
+			return updateTarget(counted, result.targetKey, {
+				item: (i) => ({ ...i, lastError: reason, revision: i.revision + 1, updatedAt: now }),
+				transit: (t) => ({ ...t, lastError: reason, revision: t.revision + 1, updatedAt: now }),
+			});
+		}
 		case "unpublished":
-			return blockUnpublished(base, result.targetKey, seat.reason, now);
+			return blockUnpublished(recordStuck(base, result.targetKey, result.role, seat.reason), result.targetKey, seat.reason, now);
 		case "aborted":
 			return updateTarget(base, result.targetKey, {
 				item: (i) => ({ ...i, lastError: seat.reason === "" ? i.lastError : seat.reason }),
@@ -970,13 +1064,23 @@ function applySeatResult(state: AgendaState, result: Extract<EffectResult, { rea
 	}
 }
 
+function launchFailed(
+	state: AgendaState,
+	{ targetKey, role, mark, error }: Extract<EffectResult, { readonly kind: "launch_failed" }>,
+	now: Millis,
+): AgendaState {
+	const reason = `席位启动失败：${error}`;
+	const counted = recordStuck(recordRun(state, targetKey, mark, reason, now), targetKey, role, reason);
+	return { ...blockFailedTakeover(counted, targetKey, role, reason, now), updatedAt: now };
+}
+
 export function applyResult(state: AgendaState, result: EffectResult, now: Millis): AgendaState {
 	switch (result.kind) {
 		case "seat_finished":
 			return applySeatResult(state, result, now);
 		case "launch_failed":
 			if (result.targetKey === state.lead.key) return endLeadRound(state, result.mark, `席位启动失败：${result.error}`, now);
-			return { ...recordRun(state, result.targetKey, result.mark, `席位启动失败：${result.error}`, now), updatedAt: now };
+			return launchFailed(state, result, now);
 		case "action_finished":
 			return { ...recordRun(state, result.targetKey, result.mark, result.note, now), updatedAt: now };
 		case "action_blocked":
@@ -1136,6 +1240,7 @@ function resetItem(item: ItemRecord, now: Millis): ItemRecord {
 		stage: stuck ? { kind: "pending_deps", waitingOn: [] } : item.stage,
 		reviewCycles: 0,
 		lastFailVerdict: null,
+		attempt: null,
 		runs: null,
 		lastError: null,
 		updatedAt: now,
@@ -1159,6 +1264,7 @@ function resetTransit({ environment: _, ...transit }: TransitRecord, now: Millis
 		dynamicFindingsByRepo: {},
 		upstreamIssuesFiled: 0,
 		resourceHeldSince: null,
+		attempt: null,
 		runs: null,
 		lastError: null,
 		updatedAt: now,
@@ -1172,8 +1278,8 @@ export function retryAgenda(state: AgendaState, now: Millis): AgendaState {
 		pausedAt: null,
 		pausedForResource: null,
 		waitingOn: [],
-		items: Object.fromEntries(Object.entries(state.items).map(([key, item]) => [key, resetItem(item, now)])),
-		transit: resetTransit(state.transit, now),
+		items: Object.fromEntries(Object.entries(state.items).map(([key, item]) => [key, { ...resetItem(item, now), stuck: {} }])),
+		transit: { ...resetTransit(state.transit, now), stuck: {} },
 		lead: { ...state.lead, rounds: 0, roundMark: null, retryAt: null, lastError: null, acceptedWaits: [] },
 		updatedAt: now,
 	};
@@ -1186,6 +1292,8 @@ export function planEffects(
 	inflight: InflightEffects,
 ): readonly ConductorEffect[] {
 	const effects: ConductorEffect[] = [];
+	const executor = (record: ItemRecord | TransitRecord, role: SeatRole): { readonly takeover?: true } =>
+		leadTakesOver(record, role) ? { takeover: true } : {};
 	const problems = openProblems(state);
 	if (problems.length > 0 && state.lead.retryAt === null && !inflight.has(state.lead.key)) {
 		effects.push({
@@ -1302,6 +1410,7 @@ export function planEffects(
 					revision: item.revision,
 					reason: item.stage.reason,
 					mark,
+					...executor(item, "deliver"),
 				});
 				seatSlots -= 1;
 				break;
@@ -1313,6 +1422,7 @@ export function planEffects(
 					revision: item.revision,
 					reason: item.stage.reasons.join("；"),
 					mark,
+					...executor(item, "deliver"),
 				});
 				seatSlots -= 1;
 				break;
@@ -1324,6 +1434,7 @@ export function planEffects(
 					revision: item.revision,
 					reason: `${item.stage.mode} review (cycle ${item.stage.cycle})`,
 					mark,
+					...executor(item, "review"),
 				});
 				seatSlots -= 1;
 				break;
@@ -1349,6 +1460,7 @@ export function planEffects(
 					revision: transit.revision,
 					reason: `中转 PR ${refKey(transit.stage.pr)} 与 ${transit.stage.baseBranch} 存在合并冲突（剩余 ${transit.stage.remainingCount} 个冲突 PR）：${transit.stage.detail}`,
 					mark,
+					...executor(transit, "conflict_fix"),
 				});
 				break;
 			case "fixing_ci":
@@ -1359,6 +1471,7 @@ export function planEffects(
 					revision: transit.revision,
 					reason: `CI 失败（${transit.stage.head}）：${transit.stage.failedChecks.join(", ")}`,
 					mark,
+					...executor(transit, "ci_fix"),
 				});
 				break;
 			case "preparing_environment":
@@ -1369,6 +1482,7 @@ export function planEffects(
 					revision: transit.revision,
 					reason: `为 ${transit.stage.target} 采证前疏通测试环境`,
 					mark,
+					...executor(transit, "env_prep"),
 				});
 				break;
 			case "collecting_evidence":
@@ -1379,6 +1493,7 @@ export function planEffects(
 					revision: transit.revision,
 					reason: transit.stage.reasons.join("；"),
 					mark,
+					...executor(transit, "acceptance"),
 				});
 				break;
 			case "reviewing_evidence":
@@ -1389,6 +1504,7 @@ export function planEffects(
 					revision: transit.revision,
 					reason: `evidence review (cycle ${transit.stage.cycle})：${transit.stage.packUrl}`,
 					mark,
+					...executor(transit, "review"),
 				});
 				break;
 			case "waiting_items":

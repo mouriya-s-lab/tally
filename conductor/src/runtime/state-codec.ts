@@ -20,6 +20,8 @@ import {
 	type SeatConversation,
 	type SeatConversations,
 	type SeatRole,
+	type StepAttempt,
+	type StuckSteps,
 	type TransitRecord,
 	type TransitStage,
 } from "../domain/types.ts";
@@ -235,6 +237,8 @@ function item(v: unknown, path: string): ItemRecord {
 		revision: int(r.revision, `${path}.revision`),
 		reviewCycles: int(r.reviewCycles, `${path}.reviewCycles`),
 		lastFailVerdict: strOrNull(r.lastFailVerdict, `${path}.lastFailVerdict`),
+		stuck: stuck(r.stuck, `${path}.stuck`),
+		attempt: attempt(r.attempt, `${path}.attempt`),
 		runs: runs(r.runs, `${path}.runs`),
 		lastError: strOrNull(r.lastError, `${path}.lastError`),
 		conversations: conversations(r.conversations, `${path}.conversations`),
@@ -244,7 +248,24 @@ function item(v: unknown, path: string): ItemRecord {
 
 function environment(v: unknown, path: string): EnvironmentRecord {
 	const r = rec(v, path);
-	return { head: strOrNull(r.head, `${path}.head`), ready: bool(r.ready, `${path}.ready`), runs: nonNegInt(r.runs, `${path}.runs`) };
+	return { head: strOrNull(r.head, `${path}.head`), ready: bool(r.ready, `${path}.ready`) };
+}
+
+function attempt(v: unknown, path: string): StepAttempt | null {
+	if (v === undefined || v === null) return null;
+	const r = rec(v, path);
+	return { role: oneOf<SeatRole>(r.role, `${path}.role`, SEAT_ROLES), subject: str(r.subject, `${path}.subject`) };
+}
+
+function stuck(v: unknown, path: string): StuckSteps {
+	if (v === undefined) return {};
+	const out: Partial<Record<SeatRole, StuckSteps[SeatRole]>> = {};
+	for (const [key, value] of Object.entries(rec(v, path))) {
+		const role = oneOf<SeatRole>(key, path, SEAT_ROLES);
+		const r = rec(value, `${path}.${role}`);
+		out[role] = { count: int(r.count, `${path}.${role}.count`), reasons: strings(r.reasons, `${path}.${role}.reasons`) };
+	}
+	return out;
 }
 
 function transit(v: unknown, path: string): TransitRecord {
@@ -270,6 +291,8 @@ function transit(v: unknown, path: string): TransitRecord {
 		upstreamIssuesFiled: r.upstreamIssuesFiled === undefined ? 0 : nonNegInt(r.upstreamIssuesFiled, `${path}.upstreamIssuesFiled`),
 		resourceHeldSince: r.resourceHeldSince === undefined ? null : intOrNull(r.resourceHeldSince, `${path}.resourceHeldSince`),
 		...(r.environment === undefined ? {} : { environment: environment(r.environment, `${path}.environment`) }),
+		stuck: stuck(r.stuck, `${path}.stuck`),
+		attempt: attempt(r.attempt, `${path}.attempt`),
 		runs: runs(r.runs, `${path}.runs`),
 		lastError: strOrNull(r.lastError, `${path}.lastError`),
 		conversations: conversations(r.conversations, `${path}.conversations`),
@@ -350,6 +373,7 @@ function seat(v: unknown, path: string): ActiveSeat {
 		revision: int(r.revision, `${path}.revision`),
 		startedAt: int(r.startedAt, `${path}.startedAt`),
 		...(r.heldResources === undefined ? {} : { heldResources: strings(r.heldResources, `${path}.heldResources`) }),
+		...(r.takeover === true ? { takeover: true as const } : {}),
 	};
 }
 

@@ -314,7 +314,7 @@ describe("agenda daemon with real git, store, seat host and an omp rpc peer", ()
 		expect(review?.head).toBe(transitSha);
 	}, 60_000);
 
-	test("a deliver seat that never moves its issue forward is launched at most maxRunsWithoutProgress times", async () => {
+	test("a deliver seat that never moves its issue forward is launched three times, then once by the lead", async () => {
 		const r = rig("bounded-relaunch", "submit");
 		const port = contract({
 			loadGraph: async () => graph,
@@ -323,7 +323,12 @@ describe("agenda daemon with real git, store, seat host and an omp rpc peer", ()
 		const result = await run(r, spec.ref, port);
 		expect(result.exitCode).toBe(0);
 		expect(result.state.items[spec.key]?.stage.kind).toBe("blocked");
-		expect(r.entries().filter((e) => e.role === "deliver")).toHaveLength(policy.maxRunsWithoutProgress);
+		expect(r.entries().map((e) => `${e.role} ${e.brief.includes("## Lead Takeover")}`)).toEqual([
+			"deliver false",
+			"deliver false",
+			"deliver false",
+			"deliver true",
+		]);
 	}, 60_000);
 
 	test("a restarted daemon resumes the PR branch even when a killed run left its worktree behind", async () => {
@@ -1044,7 +1049,7 @@ describe("agenda daemon with real git, store, seat host and an omp rpc peer", ()
 		for (const fragment of [head, "check", "lint", "acme/app#30", transitBranch]) expect(seat?.brief).toContain(fragment);
 	}, 60_000);
 
-	test("a transit that stays red on the same head launches ci_fix at most maxRunsWithoutProgress times", async () => {
+	test("a transit that stays red on the same head launches ci_fix three times, then once by the lead", async () => {
 		const r = rig("ci-fix-same-head", "submit");
 		const head = `acme/app@${"c".repeat(40)}`;
 		const port = contract({
@@ -1055,7 +1060,12 @@ describe("agenda daemon with real git, store, seat host and an omp rpc peer", ()
 		const result = await run(r, spec.ref, port);
 		expect(result.exitCode).toBe(0);
 		expect(result.state.transit.stage.kind).toBe("blocked");
-		expect(r.entries().filter((e) => e.role === "ci_fix")).toHaveLength(policy.maxRunsWithoutProgress);
+		expect(r.entries().map((e) => `${e.role} ${e.brief.includes("## Lead Takeover")}`)).toEqual([
+			"ci_fix false",
+			"ci_fix false",
+			"ci_fix false",
+			"ci_fix true",
+		]);
 	}, 60_000);
 
 	test("a transit that is still red on a new head after every fix becomes a problem at maxCiFixCycles distinct heads", async () => {
@@ -1086,7 +1096,7 @@ describe("agenda daemon with real git, store, seat host and an omp rpc peer", ()
 		});
 		const result = await run(r, spec.ref, port, r.seatHost(join(r.dir, "missing-omp")));
 		expect(result.exitCode).toBe(0);
-		expect(result.events.filter((e) => e.kind === "seat_launch_failed")).toHaveLength(policy.maxRunsWithoutProgress);
+		expect(result.events.filter((e) => e.kind === "seat_launch_failed")).toHaveLength(4);
 		const seatDir = join(r.dataDir, "worktrees", agendaIdForRef(spec.ref));
 		expect(existsSync(seatDir) ? readdirSync(seatDir) : []).toEqual([]);
 	}, 60_000);

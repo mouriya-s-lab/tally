@@ -11,7 +11,7 @@ import type { TallyContractPort } from "../src/ports/tally-contract.ts";
 import { runAgendaDaemon } from "../src/runtime/daemon.ts";
 import { enqueuePoolEntry, loadPoolState } from "../src/runtime/pool.ts";
 import type { AgendaEvent } from "../src/runtime/store.ts";
-import { child, contract, issueData, node, ref, standaloneGraph, treeGraph } from "./fixtures.ts";
+import { child, contract, issueData, node, prSnap, ref, standaloneGraph, treeGraph } from "./fixtures.ts";
 
 setDefaultTimeout(20_000);
 
@@ -125,6 +125,85 @@ describe("the lead solves what the seats cannot", () => {
 		expect(undecided[0]).toContain(spec.key);
 		expect(undecided[1]).toBeNull();
 		expect(result.events.find((e) => e.kind === "lead_directed")?.target).toBe(spec.key);
+	});
+
+	test("a step whose role got stuck three times is done by the lead with a generated scope and successor, then the next role runs normally", async () => {
+		const leadHarness = { kind: "omp", profile: "lead" } as const;
+		const taken: { readonly role: string; readonly brief: string; readonly context: Record<string, unknown> }[] = [];
+		const launched: string[] = [];
+		let delivered = false;
+		let reviewed = false;
+		const seat: Seat = async (req) => {
+			const byLead = req.harness.kind === "omp" && req.harness.profile === "lead";
+			launched.push(`${req.role}:${byLead ? "lead" : "seat"}`);
+			if (req.role === "lead") return decideAll("try smaller commits")(req);
+			if (req.role === "review") {
+				reviewed = true;
+				return handedOff;
+			}
+			if (!byLead) return escalated(`attempt ${launched.length} timed out`);
+			expect(req.priorConversation).toBeNull();
+			taken.push({ role: req.role, brief: await req.brief("/deliver", {}), context: JSON.parse(await req.seatContext()) });
+			delivered = true;
+			return handedOff;
+		};
+		const result = await run(
+			"takeover",
+			contract({
+				loadGraph: async () => graph,
+				assessItem: async () => {
+					if (reviewed) return merged;
+					return delivered
+						? { kind: "needs_review", pr: prSnap(12), review: { kind: "missing", reason: "none" }, mode: "full" }
+						: { kind: "needs_implementation", pr: null, reason: "no PR" };
+				},
+				assessTransit: async () => ({ kind: "closed" }),
+			}),
+			host(seat),
+			spec.ref,
+			{ ...policy, routing: { ...policy.routing, roleOverrides: { lead: leadHarness } } },
+		);
+		expect(result.state.status).toBe("completed");
+		expect(launched).toEqual(["deliver:seat", "lead:lead", "deliver:seat", "lead:lead", "deliver:seat", "deliver:lead", "review:seat"]);
+		expect(taken).toHaveLength(1);
+		const { brief, context } = taken[0]!;
+		expect(brief).toContain("## Lead Takeover");
+		expect(brief).toContain("- Target: `acme/app#7`");
+		expect(brief).toContain("- Branch you may change: `tally/acme-app-7`");
+		expect(brief).toContain("- after `tally_submit`: `review` (a separate seat) reviews the diff of the PR");
+		for (const attempt of [1, 3, 5]) expect(brief).toContain(`attempt ${attempt} timed out`);
+		expect(context.takeover).toMatchObject({ step: { role: "deliver" }, writableBranch: "tally/acme-app-7", next: [{ to: "review" }] });
+		expect(result.events.filter((e) => e.kind === "seat_launched" && e.data?.takeover === true)).toHaveLength(1);
+	});
+
+	test("a takeover that fails returns to the lead's problem list, and its decision sends the lead to the step again", async () => {
+		const launched: string[] = [];
+		let delivered = false;
+		const seat: Seat = async (req) => {
+			const brief = req.role === "lead" ? "" : await req.brief("/deliver", {});
+			const takeover = brief.includes("## Lead Takeover");
+			launched.push(takeover ? "takeover" : req.role);
+			if (req.role === "lead") {
+				const [problem] = await problemsOf(req);
+				if (launched.includes("takeover")) expect(problem?.reason).toContain("主席位接手后仍未完成");
+				return decideAll("the hook is repaired")(req);
+			}
+			if (!takeover) return handedOff;
+			if (launched.filter((name) => name === "takeover").length === 1) return escalated("the hook rejects every push");
+			delivered = true;
+			return handedOff;
+		};
+		const result = await run(
+			"takeover-fails",
+			contract({
+				loadGraph: async () => graph,
+				assessItem: async () => (delivered ? merged : { kind: "needs_implementation", pr: null, reason: "no PR" }),
+				assessTransit: async () => ({ kind: "closed" }),
+			}),
+			host(seat),
+		);
+		expect(result.state.status).toBe("completed");
+		expect(launched).toEqual(["deliver", "deliver", "deliver", "takeover", "lead", "takeover"]);
 	});
 
 	test("a lead that ends without deciding is sent out again", async () => {
@@ -411,7 +490,7 @@ describe("lead rounds", () => {
 	const endRound = (state: AgendaState, at: number): AgendaState => {
 		const [effect] = planEffects(state, graph, policy, new Map());
 		if (effect?.kind !== "launch_seat" || effect.role !== "lead") throw new Error("no lead planned");
-		return applyResult(state, { kind: "launch_failed", targetKey: leadTarget, mark: effect.mark, error: "gateway down" }, at);
+		return applyResult(state, { kind: "launch_failed", targetKey: leadTarget, role: "lead", mark: effect.mark, error: "gateway down" }, at);
 	};
 
 	test("rounds on an unchanged problem back off up to 30 minutes and never stop, and a new head starts over", () => {

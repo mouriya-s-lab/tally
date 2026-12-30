@@ -1,13 +1,11 @@
 import { type CheckResult, outcomeVerdict } from "../evidence/check.ts";
-import { resolvePublishTarget, runCheck, transitMerge } from "../evidence/publish.ts";
-import { type EvidenceRecord, loadRecordsDetailed, tail } from "../evidence/record.ts";
+import { details, resolvePublishTarget, runCheck, transitMerge } from "../evidence/publish.ts";
 import {
   latestPack,
   linkedRecordIds,
   type PackHead,
   packComplete,
   parsePack,
-  type RecordDetail,
   recordsDigest,
   renderPack,
   toPack,
@@ -56,7 +54,7 @@ import {
   prsFrom,
   removeLabel,
 } from "../github.ts";
-import { codeRepo, type IssueBody, isRootText, outcomesDigest, parseIssue, parseRoot, shapeOf } from "../issue.ts";
+import { codeRepo, type IssueBody, isRootText, owedDigest, parseIssue, parseRoot, shapeOf } from "../issue.ts";
 import { type LandOutcome, landPrDetailed, type TreeLandOutcome, landTreeDetailed } from "../land.ts";
 import { checkTree, isDynamicFindingChild, plannedReposOfTree } from "../lint.ts";
 import { packCoverage, packCoverageProblem, TREE_DEPS, type TreeDeps, type TreeStatus, transitPackProblems, treeStatus } from "../merge.ts";
@@ -560,7 +558,7 @@ function treePackProblem(issue: IssueData, body: IntegrationBody): string | null
   const latest = latestPack(issue.comments);
   if (latest === null) return `${refKey(issue.ref)} 上没有证据包`;
   if (!packComplete(latest.pack)) return `最新证据包不齐全：${latest.url}`;
-  if (latest.pack.outcomesRev !== outcomesDigest(body.outcomes)) return `最新证据包采集之后预期结果的文字改过：${latest.url}`;
+  if (latest.pack.outcomesRev !== owedDigest(body)) return `最新证据包采集之后预期结果或服务验收的文字改过：${latest.url}`;
   return null;
 }
 
@@ -1400,22 +1398,7 @@ export async function publishTargetEvidence(target: Ref): Promise<PublishEvidenc
   const { check, problems } = await runCheck(t);
   const errorProblems = problems.filter((p) => p.severity === "error");
   const ok = check.complete && errorProblems.length === 0;
-  const loaded = await loadRecordsDetailed(t.issue.ref);
-  const dirs = new Map(loaded.records.map((x) => [x.record.id, x.dir]));
-  const linked = new Map<string, { record: EvidenceRecord; dir: string }>();
-  for (const r of check.outcomes) {
-    for (const s of r.proof.steps) {
-      if (s.status.kind !== "linked") continue;
-      const dir = dirs.get(s.status.record.id);
-      if (dir !== undefined) linked.set(s.status.record.id, { record: s.status.record, dir });
-    }
-  }
-  const share = Math.floor(40000 / Math.max(1, 2 * linked.size));
-  const det: RecordDetail[] = [];
-  for (const { record, dir } of linked.values()) {
-    det.push({ record, stdout: await tail(dir, "stdout", 40, share), stderr: await tail(dir, "stderr", 40, share) });
-  }
-  det.sort((a, b) => (a.record.startedAt < b.record.startedAt ? -1 : 1));
+  const det = await details(t, check);
   const hits = det.flatMap((x) => [
     ...(x.record.capture.kind === "run" ? scanSecrets(`${x.record.id} command`, x.record.capture.command) : []),
     ...scanSecrets(`${x.record.id} shows`, x.record.shows),
@@ -1500,7 +1483,7 @@ export function isPackPublishedComplete(issue: IssueData): { readonly published:
     })
     .at(-1);
   if (latest === undefined) return { published: false, url: null };
-  const ok = packComplete(latest.pack) && latest.pack.outcomesRev === outcomesDigest(parsed.outcomes);
+  const ok = packComplete(latest.pack) && latest.pack.outcomesRev === owedDigest(parsed);
   return { published: ok, url: latest.url };
 }
 
@@ -1548,7 +1531,7 @@ export async function createChildIssue(
   if (isRootText(input.body)) {
     throw new UsageError("子 issue 正文不能使用树根模板（树形：）");
   }
-  const parsed = parseIssue(input.body, { repo: input.repo, hasParent: true });
+  const parsed = parseIssue(input.body, { repo: input.repo, hasParent: true, draft: true });
   const errors = parsed.diagnostics.filter((d) => d.severity === "error");
   if (errors.length > 0 || parsed.value === null) {
     const diagnostics =
@@ -1652,7 +1635,7 @@ export async function createManagedIssue(
     throw new UsageError("bug 标签仅用于独立单仓 issue，不能用于树根模板（树形：）");
   }
   const parsedRoot = isRoot ? parseRoot(input.body, input.repo) : null;
-  const parsedIssue = isRoot ? null : parseIssue(input.body, { repo: input.repo, hasParent: false });
+  const parsedIssue = isRoot ? null : parseIssue(input.body, { repo: input.repo, hasParent: false, draft: true });
   const diags = parsedRoot !== null ? parsedRoot.diagnostics : (parsedIssue?.diagnostics ?? []);
   const errors = diags.filter((d) => d.severity === "error");
   if (errors.length > 0) {
@@ -1838,6 +1821,7 @@ export async function openDeliveryPr(
   const bodyRule: IssueBody = parsedBody ?? {
     kind: "standard",
     outcomes: [],
+    acceptances: [],
     scope: { faces: [], packReason: null },
     form: "e2e",
     contractRefs: [],

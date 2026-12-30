@@ -111,7 +111,10 @@ describe("seat tool dispatch", () => {
 			calls.push(`verdict ${input.verdict.kind}`);
 			return { ok: true, value: "ok" };
 		},
-		recordEvidence: async () => ({ ok: true, value: "ok" }),
+		recordEvidence: async (input) => {
+			calls.push(`recordEvidence results=${input.results.join(",")} accept=${input.accept}`);
+			return { ok: true, value: "ok" };
+		},
 		waitUpstream: async (input) => {
 			const resPart = input.resources !== undefined ? ` [${input.resources.join(",")}]` : "";
 			calls.push(`waitUpstream ${input.issues.map(refKey).join(",")} ${input.reason}${resPart}`);
@@ -188,6 +191,24 @@ describe("seat tool dispatch", () => {
 			const childDef = defs.find((t) => t.name === "tally_file_issue");
 			expect(childDef?.description).toContain("tally_file_upstream_issue");
 		}
+	});
+
+	test("evidence is recorded either for results or for one service acceptance", async () => {
+		calls.length = 0;
+		const record = (args: Record<string, unknown>) =>
+			dispatchSeatTool(
+				"tally_record_evidence",
+				{ shows: "s", operated: "o", quotes: ["q"], command: "c", ...args },
+				"acceptance",
+				handlers,
+			);
+		expect((await record({ results: [1, 2] })).ok).toBe(true);
+		expect((await record({ accept: 3 })).ok).toBe(true);
+		expect(calls).toEqual(["recordEvidence results=1,2 accept=null", "recordEvidence results= accept=3"]);
+		expect((await record({})).ok).toBe(false);
+		expect((await record({ accept: 0 })).ok).toBe(false);
+		expect((await record({ results: [1], accept: 3 })).ok).toBe(false);
+		expect(calls).toHaveLength(2);
 	});
 
 	test("arguments are parsed before any handler runs", async () => {

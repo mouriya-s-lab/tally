@@ -6,7 +6,7 @@ import { type RunOptions, checkoutPatch, evAttach, evRun } from "./evidence/capt
 import { type CheckResult, checkEvidence, describe as describeCheck, hasReplayedPrSubject, type OutcomeStatus, outcomeVerdict, type Proof, type StepStatus } from "./evidence/check.ts";
 import { evPlan } from "./evidence/plan.ts";
 import { evCheck, evPublish, integrationMerges, resolve, type ResolveDeps, transitMerge } from "./evidence/publish.ts";
-import { type EvidenceRecord, loadRecords, loadRecordsDetailed, missingQuotes } from "./evidence/record.ts";
+import { type AcceptRecord, type EvidenceRecord, type ResultRecord, loadRecords, loadRecordsDetailed, missingQuotes } from "./evidence/record.ts";
 import { evReplay, replayEvidence, selectReplayCandidates } from "./evidence/replay.ts";
 import { packComplete, parsePack, renderPack, toPack } from "./evidence/render.ts";
 import { scanSecrets } from "./evidence/secrets.ts";
@@ -14,7 +14,7 @@ import { clauseText } from "./fetch.ts";
 import { evidenceHeaderFor, type GateHeader, gateEntries, headerFor, latestValid, parseHeader, renderHeader } from "./gate.ts";
 import { BUG_LABEL, type Comment, GHC_LABEL, hasGhcLabel, type IssueData, KEEPALIVE_MARKER, MERGE_QUEUE_LABELS, type MergedPr, parseRollupChecks, type PrData, type PrQueueSnapshot, type PrState, repoHasLabelMergeQueue, repoMergeQueueMode, resetMergeQueueModeCache } from "./github.ts";
 import { treeOf } from "./git.ts";
-import { codeRepo, type IssueBody, outcomesDigest, parseIssue, parseRoot, type TypedOutcome } from "./issue.ts";
+import { codeRepo, type IssueBody, owedDigest, parseIssue, parseRoot, type TypedOutcome } from "./issue.ts";
 import { checkWaitDecision, type LandDeps, landOrder, landPipeline, landPipelineDetailed, landPrDetailed, landTreeDetailed, type Pipeline, readbackTree, type ReadbackDeps, rebaseOnto, type RebaseOutcome, waitMergeable } from "./land.ts";
 import { checkTree, isDynamicFindingChild, lint, summarizeDraftDir, summarizeDraftFile, summarizeIssue, summarizePr, summarizeTree } from "./lint.ts";
 import { checkPrMergeReady, packCoverage, prMergeReadyDetail, transitPackProblems, type TreeDeps, treeStatus } from "./merge.ts";
@@ -576,6 +576,63 @@ describe("lint of a single issue root", () => {
   });
 });
 
+const DEPLOY = ["## 部署", "- **执行边界**: apps/registry", "- **影响**: registry 重启约 10 秒", "- **回滚**: 恢复上一个镜像 digest 后重新 apply"];
+const infra = (acceptance: readonly string[] | null, deploy: readonly string[] = DEPLOY): string =>
+  [
+    standard({ scene: "基础设施", faces: ["iac"], outcomes: ["- 结果 1 [改]：registry 运行新镜像"] }),
+    ...deploy,
+    ...(acceptance === null ? [] : ["## 服务验收", ...acceptance]),
+  ].join("\n");
+const ACCEPT_TWO = ["- 验收 1：registry：开发者 docker pull 一个镜像，拉取成功", "- 验收 2：keycloak：用户登录控制台，看到首页"];
+
+describe("infrastructure issues", () => {
+  const draftErrors = (text: string, hasParent = false) =>
+    parseIssue(text, { repo, hasParent, draft: true }).diagnostics.filter((d) => d.severity === "error").map((d) => d.message);
+
+  test("each affected service is one acceptance; an issue affecting none states why", () => {
+    expect(draftErrors(infra(ACCEPT_TWO))).toEqual([]);
+    expect(standardBody(infra(ACCEPT_TWO)).acceptances.map((a) => [a.id, a.service])).toEqual([[1, "registry"], [2, "keycloak"]]);
+    expect(draftErrors(infra(["无：只改标签，没有服务经过它"]))).toEqual([]);
+    expect(standardBody(infra(["无：只改标签，没有服务经过它"])).acceptances).toEqual([]);
+  });
+
+  test("an acceptance that cannot be read invalidates the issue instead of dropping what it owes", () => {
+    for (const bad of [["- registry 可用"], ["- 验收 1：registry"], ["无："], ["registry 可用"], ["- 验收 1：a：b", "- 验收 1：c：d"], ["无：没有", "- 验收 1：a：b"]]) {
+      expect([bad, errors(infra(bad)).length]).toEqual([bad, 1]);
+      expect(parseIssue(infra(bad), { repo, hasParent: false }).value).toBeNull();
+    }
+  });
+
+  test("a draft without the deployment sections is refused; an issue published before them only gets warnings", () => {
+    const old = standard({ scene: "基础设施", faces: ["iac"] });
+    expect(draftErrors(old)).toEqual(["缺少「## 部署」段", "缺少「## 服务验收」段"]);
+    expect(errors(old)).toEqual([]);
+    expect(warnings(old)).toHaveLength(2);
+    expect(standardBody(old).acceptances).toEqual([]);
+    expect(draftErrors(infra(ACCEPT_TWO, ["## 部署", "- **执行边界**: x"]))).toEqual(["部署缺少「- **影响**: …」", "部署缺少「- **回滚**: …」"]);
+    expect(errors(`${standard()}\n${DEPLOY.join("\n")}`)[0]).toContain("不在这份模板里");
+  });
+
+  test("in a tree the child states its deployment and the integration issue accepts the services", () => {
+    const child = standard({ role: "迁移", scene: "基础设施", faces: ["iac"] });
+    expect(draftErrors(`${child}\n${DEPLOY.join("\n")}`, true)).toEqual([]);
+    expect(draftErrors(`${child}\n${DEPLOY.join("\n")}\n## 服务验收\n${ACCEPT_TWO[0]}`, true)[0]).toContain("不在这份模板里");
+    const integ = integrationText(["#2"], "#2", "#2").replace("- gui", "- iac");
+    expect(draftErrors(integ, true)).toEqual(["缺少「## 服务验收」段"]);
+    expect(errors(integ, true)).toEqual([]);
+    expect(draftErrors(integ.replace("## 依赖关系", `## 服务验收\n${ACCEPT_TWO[0]}\n## 依赖关系`), true)).toEqual([]);
+    expect(draftErrors(integrationText(["#2"], "#2", "#2"), true)).toEqual([]);
+  });
+
+  test("a draft file is linted as a draft", async () => {
+    const path = join(root, "infra-draft.md");
+    writeFileSync(path, standard({ scene: "基础设施", faces: ["iac"] }));
+    const res = await summarizeDraftFile(path, repo, false);
+    expect(res.diagnostics.filter((d) => d.severity === "error")).toHaveLength(2);
+    expect(summarizeIssue(issueData(standard({ scene: "基础设施", faces: ["iac"] }))).diagnostics.every((d) => d.severity === "warn")).toBe(true);
+  });
+});
+
 describe("issue context", () => {
   test("dependency lines other than Depends on are rejected", () => {
     const badDeps = standard({ role: "owner", deps: ["- Depends on: 无", "- 其他条目"] });
@@ -824,7 +881,7 @@ const prData = (over: Partial<PrData> = {}): PrData => ({
 
 const comment = (id: number, createdAt: string, body: string): Comment => ({ id, author: "r", createdAt, url: `u${id}`, body });
 
-function recordFor(o: TypedOutcome, over: Partial<EvidenceRecord> = {}): EvidenceRecord {
+function recordFor(o: TypedOutcome, over: Partial<ResultRecord> = {}): ResultRecord {
   return {
     id: "r1",
     issue: "acme/app#7",
@@ -983,6 +1040,104 @@ describe("evidence check", () => {
     const { dir } = newRepo();
     const r = await checkLocal(dir, text, []);
     expect(r.warnings.some((w) => w.includes("acme/app") && w.includes("acme/other"))).toBe(true);
+  });
+
+  describe("service acceptance", () => {
+    const text = infra(ACCEPT_TWO);
+    const body = standardBody(text);
+    const steps = (minute: number) => {
+      const o = firstOutcome(body);
+      const at2 = (m: number) => `2026-11-03T00:0${m}:00.000Z`;
+      return (["preview", "apply", "readback"] as const).map((step, i) =>
+        recordFor(o, { id: `r-${step}-${minute}`, face: "iac", step, startedAt: at2(minute + i), endedAt: at2(minute + i) }),
+      );
+    };
+    const acceptRecord = (n: number, startedAt: string, over: Partial<AcceptRecord> = {}): AcceptRecord => {
+      const { results: _r, face: _f, kind: _k, step: _s, ...base } = recordFor(firstOutcome(body));
+      const a = body.acceptances.find((x) => x.id === n);
+      if (a === undefined) throw new Error(`no acceptance ${n}`);
+      return { ...base, id: `a${n}-${startedAt.slice(14, 16)}`, startedAt, endedAt: startedAt, acceptance: { id: n, digest: a.digest }, ...over };
+    };
+    const judged = (records: readonly EvidenceRecord[], of = body) => checkEvidence(issueData(text), of, records, mode);
+
+    test("results alone do not complete the evidence: every service needs its own record after the apply", async () => {
+      const none = await judged(steps(0));
+      expect(none.complete).toBe(false);
+      expect(describeCheck(none)).toContain("0/2 项服务验收齐全");
+      expect(none.nextActions.filter((x) => x.includes("--accept"))).toHaveLength(2);
+      const one = await judged([...steps(0), acceptRecord(1, "2026-11-03T00:05:00.000Z")]);
+      expect(one.complete).toBe(false);
+      const both = await judged([...steps(0), acceptRecord(1, "2026-11-03T00:05:00.000Z"), acceptRecord(2, "2026-11-03T00:06:00.000Z")]);
+      expect(both.complete).toBe(true);
+    });
+
+    test("a record taken before the latest apply is stale and can be replayed", async () => {
+      const early = acceptRecord(1, "2026-11-03T00:03:30.000Z");
+      const r = await judged([...steps(0), early, acceptRecord(2, "2026-11-03T00:08:00.000Z"), ...steps(4)]);
+      expect(r.acceptances.map((x) => x.status.kind)).toEqual(["stale", "linked"]);
+      expect(selectReplayCandidates(r, { staleOnly: true }).runnable.map((x) => x.id)).toEqual([early.id]);
+    });
+
+    test("rewording a service's acceptance makes its record stale and its published pack outdated", async () => {
+      const records = [...steps(0), acceptRecord(1, "2026-11-03T00:05:00.000Z"), acceptRecord(2, "2026-11-03T00:06:00.000Z")];
+      const reworded = standardBody(infra([ACCEPT_TWO[0] as string, "- 验收 2：keycloak：用户登出后重新登录"]));
+      const r = await judged(records, reworded);
+      expect(r.acceptances.map((x) => x.status.kind)).toEqual(["linked", "stale"]);
+      expect(toPack(await judged(records), "t").outcomesRev).not.toBe(owedDigest(reworded));
+    });
+
+    test("a published pack carries the acceptances and is incomplete while one is missing", async () => {
+      const records = [...steps(0), acceptRecord(1, "2026-11-03T00:05:00.000Z"), acceptRecord(2, "2026-11-03T00:06:00.000Z")];
+      for (const [taken, complete] of [[records, true], [records.slice(0, -1), false]] as const) {
+        const r = await judged(taken);
+        const pack = toPack(r, "2026-11-03T00:09:00Z");
+        const parsed = parsePack(renderPack(pack, [], r));
+        expect(parsed).toEqual(pack);
+        expect(packComplete(pack)).toBe(complete);
+      }
+    });
+
+    test("replay takes the acceptance again as an acceptance", async () => {
+      const early = acceptRecord(1, "2026-11-03T00:00:30.000Z");
+      const stale = await judged([...steps(0), early, acceptRecord(2, "2026-11-03T00:08:00.000Z")]);
+      const calls: RunOptions[] = [];
+      await replayEvidence({ repo, number: 7 }, { checkout: root }, {
+        resolve: async () => ({ kind: "issue" as const, issue: issueData(text), body }),
+        runCheck: async () => ({ check: stale, problems: [] }),
+        evRun: async (o: RunOptions) => {
+          calls.push(o);
+          return 0;
+        },
+      });
+      expect(calls.map((c) => [c.accept, c.results, c.step])).toEqual([[1, [], null]]);
+    });
+
+    test("ghc ev run --accept stores an acceptance record and refuses unknown items and result flags", async () => {
+      const { dir, first } = newRepo();
+      git(dir, "update-ref", "refs/remotes/origin/main", first);
+      const state = mkdtempSync(join(tmpdir(), "ghc-accept-"));
+      const before = process.env.XDG_STATE_HOME;
+      process.env.XDG_STATE_HOME = state;
+      const run = (over: Partial<RunOptions>) =>
+        evRun(
+          {
+            issue: { repo, number: 7 }, results: [], accept: 1, face: null, kind: null, step: null, shows: "拉取成功", operated: "开发者在终端拉取镜像",
+            quotes: ["pulled"], checkouts: [dir], argv: ["echo pulled"], artifacts: null, timeoutSeconds: null, json: true, ...over,
+          },
+          { getIssue: async () => issueData(text) },
+        );
+      try {
+        expect(await run({})).toBe(0);
+        const saved = await loadRecords({ repo, number: 7 });
+        expect(saved.map((x) => ("acceptance" in x.record ? x.record.acceptance : null))).toEqual([{ id: 1, digest: body.acceptances[0]?.digest ?? "" }]);
+        await expect(run({ accept: 9 })).rejects.toThrow("没有验收 9");
+        await expect(run({ results: [1] })).rejects.toThrow("--accept");
+      } finally {
+        if (before === undefined) delete process.env.XDG_STATE_HOME;
+        else process.env.XDG_STATE_HOME = before;
+        rmSync(state, { recursive: true, force: true });
+      }
+    });
   });
 
   test("ordered steps report orderProblem with record ids and renderPack includes it in outcome details", async () => {
@@ -3851,6 +4006,7 @@ describe("evidence equivalence, secret shift-left and replay", () => {
             },
           },
         ],
+        acceptances: [],
         unseenFaces: [],
         reasons: ["stale"],
         warnings: [],
@@ -4492,7 +4648,7 @@ describe("ghc label opt-in and merge-only mode", () => {
     expect(landed).toEqual({ kind: "merged", landedPrs: [transitPrRef] });
   });
 
-  test("hidden HTML comment metadata blocks outside code fences are ignored by parseIssue, parseRoot and outcomesDigest", () => {
+  test("hidden HTML comment metadata blocks outside code fences are ignored by parseIssue, parseRoot and owedDigest", () => {
     const baseText = standard();
     const withHidden = [
       "<!-- tally-conductor",
@@ -4508,7 +4664,7 @@ describe("ghc label opt-in and merge-only mode", () => {
     expect(parsedBase.value?.kind).toBe("standard");
     expect(parsedHidden.value?.kind).toBe("standard");
     if (parsedBase.value?.kind === "standard" && parsedHidden.value?.kind === "standard") {
-      expect(outcomesDigest(parsedHidden.value.outcomes)).toBe(outcomesDigest(parsedBase.value.outcomes));
+      expect(owedDigest(parsedHidden.value)).toBe(owedDigest(parsedBase.value));
     }
 
     const rootWithHidden = [

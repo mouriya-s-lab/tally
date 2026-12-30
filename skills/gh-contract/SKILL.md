@@ -19,12 +19,12 @@ disable-model-invocation: true
 | `ghc fetch <ref> [--checkout PATH]...` | 读任何 issue/PR 之前：一次落盘正文、comment、review、timeline、checks、图边、附件，展开契约引用；issue 还写出最近祖先的原始意图 `intent.md`，解开最近祖先的现场包并与检出比较（`scene/drift.json` 与 diff），列出 Session 日志位置（支持 `omp`/`agy`/`claude`/`codex`）；PR 同时在本地写出 `diff.patch`，需要查阅 diff hunk 引用的符号上下文时再带 `--checkout PATH`（把 PATH 置于 PR head，不存在则克隆，`origin/<base>` 同步到 base）。之后只读本地文件 |
 | `ghc claim <issue> [--show \| --takeover <锁 id> \| --release]` | 实现或收口前领取 issue 所属的中转根，与 conductor 共用一把锁；已被占用时退出 1 并报出持有者。锁是 issue 所在仓库的 `refs/tally/claim/<中转根编号>`，网页上看不到，用 `--show`、`ghc fetch` 或 `ghc radar` 查看；不会自动过期，确认持有者已结束后才 `--takeover` |
 | `ghc scene create/commit/publish` | 写 issue 前的调研：建暂存区、交入文件、上传并输出头部两行；空暂存区、私有 repo、疑似凭据时拒绝上传 |
-| `ghc template …` | 起草受管 issue（`--scene` / `--shape` / `--no-code` / `--role` / `--integration`）或普通 PR（`--pr`，无证据要求）：输出对应空模板 |
+| `ghc template …` | 起草受管 issue（`--scene` / `--shape` / `--no-code` / `--role` / `--integration`，基础设施树的总体验收加 `--scene 基础设施`）或普通 PR（`--pr`，无证据要求）：输出对应空模板 |
 | `ghc issue create --repo <r> --title <t> --body-file <f> [--parent <ref>] [--bug]` | 离线校验草稿后创建带 `ghc` 标签的受管 issue（传 `--parent` 挂载为 sub-issue；传 `--bug` 仅用于独立单仓 issue，同时打 `bug` 标签进入快速抢占通道） |
 | `ghc lint --file / --dir` | 发布前离线检查草稿或整棵树草稿 |
 | `ghc lint <ref> [--tree]` | 发布或修改带 `ghc` 标签的 issue、PR、树之后校验契约；未打 `ghc` 标签的对象直接跳过并退出 0 |
 | `ghc ev plan <issue>` | 中转阶段采证前定证据计划（未打 `ghc` 标签跳过并退出 0） |
-| `ghc ev run / attach <issue> …` | 在中转分支 HEAD 检出上采集一条记录：命令输出带 `--shows`、`--operated`（真实操作自证）与 `--quote`，截图带 `--shows` 与 `--operated`（未打 `ghc` 标签跳过并退出 0） |
+| `ghc ev run / attach <issue> --result N \| --accept N …` | 在中转分支 HEAD 检出上为预期结果或一项服务验收采集一条记录：命令输出带 `--shows`、`--operated`（真实操作自证）与 `--quote`，截图带 `--shows` 与 `--operated`（未打 `ghc` 标签跳过并退出 0） |
 | `ghc ev check <issue\|中转 PR>` | 发布前：逐条报告 linked / stale / invalid / missing 与下一步（未打 `ghc` 标签跳过并退出 0） |
 | `ghc ev replay <issue\|中转 PR> [--stale-only]` | 按原序自动回放已过期且可重跑的 `run` 证据记录；`attach` 与改写措辞的项留待人工重采（未打 `ghc` 标签跳过并退出 0） |
 | `ghc ev publish <中转 PR\|总体验收 issue>` | 发布证据包 comment（单个 issue 发在中转 PR，树发在总体验收 issue；未打 `ghc` 标签跳过并退出 0） |

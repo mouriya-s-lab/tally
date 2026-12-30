@@ -61,6 +61,7 @@ export type SeatToolHandlers = {
 	verdict(input: { readonly verdict: Verdict; readonly body: string; readonly design: string | null }): Promise<Result<string, string>>;
 	recordEvidence(input: {
 		readonly results: readonly number[];
+		readonly accept: number | null;
 		readonly shows: string;
 		readonly operated: string;
 		readonly quotes: readonly string[];
@@ -218,7 +219,16 @@ const ALL_DEFINITIONS: Readonly<Record<SeatToolName, SeatToolDefinition>> = {
 		parameters: {
 			type: "object",
 			properties: {
-				results: { type: "array", items: { type: "integer" }, description: "Result numbers covered by this command." },
+				results: {
+					type: "array",
+					items: { type: "integer" },
+					description: "Expected result (结果 N) numbers covered by this command. Pass either results or accept.",
+				},
+				accept: {
+					type: "integer",
+					description:
+						"The one service acceptance (验收 N) this command demonstrates, captured after the latest apply. Pass instead of results, without face, kind or step.",
+				},
 				shows: { type: "string", description: "One sentence explaining what a reviewer can read from the output." },
 				operated: {
 					type: "string",
@@ -232,7 +242,7 @@ const ALL_DEFINITIONS: Readonly<Record<SeatToolName, SeatToolDefinition>> = {
 				step: { type: "string", description: "Optional step name when the face requires multiple steps." },
 				timeoutSeconds: { type: "number", description: "Optional timeout in seconds." },
 			},
-			required: ["results", "shows", "operated", "quotes", "command"],
+			required: ["shows", "operated", "quotes", "command"],
 			additionalProperties: false,
 		},
 	},
@@ -530,10 +540,16 @@ export async function dispatchSeatTool(
 			return handlers.verdict({ verdict, body: body.value, design: design.value });
 		}
 		case "tally_record_evidence": {
+			const accept = args.accept ?? null;
+			if (accept !== null && !(typeof accept === "number" && Number.isInteger(accept) && accept > 0)) {
+				return { ok: false, error: "accept must be a positive integer" };
+			}
+			if (accept !== null && args.results !== undefined) return { ok: false, error: "pass either results or accept, not both" };
+			const results = accept === null ? args.results : [];
 			if (
-				!Array.isArray(args.results) ||
-				args.results.length === 0 ||
-				!args.results.every((n) => typeof n === "number" && Number.isInteger(n) && n > 0)
+				!Array.isArray(results) ||
+				(accept === null && results.length === 0) ||
+				!results.every((n) => typeof n === "number" && Number.isInteger(n) && n > 0)
 			) {
 				return { ok: false, error: "results must be a nonempty array of positive integers" };
 			}
@@ -559,7 +575,8 @@ export async function dispatchSeatTool(
 				return { ok: false, error: "timeoutSeconds must be a positive number" };
 			}
 			return handlers.recordEvidence({
-				results: args.results as number[],
+				results,
+				accept,
 				shows: shows.value,
 				operated: operated.value,
 				quotes: args.quotes as string[],

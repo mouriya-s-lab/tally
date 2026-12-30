@@ -159,6 +159,7 @@ export function check(complete: boolean, reasons: readonly string[] = complete ?
 		skippedOutcomes: [],
 		recordsLoaded: 1,
 		outcomes: [],
+		acceptances: [],
 		unseenFaces: [],
 		complete,
 		reasons,

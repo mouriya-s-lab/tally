@@ -19,7 +19,7 @@ import {
   repoDefaultBranch,
   repoMergeQueueMode,
 } from "./github.ts";
-import { codeRepo, type IssueBody, isRootText, issueKindOf, outcomesDigest, parseIssue, shapeOf } from "./issue.ts";
+import { codeRepo, type IssueBody, isRootText, issueKindOf, owedDigest, parseIssue, shapeOf } from "./issue.ts";
 import { formatDiagnostic, isDynamicFindingChild, plannedReposOfTree } from "./lint.ts";
 import { parseDoc } from "./markdown.ts";
 import { type Diagnostic, err } from "./model.ts";
@@ -242,7 +242,7 @@ export function transitPackProblems(pr: PrData, body: StandardBody, check: Check
   if (latest === null) return [err(where, `中转 PR 上没有证据包：先 ghc ev publish ${where}`)];
   const d: Diagnostic[] = [];
   if (!packComplete(latest.pack)) d.push(err(where, `最新证据包不齐全：${latest.url}`));
-  if (latest.pack.outcomesRev !== outcomesDigest(body.outcomes)) d.push(err(where, `最新证据包采集之后预期结果的文字改过：${latest.url}`));
+  if (latest.pack.outcomesRev !== owedDigest(body)) d.push(err(where, `最新证据包采集之后预期结果或服务验收的文字改过：${latest.url}`));
   const current = check.heads[0];
   const matched = current === undefined ? [] : latest.pack.heads.filter((h) => sameRepo(h.repo, current.repo));
   const covers =
@@ -411,9 +411,9 @@ export async function treeStatus(rootRef: Ref, deps: TreeDeps = TREE_DEPS, opts:
       if (latest === null) d.push(err(where, "总体验收 issue 上没有证据包：先 ghc ev publish 该 issue"));
       else {
         const complete = packComplete(latest.pack);
-        const current = latest.pack.outcomesRev === outcomesDigest(p.value.outcomes);
+        const current = latest.pack.outcomesRev === owedDigest(p.value);
         if (!complete) d.push(err(where, `最新证据包不齐全：${latest.url}`));
-        if (!current) d.push(err(where, `最新证据包采集之后预期结果的文字改过：${latest.url}`));
+        if (!current) d.push(err(where, `最新证据包采集之后预期结果或服务验收的文字改过：${latest.url}`));
         const review = complete && current ? evidenceReviewProblem(evidenceReview(data.comments, latest.url), latest.url, where) : null;
         if (review !== null) d.push(err(where, review));
       }

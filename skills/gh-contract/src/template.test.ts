@@ -6,12 +6,12 @@ import { PLAIN_PR_TEMPLATE, renderTemplate, type TemplateSpec } from "./template
 
 const repo = parseRepo("acme/app") ?? (() => { throw new Error("repo"); })();
 const SESSION = "01a2426c-b9b9-732e-a936-0f577e60011f";
-const LAYOUT = /不在这份模板里|缺少「## |段落顺序|是空的|头部缺少|头部只能写|重复|现场的小节|缺少「- |上下文缺少|范围边界缺少|只写「- /;
+const LAYOUT = /不在这份模板里|缺少「## |段落顺序|是空的|头部缺少|头部只能写|重复|现场的小节|缺少「- |上下文缺少|范围边界缺少|只写「- |服务验收/;
 
 function layoutErrors(spec: TemplateSpec): string[] {
   const text = renderTemplate(spec, SESSION);
   const hasParent = spec.kind === "child" || spec.kind === "integration" || (spec.kind === "no-code" && spec.child);
-  const parsed = spec.kind === "root" ? parseRoot(text, repo) : parseIssue(text, { repo, hasParent });
+  const parsed = spec.kind === "root" ? parseRoot(text, repo) : parseIssue(text, { repo, hasParent, draft: true });
   return parsed.diagnostics.filter((d) => d.severity === "error" && LAYOUT.test(d.message)).map((d) => d.message);
 }
 
@@ -22,8 +22,18 @@ describe("ghc template", () => {
     ...SHAPES.map((shape): TemplateSpec => ({ kind: "root", shape })),
     { kind: "no-code", child: false },
     { kind: "no-code", child: true },
-    { kind: "integration" },
+    { kind: "integration", infra: false },
+    { kind: "integration", infra: true },
   ];
+
+  test("only infrastructure issues ask how to deploy, and services are accepted where evidence is collected", () => {
+    const has = (spec: TemplateSpec) => ["## 部署", "## 服务验收"].map((s) => renderTemplate(spec, SESSION).includes(s));
+    expect(has({ kind: "standalone", scene: "基础设施" })).toEqual([true, true]);
+    expect(has({ kind: "child", role: "owner", scene: "基础设施" })).toEqual([true, false]);
+    expect(has({ kind: "integration", infra: true })).toEqual([false, true]);
+    expect(has({ kind: "integration", infra: false })).toEqual([false, false]);
+    expect(has({ kind: "standalone", scene: "工具行为" })).toEqual([false, false]);
+  });
 
   test("every route's template has exactly the head lines and sections lint expects for that route", () => {
     for (const spec of specs) expect({ spec, errors: layoutErrors(spec) }).toEqual({ spec, errors: [] });
@@ -32,7 +42,7 @@ describe("ghc template", () => {
   test("templates emit ## 依赖关系 only where it is required, keeping optional routes minimal", () => {
     expect(renderTemplate({ kind: "child", role: "owner", scene: "工具行为" }, SESSION)).toContain("## 依赖关系");
     expect(renderTemplate({ kind: "child", role: "跟随", scene: "工具行为" }, SESSION)).toContain("## 依赖关系");
-    expect(renderTemplate({ kind: "integration" }, SESSION)).toContain("## 依赖关系");
+    expect(renderTemplate({ kind: "integration", infra: false }, SESSION)).toContain("## 依赖关系");
     expect(renderTemplate({ kind: "standalone", scene: "工具行为" }, SESSION)).not.toContain("## 依赖关系");
     expect(renderTemplate({ kind: "child", role: "迁移", scene: "工具行为" }, SESSION)).not.toContain("## 依赖关系");
     expect(renderTemplate({ kind: "child", role: "发现", scene: "工具行为" }, SESSION)).not.toContain("## 依赖关系");

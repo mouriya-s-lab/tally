@@ -9,6 +9,7 @@ import { checkIdentity } from "../pr.ts";
 import { UsageError } from "../proc.ts";
 import { type Ref, refKey } from "../ref.ts";
 import { captureText, requirementFor } from "../requirements.ts";
+import { acceptHint } from "./check.ts";
 import { reportUnlabeledEvidenceSkip, type ResolveDeps } from "./publish.ts";
 
 export type PlanOptions = {
@@ -110,13 +111,14 @@ export async function evPlan(
       };
     }),
   }));
+  const planAcceptances = body.acceptances.map((x) => ({ id: x.id, service: x.service, text: x.text, commandHint: acceptHint(refKey(ref), x.id) }));
   if (opts.json) {
     writeJson({
       ok: true,
       command: "ev plan",
       status: warnings.length > 0 ? "warn" : "pass",
       target: { kind: "issue", ref: refKey(ref), issueKind: body.kind },
-      summary: `${refKey(ref)} 证据计划：${body.outcomes.length} 条结果，${body.scope.faces.length} 个面（${body.scope.faces.join("、")}）`,
+      summary: `${refKey(ref)} 证据计划：${body.outcomes.length} 条结果，${body.scope.faces.length} 个面（${body.scope.faces.join("、")}）${planAcceptances.length === 0 ? "" : `，${planAcceptances.length} 项服务验收`}`,
       reasons: [],
       warnings,
       nextSteps: [`采集后运行 ghc ev check ${refKey(ref)}`],
@@ -125,6 +127,7 @@ export async function evPlan(
         form: body.kind === "standard" ? body.form : "e2e",
         faces: body.scope.faces,
         outcomes: planOutcomes,
+        acceptances: planAcceptances,
       },
     });
     return 0;
@@ -139,6 +142,9 @@ export async function evPlan(
         process.stdout.write(`    ${s.step}：${s.where}\n      ${s.commandHint}\n`);
       }
     }
+  }
+  for (const x of planAcceptances) {
+    process.stdout.write(`\n验收 ${x.id} · ${x.service}\n  ${x.text}\n  在最近一次 apply 之后、以使用者身份操作该服务时单独采一条 accept 记录：\n    ${x.commandHint}\n`);
   }
   process.stdout.write("\n结果上的类型是 issue 的参考：实际情况不同时采集用 --kind 改|新|删|保持 指定，证据包会标出差异。\n");
   return 0;

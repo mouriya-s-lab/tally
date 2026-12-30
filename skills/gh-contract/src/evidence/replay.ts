@@ -4,13 +4,12 @@ import { getIssue, getPr, objectKind } from "../github.ts";
 import { writeJson } from "../output.ts";
 import { type Ref, refKey } from "../ref.ts";
 import { evRun } from "./capture.ts";
-import { type CheckResult, type StaleReason, outcomeVerdict } from "./check.ts";
+import { type CheckResult, progressText, type StaleReason, type StepStatus } from "./check.ts";
 import { checkGhcManagedTarget, reportUnlabeledEvidenceSkip, type ResolveDeps, resolve, runCheck } from "./publish.ts";
-import type { EvidenceRecord } from "./record.ts";
+import { type EvidenceRecord, isAcceptRecord } from "./record.ts";
 
 export type ReplayManualItem = {
-  readonly outcomeId: number;
-  readonly step: string;
+  readonly item: string;
   readonly recordId: string | null;
   readonly reason: string;
 };
@@ -25,6 +24,7 @@ const isAutoReplayableStale = (reason: StaleReason | undefined): boolean => {
   if (reason === undefined) return true;
   switch (reason.kind) {
     case "code_changed_replayable":
+    case "accepted_before_apply":
     case "integration_missing_merge":
     case "integration_before_merge":
       return true;
@@ -42,35 +42,34 @@ export function selectReplayCandidates(check: CheckResult, opts: { readonly stal
   const manual: ReplayManualItem[] = [];
   const unpushed: { readonly localHead: string; readonly prHead: string }[] = [];
 
-  for (const x of check.outcomes) {
-    for (const s of x.proof.steps) {
-      const st = s.status;
-      if (st.kind === "linked") continue;
-      if (st.kind === "missing") {
-        if (!opts.staleOnly) {
-          manual.push({ outcomeId: x.outcome.id, step: s.rule.step, recordId: null, reason: "缺少历史记录，无法回放" });
-        }
-        continue;
-      }
-      if (st.kind === "invalid" && opts.staleOnly) continue;
-      if (st.kind === "stale" && st.staleReason?.kind === "unpushed_local_head") {
-        unpushed.push({ localHead: st.staleReason.localHead, prHead: st.staleReason.prHead });
-        continue;
-      }
-      if (st.record.operated === null) {
-        manual.push({ outcomeId: x.outcome.id, step: s.rule.step, recordId: st.record.id, reason: "记录没有真实操作自证，需真实操作后重新采集" });
-        continue;
-      }
-      if (st.record.capture.kind !== "run") {
-        manual.push({ outcomeId: x.outcome.id, step: s.rule.step, recordId: st.record.id, reason: "attach 截图记录需重新采集" });
-        continue;
-      }
-      if (st.kind === "stale" && !isAutoReplayableStale(st.staleReason)) {
-        manual.push({ outcomeId: x.outcome.id, step: s.rule.step, recordId: st.record.id, reason: st.reason });
-        continue;
-      }
-      if (!seen.has(st.record.id)) seen.set(st.record.id, st.record);
+  const owed: { readonly item: string; readonly status: StepStatus }[] = [
+    ...check.outcomes.flatMap((x) => x.proof.steps.map((s) => ({ item: `结果 ${x.outcome.id} ${s.rule.step}`, status: s.status }))),
+    ...check.acceptances.map((x) => ({ item: `验收 ${x.acceptance.id}`, status: x.status })),
+  ];
+  for (const { item, status: st } of owed) {
+    if (st.kind === "linked") continue;
+    if (st.kind === "missing") {
+      if (!opts.staleOnly) manual.push({ item, recordId: null, reason: "缺少历史记录，无法回放" });
+      continue;
     }
+    if (st.kind === "invalid" && opts.staleOnly) continue;
+    if (st.kind === "stale" && st.staleReason?.kind === "unpushed_local_head") {
+      unpushed.push({ localHead: st.staleReason.localHead, prHead: st.staleReason.prHead });
+      continue;
+    }
+    if (st.record.operated === null) {
+      manual.push({ item, recordId: st.record.id, reason: "记录没有真实操作自证，需真实操作后重新采集" });
+      continue;
+    }
+    if (st.record.capture.kind !== "run") {
+      manual.push({ item, recordId: st.record.id, reason: "attach 截图记录需重新采集" });
+      continue;
+    }
+    if (st.kind === "stale" && !isAutoReplayableStale(st.staleReason)) {
+      manual.push({ item, recordId: st.record.id, reason: st.reason });
+      continue;
+    }
+    if (!seen.has(st.record.id)) seen.set(st.record.id, st.record);
   }
 
   const runnable = [...seen.values()].sort((a, b) => (a.startedAt < b.startedAt ? -1 : a.startedAt > b.startedAt ? 1 : 0));
@@ -139,10 +138,9 @@ export async function replayEvidence(
     try {
       const code = await deps.evRun({
         issue: t.issue.ref,
-        results: record.results.map((r) => r.id),
-        face: record.face,
-        kind: record.kind,
-        step: record.step,
+        ...(isAcceptRecord(record)
+          ? { results: [], accept: record.acceptance.id, face: null, kind: null, step: null }
+          : { results: record.results.map((r) => r.id), face: record.face, kind: record.kind, step: record.step }),
         shows: record.shows,
         operated: record.operated,
         quotes: record.capture.quotes,
@@ -187,12 +185,11 @@ export async function evReplay(
   const report = await replayEvidence(ref, opts);
   const failed = report.replayed.filter((x) => !x.ok);
   const ok = report.check.complete && failed.length === 0 && report.unpushed.length === 0;
-  const linked = report.check.outcomes.filter((x) => outcomeVerdict(x) === "linked").length;
-  const summary = `${report.targetRef}：回放 ${report.replayed.length} 条（失败 ${failed.length} 条），人工项 ${report.manual.length} 条，当前 ${linked}/${report.check.expectedOutcomeCount} 条结果齐全`;
+  const summary = `${report.targetRef}：回放 ${report.replayed.length} 条（失败 ${failed.length} 条），人工项 ${report.manual.length} 条，当前 ${progressText(report.check)}`;
   const reasons = [
     ...report.unpushed.map((u) => `本地提交 ${u.localHead.slice(0, 7)} 尚未推送到 PR（当前 ${u.prHead.slice(0, 7)}）`),
     ...failed.map((f) => `回放 ${f.sourceRecordId} 失败：${f.error}`),
-    ...report.manual.map((m) => `结果 ${m.outcomeId} ${m.step} 需人工重采：${m.reason}`),
+    ...report.manual.map((m) => `${m.item} 需人工重采：${m.reason}`),
   ];
   const nextSteps = [
     ...(report.unpushed.length > 0 ? ["先执行 git push 推送本地提交，再重跑 ghc ev check"] : []),
@@ -214,6 +211,7 @@ export async function evReplay(
         unpushed: report.unpushed,
         complete: report.check.complete,
         outcomes: report.check.outcomes,
+        acceptances: report.check.acceptances,
       },
     });
     return ok ? 0 : 1;

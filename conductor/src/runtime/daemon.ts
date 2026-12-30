@@ -1566,6 +1566,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 					const code = await contract.recordRunEvidence({
 						issue,
 						results: input.results,
+						accept: input.accept,
 						face: input.face,
 						kind: input.kind,
 						step: input.step,
@@ -2802,7 +2803,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 						return done(
 							[
 								...failed.map((f) => `${f.sourceRecordId}: ${f.error}`),
-								...report.manual.map((m) => `结果 ${m.outcomeId} 不能回放，需重新采集：${m.reason}`),
+								...report.manual.map((m) => `${m.item} 不能回放，需重新采集：${m.reason}`),
 							].join("；") || "回放后证据仍不齐全",
 						);
 					};

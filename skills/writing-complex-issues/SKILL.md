@@ -20,7 +20,7 @@ description: 复杂立项与 Issue 树路由：先区分多独立专题规划、
 
 观察、原始意图、原因和预期结果写法遵循 `../writing-issue/SKILL.md`；各 child 按 `--scene` 读 `../writing-issue/references/scene-*.md`（无代码 child 读 `../writing-issue/references/no-code.md`）。
 
-1. **按责任单元切分**：每个 child 对应一个责任单元（部件、边界或入口面），不按用户功能切；用户功能写入 `--integration` 总体验收。每项跨单元状态/规则恰有 1 个 owner（读代码确认）；owner 在同 PR 交付契约代码、真实行为与最薄真实入口，不另立空壳基座 child。child 若需锁、对账或补偿才能与 sibling 一致，说明切分或 owner 有误，直接重切。
+1. **按责任单元切分**：每个 child 对应一个责任单元（部件、边界或入口面），不按用户功能切；用户功能写入 `--integration` 总体验收（含 `iac` 面时用 `--integration --scene 基础设施`，多一段 `## 服务验收`）。每项跨单元状态/规则恰有 1 个 owner（读代码确认）；owner 在同 PR 交付契约代码、真实行为与最薄真实入口，不另立空壳基座 child。child 若需锁、对账或补偿才能与 sibling 一致，说明切分或 owner 有误，直接重切。
 2. **依赖只写行为后置**：`Depends on` 仅指向已交付行为的后置条件；共享测试环境排期与同文件修改由交付期分批处理，不写进依赖图。
 3. **写作期只收口目标级与契约级分叉**：会改变操作员观察结果或迫使另一单元同步改动的分叉必须在树根裁决（单元内部命名/结构留给 PR）；可查事实当场查实，操作员独有业务/授权取舍一次问清，追溯不到既有承诺的进口目标不立 child。
 4. **草稿期离线检查 + 单轮阻塞核对**：草稿目录放 `root.md` 与 `<名字>.md`（草稿间用 `{名字}` 互引，现场包与原始意图只在 `root.md` 写）。跑 `ghc lint --dir <目录> --repo <owner/repo>` 退出 0 后，发布前对照原始意图做**最多 1 轮阻塞级核对**（只拦任务独立性被破坏、跨单元契约未闭合或冲突、现场站不住、结果存在硬洞四类问题；措辞与微调不返工）。
@@ -29,5 +29,5 @@ description: 复杂立项与 Issue 树路由：先区分多独立专题规划、
    2. 有新裁决条款时在树根发 append-only 决策 comment（条款首行标 `§N`，替换草稿中的 `决策 <comment-id>`）；
    3. 按上游到下游依次以 `gh issue create --label ghc` 创建 children，每建一个把其余草稿的 `{名字}` 替换为真实 `owner/repo#N`；
    4. 以 `gh issue create --label ghc` 创建总体验收 issue；
-   5. 按 `../writing-issue/references/amend.md` 挂接全部 sub-issue，跑 `ghc lint <树根> --tree` 退出 0 即完成并回报结果（后续实质修订走 `amend.md`）。
+   5. 按 `../writing-issue/references/amend.md` 挂接全部 sub-issue，跑 `ghc lint <树根> --tree` 退出 0 即完成并回报结果（后续实质修订走 `amend.md`）；要自动部署的基础设施树此时才按 `../writing-issue/references/scene-iac.md` 给树根打 `iac:deploy`。
 6. **建树期多仓拓扑与运行时边界**：建树期按本流程规划的多仓树（`owner`/`跟随`/`迁移`/`总体验收` 与 `发现成组`）在发布时即确定该树的计划仓库集合；后续交付或中转修 CI/采证期间若发现**计划仓库集合之外**的其他仓库新 bug，**严禁跨仓挂入本树作为 sub-issue**，须在目标仓按 `../writing-issue/SKILL.md` 创建 `parent = null` 的独立顶层受管 issue 并等待其合入默认分支（仅树内已计划仓在中转阶段的新发现 bug 仍以 `角色：发现` child 挂入树根，详见 `../writing-issue/references/amend.md`）。

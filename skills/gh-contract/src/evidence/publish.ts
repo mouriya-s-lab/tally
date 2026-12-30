@@ -9,9 +9,9 @@ import { writeJson } from "../output.ts";
 import { checkIdentity, firstLine } from "../pr.ts";
 import { UsageError } from "../proc.ts";
 import { type Ref, type Repo, refKey, repoKey, sameRef, treeBranch } from "../ref.ts";
-import { type CheckResult, type ChildMerge, checkEvidence, describe, type Mode, outcomeVerdict } from "./check.ts";
-import { type EvidenceRecord, loadRecordsDetailed, tail } from "./record.ts";
-import { type RecordDetail, renderPack, toPack } from "./render.ts";
+import { type CheckResult, type ChildMerge, checkEvidence, describe, type Mode, progressText } from "./check.ts";
+import { loadRecordsDetailed, tail } from "./record.ts";
+import { linkedRecords, type RecordDetail, renderPack, toPack } from "./render.ts";
 import { scanSecrets } from "./secrets.ts";
 
 const TAIL_LINES = 40;
@@ -240,9 +240,8 @@ function checkSummaryFields(t: Target, check: CheckResult, problems: readonly Di
     ]),
   ];
   const ok = check.complete && problemErrors.length === 0;
-  const linkedCount = check.outcomes.filter((x) => outcomeVerdict(x) === "linked").length;
   const targetRef = t.kind === "pr" ? refKey(t.pr.ref) : refKey(t.issue.ref);
-  const summary = `${targetRef}：${ok ? "通过" : "未通过"}（${linkedCount}/${check.expectedOutcomeCount} 条结果齐全）`;
+  const summary = `${targetRef}：${ok ? "通过" : "未通过"}（${progressText(check)}）`;
   return { ok, targetRef, summary, reasons, warnings, nextSteps };
 }
 
@@ -277,6 +276,7 @@ export async function evCheck(
         base: check.base,
         heads: check.heads,
         outcomes: check.outcomes,
+        acceptances: check.acceptances,
         unseenFaces: check.unseenFaces,
         problems,
       },
@@ -290,16 +290,14 @@ export async function evCheck(
   return ok ? 0 : 1;
 }
 
-async function details(t: Target, check: CheckResult): Promise<RecordDetail[]> {
+export async function details(t: Target, check: CheckResult): Promise<RecordDetail[]> {
   const dirs = new Map((await loadRecordsDetailed(t.issue.ref)).records.map((x) => [x.record.id, x.dir]));
-  const linked = new Map<string, { record: EvidenceRecord; dir: string }>();
-  for (const r of check.outcomes) {
-    for (const s of r.proof.steps) {
-      if (s.status.kind !== "linked") continue;
-      const dir = dirs.get(s.status.record.id);
-      if (dir !== undefined) linked.set(s.status.record.id, { record: s.status.record, dir });
-    }
-  }
+  const linked = new Map(
+    linkedRecords(check).flatMap((record) => {
+      const dir = dirs.get(record.id);
+      return dir === undefined ? [] : [[record.id, { record, dir }] as const];
+    }),
+  );
   const share = Math.floor(PACK_LOG_CHARS / Math.max(1, 2 * linked.size));
   const out: RecordDetail[] = [];
   for (const { record, dir } of linked.values()) {
@@ -376,8 +374,8 @@ export async function evPublish(
     : nextSteps;
   const url = await postComment(target, renderPack(pack, det, check));
   const pubSummary = ok
-    ? `已发布证据包（通过，${pack.linked}/${pack.total} 条结果齐全）：${url}`
-    : `已发布证据包（未通过，${pack.linked}/${pack.total} 条结果齐全）：${url}`;
+    ? `已发布证据包（通过，${progressText(check)}）：${url}`
+    : `已发布证据包（未通过，${progressText(check)}）：${url}`;
   if (opts.json) {
     writeJson({
       ok,

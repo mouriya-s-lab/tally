@@ -2,13 +2,13 @@
 
 import { type Changes, type IssueData, mergeBaseRemote, type PrData } from "../github.ts";
 import { type Checkout, changedFiles, checkoutAt, commitSubjectsFromDefault, headOf, isAncestor, mergeBase, treeOf } from "../git.ts";
-import { codeRepo, type IssueBody, type TypedOutcome } from "../issue.ts";
+import { type Acceptance, codeRepo, type IssueBody, type TypedOutcome } from "../issue.ts";
 import { type Diagnostic, type Face, IMAGE_TYPES, type Kind, proofOf } from "../model.ts";
 import { localPatchIds, type PatchId, prPatchIds } from "../patch.ts";
 import { EnvError } from "../proc.ts";
-import { parseRef, parseRepo, type Repo, refKey, repoKey, sameRef, sameRepo } from "../ref.ts";
+import { parseRef, parseRepo, type Ref, type Repo, refKey, repoKey, sameRef, sameRepo } from "../ref.ts";
 import { captureText, requirementFor, type Step, type StepRule } from "../requirements.ts";
-import type { EvidenceRecord } from "./record.ts";
+import { type AcceptRecord, type EvidenceRecord, isAcceptRecord, type ResultRecord } from "./record.ts";
 
 export type Mode =
   | { readonly kind: "pr"; readonly pr: PrData }
@@ -56,6 +56,7 @@ export type StaleReason =
   | { readonly kind: "unpushed_local_head"; readonly localHead: string; readonly prHead: string }
   | { readonly kind: "code_changed_replayable"; readonly fromHead: string; readonly toHead: string; readonly changedFiles: readonly string[] }
   | { readonly kind: "code_changed_manual"; readonly fromHead: string; readonly toHead: string; readonly changedFiles: readonly string[] }
+  | { readonly kind: "accepted_before_apply"; readonly startedAt: string; readonly appliedAt: string }
   | { readonly kind: "integration_missing_repo"; readonly repo: string; readonly child: string }
   | { readonly kind: "integration_missing_merge"; readonly repo: string; readonly child: string; readonly head: string }
   | { readonly kind: "integration_before_merge"; readonly child: string; readonly startedAt: string; readonly mergedAt: string };
@@ -86,6 +87,8 @@ export type OutcomeStatus = {
   readonly proof: Proof;
 };
 
+export type AcceptanceStatus = { readonly acceptance: Acceptance; readonly status: StepStatus };
+
 export type CheckResult = {
   readonly issue: IssueData;
   readonly modeKind: Mode["kind"];
@@ -94,6 +97,7 @@ export type CheckResult = {
   readonly skippedOutcomes: readonly SkippedOutcome[];
   readonly recordsLoaded: number;
   readonly outcomes: readonly OutcomeStatus[];
+  readonly acceptances: readonly AcceptanceStatus[];
   /** Declared faces no result was observed through. */
   readonly unseenFaces: readonly Face[];
   readonly complete: boolean;
@@ -224,13 +228,19 @@ function driftNote(d: Drift | null): string {
   }
 }
 
+type Judged = { readonly label: string; readonly needsImage: boolean; readonly via: readonly Ref[]; readonly current: string; readonly taken: string | null };
+
+type Rejection =
+  | { readonly kind: "stale"; readonly reason: string; readonly staleReason: StaleReason }
+  | { readonly kind: "invalid"; readonly reason: string }
+  | null;
+
 async function judge(
   r: EvidenceRecord,
-  rule: StepRule,
-  outcome: TypedOutcome,
+  item: Judged,
   mode: Mode,
   a: Facts,
-): Promise<{ kind: "stale"; reason: string; staleReason: StaleReason } | { kind: "invalid"; reason: string } | null> {
+): Promise<Rejection> {
   if (r.capture.kind === "run" && r.capture.completion.kind !== "exited") {
     return {
       kind: "invalid",
@@ -243,27 +253,26 @@ async function judge(
   if (r.capture.kind === "run" && r.capture.quotes.length === 0) {
     return { kind: "invalid", reason: "记录没有引文：用 --quote 引用输出里能看出结果的原文重新采集" };
   }
-  if (rule.needsImage && !r.attachments.some((x) => Object.values(IMAGE_TYPES).includes(x.contentType))) {
+  if (item.needsImage && !r.attachments.some((x) => Object.values(IMAGE_TYPES).includes(x.contentType))) {
     return { kind: "invalid", reason: "缺截图（需要 png/jpg/gif/webp 附件）" };
   }
   const dirtyBefore = r.checkouts.filter((c) => !c.cleanBefore).map((c) => c.path);
   if (dirtyBefore.length > 0) return { kind: "invalid", reason: `采集前工作区不干净：${dirtyBefore.join(", ")}` };
-  if (!takenFor(r, outcome)) {
-    const takenDigest = r.results.find((x) => x.id === outcome.id)?.digest;
+  if (item.taken !== item.current) {
     return {
       kind: "stale",
-      reason: `结果 ${outcome.id} 的文字在采集之后改过${takenDigest === undefined ? "" : `（采集摘要 ${takenDigest}，当前 ${outcome.digest}）`}`,
-      staleReason: { kind: "outcome_reworded", expectedDigest: outcome.digest, recordedDigest: takenDigest ?? null },
+      reason: `${item.label} 的文字在采集之后改过${item.taken === null ? "" : `（采集摘要 ${item.taken}，当前 ${item.current}）`}`,
+      staleReason: { kind: "outcome_reworded", expectedDigest: item.current, recordedDigest: item.taken },
     };
   }
   switch (mode.kind) {
     case "integration": {
       const relevantMerges =
-        outcome.via.length === 0
+        item.via.length === 0
           ? mode.merges
           : mode.merges.filter((m) => {
               const parsed = parseRef(m.child);
-              return parsed !== null && outcome.via.some((v) => sameRef(parsed, v));
+              return parsed !== null && item.via.some((v) => sameRef(parsed, v));
             });
       for (const m of relevantMerges) {
         const co = r.checkouts.find((c) => {
@@ -339,11 +348,11 @@ async function judge(
 }
 
 /** The record covers this result as it is worded now. */
-const takenFor = (r: EvidenceRecord, o: TypedOutcome): boolean => r.results.some((x) => x.id === o.id && x.digest === o.digest);
+const takenFor = (r: ResultRecord, o: TypedOutcome): boolean => r.results.some((x) => x.id === o.id && x.digest === o.digest);
 
 const newestFirst = (x: EvidenceRecord, y: EvidenceRecord): number => (x.startedAt < y.startedAt ? 1 : x.startedAt > y.startedAt ? -1 : 0);
 
-function collectNearMisses(o: TypedOutcome, face: Face, kind: Kind, rule: StepRule, records: readonly EvidenceRecord[]): NearMiss[] {
+function collectNearMisses(o: TypedOutcome, face: Face, kind: Kind, rule: StepRule, records: readonly ResultRecord[]): NearMiss[] {
   const related = records.filter((r) => r.results.some((x) => x.id === o.id)).sort(newestFirst);
   const out: NearMiss[] = [];
   for (const r of related) {
@@ -360,12 +369,42 @@ function collectNearMisses(o: TypedOutcome, face: Face, kind: Kind, rule: StepRu
   return out;
 }
 
-async function stepStatus(o: TypedOutcome, face: Face, kind: Kind, rule: StepRule, records: readonly EvidenceRecord[], mode: Mode, a: Facts): Promise<StepStatus> {
-  const candidates = records.filter((r) => r.results.some((x) => x.id === o.id) && r.step === rule.step && r.face === face && r.kind === kind).sort(newestFirst);
+async function stepStatus(o: TypedOutcome, face: Face, kind: Kind, rule: StepRule, records: readonly ResultRecord[], mode: Mode, a: Facts): Promise<StepStatus> {
+  const candidates = records.filter((r) => r.results.some((x) => x.id === o.id) && r.step === rule.step && r.face === face && r.kind === kind);
+  const picked = await pickRecord(candidates, (r) =>
+    judge(
+      r,
+      { label: `结果 ${o.id}`, needsImage: rule.needsImage, via: o.via, current: o.digest, taken: r.results.find((x) => x.id === o.id)?.digest ?? null },
+      mode,
+      a,
+    ),
+  );
+  if (picked !== null) return picked;
+  const nearMisses = collectNearMisses(o, face, kind, rule, records);
+  return nearMisses.length > 0 ? { kind: "missing", nearMisses } : { kind: "missing" };
+}
+
+async function acceptanceStatus(x: Acceptance, records: readonly AcceptRecord[], appliedAt: string | null, mode: Mode, a: Facts): Promise<StepStatus> {
+  const picked = await pickRecord(
+    records.filter((r) => r.acceptance.id === x.id),
+    async (r) => {
+      const verdict = await judge(r, { label: `验收 ${x.id}`, needsImage: false, via: [], current: x.digest, taken: r.acceptance.digest }, mode, a);
+      if (verdict !== null || appliedAt === null || r.startedAt >= appliedAt) return verdict;
+      return {
+        kind: "stale",
+        reason: `采集时间 ${r.startedAt} 早于最近一次 apply 的结束时间 ${appliedAt}`,
+        staleReason: { kind: "accepted_before_apply", startedAt: r.startedAt, appliedAt },
+      };
+    },
+  );
+  return picked ?? { kind: "missing" };
+}
+
+async function pickRecord<R extends EvidenceRecord>(candidates: readonly R[], judged: (r: R) => Promise<Rejection>): Promise<StepStatus | null> {
   const stale: { record: EvidenceRecord; reason: string; staleReason: StaleReason }[] = [];
   const invalid: { record: EvidenceRecord; reason: string }[] = [];
-  for (const r of candidates) {
-    const v = await judge(r, rule, o, mode, a);
+  for (const r of [...candidates].sort(newestFirst)) {
+    const v = await judged(r);
     if (v === null) return { kind: "linked", record: r };
     if (v.kind === "stale") stale.push({ record: r, reason: v.reason, staleReason: v.staleReason });
     else invalid.push({ record: r, reason: v.reason });
@@ -391,8 +430,7 @@ async function stepStatus(o: TypedOutcome, face: Face, kind: Kind, rule: StepRul
       ...(others.length > 0 ? { otherFailures: others } : {}),
     };
   }
-  const nearMisses = collectNearMisses(o, face, kind, rule, records);
-  return nearMisses.length > 0 ? { kind: "missing", nearMisses } : { kind: "missing" };
+  return null;
 }
 
 const RANK: Record<StepStatus["kind"], number> = { missing: 3, invalid: 2, stale: 1, linked: 0 };
@@ -407,14 +445,36 @@ function captureHint(issueRef: string, outcomeId: number, face: Face, kind: Kind
     : `ghc ev run ${issueRef} ${flags} --quote "${text.quote}" -- ${text.command}`;
 }
 
+export const acceptHint = (issueRef: string, id: number): string =>
+  `ghc ev run ${issueRef} --accept ${id} --shows "<reviewer 能看出什么>" --operated "<谁在哪个真实入口亲手做了什么、看到什么，记录里哪处能证明>" --quote "<输出里能看出结果的原文>" -- <以使用者身份操作该服务>；界面操作改用 ghc ev attach ${issueRef} --accept ${id} --shows … --operated … <截图>`;
+
+const missingNote = (st: Extract<StepStatus, { kind: "missing" }>): string =>
+  st.nearMisses !== undefined && st.nearMisses.length > 0
+    ? `（找到 ${st.nearMisses.length} 条不匹配记录：${st.nearMisses.map((m) => `${m.recordId}: ${m.mismatch}`).join("；")}）`
+    : "（没有任何候选记录）";
+
+function nextActionFor(st: Exclude<StepStatus, { kind: "linked" }>, issueRef: string, recapture: string): string {
+  if (st.kind !== "stale") return recapture;
+  switch (st.staleReason?.kind) {
+    case "unpushed_local_head":
+      return "先执行 git push 推送本地最新提交，再重跑 ghc ev check";
+    case "code_changed_replayable":
+      return `ghc ev replay ${issueRef} --stale-only`;
+    default:
+      return recapture;
+  }
+}
+
 export async function checkEvidence(
   issue: IssueData,
   body: Extract<IssueBody, { kind: "standard" | "integration" }>,
-  records: readonly EvidenceRecord[],
+  allRecords: readonly EvidenceRecord[],
   mode: Mode,
   target?: TargetFacts,
   extra?: { readonly extraWarnings?: readonly string[] },
 ): Promise<CheckResult> {
+  const records = allRecords.filter((r): r is ResultRecord => !isAcceptRecord(r));
+  const acceptRecords = allRecords.filter(isAcceptRecord);
   const expectedRepo = mode.kind === "integration" ? null : codeRepo(issue.body, issue.ref.repo);
   const a = await factsFor(mode, target, expectedRepo);
   const integration = mode.kind === "integration";
@@ -478,6 +538,15 @@ export async function checkEvidence(
 
   const unseenFaces = body.scope.faces.filter((f) => !outcomes.some((x) => x.face === f) && !coveredExtraFaces.has(f));
 
+  const appliedAt =
+    outcomes
+      .flatMap((x) => x.proof.steps)
+      .flatMap((s) => (s.rule.step === "apply" && s.status.kind === "linked" ? [s.status.record.endedAt] : []))
+      .sort()
+      .at(-1) ?? null;
+  const acceptances: AcceptanceStatus[] = [];
+  for (const x of body.acceptances) acceptances.push({ acceptance: x, status: await acceptanceStatus(x, acceptRecords, appliedAt, mode, a) });
+
   if (body.outcomes.length === 0) {
     reasons.push(`${issueRef} 的「## 预期结果」为空或没有合法的结果条目`);
     nextActions.push(`修复 ${issueRef} 的「## 预期结果」后运行 ghc lint ${issueRef}`);
@@ -499,28 +568,26 @@ export async function checkEvidence(
         }
         continue;
       }
-      if (st.kind === "missing") {
-        const missNote =
-          st.nearMisses !== undefined && st.nearMisses.length > 0
-            ? `（找到 ${st.nearMisses.length} 条不匹配记录：${st.nearMisses.map((m) => `${m.recordId}: ${m.mismatch}`).join("；")}）`
-            : "（没有任何候选记录）";
-        reasons.push(`结果 ${x.outcome.id}（${x.face} ${s.rule.step}）：缺失有效记录${missNote}`);
-        nextActions.push(captureHint(issueRef, x.outcome.id, x.face, x.kind, s.rule, body.scope.faces.length, totalSteps, integration));
-      } else {
-        reasons.push(`结果 ${x.outcome.id}（${x.face} ${s.rule.step}）：记录 ${st.record.id} ${st.kind}（${st.reason}）`);
-        if (st.kind === "stale" && st.staleReason?.kind === "unpushed_local_head") {
-          nextActions.push("先执行 git push 推送本地最新提交，再重跑 ghc ev check");
-        } else if (st.kind === "stale" && st.staleReason?.kind === "code_changed_replayable") {
-          nextActions.push(`ghc ev replay ${issueRef} --stale-only`);
-        } else {
-          nextActions.push(captureHint(issueRef, x.outcome.id, x.face, x.kind, s.rule, body.scope.faces.length, totalSteps, integration));
-        }
-      }
+      const where = `结果 ${x.outcome.id}（${x.face} ${s.rule.step}）`;
+      reasons.push(st.kind === "missing" ? `${where}：缺失有效记录${missingNote(st)}` : `${where}：记录 ${st.record.id} ${st.kind}（${st.reason}）`);
+      nextActions.push(nextActionFor(st, issueRef, captureHint(issueRef, x.outcome.id, x.face, x.kind, s.rule, body.scope.faces.length, totalSteps, integration)));
     }
     if (x.proof.orderProblem !== null) {
       reasons.push(`结果 ${x.outcome.id}（${x.face}）步骤顺序错误：${x.proof.orderProblem}`);
       nextActions.push(`按 ${requirementFor(x.face).steps.map((s) => s.step).join(" → ")} 的时间顺序重新采集结果 ${x.outcome.id}`);
     }
+  }
+
+  for (const { acceptance: x, status: st } of acceptances) {
+    if (st.kind === "linked") {
+      if (st.record.checkouts.some((c) => !c.cleanAfter)) {
+        warnings.push(`验收 ${x.id}（记录 ${st.record.id}）：命令运行后工作区有残留改动或 HEAD 发生变化（cleanAfter=false）`);
+      }
+      continue;
+    }
+    const where = `验收 ${x.id}（${x.service}）`;
+    reasons.push(st.kind === "missing" ? `${where}：缺失有效记录${missingNote(st)}` : `${where}：记录 ${st.record.id} ${st.kind}（${st.reason}）`);
+    nextActions.push(nextActionFor(st, issueRef, acceptHint(issueRef, x.id)));
   }
 
   for (const f of unseenFaces) {
@@ -535,7 +602,11 @@ export async function checkEvidence(
 
   const dedupedNext = [...new Set(nextActions)];
   const complete =
-    outcomes.length > 0 && outcomes.length === body.outcomes.length && outcomes.every((x) => outcomeVerdict(x) === "linked") && unseenFaces.length === 0;
+    outcomes.length > 0 &&
+    outcomes.length === body.outcomes.length &&
+    outcomes.every((x) => outcomeVerdict(x) === "linked") &&
+    acceptances.every((x) => x.status.kind === "linked") &&
+    unseenFaces.length === 0;
 
   return {
     issue,
@@ -543,8 +614,9 @@ export async function checkEvidence(
     declaredFaces: body.scope.faces,
     expectedOutcomeCount: body.outcomes.length,
     skippedOutcomes,
-    recordsLoaded: records.length,
+    recordsLoaded: allRecords.length,
     outcomes,
+    acceptances,
     unseenFaces,
     complete,
     reasons,
@@ -565,6 +637,28 @@ export function outcomeVerdict(x: OutcomeStatus): StepStatus["kind"] {
   return x.proof.orderProblem !== null && worst === "linked" ? "invalid" : worst;
 }
 
+export function progressText(r: CheckResult): string {
+  const results = `${r.outcomes.filter((x) => outcomeVerdict(x) === "linked").length}/${r.expectedOutcomeCount} 条结果齐全`;
+  if (r.acceptances.length === 0) return results;
+  return `${results}，${r.acceptances.filter((x) => x.status.kind === "linked").length}/${r.acceptances.length} 项服务验收齐全`;
+}
+
+function statusDetail(st: StepStatus): string {
+  switch (st.kind) {
+    case "linked":
+      return `记录 ${st.record.id}`;
+    case "missing":
+      return st.nearMisses !== undefined && st.nearMisses.length > 0
+        ? `没有匹配记录；候选不匹配：${st.nearMisses.map((m) => `${m.recordId}(${m.mismatch})`).join("；")}`
+        : "没有记录";
+    case "stale":
+    case "invalid": {
+      const extra = st.otherFailures !== undefined && st.otherFailures.length > 0 ? `；另有失败：${st.otherFailures.join("；")}` : "";
+      return `记录 ${st.record.id}：${st.reason}${extra}`;
+    }
+  }
+}
+
 /** How a result's evidence deviates from the issue's tag, for display. */
 export const kindNote = (x: OutcomeStatus): string => (x.kind === x.outcome.kind ? `[${x.kind}]` : `[${x.kind}]（issue 标 [${x.outcome.kind}]）`);
 
@@ -577,37 +671,23 @@ export function describe(r: CheckResult, opts?: DescribeOptions): string {
   const problemErrors = (opts?.problems ?? []).filter((p) => p.severity === "error");
   const problemWarnings = (opts?.problems ?? []).filter((p) => p.severity === "warn");
   const ok = r.complete && problemErrors.length === 0;
-  const linkedCount = r.outcomes.filter((x) => outcomeVerdict(x) === "linked").length;
-  const expectedCount = r.expectedOutcomeCount ?? r.outcomes.length;
   const verdict = ok ? "通过" : "未通过";
   const headsText = r.heads.length === 0 ? "无" : r.heads.map((h) => `${repoKey(h.repo)}@${h.head.slice(0, 7)}`).join(", ");
   const patchText = r.patch === null ? "无" : r.patch.slice(0, 7);
   const baseText = r.base === null ? "无" : r.base.slice(0, 7);
   const allWarnings = [...new Set([...(r.warnings ?? []), ...problemWarnings.map((p) => `${p.where}: ${p.message}`)])];
   const lines = [
-    `${refKey(r.issue.ref)}：${verdict}（${linkedCount}/${expectedCount} 条结果齐全）`,
+    `${refKey(r.issue.ref)}：${verdict}（${progressText(r)}）`,
     `  目标：mode=${r.modeKind ?? "unknown"} · 检出 ${headsText} · patch ${patchText} · base ${baseText} · 已加载记录 ${r.recordsLoaded ?? 0} 条`,
   ];
   for (const w of allWarnings) lines.push(`  警告：${w}`);
   for (const x of r.outcomes) {
     for (const s of x.proof.steps) {
-      const st = s.status;
-      let detail: string;
-      if (st.kind === "linked") {
-        detail = `记录 ${st.record.id}`;
-      } else if (st.kind === "missing") {
-        detail =
-          st.nearMisses !== undefined && st.nearMisses.length > 0
-            ? `没有匹配记录；候选不匹配：${st.nearMisses.map((m) => `${m.recordId}(${m.mismatch})`).join("；")}`
-            : "没有记录";
-      } else {
-        const extra = st.otherFailures !== undefined && st.otherFailures.length > 0 ? `；另有失败：${st.otherFailures.join("；")}` : "";
-        detail = `记录 ${st.record.id}：${st.reason}${extra}`;
-      }
-      lines.push(`  结果 ${x.outcome.id} ${kindNote(x)} ${x.face} ${s.rule.step}: ${st.kind}（${detail}）`);
+      lines.push(`  结果 ${x.outcome.id} ${kindNote(x)} ${x.face} ${s.rule.step}: ${s.status.kind}（${statusDetail(s.status)}）`);
     }
     if (x.proof.orderProblem !== null) lines.push(`  结果 ${x.outcome.id} 顺序错误：${x.proof.orderProblem}`);
   }
+  for (const x of r.acceptances) lines.push(`  验收 ${x.acceptance.id} ${x.acceptance.service} accept: ${x.status.kind}（${statusDetail(x.status)}）`);
   for (const sk of r.skippedOutcomes ?? []) lines.push(`  结果 ${sk.id}：未检查（${sk.reason}）`);
   for (const f of r.unseenFaces) lines.push(`  面 ${f}：没有任何结果经它观察（采集时用 --face ${f}）`);
   for (const p of problemErrors) lines.push(`  ERROR ${p.where}: ${p.message}`);

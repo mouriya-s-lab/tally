@@ -15,6 +15,7 @@ import {
   type Kind,
   ROLES,
   type Role,
+  type Scene,
   SCENES,
   SHAPES,
   type Shape,
@@ -27,6 +28,7 @@ export type Outcome = { readonly id: number; readonly text: string; readonly lin
 /** A result that owes evidence: the kind the author expects (a reference, the collector may record another), and for an
  * integration issue the children its path passes through. */
 export type TypedOutcome = Outcome & { readonly kind: Kind; readonly via: readonly Ref[] };
+export type Acceptance = Outcome & { readonly service: string };
 
 export type ContractRef = { readonly issue: Ref; readonly commentId: number; readonly clause: number; readonly line: number };
 export type Deps = { readonly dependsOn: readonly Ref[] };
@@ -36,6 +38,7 @@ export type IssueBody =
   | {
       readonly kind: "standard";
       readonly outcomes: readonly TypedOutcome[];
+      readonly acceptances: readonly Acceptance[];
       readonly scope: Scope;
       readonly form: Form;
       readonly contractRefs: readonly ContractRef[];
@@ -51,6 +54,7 @@ export type IssueBody =
   | {
       readonly kind: "integration";
       readonly outcomes: readonly TypedOutcome[];
+      readonly acceptances: readonly Acceptance[];
       readonly scope: Scope;
       readonly composed: readonly Ref[];
       readonly contractRefs: readonly ContractRef[];
@@ -128,6 +132,8 @@ const at = (line: number): string => `body:${line}`;
 const KIND_MARKERS: Record<string, IssueKind> = { 无代码变更: "no-code", 总体验收: "integration" };
 
 const DEPENDENCY_SECTION = "依赖关系";
+const DEPLOY_SECTION = "部署";
+const ACCEPTANCE_SECTION = "服务验收";
 
 function roleLayout(role: Role): { readonly sections: readonly string[]; readonly requiredSections: readonly string[] } {
   switch (role) {
@@ -171,14 +177,36 @@ const NO_CODE_CHILD_SECTIONS = ["必须先读", "现场", "目标", "范围", "�
 const NO_CODE_STANDALONE_SECTIONS = ["原始意图", "现场", "目标", "范围", "预期结果", "范围边界"] as const;
 const INTEGRATION_SECTIONS = ["目标", "组合对象", "影响范围", "预期结果", DEPENDENCY_SECTION] as const;
 
-export type Layout = {
+type BaseLayout = {
   readonly sections: readonly string[];
   readonly requiredSections: readonly string[];
   readonly fields: readonly string[];
   readonly requiredFields: readonly string[];
 };
 
-export function layoutOf(kind: IssueKind, hasParent: boolean, role: Role | null): Layout {
+export type Layout = BaseLayout & { readonly draftSections: readonly string[] };
+
+const beforeDeps = (sections: readonly string[], extra: readonly string[]): string[] => [
+  ...sections.filter((s) => s !== DEPENDENCY_SECTION),
+  ...extra,
+  ...sections.filter((s) => s === DEPENDENCY_SECTION),
+];
+
+export function layoutOf(kind: IssueKind, hasParent: boolean, role: Role | null, scene: Scene | null): Layout {
+  const base = baseLayout(kind, hasParent, role);
+  switch (kind) {
+    case "standard": {
+      const extra = scene !== "基础设施" ? [] : hasParent ? [DEPLOY_SECTION] : [DEPLOY_SECTION, ACCEPTANCE_SECTION];
+      return { ...base, sections: beforeDeps(base.sections, extra), draftSections: extra };
+    }
+    case "integration":
+      return { ...base, sections: beforeDeps(base.sections, [ACCEPTANCE_SECTION]), draftSections: [] };
+    case "no-code":
+      return { ...base, draftSections: [] };
+  }
+}
+
+function baseLayout(kind: IssueKind, hasParent: boolean, role: Role | null): BaseLayout {
   switch (kind) {
     case "standard":
       if (!hasParent) {
@@ -261,6 +289,12 @@ function checkSections(doc: Doc, expected: readonly string[], required: readonly
   if (order.join("|") !== present.join("|")) d.push(err("body", `段落顺序应为 ${order.join(" → ")}`));
 }
 
+function missingDraftSection(title: string, draft: boolean): Diagnostic {
+  return draft
+    ? err("body", `缺少「## ${title}」段`)
+    : warn("body", `缺少「## ${title}」段：发布时的模板没有这一段，不要求补写，证据按其余段落检查`);
+}
+
 function enumField<T extends string>(doc: Doc, name: string, values: readonly T[], d: Diagnostic[]): T | null {
   const f = preambleField(doc, name);
   if (f === null) return null;
@@ -341,13 +375,14 @@ function checkContext(sec: Section, d: Diagnostic[]): void {
   if (!anchors) d.push(err(at(sec.line), "上下文缺少「- **Anchors**: …」"));
 }
 
-function checkBoundary(sec: Section, d: Diagnostic[]): void {
+function checkKeyed(sec: Section, keys: readonly string[], d: Diagnostic[]): void {
   const items = bullets(sec.lines);
-  for (const key of ["不应残留", "不在范围"]) {
-    if (!items.some((b) => new RegExp(`^\\*\\*${key}\\*\\*\\s*[：:]\\s*\\S`).test(b.text))) d.push(err(at(sec.line), `范围边界缺少「- **${key}**: …」`));
+  for (const key of keys) {
+    if (!items.some((b) => new RegExp(`^\\*\\*${key}\\*\\*\\s*[：:]\\s*\\S`).test(b.text))) d.push(err(at(sec.line), `${sec.title}缺少「- **${key}**: …」`));
   }
+  const known = new RegExp(`^\\*\\*(${keys.join("|")})\\*\\*`);
   for (const b of items) {
-    if (!/^\*\*(不应残留|不在范围)\*\*/.test(b.text)) d.push(err(at(b.n), "范围边界只写「- **不应残留**: …」和「- **不在范围**: …」两行"));
+    if (!known.test(b.text)) d.push(err(at(b.n), `${sec.title}只写${keys.map((k) => `「- **${k}**: …」`).join("和")}${keys.length === 2 ? "两" : ` ${keys.length} `}行`));
   }
 }
 
@@ -379,8 +414,51 @@ function digestOf(parts: readonly string[]): string {
   return new Bun.CryptoHasher("sha256").update(parts.map((p) => p.replace(/\s+/g, " ").trim()).join("\n")).digest("hex").slice(0, 12);
 }
 
-/** One digest for a whole result list: a published evidence pack names the wording it was taken for. */
-export const outcomesDigest = (outcomes: readonly Outcome[]): string => digestOf(outcomes.map((o) => `${o.id} ${o.digest}`));
+export const owedDigest = (owed: { readonly outcomes: readonly Outcome[]; readonly acceptances: readonly Outcome[] }): string =>
+  digestOf([...owed.outcomes.map((o) => `${o.id} ${o.digest}`), ...owed.acceptances.map((a) => `验收 ${a.id} ${a.digest}`)]);
+
+const ACCEPTANCE_RE = /^验收\s*(\d+)\s*[：:]\s*([^：:]+?)\s*[：:]\s*(.+)$/;
+const NO_ACCEPTANCE_RE = /^(?:[-*]\s+)?无\s*[：:]\s*(.*)$/;
+const ACCEPTANCE_FORM = "「- 验收 N：<服务>：<谁从哪个入口做什么、看到什么>」";
+
+function parseAcceptances(sec: Section, d: Diagnostic[]): Acceptance[] | null {
+  const lines = nonEmpty(sec.lines);
+  const first = lines[0];
+  if (first === undefined) return null;
+  const none = NO_ACCEPTANCE_RE.exec(first.text);
+  if (none !== null) {
+    if ((none[1] as string).trim() === "") d.push(err(at(first.n), "服务验收写「无：<理由>」时要写明为什么没有受影响的服务"));
+    else if (lines.length > 1) d.push(err(at((lines[1] as Line).n), "服务验收写了「无：<理由>」就不再写其他内容"));
+    else return [];
+    return null;
+  }
+  const out: Acceptance[] = [];
+  let ok = true;
+  const tops = bullets(sec.lines);
+  for (const [i, b] of tops.entries()) {
+    const next = tops[i + 1]?.n ?? Number.POSITIVE_INFINITY;
+    const rest = sec.lines.filter((l) => l.n > b.n && l.n < next && l.text.trim() !== "").map((l) => l.text);
+    const m = ACCEPTANCE_RE.exec(b.text);
+    if (m === null) {
+      d.push(err(at(b.n), `服务验收的条目必须写成${ACCEPTANCE_FORM}`));
+      ok = false;
+      continue;
+    }
+    const id = Number(m[1]);
+    if (out.some((a) => a.id === id)) {
+      d.push(err(at(b.n), `验收 ${id} 编号重复`));
+      ok = false;
+    }
+    const service = m[2] as string;
+    const text = (m[3] as string).trim();
+    out.push({ id, service, text, line: b.n, digest: digestOf([service, text, ...rest]) });
+  }
+  if (tops.length === 0) {
+    d.push(err(at(sec.line), `服务验收每个受影响的服务写一条${ACCEPTANCE_FORM}，没有受影响的服务时只写「无：<理由>」`));
+    ok = false;
+  }
+  return ok ? out : null;
+}
 
 const OUTCOME_RE = /^结果\s*(\d+)\s*(?:\[([^\]]*)\])?\s*(?:[；;]\s*经由\s+([^：:]+?))?\s*[：:]\s*(.+)$/;
 
@@ -535,7 +613,7 @@ function parsePaths(sec: Section, d: Diagnostic[]): { path: string; line: number
   return out;
 }
 
-export type IssueContext = { readonly repo: Repo; readonly hasParent: boolean };
+export type IssueContext = { readonly repo: Repo; readonly hasParent: boolean; readonly draft?: boolean };
 
 export function parseIssue(text: string, ctx: IssueContext): Parsed<IssueBody> {
   const doc = parseDoc(text);
@@ -543,18 +621,24 @@ export function parseIssue(text: string, ctx: IssueContext): Parsed<IssueBody> {
   const d: Diagnostic[] = [...k.diagnostics];
   if (preambleField(doc, "树形") !== null) d.push(err("body", "写了「树形：」的是树根，按树根模板检查"));
   const role = k.kind === "standard" && ctx.hasParent ? enumField(doc, "角色", ROLES, d) : null;
-  const layout = layoutOf(k.kind, ctx.hasParent, role);
+  const draft = ctx.draft === true;
+  const scene = k.kind === "standard" ? enumField(doc, "场景", SCENES, d) : null;
+  const layout = layoutOf(k.kind, ctx.hasParent, role, scene);
   checkPreamble(doc, layout.fields, layout.requiredFields, d);
   checkSections(doc, layout.sections, layout.requiredSections, d);
+  for (const title of layout.draftSections) if (findSection(doc, title) === undefined) d.push(missingDraftSection(title, draft));
   checkMeta(doc, d);
-  const scene = k.kind === "standard" ? enumField(doc, "场景", SCENES, d) : null;
   if (k.kind === "integration" && !ctx.hasParent) d.push(err("body", "总体验收 issue 只在树里：挂到树根下"));
   const sceneSec = findSection(doc, "现场");
   if (sceneSec !== undefined) checkObservations(sceneSec, scene === "界面", d);
   const ctxSec = findSection(doc, "上下文");
   if (ctxSec !== undefined) checkContext(ctxSec, d);
   const boundSec = k.kind === "standard" ? findSection(doc, "范围边界") : undefined;
-  if (boundSec !== undefined) checkBoundary(boundSec, d);
+  if (boundSec !== undefined) checkKeyed(boundSec, ["不应残留", "不在范围"], d);
+  const deploySec = layout.sections.includes(DEPLOY_SECTION) ? findSection(doc, DEPLOY_SECTION) : undefined;
+  if (deploySec !== undefined) checkKeyed(deploySec, ["执行边界", "影响", "回滚"], d);
+  const acceptSec = layout.sections.includes(ACCEPTANCE_SECTION) ? findSection(doc, ACCEPTANCE_SECTION) : undefined;
+  const acceptances = acceptSec === undefined ? [] : parseAcceptances(acceptSec, d);
   const allLines = [...doc.preamble, ...doc.sections.flatMap((s) => [{ n: s.line, text: s.title }, ...s.lines])];
   const contractRefs = parseContractRefs(allLines, ctx.repo);
   const deps = parseDeps(findSection(doc, "依赖关系"), ctx.repo, d);
@@ -586,8 +670,8 @@ export function parseIssue(text: string, ctx: IssueContext): Parsed<IssueBody> {
         }
       }
       if (role === "跟随" && deps.dependsOn.length === 0) d.push(err("依赖关系", "跟随的 child 要 Depends on 它所跟随的 owner child"));
-      if (form === null || outcomes === null) return { value: null, diagnostics: d };
-      return { value: { kind: "standard", outcomes, scope, form, contractRefs, deps }, diagnostics: d };
+      if (form === null || outcomes === null || acceptances === null) return { value: null, diagnostics: d };
+      return { value: { kind: "standard", outcomes, acceptances, scope, form, contractRefs, deps }, diagnostics: d };
     }
     case "integration": {
       const scopeSec = findSection(doc, "影响范围");
@@ -596,8 +680,9 @@ export function parseIssue(text: string, ctx: IssueContext): Parsed<IssueBody> {
       const composed = compSec === undefined ? [] : bullets(compSec.lines).flatMap((b) => scanRefs(b.text, ctx.repo).slice(0, 1));
       if (compSec !== undefined && composed.length === 0) d.push(err(at(compSec.line), "组合对象至少列出一个 issue 引用"));
       const outcomes = typed(raw, ctx.repo, "integration", d);
-      if (outcomes === null) return { value: null, diagnostics: d };
-      return { value: { kind: "integration", outcomes, scope, composed, contractRefs, deps }, diagnostics: d };
+      if (scope.faces.includes("iac") && acceptSec === undefined) d.push(missingDraftSection(ACCEPTANCE_SECTION, draft));
+      if (outcomes === null || acceptances === null) return { value: null, diagnostics: d };
+      return { value: { kind: "integration", outcomes, acceptances, scope, composed, contractRefs, deps }, diagnostics: d };
     }
   }
 }

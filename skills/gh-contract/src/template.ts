@@ -1,4 +1,4 @@
-import { layoutOf, shapeSections } from "./issue.ts";
+import { type Layout, layoutOf, shapeSections } from "./issue.ts";
 import { FACES, type Role, type Scene, type Shape } from "./model.ts";
 
 export type TemplateSpec =
@@ -6,7 +6,7 @@ export type TemplateSpec =
   | { readonly kind: "child"; readonly role: Role; readonly scene: Scene }
   | { readonly kind: "root"; readonly shape: Shape }
   | { readonly kind: "no-code"; readonly child: boolean }
-  | { readonly kind: "integration" }
+  | { readonly kind: "integration"; readonly infra: boolean }
   | { readonly kind: "plain-pr" };
 
 type IssueTemplateSpec = Exclude<TemplateSpec, { readonly kind: "plain-pr" }>;
@@ -117,11 +117,23 @@ function sectionBody(title: string, spec: IssueTemplateSpec): string[] {
     case "预期结果":
       if (noCode) return ["- 结果 1：<改完后文档明确陈述的一条语义>"];
       if (spec.kind === "integration") return ["- 结果 1 [新]；经由 <本树 child 引用…>：<一项用户功能：谁从哪个真实入口做什么，在部署后的组合系统上观察到什么>"];
+      if (spec.kind === "standalone" && spec.scene === "基础设施") {
+        return ["- 结果 1 [改|新|删|保持]：<哪项资源或控制面状态之后变成什么样；能被证伪；服务能否使用写在「## 服务验收」>"];
+      }
       return ["- 结果 1 [改|新|删|保持]：<现场里的哪一幕之后变成什么样；能被证伪>"];
     case "范围边界":
       if (noCode) return ["- <不改的部分及其归属>"];
       return ["- **不应残留**: <本次确有的旧路径、兜底、字面量>", "- **不在范围**: <邻近但不改的部分及其归属>"];
+    case "部署":
+      return [
+        "- **执行边界**: <要执行变更的 workspace、主机或流水线；明确不碰的邻近资源>",
+        "- **影响**: <执行期间哪些服务中断或重启、多久；没有中断时写明依据>",
+        "- **回滚**: <失败时退回哪个状态、怎么退；不能退回的部分及其备份>",
+      ];
+    case "服务验收":
+      return ["- 验收 1：<受影响的服务>：<谁从哪个真实入口做什么、看到什么；每个服务一条，没有受影响的服务时整段只写「无：<理由>」>"];
     case "影响范围":
+      if (spec.kind === "integration" && spec.infra) return ["- iac"];
       return [`- <${FACE_LIST}>`];
     case "测试形态":
       return [testForm(spec)];
@@ -135,18 +147,22 @@ function sectionBody(title: string, spec: IssueTemplateSpec): string[] {
   }
 }
 
+const draftSectionsOf = (l: Layout): readonly string[] => l.sections.filter((s) => l.requiredSections.includes(s) || l.draftSections.includes(s));
+
 function sectionsOf(spec: IssueTemplateSpec): readonly string[] {
   switch (spec.kind) {
     case "standalone":
-      return layoutOf("standard", false, null).requiredSections;
+      return draftSectionsOf(layoutOf("standard", false, null, spec.scene));
     case "child":
-      return layoutOf("standard", true, spec.role).requiredSections;
+      return draftSectionsOf(layoutOf("standard", true, spec.role, spec.scene));
     case "root":
       return shapeSections(spec.shape);
     case "no-code":
-      return layoutOf("no-code", spec.child, null).requiredSections;
-    case "integration":
-      return layoutOf("integration", true, null).requiredSections;
+      return draftSectionsOf(layoutOf("no-code", spec.child, null, null));
+    case "integration": {
+      const layout = layoutOf("integration", true, null, null);
+      return spec.infra ? layout.sections : draftSectionsOf(layout);
+    }
   }
 }
 

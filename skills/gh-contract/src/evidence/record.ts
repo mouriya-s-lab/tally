@@ -41,15 +41,11 @@ export type CheckoutState = {
   readonly cleanAfter: boolean;
 };
 
-export type EvidenceRecord = {
+export type TakenFor = { readonly id: number; readonly digest: string };
+
+type RecordBase = {
   readonly id: string;
   readonly issue: string;
-  /** The expected results this record is evidence for, each with the wording it was taken against. */
-  readonly results: readonly { readonly id: number; readonly digest: string }[];
-  readonly face: Face;
-  /** The template the collector used; the issue's tag on the result is a reference and may differ. */
-  readonly kind: Kind;
-  readonly step: Step;
   /** What a reviewer can read off this record, in the collector's words. */
   readonly shows: string;
   readonly operated: string | null;
@@ -59,6 +55,25 @@ export type EvidenceRecord = {
   readonly checkouts: readonly CheckoutState[];
   readonly attachments: readonly Attachment[];
 };
+
+export type ResultRecord = RecordBase & {
+  readonly results: readonly TakenFor[];
+  readonly face: Face;
+  /** The template the collector used; the issue's tag on the result is a reference and may differ. */
+  readonly kind: Kind;
+  readonly step: Step;
+};
+
+export type AcceptRecord = RecordBase & { readonly acceptance: TakenFor };
+
+export type EvidenceRecord = ResultRecord | AcceptRecord;
+
+export const isAcceptRecord = (r: EvidenceRecord): r is AcceptRecord => "acceptance" in r;
+
+export const recordSubject = (r: EvidenceRecord): string =>
+  isAcceptRecord(r) ? `验收 ${r.acceptance.id}` : `结果 ${r.results.map((x) => x.id).join("、")}`;
+
+export const recordStep = (r: EvidenceRecord): string => (isAcceptRecord(r) ? "accept" : r.step);
 
 function assertSafePathSegment(segment: string, label: string): string {
   if (
@@ -149,25 +164,30 @@ export function missingQuotes(output: string, quotes: readonly string[]): string
   return quotes.filter((q) => plain(q) === "" || !haystack.includes(plain(q)));
 }
 
-export function parseRecord(v: unknown): EvidenceRecord {
-  const o = obj(v, "record");
+function parseTakenFor(v: unknown, what: string): TakenFor {
+  const o = obj(v, what);
+  return { id: num(field(o, "id"), `${what}.id`), digest: str(field(o, "digest"), `${what}.digest`) };
+}
+
+function parseSubject(o: Obj): Pick<AcceptRecord, "acceptance"> | Pick<ResultRecord, "results" | "face" | "kind" | "step"> {
+  const acceptance = field(o, "acceptance");
+  if (acceptance !== undefined) return { acceptance: parseTakenFor(acceptance, "acceptance") };
   const step = str(field(o, "step"), "record.step");
   if (!isStep(step)) throw new Error(`record: unknown step ${step}`);
   const face = str(field(o, "face"), "record.face");
   if (!isFace(face)) throw new Error(`record: unknown face ${face}`);
   const kind = str(field(o, "kind"), "record.kind");
   if (!isKind(kind)) throw new Error(`record: unknown kind ${kind}`);
+  return { results: arr(field(o, "results"), "record.results").map((x) => parseTakenFor(x, "result")), face, kind, step };
+}
+
+export function parseRecord(v: unknown): EvidenceRecord {
+  const o = obj(v, "record");
   const operated = field(o, "operated");
   return {
     id: str(field(o, "id"), "record.id"),
     issue: str(field(o, "issue"), "record.issue"),
-    results: arr(field(o, "results"), "record.results").map((x) => {
-      const ro = obj(x, "result");
-      return { id: num(field(ro, "id"), "result.id"), digest: str(field(ro, "digest"), "result.digest") };
-    }),
-    face,
-    kind,
-    step,
+    ...parseSubject(o),
     shows: str(field(o, "shows"), "record.shows"),
     operated: operated === undefined ? null : strOrNull(operated, "record.operated"),
     capture: parseCapture(obj(field(o, "capture"), "capture")),

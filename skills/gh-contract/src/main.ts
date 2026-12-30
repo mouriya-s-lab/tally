@@ -46,7 +46,7 @@ const HELP = `ghc — GitHub issue/PR 内容契约
                                               新建现场包暂存区（调查时用）
   ghc scene commit <name> <path>... [--json]  把调查用到的文件/目录存入暂存区（同仓库同路径后者覆盖）
   ghc scene publish <name> [--json]           发布到公开 Silo bucket，输出要写进 issue 头部的 现场包/Session 行
-  ghc template --scene <场景> | --role <角色> --scene <场景> | --shape <树形> | --no-code [--child] | --integration | --pr
+  ghc template --scene <场景> | --role <角色> --scene <场景> | --shape <树形> | --no-code [--child] | --integration [--scene 基础设施] | --pr
                                               输出 issue 空模板，或普通 PR 正文模板（--pr，无证据要求）
   ghc issue create --repo <owner/repo> --title <t> --body-file <f> [--parent <owner/repo#N>] [--bug] [--json]
                                               校验草稿并通过 ghc 创建带 ghc 标签的 issue（指定 --parent 时挂载为 sub-issue；--bug 仅用于独立单仓 issue 并同时打 bug 标签）
@@ -58,6 +58,7 @@ const HELP = `ghc — GitHub issue/PR 内容契约
   ghc ev plan <issue> [--json]                列出该 issue 要采集的证据
   ghc ev run <issue> --result N[,M] --shows "<看点>" --operated "<真实操作自证>" --quote "<输出原文>"... [--face F] [--kind 改|新|删|保持] [--step S]
              [--artifacts DIR] [--checkout PATH]... [--timeout SEC] [--json] -- <command>
+  ghc ev run|attach <issue> --accept N …      为「## 服务验收」的一项单独采 accept 记录（替代 --result、--face、--kind、--step，其余参数相同）
   ghc ev attach <issue> --result N[,M] --shows "<看点>" --operated "<真实操作自证>" [--face F] [--kind 改|新|删|保持] [--step S] [--checkout PATH]... [--json] <image|dir>...
   ghc ev check <issue|中转 PR> [--checkout PATH] [--json]
                                               证据是否齐全（issue：对当前检出 HEAD；中转 PR：对其 HEAD）
@@ -118,9 +119,17 @@ function ensureMaxPositional(f: Flags, max: number, label: string): void {
   }
 }
 
+function acceptOf(f: Flags): number | null {
+  const v = one(f, "--accept");
+  if (v === null) return null;
+  const n = Number(v.trim());
+  if (!Number.isInteger(n) || n <= 0) throw new UsageError(`--accept ${v}：一条记录只采一项服务验收，写一个正整数编号`);
+  return n;
+}
+
 function resultsOf(f: Flags): number[] {
   const v = one(f, "--result");
-  if (v === null) throw new UsageError("缺少 --result");
+  if (v === null) return [];
   return v.split(",").map((x) => {
     const n = Number(x.trim());
     if (!Number.isInteger(n) || n <= 0) throw new UsageError(`--result ${v}：结果编号必须是正整数`);
@@ -128,12 +137,16 @@ function resultsOf(f: Flags): number[] {
   });
 }
 
-const CAPTURE_FLAGS = ["--result", "--face", "--kind", "--step", "--shows", "--operated", "--quote", "--checkout"];
+const CAPTURE_FLAGS = ["--result", "--accept", "--face", "--kind", "--step", "--shows", "--operated", "--quote", "--checkout"];
 
 function captureOptions(f: Flags) {
+  const results = resultsOf(f);
+  const accept = acceptOf(f);
+  if (results.length === 0 && accept === null) throw new UsageError("缺少 --result（预期结果）或 --accept（服务验收）");
   return {
     issue: parseRefArg(f.positional[0], "issue"),
-    results: resultsOf(f),
+    results,
+    accept,
     face: one(f, "--face"),
     kind: one(f, "--kind"),
     step: one(f, "--step"),
@@ -159,13 +172,14 @@ function templateSpec(f: Flags): TemplateSpec {
   const integration = f.bools.has("--integration");
   const plainPr = f.bools.has("--pr");
   const child = f.bools.has("--child");
-  const routes = [scene !== null || role !== null, shape !== null, noCode, integration, plainPr].filter(Boolean).length;
-  if (routes !== 1) throw new UsageError("template 只选一条路由：--scene [--role]、--shape、--no-code [--child]、--integration 或 --pr");
+  const infraIntegration = integration && role === null && scene === "基础设施";
+  const routes = [(scene !== null || role !== null) && !infraIntegration, shape !== null, noCode, integration, plainPr].filter(Boolean).length;
+  if (routes !== 1) throw new UsageError("template 只选一条路由：--scene [--role]、--shape、--no-code [--child]、--integration [--scene 基础设施] 或 --pr");
   if (child && !noCode) throw new UsageError("--child 只用于 --no-code：实现 child 用 --role");
   if (plainPr) return { kind: "plain-pr" };
   if (shape !== null) return { kind: "root", shape };
   if (noCode) return { kind: "no-code", child };
-  if (integration) return { kind: "integration" };
+  if (integration) return { kind: "integration", infra: infraIntegration };
   if (scene === null) throw new UsageError("template 缺少 --scene：child 也要选场景");
   return role === null ? { kind: "standalone", scene } : { kind: "child", role, scene };
 }
@@ -192,7 +206,7 @@ issue 的 --checkout 是现场包对比用的已有检出（可多个）；PR �
   ghc template --role <owner|跟随|迁移|发现> --scene <场景> [--json]
   ghc template --shape <根因扩散|外部变更|新能力|发现成组|追溯> [--json]
   ghc template --no-code [--child] [--json]
-  ghc template --integration [--json]
+  ghc template --integration [--scene 基础设施] [--json]
   ghc template --pr [--json]`,
   issue: `用法：
   ghc issue create --repo <owner/repo> --title <标题> --body-file <文件|-> [--parent <owner/repo#N>] [--bug] [--json]`,
@@ -206,15 +220,18 @@ issue 的 --checkout 是现场包对比用的已有检出（可多个）；PR �
   ghc ev plan <issue> [--json]
   ghc ev run <issue> --result N[,M] --shows "<看点>" --operated "<真实操作自证>" --quote "<输出原文>"... [--face F] [--kind 改|新|删|保持] [--step S] [--artifacts DIR] [--checkout PATH]... [--timeout SEC] [--json] -- <command>
   ghc ev attach <issue> --result N[,M] --shows "<看点>" --operated "<真实操作自证>" [--face F] [--kind 改|新|删|保持] [--step S] [--checkout PATH]... [--json] <image|dir>...
+  ghc ev run|attach <issue> --accept N …（服务验收，替代 --result、--face、--kind、--step）
   ghc ev check <issue|中转 PR> [--checkout PATH] [--json]
   ghc ev replay <issue|中转 PR> [--stale-only] [--checkout PATH] [--timeout SEC] [--json]
   ghc ev publish <中转 PR|总体验收 issue> [--json]`,
   "ev plan": `用法：ghc ev plan <issue> [--json]
-列出每条预期结果的类型、证明面、模板与步骤。`,
+列出每条预期结果的类型、证明面、模板与步骤，以及每项服务验收的采集命令。`,
   "ev run": `用法：ghc ev run <issue> --result N[,M] --shows "<看点>" --operated "<真实操作自证>" --quote "<输出原文>"... [--face F] [--kind 改|新|删|保持] [--step S] [--artifacts DIR] [--checkout PATH]... [--timeout SEC] [--json] -- <command>
-执行命令并保存证据记录；--operated 写明谁在哪个真实入口亲手做了什么、看到什么，以及这条记录里哪处能证明；--quote 必须原样出现在输出里，多结果类型不同时分开采集或显式 --kind。`,
+执行命令并保存证据记录；--operated 写明谁在哪个真实入口亲手做了什么、看到什么，以及这条记录里哪处能证明；--quote 必须原样出现在输出里，多结果类型不同时分开采集或显式 --kind。
+--accept N 代替 --result、--face、--kind、--step：在最近一次 apply 之后以使用者身份操作「## 服务验收」第 N 项的服务，每项单独一条记录。`,
   "ev attach": `用法：ghc ev attach <issue> --result N[,M] --shows "<看点>" --operated "<真实操作自证>" [--face F] [--kind 改|新|删|保持] [--step S] [--checkout PATH]... [--json] <image|dir>...
-把截图或媒体目录作为证据记录保存（gui 面常用 --step after）；--operated 写明谁在哪个真实入口亲手做了什么、看到什么，以及截图里哪处能证明。`,
+把截图或媒体目录作为证据记录保存（gui 面常用 --step after）；--operated 写明谁在哪个真实入口亲手做了什么、看到什么，以及截图里哪处能证明。
+--accept N 代替 --result、--face、--kind、--step：截图证明「## 服务验收」第 N 项，每项单独一条记录。`,
   "ev check": `用法：ghc ev check <issue|中转 PR> [--checkout PATH] [--json]
 检查证据是否齐全（issue 对当前检出 HEAD；中转 PR 对其 HEAD），逐条报告 linked / stale / invalid / missing。`,
   "ev replay": `用法：ghc ev replay <issue|中转 PR> [--stale-only] [--checkout PATH] [--timeout SEC] [--json]

@@ -5,7 +5,7 @@ import { readdir, rm, stat } from "node:fs/promises";
 import { extname, join, resolve } from "node:path";
 import { getIssue, hasGhcLabel, type IssueData } from "../github.ts";
 import { type Checkout, checkoutAt, fetchRefs, hasRef, headOf, isClean, treeOf } from "../git.ts";
-import { codeRepo, type IssueBody, parseIssue, type TypedOutcome } from "../issue.ts";
+import { type Acceptance, codeRepo, type IssueBody, parseIssue, type TypedOutcome } from "../issue.ts";
 import { type Face, IMAGE_TYPES, isFace, isKind, KINDS, type Kind } from "../model.ts";
 import { writeJson } from "../output.ts";
 import { localPatchIds, type PatchId } from "../patch.ts";
@@ -14,12 +14,27 @@ import { type Ref, type Repo, refKey, repoKey, sameRepo } from "../ref.ts";
 import { defaultStep, isStep, requirementFor, type Step } from "../requirements.ts";
 import { uploadAttachment } from "../upload.ts";
 import { baseRefFor, reportUnlabeledEvidenceSkip } from "./publish.ts";
-import { type Attachment, type CheckoutState, type Completion, type EvidenceRecord, missingQuotes, moveToFailedDir, newRecordDir, saveRecord } from "./record.ts";
+import {
+  type AcceptRecord,
+  type Attachment,
+  type CheckoutState,
+  type Completion,
+  type EvidenceRecord,
+  isAcceptRecord,
+  missingQuotes,
+  moveToFailedDir,
+  newRecordDir,
+  recordStep,
+  recordSubject,
+  type ResultRecord,
+  saveRecord,
+} from "./record.ts";
 import { scanSecrets } from "./secrets.ts";
 
 export type CaptureOptions = {
   readonly issue: Ref;
   readonly results: readonly number[];
+  readonly accept?: number | null;
   readonly face: string | null;
   readonly kind: string | null;
   readonly step: string | null;
@@ -29,18 +44,32 @@ export type CaptureOptions = {
   readonly checkouts: readonly string[];
 };
 
+type Subject =
+  | { readonly of: "results"; readonly outcomes: readonly TypedOutcome[]; readonly face: Face; readonly kind: Kind; readonly step: Step }
+  | { readonly of: "acceptance"; readonly acceptance: Acceptance };
+
 type Target = {
   readonly body: IssueBody & { kind: "standard" | "integration" };
-  readonly outcomes: readonly TypedOutcome[];
-  readonly face: Face;
-  readonly kind: Kind;
-  readonly step: Step;
+  readonly subject: Subject;
   readonly shows: string;
   readonly operated: string;
   /** The transit root whose transit branch is the target base; null for an independent or integration issue. */
   readonly root: Ref | null;
   readonly expectedRepo: Repo | null;
 };
+
+const recordFields = (s: Subject): Pick<ResultRecord, "results" | "face" | "kind" | "step"> | Pick<AcceptRecord, "acceptance"> =>
+  s.of === "acceptance"
+    ? { acceptance: { id: s.acceptance.id, digest: s.acceptance.digest } }
+    : { results: s.outcomes.map((x) => ({ id: x.id, digest: x.digest })), face: s.face, kind: s.kind, step: s.step };
+
+const targetFields = (issue: Ref, s: Subject) => ({
+  kind: "issue" as const,
+  ref: refKey(issue),
+  ...(s.of === "acceptance"
+    ? { accept: s.acceptance.id, service: s.acceptance.service }
+    : { results: s.outcomes.map((x) => x.id), face: s.face, evidenceKind: s.kind, step: s.step }),
+});
 
 const stepsText = (face: Face): string => requirementFor(face).steps.map((s) => s.step).join(" → ");
 
@@ -60,18 +89,38 @@ async function resolveTarget(o: CaptureOptions, issueData: IssueData): Promise<T
     });
   }
   if (body.kind === "no-code") throw new UsageError(`${refKey(o.issue)} 是无代码变更 issue，不采集运行证据`);
-  if (o.results.length === 0) throw new UsageError("--result 至少给一个结果编号");
-  const outcomes = o.results.map((n) => {
-    const r = body.outcomes.find((x) => x.id === n);
-    if (r === undefined) throw new UsageError(`${refKey(o.issue)} 没有结果 ${n}`);
-    return r;
-  });
   const shows = o.shows?.trim() ?? "";
   if (shows === "") throw new UsageError("缺少 --shows：用一句话写明 reviewer 能从这条证据里看出什么");
   const operated = o.operated?.trim() ?? "";
   if (operated === "") {
     throw new UsageError("缺少 --operated：提出者自证这是真实操作，写明谁在哪个真实入口亲手做了什么、看到什么，以及这条记录里哪一处能证明");
   }
+  const accept = o.accept ?? null;
+  const subject = accept === null ? resultSubject(o, body) : acceptanceSubject(o, body, accept);
+  const root = body.kind === "integration" ? null : issueData.parent;
+  const expectedRepo = body.kind === "integration" ? null : codeRepo(issueData.body, o.issue.repo);
+  return { body, subject, shows, operated, root, expectedRepo };
+}
+
+function acceptanceSubject(o: CaptureOptions, body: Target["body"], accept: number): Subject {
+  if (o.results.length > 0 || o.face !== null || o.kind !== null || o.step !== null) {
+    throw new UsageError("--accept 单独采一项服务验收，不与 --result、--face、--kind、--step 同用");
+  }
+  const acceptance = body.acceptances.find((x) => x.id === accept);
+  if (acceptance === undefined) {
+    const known = body.acceptances.map((x) => `验收 ${x.id}（${x.service}）`).join("、");
+    throw new UsageError(`${refKey(o.issue)} 没有验收 ${accept}；${known === "" ? "它的正文没有「## 服务验收」条目" : `现有：${known}`}`);
+  }
+  return { of: "acceptance", acceptance };
+}
+
+function resultSubject(o: CaptureOptions, body: Target["body"]): Subject {
+  if (o.results.length === 0) throw new UsageError("--result 至少给一个结果编号");
+  const outcomes = o.results.map((n) => {
+    const r = body.outcomes.find((x) => x.id === n);
+    if (r === undefined) throw new UsageError(`${refKey(o.issue)} 没有结果 ${n}`);
+    return r;
+  });
   if (body.scope.faces.length === 0) {
     throw new UsageError(`${refKey(o.issue)} 的「## 影响范围」没有声明任何有效面`, {
       nextSteps: [`修复 issue 正文后运行 ghc lint ${refKey(o.issue)}`],
@@ -110,9 +159,7 @@ async function resolveTarget(o: CaptureOptions, issueData: IssueData): Promise<T
   if (!requirementFor(face).steps.some((s) => s.step === step)) {
     throw new UsageError(`${face} 面的 [${kind}] 结果不需要步骤 ${step}；需要：${stepsText(face)}`);
   }
-  const root = body.kind === "integration" ? null : issueData.parent;
-  const expectedRepo = body.kind === "integration" ? null : codeRepo(issueData.body, o.issue.repo);
-  return { body, outcomes, face, kind, step, shows, operated, root, expectedRepo };
+  return { of: "results", outcomes, face, kind, step };
 }
 
 type Opened = { readonly co: Checkout; readonly head: string };
@@ -250,7 +297,8 @@ async function snapshot(dir: string | null): Promise<{ files: Map<string, number
   return { files: m, warning: null };
 }
 
-const label = (r: EvidenceRecord): string => `结果 ${r.results.map((x) => x.id).join("、")} [${r.kind}] ${r.face} ${r.step}`;
+const label = (r: EvidenceRecord): string =>
+  isAcceptRecord(r) ? `${recordSubject(r)} ${recordStep(r)}` : `${recordSubject(r)} [${r.kind}] ${r.face} ${r.step}`;
 const checkoutSummary = (cs: readonly CheckoutState[]): string =>
   cs.map((c) => `${c.repo}@${c.head.slice(0, 7)}${c.patchId === null ? "" : ` (patch ${c.patchId.slice(0, 7)})`}`).join(", ");
 
@@ -478,7 +526,7 @@ export async function evRun(o: RunOptions, deps: CaptureDeps = LIVE_CAPTURE): Pr
         ok: false,
         command: "ev run",
         status: "fail",
-        target: { kind: "issue", ref: refKey(o.issue), results: o.results, face: t.face, evidenceKind: t.kind, step: t.step },
+        target: targetFields(o.issue, t.subject),
         summary,
         reasons,
         warnings: [...new Set(warnings)],
@@ -528,10 +576,7 @@ export async function evRun(o: RunOptions, deps: CaptureDeps = LIVE_CAPTURE): Pr
   const record: EvidenceRecord = {
     id,
     issue: refKey(o.issue),
-    results: t.outcomes.map((x) => ({ id: x.id, digest: x.digest })),
-    face: t.face,
-    kind: t.kind,
-    step: t.step,
+    ...recordFields(t.subject),
     shows: t.shows,
     operated: t.operated,
     capture: { kind: "run", command, shell, cwd, completion, stdoutLines, stderrLines, quotes: o.quotes },
@@ -552,7 +597,7 @@ export async function evRun(o: RunOptions, deps: CaptureDeps = LIVE_CAPTURE): Pr
       ok: true,
       command: "ev run",
       status: warnings.length > 0 ? "warn" : "pass",
-      target: { kind: "issue", ref: refKey(o.issue), results: o.results, face: t.face, evidenceKind: t.kind, step: t.step },
+      target: targetFields(o.issue, t.subject),
       summary,
       reasons,
       warnings: [...new Set(warnings)],
@@ -612,10 +657,7 @@ export async function evAttach(o: AttachOptions, deps: CaptureDeps = LIVE_CAPTUR
   const record: EvidenceRecord = {
     id,
     issue: refKey(o.issue),
-    results: t.outcomes.map((x) => ({ id: x.id, digest: x.digest })),
-    face: t.face,
-    kind: t.kind,
-    step: t.step,
+    ...recordFields(t.subject),
     shows: t.shows,
     operated: t.operated,
     capture: { kind: "attach" },
@@ -632,7 +674,7 @@ export async function evAttach(o: AttachOptions, deps: CaptureDeps = LIVE_CAPTUR
       ok: true,
       command: "ev attach",
       status: uniqueWarnings.length > 0 ? "warn" : "pass",
-      target: { kind: "issue", ref: refKey(o.issue), results: o.results, face: t.face, evidenceKind: t.kind, step: t.step },
+      target: targetFields(o.issue, t.subject),
       summary,
       reasons: [],
       warnings: uniqueWarnings,

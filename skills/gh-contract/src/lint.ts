@@ -33,7 +33,10 @@ export function printDiagnostics(d: readonly Diagnostic[]): number {
 
 const prefixed = (prefix: string, d: readonly Diagnostic[]): Diagnostic[] => d.map((x) => ({ ...x, where: `${prefix} ${x.where}` }));
 
-type Node = { readonly ref: Ref; readonly repo: Repo; readonly label: string; readonly text: string };
+type Node = { readonly ref: Ref; readonly repo: Repo; readonly label: string; readonly text: string; readonly draft?: boolean };
+
+const acceptanceNote = (body: Extract<IssueBody, { kind: "standard" | "integration" }>): string[] =>
+  body.acceptances.length === 0 ? [] : [`服务验收 (${body.acceptances.length} 项)`];
 
 function summarizeText(node: Node, hasParent: boolean, isRoot: boolean): LintSummary {
   if (isRoot) {
@@ -41,17 +44,17 @@ function summarizeText(node: Node, hasParent: boolean, isRoot: boolean): LintSum
     const checked = parsed.value === null ? ["头部「树形：」"] : [`树形 ${parsed.value.shape}`, "头部", "段落", "现场观察", "范围不引用 child 编号"];
     return { kind: "issue", ref: node.label, subkind: "root", checked, diagnostics: [...parsed.diagnostics] };
   }
-  const parsed = parseIssue(node.text, { repo: node.repo, hasParent });
+  const parsed = parseIssue(node.text, { repo: node.repo, hasParent, draft: node.draft });
   const kind = parsed.value?.kind ?? issueKindOf(parseDoc(node.text)).kind;
   const role = roleOf(node.text);
   const position = hasParent ? `child${role === null ? "" : ` ${role}`}` : "独立";
   const checked =
     parsed.value?.kind === "standard"
-      ? [`${position}`, "头部与段落", "现场观察", `预期结果 (${parsed.value.outcomes.length} 条)`, `影响范围 (${parsed.value.scope.faces.join(", ")})`, `测试形态 (${parsed.value.form})`]
+      ? [`${position}`, "头部与段落", "现场观察", `预期结果 (${parsed.value.outcomes.length} 条)`, `影响范围 (${parsed.value.scope.faces.join(", ")})`, `测试形态 (${parsed.value.form})`, ...acceptanceNote(parsed.value)]
       : parsed.value?.kind === "no-code"
         ? [`${position}`, "头部与段落", "现场观察", `预期结果 (${parsed.value.outcomes.length} 条)`, `范围 (${parsed.value.paths.length} 个路径)`]
         : parsed.value?.kind === "integration"
-          ? ["头部与段落", `组合对象 (${parsed.value.composed.length})`, `影响范围 (${parsed.value.scope.faces.join(", ")})`, `预期结果 (${parsed.value.outcomes.length} 条)`, "依赖关系"]
+          ? ["头部与段落", `组合对象 (${parsed.value.composed.length})`, `影响范围 (${parsed.value.scope.faces.join(", ")})`, `预期结果 (${parsed.value.outcomes.length} 条)`, ...acceptanceNote(parsed.value), "依赖关系"]
           : ["头部与段落", "正文解析"];
   return { kind: "issue", ref: node.label, subkind: kind, checked, diagnostics: [...parsed.diagnostics] };
 }
@@ -156,7 +159,7 @@ export async function summarizePr(ref: Ref, deps: PrLintDeps = LIVE_PR): Promise
   if (parsed.value === null) {
     const inferredKind = issueKindOf(parseDoc(issue.body)).kind;
     if (inferredKind === "standard" || inferredKind === "no-code") {
-      d.push(...checkBody(pr, { kind: inferredKind, outcomes: [], scope: { faces: [], packReason: null }, form: "e2e", contractRefs: [], deps: { dependsOn: [] }, paths: [] } as IssueBody));
+      d.push(...checkBody(pr, { kind: inferredKind, outcomes: [], acceptances: [], scope: { faces: [], packReason: null }, form: "e2e", contractRefs: [], deps: { dependsOn: [] }, paths: [] } as IssueBody));
       checked.push("PR 正文段落（issue 正文有错误，按推断类型检查）");
     }
     d.push(err(refKey(issue.ref), "交付的 issue 正文不合契约，先修 issue（ghc lint 该 issue）"));
@@ -184,7 +187,7 @@ export function checkTree(root: Node, nodes: readonly Node[], name: (r: Ref) => 
   if (shape === "追溯") return { checked: [...checked, "追溯树只检查树根"], diagnostics: d };
   const children: Child[] = [];
   for (const node of nodes) {
-    const p = parseIssue(node.text, { repo: node.repo, hasParent: true });
+    const p = parseIssue(node.text, { repo: node.repo, hasParent: true, draft: node.draft });
     children.push({ node, body: p.value });
     d.push(...prefixed(node.label, p.diagnostics));
   }
@@ -342,7 +345,7 @@ export async function summarizeDraftFile(path: string, repo: Repo, child: boolea
   const label = basename(abs);
   const ph = withPlaceholders([await readDraft(abs)], []);
   const text = ph.texts[0] as string;
-  const res = summarizeText({ ref: draftRef(0), repo, label, text }, child, isRootText(text));
+  const res = summarizeText({ ref: draftRef(0), repo, label, text, draft: true }, child, isRootText(text));
   return { ...res, diagnostics: restored(res.diagnostics, ph.restore).map((x) => ({ ...x, where: x.where.startsWith(label) ? x.where : `${label} ${x.where}` })) };
 }
 
@@ -356,7 +359,7 @@ export async function summarizeDraftDir(dir: string, repo: Repo): Promise<LintSu
   const names = ["root", ...childFiles.map((f) => f.replace(/\.md$/, ""))];
   const raw = await Promise.all(["root.md", ...childFiles].map((f) => readDraft(join(abs, f))));
   const ph = withPlaceholders(raw, names);
-  const nodes: Node[] = ph.texts.map((text, i) => ({ ref: draftRef(i + 1), repo, label: i === 0 ? "root.md" : (childFiles[i - 1] as string), text }));
+  const nodes: Node[] = ph.texts.map((text, i) => ({ ref: draftRef(i + 1), repo, label: i === 0 ? "root.md" : (childFiles[i - 1] as string), text, draft: true }));
   const res = checkTree(nodes[0] as Node, nodes.slice(1), ph.name);
   return { kind: "tree", ref: `${dir}（草稿，repo ${repo.owner}/${repo.name}）`, subkind: "draft-tree", checked: res.checked, diagnostics: restored(res.diagnostics, ph.restore) };
 }

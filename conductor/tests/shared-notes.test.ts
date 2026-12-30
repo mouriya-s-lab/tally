@@ -13,7 +13,6 @@ import {
 	type SharedNote,
 	sharedNotesComments,
 	sharedNotesPath,
-	unpublishedNotesPath,
 	visibleNotes,
 } from "../src/runtime/shared-notes.ts";
 import { agendaDir, agendaIdForRef, saveAgendaState } from "../src/runtime/store.ts";
@@ -77,7 +76,7 @@ describe("shared notes", () => {
 		for (let i = 0; i < 40; i += 1) expect(comments.filter((comment) => comment.includes(`n${i}-`))).toHaveLength(1);
 	});
 
-	test("publishing removes the local notes so a second pass posts nothing, and a failed post keeps the summary on disk", async () => {
+	test("publishing removes the local notes so a second pass posts nothing, and a failed post drops them and reports why", async () => {
 		const dataDir = dataDirFor("publish");
 		const posted: string[] = [];
 		const post = async (_root: unknown, body: string) => posted.push(body);
@@ -96,7 +95,6 @@ describe("shared notes", () => {
 			},
 		});
 		expect(failure).toContain("HTTP 502");
-		expect(await Bun.file(unpublishedNotesPath(dataDir, "b")).text()).toContain("use port 9090");
 		expect(existsSync(sharedNotesPath(dataDir, "b"))).toBe(false);
 	});
 

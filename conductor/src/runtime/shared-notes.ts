@@ -1,4 +1,4 @@
-import { appendFile, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, readFile, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { type Ref, refKey, scanSecrets } from "../../../skills/gh-contract/src/contract/index.ts";
 import { type Millis, type Result, SEAT_ROLES, type SeatRole } from "../domain/types.ts";
@@ -18,10 +18,6 @@ const COMMENT_HEADER = "<!-- tally-shared-notes -->\n## 席位共享信息汇总
 
 export function sharedNotesPath(dataDir: string, agendaId: string): string {
 	return join(agendaDir(dataDir, agendaId), "shared-notes.jsonl");
-}
-
-export function unpublishedNotesPath(dataDir: string, agendaId: string): string {
-	return join(dataDir, "shared-notes", `${agendaId}.md`);
 }
 
 export function visibleNotes(notes: readonly SharedNote[], role: SeatRole): readonly SharedNote[] {
@@ -111,19 +107,13 @@ export async function publishSharedNotes(options: {
 	readonly post: (root: Ref, body: string) => Promise<unknown>;
 }): Promise<string | null> {
 	const { dataDir, agendaId, root, post } = options;
-	const pending = [...sharedNotesComments(await readSharedNotes(dataDir, agendaId))];
-	if (pending.length === 0) return null;
+	const comments = sharedNotesComments(await readSharedNotes(dataDir, agendaId));
+	if (comments.length === 0) return null;
 	let failure: string | null = null;
 	try {
-		while (pending.length > 0) {
-			await post(root, pending[0]!);
-			pending.shift();
-		}
+		for (const comment of comments) await post(root, comment);
 	} catch (error) {
-		const path = unpublishedNotesPath(dataDir, agendaId);
-		await mkdir(dirname(path), { recursive: true, mode: 0o700 });
-		await writeFile(path, `${pending.join("\n\n")}\n`, { mode: 0o600 });
-		failure = `席位共享信息没有发布到 ${refKey(root)}（${error instanceof Error ? error.message : String(error)}），已保存在 ${path}`;
+		failure = `席位共享信息没有全部发布到 ${refKey(root)}，未发布的内容已丢弃：${error instanceof Error ? error.message : String(error)}`;
 	}
 	await rm(sharedNotesPath(dataDir, agendaId), { force: true });
 	return failure;

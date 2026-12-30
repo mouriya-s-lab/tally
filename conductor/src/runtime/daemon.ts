@@ -3267,12 +3267,12 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 			return next;
 		};
 
-		const claimStallMs = (basePolicy.queueWaitStallTimeoutSeconds ?? 7200) * 1000;
-		const claimStalled = ({ since }: ClaimWait): boolean => now() - since >= claimStallMs;
+		const claimRecheckMs = (basePolicy.queueWaitStallTimeoutSeconds ?? 7200) * 1000;
 
 		const noteHolder = async (claim: Claim): Promise<ClaimWait> => {
 			if (state.heldBy?.id === claim.id) return state.heldBy;
-			const heldBy: ClaimWait = { id: claim.id, holder: describeClaim(claim), since: now() };
+			const at = now();
+			const heldBy: ClaimWait = { id: claim.id, holder: describeClaim(claim), since: at, checkAt: at };
 			state = { ...state, heldBy };
 			await persist(state);
 			await emit("claim_held", heldBy.holder, rootKey);
@@ -3302,14 +3302,14 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 				reloadGraphNextTick = true;
 				if (direction.targetKey === graphKey(rootKey)) {
 					graphUnverified = true;
-					if (state.heldBy !== undefined) state = { ...state, heldBy: { ...state.heldBy, since: now() } };
+					if (state.heldBy !== undefined) state = { ...state, heldBy: { ...state.heldBy, checkAt: now() + claimRecheckMs } };
 				}
 				if (!(direction.targetKey in state.items)) dirtyTransit = true;
 			}
 			if (reloadGraphNextTick) needGraphReload = true;
 			reloadGraphNextTick = false;
 			if (state.heldBy !== undefined && !options.once) await recheckHolder();
-			if (state.heldBy !== undefined && !options.once && !claimStalled(state.heldBy)) {
+			if (state.heldBy !== undefined && !options.once && now() < state.heldBy.checkAt) {
 				await Promise.race([wakeup.promise, Bun.sleep(basePolicy.recomputeIntervalSeconds * 1000)]);
 				continue;
 			}
@@ -3334,11 +3334,12 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 						ownsClaim = outcome.kind === "acquired" || outcome.kind === "already";
 						if (outcome.kind === "acquired") await emit("claim_acquired", describeClaim(outcome.claim), loadedGraph.rootKey);
 						if (outcome.kind === "held") {
-							if (!claimStalled(await noteHolder(outcome.claim))) {
+							const { checkAt } = await noteHolder(outcome.claim);
+							if (now() < checkAt) {
 								reloadGraphNextTick = true;
 								continue;
 							}
-							claimErrors.push(`中转根仍被占用，已等待超过 ${claimStallMs / 1000} 秒：${describeClaim(outcome.claim)}`);
+							claimErrors.push(`中转根由他人持有，需要核实持有者是否仍在工作：${describeClaim(outcome.claim)}`);
 						}
 						if (outcome.kind === "changed") throw new Error(`claim on ${rootKey} changed while acquiring it`);
 					}

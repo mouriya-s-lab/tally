@@ -412,26 +412,32 @@ describe("a root that somebody else holds", () => {
 			...over,
 		});
 
-	test("is waited for without any seat, and work starts by itself once the holder releases it", async () => {
-		let checks = 0;
+	test("is waited for without another lead round once the lead found the holder working, and work starts by itself after the release", async () => {
+		let checksAfterDecision: number | null = null;
+		let leadRounds = 0;
+		const current = (): Claim | null => (checksAfterDecision === null || checksAfterDecision < 5 ? claim : null);
 		const result = await run(
 			"held-released",
-			heldPort(() => (checks < 3 ? claim : null), {
+			heldPort(current, {
 				readClaim: async () => {
-					checks += 1;
-					return checks < 3 ? claim : null;
+					if (checksAfterDecision !== null) checksAfterDecision += 1;
+					return current();
 				},
 			}),
-			host(async () => {
-				throw new Error("no seat is needed");
+			host(async (req) => {
+				leadRounds += 1;
+				const outcome = await decideAll("the holder pushed two minutes ago")(req);
+				checksAfterDecision = 0;
+				return outcome;
 			}),
 		);
 		expect(result.state.status).toBe("completed");
+		expect(leadRounds).toBe(1);
 		expect(result.kinds.filter((k) => k === "claim_held")).toHaveLength(1);
-		expect(result.kinds).not.toContain("problem_opened");
+		expect(result.kinds).not.toContain("claim_taken_over");
 	});
 
-	test("goes to the lead after the wait limit, and is taken over when the lead found that the holder ended", async () => {
+	test("goes to the lead at once, and is taken over when the lead found that the holder ended", async () => {
 		let current: Claim | null = claim;
 		const taken: string[] = [];
 		const seat: Seat = async (req) => {
@@ -456,20 +462,20 @@ describe("a root that somebody else holds", () => {
 				},
 			}),
 			host(seat),
-			spec.ref,
-			{ ...policy, queueWaitStallTimeoutSeconds: 0 },
 		);
 		expect(result.state.status).toBe("completed");
 		expect(taken).toEqual([claim.id]);
 	});
 
-	test("is waited for again when the lead found that the holder still works", async () => {
+	test("goes to the lead again when the holder still has it after the wait limit", async () => {
 		let current: Claim | null = claim;
+		let leadRounds = 0;
 		const seat: Seat = async (req) => {
+			leadRounds += 1;
 			const refused = await req.onDirect!({ target: spec.key, instruction: "x", waitFor: [], takeOverClaim: true });
 			expect(refused.ok).toBe(false);
 			const outcome = await decideAll("the holder pushed two minutes ago")(req);
-			current = null;
+			if (leadRounds === 2) current = null;
 			return outcome;
 		};
 		const result = await run(
@@ -480,6 +486,7 @@ describe("a root that somebody else holds", () => {
 			{ ...policy, queueWaitStallTimeoutSeconds: 0 },
 		);
 		expect(result.state.status).toBe("completed");
+		expect(leadRounds).toBe(2);
 		expect(result.kinds).not.toContain("claim_taken_over");
 	});
 });

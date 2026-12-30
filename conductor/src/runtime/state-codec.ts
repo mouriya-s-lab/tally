@@ -354,7 +354,12 @@ function lead(v: unknown, path: string): LeadRecord {
 
 function claimWait(v: unknown, path: string): ClaimWait {
 	const r = rec(v, path);
-	return { id: str(r.id, `${path}.id`), holder: str(r.holder, `${path}.holder`), since: int(r.since, `${path}.since`) };
+	return {
+		id: str(r.id, `${path}.id`),
+		holder: str(r.holder, `${path}.holder`),
+		since: int(r.since, `${path}.since`),
+		checkAt: int(r.checkAt, `${path}.checkAt`),
+	};
 }
 
 function seat(v: unknown, path: string): ActiveSeat {

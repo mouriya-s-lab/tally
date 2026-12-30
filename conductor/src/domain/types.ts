@@ -231,7 +231,7 @@ export type AgendaEventKind =
 
 export type AgendaStatus = "running" | "paused" | "completed" | "stopped" | "waiting_external_deps";
 
-export type ClaimWait = { readonly id: string; readonly holder: string; readonly since: Millis };
+export type ClaimWait = { readonly id: string; readonly holder: string; readonly since: Millis; readonly checkAt: Millis };
 
 export type AgendaState = {
 	readonly version: typeof AGENDA_STATE_VERSION;

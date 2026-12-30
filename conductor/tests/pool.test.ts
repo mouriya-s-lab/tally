@@ -398,19 +398,15 @@ describe("pool scheduling semantics", () => {
 			expect(r1.value.state.entries.find((e) => e.rootKey === "acme/app#2")?.lastReason).toContain("acme/app#1");
 
 			await rig.completeAndPurge(1);
+			closedIssues.add("acme/app#1");
 			const r2 = await reconcilePool({ dataDir, spawn: rig.spawn, pause: rig.pause, isIssueClosed });
 			expect(r2.ok).toBe(true);
-			expect(rig.spawned).toEqual(["acme/app#1", "acme/app#3"]);
-
-			closedIssues.add("acme/app#1");
-			const r3 = await reconcilePool({ dataDir, spawn: rig.spawn, pause: rig.pause, isIssueClosed });
-			expect(r3.ok).toBe(true);
 			expect(rig.spawned).toEqual(["acme/app#1", "acme/app#3", "acme/app#2"]);
 
 			await rig.completeAndPurge(3);
 			closedIssues.add("acme/app#3");
-			const r4 = await reconcilePool({ dataDir, spawn: rig.spawn, pause: rig.pause, isIssueClosed });
-			expect(r4.ok).toBe(true);
+			const r3 = await reconcilePool({ dataDir, spawn: rig.spawn, pause: rig.pause, isIssueClosed });
+			expect(r3.ok).toBe(true);
 			expect(rig.spawned).toEqual(["acme/app#1", "acme/app#3", "acme/app#2", "acme/app#4"]);
 		} finally {
 			await rig.cleanup();
@@ -1112,6 +1108,7 @@ for (;;) {
 		await setPoolMaxParallel({ dataDir, maxParallel: 2 });
 		await enqueuePoolEntry({ dataDir, reference: "acme/app#1", after: ["ext/repo#55"] });
 		await enqueuePoolEntry({ dataDir, reference: "acme/app#2" });
+		await saveAgendaState(dataDir, parkAgendaForExternalDeps(makeState(1), ["ext/repo#55"], "waiting", 200));
 		await saveAgendaState(dataDir, { ...makeState(2), status: "stopped" });
 
 		let clock = 1_000;
@@ -2809,6 +2806,42 @@ describe("pool dependency cycle detection and read-only resource peek", () => {
 			if (!tick3.ok) throw new Error(tick3.error);
 			expect(tick3.value.actions.filter((a) => a.kind === "dependency_cycle")).toEqual([]);
 			expect(tick3.value.actions.some((a) => a.kind === "started" && a.rootKey === "acme/app#2")).toBe(true);
+		} finally {
+			await rig.cleanup();
+		}
+	});
+
+	test("reconcilePool starts a queued tree whose open prerequisite nobody in the pool works on, once, and keeps waiting when a pooled tree owns it", async () => {
+		const dataDir = dir("unattended-prerequisite");
+		const rig = createFakeDaemonRig(dataDir);
+		const tick = async (isIssueClosed: (r: Ref) => Promise<boolean>) => {
+			const result = await reconcilePool({ dataDir, isIssueClosed, spawn: rig.spawn, pause: rig.pause, checkClosedRoots: false });
+			if (!result.ok) throw new Error(result.error);
+			return new Map(result.value.state.entries.map((e) => [e.rootKey, e]));
+		};
+		try {
+			await setPoolMaxParallel({ dataDir, maxParallel: 4 });
+			await enqueuePoolEntry({ dataDir, reference: "acme/app#1" });
+			await tick(async () => false);
+			await enqueuePoolEntry({ dataDir, reference: "acme/app#2", after: ["ext/repo#99"] });
+			await enqueuePoolEntry({ dataDir, reference: "acme/app#3", after: ["ext/repo#98"] });
+			await saveAgendaState(dataDir, makeState(1, { items: { "ext/repo#98": newItem("ext/repo#98", 100) } }));
+
+			const unreadable = await tick(async () => {
+				throw new Error("offline");
+			});
+			expect(unreadable.get("acme/app#2")?.status).toBe("queued");
+
+			const started = await tick(async () => false);
+			expect(started.get("acme/app#2")?.status).toBe("running");
+			expect(started.get("acme/app#3")?.lastReason).toBe("waiting on after: ext/repo#98");
+
+			await saveAgendaState(dataDir, parkAgendaForExternalDeps(makeState(2), ["ext/repo#99"], "waiting", 200));
+			await rig.active.get("acme/app#2")?.lock.release();
+			rig.active.delete("acme/app#2");
+			const parked = await tick(async () => false);
+			expect(parked.get("acme/app#2")?.status).toBe("waiting_external_deps");
+			expect(rig.spawned).toEqual(["acme/app#1", "acme/app#2"]);
 		} finally {
 			await rig.cleanup();
 		}

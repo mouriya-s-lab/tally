@@ -1994,6 +1994,9 @@ export async function reconcilePool(options: PoolReconcileOptions): Promise<Resu
 		}
 
 		const localActiveRootKeys = new Set(entries.map((e) => e.rootKey));
+		const attendedItemKeys = new Set(
+			[...agendaStates.values()].flatMap((s) => (s === null ? [] : Object.keys(s.items).map((key) => key.toLowerCase()))),
+		);
 		for (const tierPriority of [true, false]) {
 			const pausedCandidates = entries
 				.map((entry, idx) => ({ entry, idx }))
@@ -2122,7 +2125,9 @@ export async function reconcilePool(options: PoolReconcileOptions): Promise<Resu
 						waitingAfter.push(depKey);
 					}
 				}
-				if (waitingAfter.length > 0) {
+				const needsLead =
+					entry.status === "queued" && !afterError && waitingAfter.some((depKey) => !attendedItemKeys.has(depKey.toLowerCase()));
+				if (waitingAfter.length > 0 && !needsLead) {
 					const prefix = afterError ? "waiting on after (check pending)" : "waiting on after";
 					entries[idx] = updateEntry(entry, { lastReason: `${prefix}: ${waitingAfter.join(", ")}` }, ts);
 					continue;

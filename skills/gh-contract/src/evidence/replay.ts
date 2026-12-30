@@ -43,7 +43,6 @@ export function selectReplayCandidates(check: CheckResult, opts: { readonly stal
   const unpushed: { readonly localHead: string; readonly prHead: string }[] = [];
 
   for (const x of check.outcomes) {
-    if (x.proof.kind !== "records") continue;
     for (const s of x.proof.steps) {
       const st = s.status;
       if (st.kind === "linked") continue;

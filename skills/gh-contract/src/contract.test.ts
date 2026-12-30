@@ -974,7 +974,7 @@ describe("evidence check", () => {
     expect(textOut).toContain("r-wrong-step");
   });
 
-  test("local mode warns when checkout repo differs from issue codeRepo and clarifies deferred test checks", async () => {
+  test("local mode warns when checkout repo differs from issue codeRepo", async () => {
     const text = standard({
       faces: ["cli"],
       outcomes: ["- 结果 1 [新]：a"],
@@ -982,9 +982,7 @@ describe("evidence check", () => {
     });
     const { dir } = newRepo();
     const r = await checkLocal(dir, text, []);
-    expect(r.complete).toBe(true);
     expect(r.warnings.some((w) => w.includes("acme/app") && w.includes("acme/other"))).toBe(true);
-    expect(describeCheck(r)).toContain("延后到 PR 的 test 检查证明（deferred）");
   });
 
   test("ordered steps report orderProblem with record ids and renderPack includes it in outcome details", async () => {
@@ -1143,84 +1141,24 @@ describe("evidence check on a PR", () => {
   const checkPr = (text: string, checks: PrData["checks"], records: readonly EvidenceRecord[] = []): Promise<CheckResult> =>
     checkEvidence(issueData(text), standardBody(text), records, { kind: "pr", pr: prData({ checks }) }, { patch: P1, base: null });
 
-  test("test: success proves every testable result, so a PR with no records is complete", async () => {
-    const text = standard({ outcomes: ["- 结果 1 [新]：a", "- 结果 2 [改]：b"] });
-    const r = await checkPr(text, [{ name: "test", state: "success" }]);
-    expect(r.complete).toBe(true);
-    expect(r.outcomes.map((x) => x.proof)).toEqual([
-      { kind: "test", state: "success" },
-      { kind: "test", state: "success" },
-    ]);
-  });
-
-  test("without a test check the same PR needs records and is incomplete bare", async () => {
+  test("a green test check proves nothing: a testable result needs its own record", async () => {
     const text = standard({ outcomes: ["- 结果 1 [新]：a"] });
-    const r = await checkPr(text, []);
-    expect(r.complete).toBe(false);
-    expect(r.outcomes[0]?.proof).toEqual({
+    const bare = await checkPr(text, [{ name: "test", state: "success" }]);
+    expect(bare.complete).toBe(false);
+    expect(bare.outcomes[0]?.proof).toEqual({
       kind: "records",
       steps: [{ rule: { step: "run", needsImage: false }, status: { kind: "missing" } }],
       orderProblem: null,
     });
-    expect(r.unseenFaces).toEqual([]);
-  });
+    expect(bare.nextActions[0]).toContain("只运行该测试文件与用例的命令");
 
-  test("a pending or failing test check leaves the PR incomplete", async () => {
-    const text = standard({ outcomes: ["- 结果 1 [新]：a"] });
-    const pending = await checkPr(text, [{ name: "test", state: "pending" }]);
-    expect(pending.complete).toBe(false);
-    expect(pending.outcomes[0]?.proof).toEqual({ kind: "test", state: "pending" });
-    const failing = await checkPr(text, [{ name: "test", state: "failure" }]);
-    expect(failing.complete).toBe(false);
-    expect(failing.outcomes[0]?.proof).toEqual({ kind: "test", state: "failure" });
-  });
-
-  test("a mixed service and gui PR with test: success still needs a gui record", async () => {
-    const text = standard({ faces: ["service", "gui"], outcomes: ["- 结果 1 [新]：接口返回新字段", "- 结果 2 [新]：页面显示新字段"] });
-    const gui = standardBody(text).outcomes[1];
-    if (gui === undefined) throw new Error("no second outcome");
-    const record = recordFor(gui, {
-      face: "gui",
-      step: "after",
-      attachments: [{ source: "shot.png", url: "https://example.com/shot.png", contentType: "image/png", bytes: 10 }],
-    });
-    const without = await checkPr(text, [{ name: "test", state: "success" }]);
-    expect(without.outcomes.map((x) => x.proof.kind)).toEqual(["test", "test"]);
-    expect(without.unseenFaces).toEqual(["gui"]);
-    expect(without.complete).toBe(false);
-    const withRecord = await checkPr(text, [{ name: "test", state: "success" }], [record]);
-    expect(withRecord.outcomes.map((x) => [x.face, outcomeVerdict(x)])).toEqual([
-      ["service", "linked"],
-      ["gui", "linked"],
-    ]);
-    expect(withRecord.unseenFaces).toEqual([]);
-    expect(withRecord.complete).toBe(true);
+    const recorded = await checkPr(text, [], [recordFor(firstOutcome(standardBody(text)))]);
+    expect(recorded.complete).toBe(true);
   });
 });
 
-describe("evidence check for testable faces", () => {
-  test("a testable issue owes no records: the test check proves every result", async () => {
-    const text = standard({ outcomes: ["- 结果 1 [新]：a", "- 结果 2 [改]：b"] });
-    const { dir } = newRepo();
-    const r = await checkLocal(dir, text, []);
-    expect(r.complete).toBe(true);
-    expect(r.outcomes.map((x) => x.proof)).toEqual([
-      { kind: "test", state: "deferred" },
-      { kind: "test", state: "deferred" },
-    ]);
-    expect(r.unseenFaces).toEqual([]);
-  });
-
-  test("a pending or failing test check does not prove a testable result", () => {
-    const o = firstOutcome(standardBody(standard()));
-    const outcome = (state: "success" | "deferred" | "pending" | "failure"): OutcomeStatus => ({ outcome: o, face: "service", kind: o.kind, proof: { kind: "test", state } });
-    expect(outcomeVerdict(outcome("success"))).toBe("linked");
-    expect(outcomeVerdict(outcome("deferred"))).toBe("linked");
-    expect(outcomeVerdict(outcome("pending"))).toBe("invalid");
-    expect(outcomeVerdict(outcome("failure"))).toBe("invalid");
-  });
-
-  test("a mixed service and gui issue needs a gui record but no service records", async () => {
+describe("evidence check for mixed faces", () => {
+  test("a mixed service and gui issue needs records for both faces", async () => {
     const text = standard({ faces: ["service", "gui"], outcomes: ["- 结果 1 [新]：接口返回新字段", "- 结果 2 [新]：页面显示新字段"] });
     const { dir, first } = newRepo();
     const body = standardBody(text);
@@ -1232,11 +1170,16 @@ describe("evidence check for testable faces", () => {
       checkouts: [{ repo: "acme/app", path: dir, head: first, patchId: null, cleanBefore: true, cleanAfter: true }],
       attachments: [{ source: "shot.png", url: "https://example.com/shot.png", contentType: "image/png", bytes: 10 }],
     });
-    const r = await checkLocal(dir, text, [record]);
-    expect(r.outcomes.map((x) => [x.face, x.proof.kind, outcomeVerdict(x)])).toEqual([
-      ["service", "test", "linked"],
-      ["gui", "records", "linked"],
+    const guiOnly = await checkLocal(dir, text, [record]);
+    expect(guiOnly.outcomes.map((x) => [x.face, outcomeVerdict(x)])).toEqual([
+      ["service", "missing"],
+      ["gui", "linked"],
     ]);
+    expect(guiOnly.complete).toBe(false);
+
+    const service = (step: "request" | "log"): EvidenceRecord =>
+      recordFor(firstOutcome(body), { id: `r-${step}`, face: "service", step, checkouts: record.checkouts });
+    const r = await checkLocal(dir, text, [record, service("request"), service("log")]);
     expect(r.unseenFaces).toEqual([]);
     expect(r.complete).toBe(true);
   });
@@ -2321,10 +2264,11 @@ describe("transit status of a single issue root", () => {
     }
   });
 
-  test("a standard root whose results the transit PR's test check proves needs no pack", async () => {
-    const proven = setup({ text: CLI, merged: [7], pr: { checks: [{ name: "test", state: "success" }] } });
-    expect((await treeStatus(proven.root.ref, proven.deps)).problems).toEqual([]);
-    expect(proven.calls.checks).toBe(1);
+  test("a green test check on the transit PR does not replace the records of a testable root", async () => {
+    const bare = setup({ text: CLI, merged: [7], pr: { checks: [{ name: "test", state: "success" }] } });
+    const status = await treeStatus(bare.root.ref, bare.deps);
+    expect(status.blocking).toHaveLength(1);
+    expect(status.blocking[0]?.message).toContain("的证据在中转 PR 上不齐全");
   });
 
   test("a no-code root needs no evidence at all", async () => {
@@ -2351,7 +2295,7 @@ describe("transit status of a single issue root", () => {
   test("the transit repos start from the repo the root's code lives in", async () => {
     const text = standard({ faces: ["cli"], outcomes: ["- 结果 1 [新]：输出包含新字段"], context: ["- **Repo**: acme/lib", "- **Anchors**: `src/run.ts` 的 `run`"] });
     const s = setup({ text, merged: [7], pr: { ref: { repo: lib, number: 90 }, checks: [{ name: "test", state: "success" }] } });
-    const status = await treeStatus(s.root.ref, s.deps);
+    const status = await treeStatus(s.root.ref, s.deps, { deferEvidence: true });
     expect(status.problems).toEqual([]);
     expect(status.repos).toEqual([lib]);
     expect(status.treePrs).toEqual([{ repo: lib, pr: { repo: lib, number: 90 } }]);
@@ -2458,7 +2402,7 @@ describe("transit status of a single issue root", () => {
     const options = { pollSeconds: 20, timeoutSeconds: 60 };
 
     test("a single issue root without sub-issues lands its transit PR and waits for the root alone to read CLOSED", async () => {
-      const s = setup({ text: CLI, merged: [7], pr: { checks: [{ name: "test", state: "success" }] } });
+      const s = setup({ text: NO_CODE, merged: [7], pr: { checks: [{ name: "test", state: "success" }] } });
       const { calls, deps } = landHarness({ 7: ["OPEN", "CLOSED"] });
       expect(await landTreeDetailed(s.root.ref, options, deps, s.deps)).toEqual({ kind: "merged", landedPrs: [{ repo, number: 90 }] });
       expect(calls.merged).toEqual([`90@${HEAD}`]);
@@ -2468,7 +2412,7 @@ describe("transit status of a single issue root", () => {
 
     test("a single issue root with a sub-issue reads both back, and one that never closes fails the landing", async () => {
       const sub = subIssue(8);
-      const s = setup({ text: CLI, subs: [sub], merged: [7, 8], pr: { checks: [{ name: "test", state: "success" }] } });
+      const s = setup({ text: NO_CODE, subs: [sub], merged: [7, 8], pr: { checks: [{ name: "test", state: "success" }] } });
       const closing = landHarness({ 7: ["OPEN", "CLOSED"], 8: ["OPEN", "CLOSED"] });
       expect((await landTreeDetailed(s.root.ref, options, closing.deps, s.deps)).kind).toBe("merged");
       expect(closing.calls.reads).toEqual(["app#7", "app#8", "app#7", "app#8"]);
@@ -2479,7 +2423,7 @@ describe("transit status of a single issue root", () => {
     });
 
     test("a single issue root without a transit PR is not landed", async () => {
-      const s = setup({ text: CLI, merged: [7], pr: null });
+      const s = setup({ text: NO_CODE, merged: [7], pr: null });
       const { calls, deps } = landHarness({ 7: ["CLOSED"] });
       const outcome = await landTreeDetailed(s.root.ref, options, deps, s.deps);
       expect(outcome.kind).toBe("not_merge_ready");
@@ -2488,7 +2432,8 @@ describe("transit status of a single issue root", () => {
     });
 
     test("direct mode does not re-run evidence check after rebase and polls mergeable out of UNKNOWN", async () => {
-      const s = setup({ text: CLI, merged: [7], pr: { checks: [{ name: "test", state: "success" }] } });
+      const pack = await packComment(AGENT_CONFIG, { head: HEAD, patch: P1 });
+      const s = setup({ text: AGENT_CONFIG, merged: [7], pr: { ...GREEN, comments: [pack, evidenceVerdict(10, pack, "pass")] }, records: true });
       const baseHarness = landHarness({ 7: ["CLOSED"] });
       const mergeableStates: PrData["mergeable"][] = ["UNKNOWN", "MERGEABLE"];
       let mergeableCalls = 0;
@@ -2518,7 +2463,7 @@ describe("transit status of a single issue root", () => {
     });
 
     test("native merge queue enqueues, supports enqueueOnly, polls until merged, and handles eviction/closed/timeout", async () => {
-      const s = setup({ text: CLI, merged: [7], pr: { nodeId: "PR_90", checks: [{ name: "test", state: "success" }] } });
+      const s = setup({ text: NO_CODE, merged: [7], pr: { nodeId: "PR_90", checks: [{ name: "test", state: "success" }] } });
       const enqueued: string[] = [];
       const h1 = landHarness({ 7: ["CLOSED"] });
       const enqueueOnlyOutcome = await landTreeDetailed(
@@ -2636,7 +2581,7 @@ describe("transit status of a single issue root", () => {
 
     test("label merge queue swaps action-required to ready, supports enqueueOnly, polls until merged, and detects eviction", async () => {
       const s = setup({
-        text: CLI,
+        text: NO_CODE,
         merged: [7],
         pr: { labels: [MERGE_QUEUE_LABELS.actionRequired], checks: [{ name: "test", state: "success" }] },
       });
@@ -2735,7 +2680,7 @@ describe("transit status of a single issue root", () => {
 
     test("label merge queue commit removes preparing without blindly re-adding ready, and adds ready first if preparing stood alone", async () => {
       const sActive = setup({
-        text: CLI,
+        text: NO_CODE,
         merged: [7],
         pr: {
           labels: [GHC_LABEL, MERGE_QUEUE_LABELS.preparing, MERGE_QUEUE_LABELS.processing],
@@ -2768,7 +2713,7 @@ describe("transit status of a single issue root", () => {
       expect(hActive.calls.lines.join("")).toContain(`已提交事务（移除 ${MERGE_QUEUE_LABELS.preparing}）`);
 
       const sPreparingOnly = setup({
-        text: CLI,
+        text: NO_CODE,
         merged: [7],
         pr: {
           labels: [GHC_LABEL, MERGE_QUEUE_LABELS.preparing, MERGE_QUEUE_LABELS.actionRequired],
@@ -2806,7 +2751,7 @@ describe("transit status of a single issue root", () => {
 
     test("landTreeDetailed applies bug label before ready on single-repo bug roots without adding preparing", async () => {
       const sBug = setup({
-        text: CLI,
+        text: NO_CODE,
         merged: [7],
         rootOver: { labels: [GHC_LABEL, BUG_LABEL] },
         pr: {
@@ -2849,7 +2794,7 @@ describe("transit status of a single issue root", () => {
 
     test("landTreeDetailed refuses to remove preparing when prState detects headRefOid drift from concurrent rebase", async () => {
       const sDrifted = setup({
-        text: CLI,
+        text: NO_CODE,
         merged: [7],
         pr: {
           labels: [GHC_LABEL, MERGE_QUEUE_LABELS.preparing, MERGE_QUEUE_LABELS.processing],
@@ -3053,7 +2998,7 @@ describe("transit status of a single issue root", () => {
     });
 
     test("landTreeDetailed polls initial mergeable = UNKNOWN and retries treeStatus before failing", async () => {
-      const s = setup({ text: CLI, merged: [7], pr: { checks: [{ name: "test", state: "success" }] } });
+      const s = setup({ text: NO_CODE, merged: [7], pr: { checks: [{ name: "test", state: "success" }] } });
       let prReads = 0;
       const treeWithInitialUnknown: TreeDeps = {
         ...s.deps,
@@ -3877,7 +3822,6 @@ describe("evidence equivalence, secret shift-left and replay", () => {
         issue,
         modeKind: "local",
         complete: false,
-        testState: "deferred",
         recordsLoaded: 1,
         declaredFaces: ["agent-config"],
         expectedOutcomeCount: 1,

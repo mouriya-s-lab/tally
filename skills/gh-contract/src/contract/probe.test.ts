@@ -722,14 +722,12 @@ describe("assessTransit judges a transit from its items to the landing", () => {
         staleReason: { kind: "code_changed_replayable", fromHead: H1, toHead: H2, changedFiles: ["a.ts"] },
         record,
       }),
-      byTest: { kind: "test", state: "success" } satisfies Proof,
     };
   };
 
   const checkOf = (outcome: TypedOutcome, proof: Proof, over: Partial<CheckResult> = {}): CheckResult => ({
     issue: issueData(7),
     modeKind: "pr",
-    testState: "success",
     declaredFaces: ["cli"],
     expectedOutcomeCount: 1,
     skippedOutcomes: [],
@@ -986,13 +984,10 @@ describe("assessTransit judges a transit from its items to the landing", () => {
     expect(missing.res).toMatchObject({ kind: "needs_evidence", target: appPr, reasons: ["no record"], nextActions: ["ghc ev run"] });
   });
 
-  test("a standard root is ready once its results are proven: by the test check alone, or by a pack covering the current patch", async () => {
+  test("a standard root is ready once a reviewed pack covers the current patch", async () => {
     const outcome = outcomeOf(STANDARD);
     const proofs = proofsFor(outcome);
     const ready = { kind: "ready_to_land", treePrs: [{ repo, pr: appPr }], repos: [repo], openPrHeads: `acme/app@${H1}` } as const;
-
-    const byTest = await assess({ root: issueData(7, { body: STANDARD }), merged: [7], check: checkOf(outcome, proofs.byTest), pr: GREEN });
-    expect(byTest.res).toEqual(ready);
 
     const current = checkOf(outcome, proofs.linked);
     const pack = packComment(5, current);
@@ -1966,12 +1961,13 @@ describe("assessTransit judges a transit from its items to the landing", () => {
     });
     expect(needsEvidence.res.kind).toBe("needs_evidence");
 
-    const readyCheck = checkOf(outcome, proofs.byTest);
+    const readyCheck = checkOf(outcome, proofs.linked);
+    const readyPack = packComment(5, readyCheck);
     const readyToLand = await assess({
       root: bugRoot,
       merged: [7],
       queueMode: labelQueue,
-      pr: { labels: [GHC_LABEL, BUG_LABEL], ...GREEN },
+      pr: { labels: [GHC_LABEL, BUG_LABEL], ...GREEN, comments: [readyPack, evidenceVerdict(6, readyPack, "pass")] },
       check: readyCheck,
     });
     expect(readyToLand.res).toEqual({

@@ -1,13 +1,13 @@
 // Evidence completeness: for every expected result and every step it owes, is there a record valid for the current inputs?
 
-import { type Changes, type Check, type IssueData, mergeBaseRemote, type PrData } from "../github.ts";
+import { type Changes, type IssueData, mergeBaseRemote, type PrData } from "../github.ts";
 import { type Checkout, changedFiles, checkoutAt, commitSubjectsFromDefault, headOf, isAncestor, mergeBase, treeOf } from "../git.ts";
 import { codeRepo, type IssueBody, type TypedOutcome } from "../issue.ts";
 import { type Diagnostic, type Face, IMAGE_TYPES, type Kind, proofOf } from "../model.ts";
 import { localPatchIds, type PatchId, prPatchIds } from "../patch.ts";
 import { EnvError } from "../proc.ts";
 import { parseRef, parseRepo, type Repo, refKey, repoKey, sameRef, sameRepo } from "../ref.ts";
-import { requirementFor, type Step, type StepRule } from "../requirements.ts";
+import { captureText, requirementFor, type Step, type StepRule } from "../requirements.ts";
 import type { EvidenceRecord } from "./record.ts";
 
 export type Mode =
@@ -72,16 +72,11 @@ export type SkippedOutcome = {
   readonly reason: string;
 };
 
-/** The state of the PR's `test` check, the proof testable faces fall back to; a local check defers it to the PR. */
-export type TestState = "success" | "pending" | "failure" | "absent" | "deferred";
-
-export type Proof =
-  | {
-      readonly kind: "records";
-      readonly steps: readonly { readonly rule: StepRule; readonly status: StepStatus }[];
-      readonly orderProblem: string | null;
-    }
-  | { readonly kind: "test"; readonly state: "success" | "pending" | "failure" | "deferred" };
+export type Proof = {
+  readonly kind: "records";
+  readonly steps: readonly { readonly rule: StepRule; readonly status: StepStatus }[];
+  readonly orderProblem: string | null;
+};
 
 export type OutcomeStatus = {
   readonly outcome: TypedOutcome;
@@ -94,7 +89,6 @@ export type OutcomeStatus = {
 export type CheckResult = {
   readonly issue: IssueData;
   readonly modeKind: Mode["kind"];
-  readonly testState: TestState;
   readonly declaredFaces: readonly Face[];
   readonly expectedOutcomeCount: number;
   readonly skippedOutcomes: readonly SkippedOutcome[];
@@ -403,45 +397,14 @@ async function stepStatus(o: TypedOutcome, face: Face, kind: Kind, rule: StepRul
 
 const RANK: Record<StepStatus["kind"], number> = { missing: 3, invalid: 2, stale: 1, linked: 0 };
 
-/** The face the `test` check proves a result through: testable faces when its state can satisfy them. */
-type TestProof = "success" | "pending" | "failure" | "deferred" | "records";
-
-function testProofOf(face: Face, test: TestState, integration: boolean): TestProof {
-  if (integration) return "records";
-  switch (proofOf(face)) {
-    case "external":
-      return "records";
-    case "testable":
-      switch (test) {
-        case "success":
-          return "success";
-        case "deferred":
-          return "deferred";
-        case "pending":
-          return "pending";
-        case "failure":
-          return "failure";
-        case "absent":
-          return "records";
-      }
-  }
-}
-
-function testStateOf(checks: readonly Check[]): TestState {
-  const named = checks.filter((c) => c.name === "test");
-  if (named.length === 0) return "absent";
-  if (named.some((c) => c.state === "failure")) return "failure";
-  if (named.some((c) => c.state === "pending")) return "pending";
-  return "success";
-}
-
-function captureHint(issueRef: string, outcomeId: number, face: Face, kind: Kind, rule: StepRule, totalFaces: number, totalSteps: number): string {
+function captureHint(issueRef: string, outcomeId: number, face: Face, kind: Kind, rule: StepRule, totalFaces: number, totalSteps: number, integration: boolean): string {
+  const text = captureText(face, integration);
   const faceFlag = totalFaces > 1 ? ` --face ${face}` : "";
   const stepFlag = totalSteps > 1 ? ` --step ${rule.step}` : "";
-  const flags = `--result ${outcomeId}${faceFlag} --kind ${kind}${stepFlag} --shows "<reviewer 能看出什么>" --operated "<谁在哪个真实入口亲手做了什么、看到什么，记录里哪处能证明>"`;
+  const flags = `--result ${outcomeId}${faceFlag} --kind ${kind}${stepFlag} --shows "<reviewer 能看出什么>" --operated "${text.operated}"`;
   return rule.needsImage
     ? `ghc ev attach ${issueRef} ${flags} <真实会话截图>`
-    : `ghc ev run ${issueRef} ${flags} --quote "<输出里能看出结果的原文>" -- <经真实入口的观察>`;
+    : `ghc ev run ${issueRef} ${flags} --quote "${text.quote}" -- ${text.command}`;
 }
 
 export async function checkEvidence(
@@ -455,7 +418,6 @@ export async function checkEvidence(
   const expectedRepo = mode.kind === "integration" ? null : codeRepo(issue.body, issue.ref.repo);
   const a = await factsFor(mode, target, expectedRepo);
   const integration = mode.kind === "integration";
-  const test: TestState = integration ? "absent" : mode.kind === "pr" ? testStateOf(mode.pr.checks) : "deferred";
   const fallbackFace = body.scope.faces.find((f) => proofOf(f) === "testable") ?? body.scope.faces[0];
   const outcomes: OutcomeStatus[] = [];
   const skippedOutcomes: SkippedOutcome[] = [];
@@ -464,39 +426,22 @@ export async function checkEvidence(
   const nextActions: string[] = [];
   const issueRef = refKey(issue.ref);
 
-  if (test === "deferred" && body.scope.faces.some((f) => proofOf(f) === "testable")) {
-    warnings.push("当前为本地检查模式：可测试面结果暂按延后到 PR 的 test 检查计；若仓库未接入 test 检查，PR 阶段需补采运行证据");
-  }
-  if (mode.kind === "pr" && test === "absent" && body.scope.faces.some((f) => proofOf(f) === "testable")) {
-    warnings.push("PR 上未发现名为 test 的检查，可测试面回退为要求 ghc ev 记录");
-  }
-
   async function evaluateOutcome(o: TypedOutcome, face: Face, kind: Kind): Promise<OutcomeStatus> {
-    const testProof = testProofOf(face, test, integration);
-    switch (testProof) {
-      case "success":
-      case "deferred":
-      case "pending":
-      case "failure":
-        return { outcome: o, face, kind, proof: { kind: "test", state: testProof } };
-      case "records": {
-        const req = requirementFor(face);
-        const steps: { rule: StepRule; status: StepStatus }[] = [];
-        for (const rule of req.steps) steps.push({ rule, status: await stepStatus(o, face, kind, rule, records, mode, a) });
-        let orderProblem: string | null = null;
-        if (req.ordered) {
-          const linked = steps.flatMap((s) => (s.status.kind === "linked" ? [{ step: s.rule.step, at: s.status.record.startedAt, id: s.status.record.id }] : []));
-          for (let i = 1; i < linked.length; i++) {
-            const prev = linked[i - 1] as { step: string; at: string; id: string };
-            const cur = linked[i] as { step: string; at: string; id: string };
-            if (cur.at < prev.at) {
-              orderProblem ??= `${cur.step}（${cur.id} @ ${cur.at}）早于 ${prev.step}（${prev.id} @ ${prev.at}）`;
-            }
-          }
+    const req = requirementFor(face);
+    const steps: { rule: StepRule; status: StepStatus }[] = [];
+    for (const rule of req.steps) steps.push({ rule, status: await stepStatus(o, face, kind, rule, records, mode, a) });
+    let orderProblem: string | null = null;
+    if (req.ordered) {
+      const linked = steps.flatMap((s) => (s.status.kind === "linked" ? [{ step: s.rule.step, at: s.status.record.startedAt, id: s.status.record.id }] : []));
+      for (let i = 1; i < linked.length; i++) {
+        const prev = linked[i - 1] as { step: string; at: string; id: string };
+        const cur = linked[i] as { step: string; at: string; id: string };
+        if (cur.at < prev.at) {
+          orderProblem ??= `${cur.step}（${cur.id} @ ${cur.at}）早于 ${prev.step}（${prev.id} @ ${prev.at}）`;
         }
-        return { outcome: o, face, kind, proof: { kind: "records", steps, orderProblem } };
       }
     }
+    return { outcome: o, face, kind, proof: { kind: "records", steps, orderProblem } };
   }
 
   for (const o of body.outcomes) {
@@ -512,7 +457,6 @@ export async function checkEvidence(
 
   const coveredExtraFaces = new Set<Face>();
   for (const f of body.scope.faces) {
-    if (!(proofOf(f) === "external" || test === "absent")) continue;
     if (outcomes.some((x) => x.face === f)) continue;
     let reassigned = false;
     for (let i = 0; i < outcomes.length; i++) {
@@ -532,9 +476,7 @@ export async function checkEvidence(
     if (reassigned) coveredExtraFaces.delete(f);
   }
 
-  const unseenFaces = body.scope.faces.filter(
-    (f) => (proofOf(f) === "external" || test === "absent") && !outcomes.some((x) => x.face === f) && !coveredExtraFaces.has(f),
-  );
+  const unseenFaces = body.scope.faces.filter((f) => !outcomes.some((x) => x.face === f) && !coveredExtraFaces.has(f));
 
   if (body.outcomes.length === 0) {
     reasons.push(`${issueRef} 的「## 预期结果」为空或没有合法的结果条目`);
@@ -548,50 +490,36 @@ export async function checkEvidence(
   }
 
   for (const x of outcomes) {
-    switch (x.proof.kind) {
-      case "test":
-        if (x.proof.state === "pending") {
-          reasons.push(`结果 ${x.outcome.id}（${x.face}）：PR 的 test 检查仍在 pending，尚未证明`);
-          nextActions.push("等待 PR 的 test 检查完成");
-        } else if (x.proof.state === "failure") {
-          reasons.push(`结果 ${x.outcome.id}（${x.face}）：PR 的 test 检查失败（failure），未证明`);
-          nextActions.push("修复失败的测试并重新推送 PR");
+    const totalSteps = x.proof.steps.length;
+    for (const s of x.proof.steps) {
+      const st = s.status;
+      if (st.kind === "linked") {
+        if (st.record.checkouts.some((c) => !c.cleanAfter)) {
+          warnings.push(`结果 ${x.outcome.id} ${s.rule.step}（记录 ${st.record.id}）：命令运行后工作区有残留改动或 HEAD 发生变化（cleanAfter=false）`);
         }
-        break;
-      case "records": {
-        const totalSteps = x.proof.steps.length;
-        for (const s of x.proof.steps) {
-          const st = s.status;
-          if (st.kind === "linked") {
-            if (st.record.checkouts.some((c) => !c.cleanAfter)) {
-              warnings.push(`结果 ${x.outcome.id} ${s.rule.step}（记录 ${st.record.id}）：命令运行后工作区有残留改动或 HEAD 发生变化（cleanAfter=false）`);
-            }
-            continue;
-          }
-          if (st.kind === "missing") {
-            const missNote =
-              st.nearMisses !== undefined && st.nearMisses.length > 0
-                ? `（找到 ${st.nearMisses.length} 条不匹配记录：${st.nearMisses.map((m) => `${m.recordId}: ${m.mismatch}`).join("；")}）`
-                : "（没有任何候选记录）";
-            reasons.push(`结果 ${x.outcome.id}（${x.face} ${s.rule.step}）：缺失有效记录${missNote}`);
-            nextActions.push(captureHint(issueRef, x.outcome.id, x.face, x.kind, s.rule, body.scope.faces.length, totalSteps));
-          } else {
-            reasons.push(`结果 ${x.outcome.id}（${x.face} ${s.rule.step}）：记录 ${st.record.id} ${st.kind}（${st.reason}）`);
-            if (st.kind === "stale" && st.staleReason?.kind === "unpushed_local_head") {
-              nextActions.push("先执行 git push 推送本地最新提交，再重跑 ghc ev check");
-            } else if (st.kind === "stale" && st.staleReason?.kind === "code_changed_replayable") {
-              nextActions.push(`ghc ev replay ${issueRef} --stale-only`);
-            } else {
-              nextActions.push(captureHint(issueRef, x.outcome.id, x.face, x.kind, s.rule, body.scope.faces.length, totalSteps));
-            }
-          }
-        }
-        if (x.proof.orderProblem !== null) {
-          reasons.push(`结果 ${x.outcome.id}（${x.face}）步骤顺序错误：${x.proof.orderProblem}`);
-          nextActions.push(`按 ${requirementFor(x.face).steps.map((s) => s.step).join(" → ")} 的时间顺序重新采集结果 ${x.outcome.id}`);
-        }
-        break;
+        continue;
       }
+      if (st.kind === "missing") {
+        const missNote =
+          st.nearMisses !== undefined && st.nearMisses.length > 0
+            ? `（找到 ${st.nearMisses.length} 条不匹配记录：${st.nearMisses.map((m) => `${m.recordId}: ${m.mismatch}`).join("；")}）`
+            : "（没有任何候选记录）";
+        reasons.push(`结果 ${x.outcome.id}（${x.face} ${s.rule.step}）：缺失有效记录${missNote}`);
+        nextActions.push(captureHint(issueRef, x.outcome.id, x.face, x.kind, s.rule, body.scope.faces.length, totalSteps, integration));
+      } else {
+        reasons.push(`结果 ${x.outcome.id}（${x.face} ${s.rule.step}）：记录 ${st.record.id} ${st.kind}（${st.reason}）`);
+        if (st.kind === "stale" && st.staleReason?.kind === "unpushed_local_head") {
+          nextActions.push("先执行 git push 推送本地最新提交，再重跑 ghc ev check");
+        } else if (st.kind === "stale" && st.staleReason?.kind === "code_changed_replayable") {
+          nextActions.push(`ghc ev replay ${issueRef} --stale-only`);
+        } else {
+          nextActions.push(captureHint(issueRef, x.outcome.id, x.face, x.kind, s.rule, body.scope.faces.length, totalSteps, integration));
+        }
+      }
+    }
+    if (x.proof.orderProblem !== null) {
+      reasons.push(`结果 ${x.outcome.id}（${x.face}）步骤顺序错误：${x.proof.orderProblem}`);
+      nextActions.push(`按 ${requirementFor(x.face).steps.map((s) => s.step).join(" → ")} 的时间顺序重新采集结果 ${x.outcome.id}`);
     }
   }
 
@@ -601,7 +529,7 @@ export async function checkEvidence(
     const example =
       firstStep === undefined
         ? `用 --face ${f} 采集证据（参见 ghc ev plan ${issueRef}）`
-        : captureHint(issueRef, body.outcomes[0]?.id ?? 1, f, body.outcomes[0]?.kind ?? "新", firstStep, body.scope.faces.length, requirementFor(f).steps.length);
+        : captureHint(issueRef, body.outcomes[0]?.id ?? 1, f, body.outcomes[0]?.kind ?? "新", firstStep, body.scope.faces.length, requirementFor(f).steps.length, integration);
     nextActions.push(example);
   }
 
@@ -612,7 +540,6 @@ export async function checkEvidence(
   return {
     issue,
     modeKind: mode.kind,
-    testState: test,
     declaredFaces: body.scope.faces,
     expectedOutcomeCount: body.outcomes.length,
     skippedOutcomes,
@@ -633,28 +560,9 @@ export async function checkEvidence(
   };
 }
 
-/** Whether the `test` check's state proves a testable result. */
-export function proves(state: "success" | "deferred" | "pending" | "failure"): boolean {
-  switch (state) {
-    case "success":
-    case "deferred":
-      return true;
-    case "pending":
-    case "failure":
-      return false;
-  }
-}
-
-/** The verdict for one result: linked when records or the test check prove it. */
 export function outcomeVerdict(x: OutcomeStatus): StepStatus["kind"] {
-  switch (x.proof.kind) {
-    case "test":
-      return proves(x.proof.state) ? "linked" : "invalid";
-    case "records": {
-      const worst = x.proof.steps.reduce<StepStatus["kind"]>((acc, s) => (RANK[s.status.kind] > RANK[acc] ? s.status.kind : acc), "linked");
-      return x.proof.orderProblem !== null && worst === "linked" ? "invalid" : worst;
-    }
-  }
+  const worst = x.proof.steps.reduce<StepStatus["kind"]>((acc, s) => (RANK[s.status.kind] > RANK[acc] ? s.status.kind : acc), "linked");
+  return x.proof.orderProblem !== null && worst === "linked" ? "invalid" : worst;
 }
 
 /** How a result's evidence deviates from the issue's tag, for display. */
@@ -678,46 +586,27 @@ export function describe(r: CheckResult, opts?: DescribeOptions): string {
   const allWarnings = [...new Set([...(r.warnings ?? []), ...problemWarnings.map((p) => `${p.where}: ${p.message}`)])];
   const lines = [
     `${refKey(r.issue.ref)}：${verdict}（${linkedCount}/${expectedCount} 条结果齐全）`,
-    `  目标：mode=${r.modeKind ?? "unknown"} · 检出 ${headsText} · patch ${patchText} · base ${baseText} · 已加载记录 ${r.recordsLoaded ?? 0} 条 · test=${r.testState ?? "absent"}`,
+    `  目标：mode=${r.modeKind ?? "unknown"} · 检出 ${headsText} · patch ${patchText} · base ${baseText} · 已加载记录 ${r.recordsLoaded ?? 0} 条`,
   ];
   for (const w of allWarnings) lines.push(`  警告：${w}`);
   for (const x of r.outcomes) {
-    switch (x.proof.kind) {
-      case "test":
-        switch (x.proof.state) {
-          case "success":
-            lines.push(`  结果 ${x.outcome.id} ${kindNote(x)} ${x.face}: 由 PR 的 test 检查证明（success）`);
-            break;
-          case "deferred":
-            lines.push(`  结果 ${x.outcome.id} ${kindNote(x)} ${x.face}: 可测试面，延后到 PR 的 test 检查证明（deferred）`);
-            break;
-          case "pending":
-          case "failure":
-            lines.push(`  结果 ${x.outcome.id} ${kindNote(x)} ${x.face}: test 检查 ${x.proof.state}，未证明`);
-            break;
-        }
-        break;
-      case "records": {
-        for (const s of x.proof.steps) {
-          const st = s.status;
-          let detail: string;
-          if (st.kind === "linked") {
-            detail = `记录 ${st.record.id}`;
-          } else if (st.kind === "missing") {
-            detail =
-              st.nearMisses !== undefined && st.nearMisses.length > 0
-                ? `没有匹配记录；候选不匹配：${st.nearMisses.map((m) => `${m.recordId}(${m.mismatch})`).join("；")}`
-                : "没有记录";
-          } else {
-            const extra = st.otherFailures !== undefined && st.otherFailures.length > 0 ? `；另有失败：${st.otherFailures.join("；")}` : "";
-            detail = `记录 ${st.record.id}：${st.reason}${extra}`;
-          }
-          lines.push(`  结果 ${x.outcome.id} ${kindNote(x)} ${x.face} ${s.rule.step}: ${st.kind}（${detail}）`);
-        }
-        if (x.proof.orderProblem !== null) lines.push(`  结果 ${x.outcome.id} 顺序错误：${x.proof.orderProblem}`);
-        break;
+    for (const s of x.proof.steps) {
+      const st = s.status;
+      let detail: string;
+      if (st.kind === "linked") {
+        detail = `记录 ${st.record.id}`;
+      } else if (st.kind === "missing") {
+        detail =
+          st.nearMisses !== undefined && st.nearMisses.length > 0
+            ? `没有匹配记录；候选不匹配：${st.nearMisses.map((m) => `${m.recordId}(${m.mismatch})`).join("；")}`
+            : "没有记录";
+      } else {
+        const extra = st.otherFailures !== undefined && st.otherFailures.length > 0 ? `；另有失败：${st.otherFailures.join("；")}` : "";
+        detail = `记录 ${st.record.id}：${st.reason}${extra}`;
       }
+      lines.push(`  结果 ${x.outcome.id} ${kindNote(x)} ${x.face} ${s.rule.step}: ${st.kind}（${detail}）`);
     }
+    if (x.proof.orderProblem !== null) lines.push(`  结果 ${x.outcome.id} 顺序错误：${x.proof.orderProblem}`);
   }
   for (const sk of r.skippedOutcomes ?? []) lines.push(`  结果 ${sk.id}：未检查（${sk.reason}）`);
   for (const f of r.unseenFaces) lines.push(`  面 ${f}：没有任何结果经它观察（采集时用 --face ${f}）`);

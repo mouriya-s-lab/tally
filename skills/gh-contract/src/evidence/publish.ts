@@ -269,7 +269,6 @@ export async function evCheck(
       data: {
         complete: check.complete,
         mode: check.modeKind,
-        testState: check.testState,
         recordsLoaded: check.recordsLoaded,
         declaredFaces: check.declaredFaces,
         expectedOutcomeCount: check.expectedOutcomeCount,
@@ -295,7 +294,6 @@ async function details(t: Target, check: CheckResult): Promise<RecordDetail[]> {
   const dirs = new Map((await loadRecordsDetailed(t.issue.ref)).records.map((x) => [x.record.id, x.dir]));
   const linked = new Map<string, { record: EvidenceRecord; dir: string }>();
   for (const r of check.outcomes) {
-    if (r.proof.kind !== "records") continue;
     for (const s of r.proof.steps) {
       if (s.status.kind !== "linked") continue;
       const dir = dirs.get(s.status.record.id);
@@ -341,26 +339,6 @@ export async function evPublish(
   const generatedAt = new Date().toISOString();
   const { check, problems } = await runCheck(t);
   const { ok, targetRef, reasons, warnings, nextSteps } = checkSummaryFields(t, check, problems);
-  if (t.kind === "pr" && ok && check.outcomes.every((x) => x.proof.kind === "test")) {
-    const summary = `${refKey(t.pr.ref)}（issue ${refKey(t.issue.ref)}）：全部 ${check.outcomes.length} 条结果由 PR 的 test 检查证明（${check.testState}），无需证据包`;
-    if (opts.json) {
-      writeJson({
-        ok: true,
-        command: "ev publish",
-        status: "noop",
-        target: { kind: "pr", ref: targetRef, issue: refKey(t.issue.ref) },
-        summary,
-        reasons: [],
-        warnings,
-        nextSteps: [],
-        data: { published: false, skipped: true, reason: "all_outcomes_proven_by_test_check", url: null, check },
-      });
-    } else {
-      process.stdout.write(`${summary}\n`);
-      for (const w of warnings) process.stderr.write(`ghc ev publish: 警告：${w}\n`);
-    }
-    return 0;
-  }
   const det = await details(t, check);
   const hits = det.flatMap((x) => [
     ...(x.record.capture.kind === "run" ? scanSecrets(`${x.record.id} command`, x.record.capture.command) : []),

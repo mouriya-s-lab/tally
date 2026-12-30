@@ -154,7 +154,6 @@ export function check(complete: boolean, reasons: readonly string[] = complete ?
 			comments: [],
 		},
 		modeKind: "pr",
-		testState: "absent",
 		declaredFaces: ["cli"],
 		expectedOutcomeCount: 1,
 		skippedOutcomes: [],

@@ -164,7 +164,6 @@ export type TransitAssessment =
 
 export type PublishEvidenceResult =
   | { readonly kind: "published"; readonly ok: boolean; readonly url: string; readonly reasons: readonly string[] }
-  | { readonly kind: "skipped_test_only" }
   | { readonly kind: "blocked_secrets"; readonly reasons: readonly string[] };
 
 export type PostedVerdict = {

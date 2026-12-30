@@ -3,12 +3,12 @@
 
 import { getIssue, getPr, hasGhcLabel, objectKind } from "../github.ts";
 import { parseIssue } from "../issue.ts";
-import { proofOf, templateOf } from "../model.ts";
+import { templateOf } from "../model.ts";
 import { writeJson } from "../output.ts";
 import { checkIdentity } from "../pr.ts";
 import { UsageError } from "../proc.ts";
 import { type Ref, refKey } from "../ref.ts";
-import { requirementFor } from "../requirements.ts";
+import { captureText, requirementFor } from "../requirements.ts";
 import { reportUnlabeledEvidenceSkip, type ResolveDeps } from "./publish.ts";
 
 export type PlanOptions = {
@@ -95,18 +95,16 @@ export async function evPlan(
     text: o.text,
     faces: body.scope.faces.map((face) => {
       const req = requirementFor(face);
-      const testEligible = !integration && proofOf(face) === "testable";
+      const text = captureText(face, integration);
       return {
         face,
-        proof: integration ? "records" : proofOf(face),
-        testEligible,
         ordered: req.ordered,
         steps: req.steps.map((s) => {
           const where = integration ? "在包含全部 child 合并提交的检出上" : "在当前 HEAD 的干净检出上";
-          const flags = `--result ${o.id}${faceFlag ? ` --face ${face}` : ""}${req.steps.length > 1 ? ` --step ${s.step}` : ""} --shows "<reviewer 能看出什么>" --operated "<谁在哪个真实入口亲手做了什么、看到什么，记录里哪处能证明>"`;
+          const flags = `--result ${o.id}${faceFlag ? ` --face ${face}` : ""}${req.steps.length > 1 ? ` --step ${s.step}` : ""} --shows "<reviewer 能看出什么>" --operated "${text.operated}"`;
           const commandHint = s.needsImage
             ? `ghc ev attach ${refKey(ref)} ${flags} <真实会话里截的图>`
-            : `ghc ev run ${refKey(ref)} ${flags} --quote "<输出里能看出结果的原文>" -- <经真实入口的观察>`;
+            : `ghc ev run ${refKey(ref)} ${flags} --quote "${text.quote}" -- ${text.command}`;
           return { step: s.step, needsImage: s.needsImage, where, commandHint };
         }),
       };
@@ -137,11 +135,6 @@ export async function evPlan(
     process.stdout.write(`\n结果 ${o.id} [${o.kind}] · ${o.template}\n  ${o.text}\n`);
     for (const f of o.faces) {
       process.stdout.write(`  经 ${f.face} 观察${f.ordered ? "（步骤按顺序）" : ""}：\n`);
-      if (f.testEligible) {
-        process.stdout.write(
-          `    PR 上名为 test 的检查通过时，这条结果由随 PR 提交、在「实现说明」里写明文件与用例名的测试证明；下列步骤只在仓库没有 test 检查时采集。\n`,
-        );
-      }
       for (const s of f.steps) {
         process.stdout.write(`    ${s.step}：${s.where}\n      ${s.commandHint}\n`);
       }

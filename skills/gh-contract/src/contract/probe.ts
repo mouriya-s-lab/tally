@@ -785,7 +785,6 @@ async function rootEvidence(root: IssueData, treePrs: TreeStatus["treePrs"], dep
   if (!check.complete) return evidenceGap(pr.ref, check);
   const errorProblems = problems.filter((p) => p.severity === "error");
   if (errorProblems.length > 0) return { kind: "blocked", problems: errorProblems };
-  if (!check.outcomes.some((x) => x.proof.kind === "records")) return null;
   const packProblems = transitPackProblems(pr, body, check);
   const latest = latestPack(pr.comments);
   if (packProblems.length > 0 || latest === null) {
@@ -1401,14 +1400,10 @@ export async function publishTargetEvidence(target: Ref): Promise<PublishEvidenc
   const { check, problems } = await runCheck(t);
   const errorProblems = problems.filter((p) => p.severity === "error");
   const ok = check.complete && errorProblems.length === 0;
-  if (t.kind === "pr" && ok && check.outcomes.every((x) => x.proof.kind === "test")) {
-    return { kind: "skipped_test_only" };
-  }
   const loaded = await loadRecordsDetailed(t.issue.ref);
   const dirs = new Map(loaded.records.map((x) => [x.record.id, x.dir]));
   const linked = new Map<string, { record: EvidenceRecord; dir: string }>();
   for (const r of check.outcomes) {
-    if (r.proof.kind !== "records") continue;
     for (const s of r.proof.steps) {
       if (s.status.kind !== "linked") continue;
       const dir = dirs.get(s.status.record.id);

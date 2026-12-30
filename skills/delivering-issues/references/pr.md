@@ -11,7 +11,7 @@
 
 1. **已有 PR 核对**：open 且已有本会话可维护 PR → 沿用原分支与 PR；已有他人无权维护 PR → 不改其分支，另开 PR 并在旧 PR 留 comment 说明与链接。
 2. **就绪与排批**：单个 issue 的 `Depends on` 已合入默认分支；树内 child 的上游已合入中转分支或无依赖。开工前从各就绪 issue 的 `Anchors` 与预计改动文件列出文件集（含共享注册表、路由、锁文件等）：文件集不相交的同批并行（各自独立分支与 PR）；**文件集相交的排进先后批次，但相交只决定先后、绝不写进 `Depends on`**。
-3. **测试计划**：按 issue `## 影响范围` 分清哪些结果由随 PR 提交的行为测试证明（`cli`/`service`/`library`/`data`），哪些在中转阶段采证（`gui`/`iac`/`agent-config`）；某条结果在本层无入口时立刻转 [contract-gap.md](contract-gap.md)。计划留本地，不写进 issue；用户只问计划时汇报后停下。
+3. **测试计划**：按 issue `## 影响范围` 分清哪些结果要随 PR 提交行为测试、中转阶段以其运行输出为证据（`cli`/`service`/`library`/`data`），哪些在中转阶段以真实操作采证（`gui`/`iac`/`agent-config`）；测试不写进 GitHub 托管 runner 的 CI；某条结果在本层无入口时立刻转 [contract-gap.md](contract-gap.md)。计划留本地，不写进 issue；用户只问计划时汇报后停下。
 
 ## 3. 小改直写与切片并行
 

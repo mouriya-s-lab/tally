@@ -6,7 +6,7 @@ import { type Face, isFace, isKind, type Kind, templateOf } from "../model.ts";
 import { isPatchId, type PatchId } from "../patch.ts";
 import { parseRepo, type Repo, refKey, repoKey } from "../ref.ts";
 import { isStep, type Step } from "../requirements.ts";
-import { type CheckResult, type OutcomeStatus, proves, type StepStatus, outcomeVerdict } from "./check.ts";
+import { type CheckResult, type OutcomeStatus, type StepStatus, outcomeVerdict } from "./check.ts";
 import type { Comment } from "../github.ts";
 import type { EvidenceRecord } from "./record.ts";
 
@@ -14,25 +14,15 @@ export const PACK_TITLE = "## 证据包";
 
 export type PackStatus = "已记录" | "缺失" | "过期" | "无效";
 
-export type PackRow =
-  | {
-      readonly shape: "steps";
-      readonly result: number;
-      readonly kind: Kind;
-      readonly face: Face;
-      readonly step: Step;
-      readonly status: PackStatus;
-      readonly command: string | null;
-      readonly record: string;
-    }
-  | {
-      readonly shape: "test";
-      readonly result: number;
-      readonly kind: Kind;
-      readonly face: Face;
-      readonly state: "success" | "deferred" | "pending" | "failure";
-      readonly record: string;
-    };
+export type PackRow = {
+  readonly result: number;
+  readonly kind: Kind;
+  readonly face: Face;
+  readonly step: Step;
+  readonly status: PackStatus;
+  readonly command: string | null;
+  readonly record: string;
+};
 
 export type PackHead = {
   readonly repo: Repo;
@@ -75,7 +65,7 @@ function recordText(s: StepStatus): string {
 }
 
 const linkedRecords = (check: CheckResult): EvidenceRecord[] =>
-  check.outcomes.flatMap((x) => (x.proof.kind === "records" ? x.proof.steps.flatMap((s) => (s.status.kind === "linked" ? [s.status.record] : [])) : []));
+  check.outcomes.flatMap((x) => x.proof.steps.flatMap((s) => (s.status.kind === "linked" ? [s.status.record] : [])));
 
 export const linkedRecordIds = (check: CheckResult): string[] => [...new Set(linkedRecords(check).map((r) => r.id))];
 
@@ -85,33 +75,18 @@ export const recordsDigest = (ids: readonly string[]): string =>
 export function toPack(check: CheckResult, generatedAt: string): Pack {
   const rows: PackRow[] = [];
   for (const x of check.outcomes) {
-    switch (x.proof.kind) {
-      case "test":
-        rows.push({
-          shape: "test",
-          result: x.outcome.id,
-          kind: x.kind,
-          face: x.face,
-          state: x.proof.state,
-          record: proves(x.proof.state) ? `由 test 检查证明（${x.proof.state}）` : `test 检查 ${x.proof.state}`,
-        });
-        break;
-      case "records":
-        for (const s of x.proof.steps) {
-          const rec = s.status.kind === "linked" ? s.status.record : null;
-          const misordered = x.proof.orderProblem !== null && s.status.kind === "linked";
-          rows.push({
-            shape: "steps",
-            result: x.outcome.id,
-            kind: x.kind,
-            face: x.face,
-            step: s.rule.step,
-            status: misordered ? "无效" : STATUS_TEXT[s.status.kind],
-            command: rec !== null && rec.capture.kind === "run" ? rec.capture.command : null,
-            record: misordered ? `顺序错误：${x.proof.orderProblem}` : recordText(s.status),
-          });
-        }
-        break;
+    for (const s of x.proof.steps) {
+      const rec = s.status.kind === "linked" ? s.status.record : null;
+      const misordered = x.proof.orderProblem !== null && s.status.kind === "linked";
+      rows.push({
+        result: x.outcome.id,
+        kind: x.kind,
+        face: x.face,
+        step: s.rule.step,
+        status: misordered ? "无效" : STATUS_TEXT[s.status.kind],
+        command: rec !== null && rec.capture.kind === "run" ? rec.capture.command : null,
+        record: misordered ? `顺序错误：${x.proof.orderProblem}` : recordText(s.status),
+      });
     }
   }
   return {
@@ -181,38 +156,27 @@ function renderDetail(d: RecordDetail): string {
 function renderOutcome(x: OutcomeStatus): string[] {
   const out: string[] = ["", `### 结果 ${x.outcome.id} · ${templateOf(x.kind)} · ${x.face}`, "", `> ${x.outcome.text.replace(/\n/g, " ")}`, ""];
   if (x.kind !== x.outcome.kind) out.push(`issue 给这条结果标的是 [${x.outcome.kind}]，证据按 [${x.kind}] 采集。`, "");
-  switch (x.proof.kind) {
-    case "test":
-      out.push(
-        proves(x.proof.state)
-          ? `- 由 PR 的 test 检查证明（${x.proof.state}）：对应测试随 PR 提交，见实现说明`
-          : `- test 检查 ${x.proof.state}：未证明`,
-      );
-      return out;
-    case "records": {
-      for (const s of x.proof.steps) {
-        const st = s.status;
-        if (st.kind === "linked") {
-          const head = st.record.checkouts[0]?.head.slice(0, 7) ?? "?";
-          out.push(`- **${s.rule.step}**（\`${head}\`，记录 \`${st.record.id}\`）看点：${st.record.shows.replace(/\n/g, " ")}`);
-          if (st.record.operated !== null) out.push(`  - 真实操作自证：${st.record.operated.replace(/\n/g, " ")}`);
-          if (st.record.capture.kind === "run") {
-            for (const q of st.record.capture.quotes) out.push(...q.split("\n").map((line) => `  > ${line}`), "");
-          }
-        } else {
-          const idNote = st.kind === "missing" ? "" : `（记录 \`${st.record.id}\`）`;
-          out.push(`- **${s.rule.step}**${idNote}：${st.kind === "missing" ? "没有记录" : st.reason}`);
-        }
+  for (const s of x.proof.steps) {
+    const st = s.status;
+    if (st.kind === "linked") {
+      const head = st.record.checkouts[0]?.head.slice(0, 7) ?? "?";
+      out.push(`- **${s.rule.step}**（\`${head}\`，记录 \`${st.record.id}\`）看点：${st.record.shows.replace(/\n/g, " ")}`);
+      if (st.record.operated !== null) out.push(`  - 真实操作自证：${st.record.operated.replace(/\n/g, " ")}`);
+      if (st.record.capture.kind === "run") {
+        for (const q of st.record.capture.quotes) out.push(...q.split("\n").map((line) => `  > ${line}`), "");
       }
-      if (x.proof.orderProblem !== null) out.push(`- **顺序错误**：${x.proof.orderProblem}`);
-      const withImages = x.proof.steps.flatMap((s) => (s.status.kind === "linked" && s.status.record.attachments.length > 0 ? [s.status.record] : []));
-      if (withImages.length > 0) {
-        out.push("");
-        for (const r of withImages) for (const a of r.attachments) out.push(`<img width="480" src="${a.url}">`);
-      }
-      return out;
+    } else {
+      const idNote = st.kind === "missing" ? "" : `（记录 \`${st.record.id}\`）`;
+      out.push(`- **${s.rule.step}**${idNote}：${st.kind === "missing" ? "没有记录" : st.reason}`);
     }
   }
+  if (x.proof.orderProblem !== null) out.push(`- **顺序错误**：${x.proof.orderProblem}`);
+  const withImages = x.proof.steps.flatMap((s) => (s.status.kind === "linked" && s.status.record.attachments.length > 0 ? [s.status.record] : []));
+  if (withImages.length > 0) {
+    out.push("");
+    for (const r of withImages) for (const a of r.attachments) out.push(`<img width="480" src="${a.url}">`);
+  }
+  return out;
 }
 
 export function renderPack(pack: Pack, details: readonly RecordDetail[], check: CheckResult): string {
@@ -229,10 +193,8 @@ export function renderPack(pack: Pack, details: readonly RecordDetail[], check: 
   out.push(`> 检出 ${heads || "无"}`, "");
   out.push("| 结果 | 类型 | 面 | 步骤 | 状态 | 命令 | 记录 |", "|---|---|---|---|---|---|---|");
   for (const r of pack.rows) {
-    const command = r.shape === "steps" && r.command !== null ? cellCode(r.command) : "—";
-    const step = r.shape === "steps" ? r.step : "—";
-    const status = r.shape === "steps" ? r.status : proves(r.state) ? "测试证明" : "缺失";
-    out.push(`| ${r.result} | ${r.kind} | ${r.face} | ${step} | ${status} | ${command} | ${cellText(r.record)} |`);
+    const command = r.command !== null ? cellCode(r.command) : "—";
+    out.push(`| ${r.result} | ${r.kind} | ${r.face} | ${r.step} | ${r.status} | ${command} | ${cellText(r.record)} |`);
   }
   for (const x of check.outcomes) out.push(...renderOutcome(x));
   if (details.length > 0) out.push("", ...details.map((d) => renderDetail(d)).join("\n\n").split("\n"));
@@ -242,18 +204,6 @@ export function renderPack(pack: Pack, details: readonly RecordDetail[], check: 
 const HEADER = /^> 由 `ghc` 生成 · issue (\S+) · 结果摘要 (\S+) · (\d+)\/(\d+) 条结果齐全 · 未观察的面 (\S+) · 生成于 (\S+)$/;
 const LINKED_RECORD = /^- \*\*[^*]+\*\*（`[^`]*`，记录 `([^`]+)`）看点：/;
 const STATUSES: readonly PackStatus[] = ["已记录", "缺失", "过期", "无效"];
-
-function testRowState(status: string, record: string): "success" | "deferred" | "pending" | "failure" | null {
-  if (status === "测试证明") {
-    const m = /^由 test 检查证明（(success|deferred)）$/.exec(record)?.[1];
-    return m === "success" || m === "deferred" ? m : null;
-  }
-  if (status === "缺失") {
-    const m = /^test 检查 (pending|failure)$/.exec(record)?.[1];
-    return m === "pending" || m === "failure" ? m : null;
-  }
-  return null;
-}
 
 /** Read a published evidence pack back; null when the comment is not one (or was edited out of shape). */
 export function parsePack(text: string): Pack | null {
@@ -294,17 +244,10 @@ export function parsePack(text: string): Pack | null {
     const [resultText, kindText, faceText, stepText, statusText, commandText, recordText] = r.cells as [string, string, string, string, string, string, string];
     const n = Number(resultText);
     if (!Number.isInteger(n) || !isKind(kindText) || !isFace(faceText)) return null;
-    if (stepText === "—") {
-      const state = testRowState(statusText, recordText);
-      if (state === null) return null;
-      rows.push({ shape: "test", result: n, kind: kindText, face: faceText, state, record: recordText });
-      continue;
-    }
     if (!isStep(stepText)) return null;
     const st = STATUSES.find((s) => s === statusText);
     if (st === undefined) return null;
     rows.push({
-      shape: "steps",
       result: n,
       kind: kindText,
       face: faceText,
@@ -340,4 +283,4 @@ export function latestPack(comments: readonly Comment[]): { readonly pack: Pack;
 }
 
 export const packComplete = (p: Pack): boolean =>
-  p.total > 0 && p.linked === p.total && p.unseenFaces.length === 0 && p.rows.every((r) => (r.shape === "test" ? proves(r.state) : r.status === "已记录"));
+  p.total > 0 && p.linked === p.total && p.unseenFaces.length === 0 && p.rows.every((r) => r.status === "已记录");

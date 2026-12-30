@@ -272,7 +272,6 @@ async function transitAcceptanceProblems(pr: PrData, root: IssueData, body: Stan
     d.push(err(where, `${refKey(root.ref)} 的证据在中转 PR 上不齐全：\n${describe(check)}`));
     return d;
   }
-  if (!check.outcomes.some((x) => x.proof.kind === "records")) return d;
   const packProblems = transitPackProblems(pr, body, check);
   d.push(...packProblems);
   const latest = latestPack(pr.comments);

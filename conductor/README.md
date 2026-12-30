@@ -25,13 +25,14 @@
 - **跨仓库工作目录、工作区配置与隐藏元信息**：除 CLI 参数（`--workspace`、`--env`、`--harness`、`--prompts-dir`、`--resource`）与全局 `~/.config/tally/conductor.yml` 默认值外，支持工作区级 `<workspace>/.tally/conductor.yml`（仅允许工作区级字段：`env`、`repos`、`promptsDir`、`harness`、`autoReplayEvidence`、`repoResources`，显式拒绝 `dataDir` / `launcher` / `notifications` / `gateway` 等宿主机字段）以及在 issue 正文中用隐藏 HTML 注释 `<!-- tally-conductor ... -->` 声明 `workspace`、`repos`、`env`、`harness`、`promptsDir`、`autoReplayEvidence` 与执行期资源锁 `resources`（`ghc lint` 自动忽略；行为前置依赖只写在 `## 依赖关系` 的 `- Depends on:` 中，隐藏元信息显式拒绝 `after`）。配置优先级固定为 `DEFAULT_POLICY < ~/.config/tally/conductor.yml < <workspace>/.tally/conductor.yml < issue <!-- tally-conductor --> < CLI 参数`。其中 `autoReplayEvidence` 与 `resources` 资源锁完全正交：开启时 daemon 在持锁前提下自动回放过期的 `ghc ev run` 记录，关闭（`autoReplayEvidence: false`）时跳过裸回放直接交由 `acceptance` 席位执行。指定 `workspace` 后，每个席位在独立 worktree 父目录内安全软链兄弟仓库与根级 `AGENTS.md`；多仓树 `ci_fix` 自动切入失败 PR 所在仓库，`acceptance` 与 `replay_evidence` 自动准备全部中转分支 companion checkout 并绑定 worktree 路径与环境。`tally-conductor ls`/`status` 与 `tally-launcher status` 通过零子进程 `codeRev` 检查运行中进程与磁盘检出的版本漂移。
 - **离屏 Webhook 告警推送**：在宿主机 `~/.config/tally/conductor.yml` 配置 `notifications` 后，驻留 `tally-launcher` 以零子进程方式增量监听 `<dataDir>/agendas/*/events.jsonl`（启动时游标定位至既有文件末尾，不重放历史事件；捕获 `lead_stuck`、`seat_unpublished`、`acceptance_circuit_broken`、`wait_stalled`、`resource_hold_warning`）、池调度 `dependency_cycle` / `error` 动作以及可选定时 `scanInFlightRadar` 在途异常，在 `coalesceWindowSeconds` 窗口内合并同类突发告警、在 `cooldownSeconds` 冷却期内去重，并附带 `X-Request-ID` 与可选 HMAC-SHA256 V2 签名头（`X-Webhook-Timestamp`、`X-Webhook-Signature-V2`，密钥从 `secretEnv` 指定的环境变量读取）向 `webhookUrl` 发送 HTTP POST JSON。
 - **席位 Harness**：支持 `omp`、`agy`、`dim`，七个席位角色都可以使用其中任一个，写其他名称时配置报错并列出这三个。新增 harness 时，在 `HarnessSpec` 中加一种配置，在 `conductor/src/harness/` 下加一个模块，并在该目录的登记表中加一项。隔离工作树统一由 `conductor` 经 `worktrees.prepare` 预建（检测到 `ovnfs` 时优先 `ovnfs new/rm`，否则调用 `omp worktree add` 执行 copy-on-write 克隆与 `post-checkout` 钩子，并安全软链工作区兄弟仓库与根级 `AGENTS.md`）。
-  - `omp` / `omp:<profile>`（默认 `omp:tally`）：通过 `omp --profile <name> --mode rpc` 直接在预建隔离工作树内启动，固定使用 `--session-dir <dataDir>/sessions/<agendaId>` 保存会话（`reopen` 直接通过 `--resume <sessionFile>` 恢复，不泄漏到全局 `~/.omp` 会话目录），进程 stderr 落盘至 `<dataDir>/sessions/<agendaId>/<seatId>.stderr.log`；其余行为由 profile 决定，可自行在 profile 内定制。`omp` 自身启动时还会访问 `catalog.stencil.so`（模型目录）与 `registry.npmjs.org`（版本查询），请求不带凭据。
-  - `agy`：连接本机 `agy acp`，使用 `agy` 自己的登录与默认设置，零改动 `~/.gemini`，不接受 `model` 与 `effort`。
+  - `omp` / `omp:<profile>`（默认 `omp:tally`）：通过 `omp --profile <name> --mode rpc` 直接在预建隔离工作树内启动，固定使用 `--session-dir <dataDir>/sessions/<agendaId>` 保存会话（`reopen` 直接通过 `--resume <sessionFile>` 恢复，不泄漏到全局 `~/.omp` 会话目录），进程 stderr 落盘至 `<dataDir>/sessions/<agendaId>/<seatId>.stderr.log`；其余行为由 profile 决定，可自行在 profile 内定制。
+  - `agy`：连接本机 `agy acp`，使用 `agy` 自己的登录，零改动 `~/.gemini`。
   - `dim`：连接本机 `dim` 命令（可用环境变量 `OAR_DIM_BIN` 指定其他路径）。每个席位目录在 `<dataDir>/dim/` 下有自己的 dim home，不读写 `~/.dimcode`；`dataDir` 过长、使其中的套接字路径超出系统上限时拒绝启动；席位命令能看到席位环境变量，看不到网关 token。
   - 所有 harness 的席位都收到配置中的 `env` 以及 `TALLY_SEAT_ID`、`TALLY_AGENDA_ROOT`、`TALLY_HELD_RESOURCES`，会话重开时按当时持有的资源重新取值。
-- **模型接入（omp auth gateway）**：`omp` 与 `dim` 的模型请求都经全局配置 `gateway` 指定的本机 omp auth gateway，不使用各自的登录；只有 `agy` 使用自己的登录。`conductor` 每次打开会话时从 `gateway.tokenFile` 读取 token，不把它写进命令行、配置文件、日志、状态或事件。网关不可达、拒绝 token，或席位所需的模型不在网关清单中时，拒绝启动该席位并给出原因。
-  - `omp`：启动时附加 `conductor` 自带的席位扩展与一份写在 session 目录、不含 token 的覆盖配置，不修改 `~/.omp` 下的配置文件。模型和 effort 仍由 omp 配置决定：profile 与目标仓库 `.omp/` 中的 `modelRoles`（含所选模型预设，仓库的设置优先）、`task.agentModelOverrides`，以及 agent 文件里写明的模型，都改经网关请求，可用模型是网关提供的 `anthropic/<model>`；任何一项指向网关未提供的模型，或既没有 `default` 角色又没有在 harness 上指定 `model`，都拒绝启动，并指出是哪个文件里的哪个模型。其他模型供应商在席位内全部关闭，已登录的账号、自带 key、本机模型和备用模型链都不使用，网页搜索引擎不受影响；omp 用同一个开关控制 `cursor` 供应商与仓库的 Cursor 文件，所以 `omp` 席位不加载 `.cursor/` 与 `.cursorrules`。席位扩展用到 omp 的内部模块，omp 升级后可能拒绝启动 `omp` 席位，此时需要先适配 `conductor`。
-  - `dim`：以网关为唯一模型供应商，`model` 填网关模型清单中的 id，默认 `anthropic/claude-sonnet-5-6`；`effort` 默认 `low`，可取 `none`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`。
+- **模型接入**：三种 harness 都可以用 `model` 与 `effort` 指定模型和推理强度，省略时使用各自的默认值。
+  - `omp`：模型、供应商、登录与回退链都由 omp 自己的配置（profile 与目标仓库的 `.omp/`）决定，`conductor` 不改写也不限制。`model` 与 `effort` 原样传给 `omp --model` 与 `--thinking`，`model` 可以是 `<provider>/<model>` 或 `@<角色>`；请求失败时换用的模型写在 omp 配置的 `retry.fallbackChains`。
+  - `agy`：`model` 与 `effort` 填 `agy` 提供的模型和推理强度，例如 `gemini-4-hydrogen` 与 `high`。
+  - `dim`：经全局配置 `gateway` 指定的本机 omp auth gateway 请求模型，不使用自己的登录。`conductor` 每次打开会话时从 `gateway.tokenFile` 读取 token，不把它写进命令行、配置文件、日志、状态或事件。网关不可达、拒绝 token，或所需模型不在网关清单中时，拒绝启动该席位并给出原因。`model` 填网关模型清单中的 id，默认 `anthropic/claude-sonnet-5-6`；`effort` 默认 `low`，可取 `none`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`。
 - **可写席位必须提交并推送**：`deliver` 与 `conflict_fix` 在自己的分支上工作，成果只经远端分支交接。
   - `tally_submit`、`tally_open_pr`、`tally_wait_upstream` 以及会让席位让出的 `tally_acquire_resource`，在生效前由 `conductor` 提交 worktree 内剩余的全部改动（仓库 git 钩子照常运行，提交说明取 `summary`）并推送到该分支，历史改写后同样推送；远端有该席位尚未纳入的提交时拒绝推送；曾推送过的远端分支已不存在（通常是 PR 已落盘或关闭）时不重新创建，还有新改动则返回失败；仓库默认分支从不直接推送。失败时工具返回原因且不产生其他效果，席位修正后重新调用。`tally_escalate` 同样先尝试，失败也接受升级。
   - 席位因暂停、停止、超时、崩溃或升级而结束后，daemon 立即提交并推送剩余改动；daemon 启动、`pause`、`stop`、树完成以及从池中移除已关闭的 issue 时，对遗留目录同样先推送再清理；向同一仓库的同一分支派工前也先推送各目录中的遗留改动，任务改用另一分支时先把旧改动推送到原分支。该分支上已有运行中的席位时拒绝再启动一个。
@@ -72,7 +73,10 @@ policy:
   routing:
     default: omp:tally
     roles:
-      review: agy
+      review:
+        kind: agy
+        model: gemini-4-hydrogen
+        effort: high
       ci_fix: dim
       acceptance:
         kind: dim
@@ -103,9 +107,9 @@ notifications:
   radarStaleMinutes: 60
 ```
 
-`gateway` 只能写在这份全局配置中，只接受 `url` 与 `tokenFile`，示例中的值就是默认值；token 本身不写进配置。
+`gateway` 供 `dim` 席位使用，只能写在这份全局配置中，只接受 `url` 与 `tokenFile`，示例中的值就是默认值；token 本身不写进配置。
 
-harness 可以写成字符串 `omp`、`omp:<profile>`、`agy`、`dim`，或写成对象：`{kind: omp, profile, model, effort}`、`{kind: agy}`、`{kind: dim, model, effort}`，除 `kind` 外的字段都可省略。`policy.routing.default` 与 `policy.routing.roles.<角色>`、工作区配置和 issue 隐藏元信息的 `harness`，以及 `run` / `start` / `queue add` 的 `--harness`（对象写成 JSON）都接受这些形式。工作区、issue 与命令行的设置只替换默认 harness，`routing.roles` 中单独指定的角色不受影响。
+harness 可以写成字符串 `omp`、`omp:<profile>`、`agy`、`dim`，或写成对象：`{kind: omp, profile, model, effort}`、`{kind: agy, model, effort}`、`{kind: dim, model, effort}`，除 `kind` 外的字段都可省略。`policy.routing.default` 与 `policy.routing.roles.<角色>`、工作区配置和 issue 隐藏元信息的 `harness`，以及 `run` / `start` / `queue add` 的 `--harness`（对象写成 JSON）都接受这些形式。工作区、issue 与命令行的设置只替换默认 harness，`routing.roles` 中单独指定的角色不受影响。
 
 ### 工作区级配置（`<workspace>/.tally/conductor.yml`）
 

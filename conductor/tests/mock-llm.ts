@@ -1,6 +1,6 @@
 import { join } from "node:path";
 import type { GatewayConfig } from "../src/domain/types.ts";
-import { startFakeGateway, writeOmpProfile } from "./fake-gateway.ts";
+import { DUMMY_GATEWAY_TOKEN, startFakeGateway, writeOmpProfile } from "./fake-gateway.ts";
 
 export type LlmStep =
 	{ readonly kind: "tool"; readonly name: string; readonly args: Readonly<Record<string, unknown>> } | { readonly kind: "silent" };
@@ -87,7 +87,10 @@ export function startMockLlm(dir: string, steps: readonly LlmStep[]): MockLlm {
 	});
 
 	const home = join(dir, "home");
-	writeOmpProfile(join(home, ".omp"), "tally", { config: "modelRoles:\n  default: anthropic/claude-haiku-5-5:high\n" });
+	writeOmpProfile(join(home, ".omp"), "tally", {
+		config: "modelRoles:\n  default: anthropic/claude-haiku-5-5:high\n",
+		models: `providers:\n  anthropic:\n    baseUrl: ${fake.config.url}\n    apiKey: ${DUMMY_GATEWAY_TOKEN}\n    api: anthropic-messages\n    auth: apiKey\n    authHeader: true\n`,
+	});
 	return {
 		gateway: fake.config,
 		model: MODEL,

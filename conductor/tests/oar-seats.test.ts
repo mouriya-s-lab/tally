@@ -74,6 +74,18 @@ describe("seats with kept folders", () => {
 		expect(finished.outcome.kind).toBe("handed_off");
 	});
 
+	test("the configured model and effort reach the agy session, and neither is sent when unset", async () => {
+		const r = rig("agy-model");
+		const s = script(submit);
+		const host = r.host({ agy: createAgyStrategy({ runtime: s.runtime }) });
+		await runSeat(host, request(r, { harness: { kind: "agy", model: "gemini-4-hydrogen", effort: "high" } }));
+		await runSeat(host, request(r, { harness: { kind: "agy" } }));
+		await host.dispose();
+		expect(s.opened[0]).toMatchObject({ model: "gemini-4-hydrogen", effort: "high" });
+		expect(s.opened[1]).not.toHaveProperty("model");
+		expect(s.opened[1]).not.toHaveProperty("effort");
+	});
+
 	test("a re-dispatched read-only seat continues its conversation in the same folder at the new commit", async () => {
 		const r = rig("continue");
 		const s = script(submit);

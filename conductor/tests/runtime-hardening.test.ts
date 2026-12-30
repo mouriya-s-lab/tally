@@ -1731,7 +1731,7 @@ for await (const chunk of Bun.stdin.stream()) {
 		if (msg.type === "set_host_tools") {
 			write({ id: msg.id, type: "response", command: "set_host_tools", success: true });
 		} else if (msg.type === "get_state") {
-			write({ id: msg.id, type: "response", command: "get_state", success: true, data: { sessionId: "sess-norm", sessionFile: "/tmp/s.jsonl", model: { provider: "tally-gateway", id: "anthropic/claude-sonnet-5-6" } } });
+			write({ id: msg.id, type: "response", command: "get_state", success: true, data: { sessionId: "sess-norm", sessionFile: "/tmp/s.jsonl" } });
 		} else if (msg.type === "prompt") {
 			promptId = msg.id;
 			write({ id: msg.id, type: "response", command: "prompt", success: true });
@@ -1919,7 +1919,6 @@ for await (const chunk of Bun.stdin.stream()) {
 		for (const badSeatId of ["../escape", "a/b", "a\\b", "..", "."]) {
 			const res = await openOmpRpcSession({
 				harness: { kind: "omp", profile: "tally" },
-				gateway,
 				role: "deliver",
 				cwd: sessionDir,
 				sessionDir,

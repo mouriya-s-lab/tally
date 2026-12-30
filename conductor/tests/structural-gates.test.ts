@@ -80,14 +80,9 @@ describe("structural gates", () => {
 					"runtime/config.ts",
 				].map((file) => join(CONDUCTOR, "src", file)),
 				names: Object.keys(HARNESSES),
-				modules: [
-					"harness/omp.ts",
-					"harness/agy.ts",
-					"harness/dim.ts",
-					"ports/dim-app-server.ts",
-					"ports/omp-rpc-host.ts",
-					"ports/omp-gateway.ts",
-				].map((file) => join(CONDUCTOR, "src", file)),
+				modules: ["harness/omp.ts", "harness/agy.ts", "harness/dim.ts", "ports/dim-app-server.ts", "ports/omp-rpc-host.ts"].map((file) =>
+					join(CONDUCTOR, "src", file),
+				),
 			},
 		};
 		expect(await checkGates(config)).toEqual([]);

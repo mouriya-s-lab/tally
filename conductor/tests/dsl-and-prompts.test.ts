@@ -24,6 +24,10 @@ describe("semantic DSL, config, and prompt templates", () => {
 			[{ kind: "omp" }, { kind: "omp", profile: "tally" }],
 			["agy", { kind: "agy" }],
 			[{ kind: "agy" }, { kind: "agy" }],
+			[
+				{ kind: "agy", model: "gemini-4-hydrogen", effort: "high" },
+				{ kind: "agy", model: "gemini-4-hydrogen", effort: "high" },
+			],
 			["dim", { kind: "dim" }],
 			[
 				{ kind: "dim", model: "anthropic/m", effort: "high" },
@@ -42,7 +46,7 @@ describe("semantic DSL, config, and prompt templates", () => {
 			error: 'h: unknown harness kind "oar" (use omp, omp:<profile>, agy, dim)',
 		});
 		for (const refused of [
-			{ kind: "agy", model: "x" },
+			{ kind: "agy", systemPrompt: "x" },
 			{ kind: "dim", systemPrompt: "x" },
 			"dim:fast",
 			"agy:x",
@@ -110,7 +114,7 @@ routing:
 		writeFileSync(path, host ?? "");
 		const loaded = await loadConductorConfig(path);
 		if (!loaded.ok) throw new Error(loaded.error);
-		expect(harnessForRole(loaded.value.policy, "review")).toEqual({ kind: "agy" });
+		expect(harnessForRole(loaded.value.policy, "review")).toEqual({ kind: "agy", model: "gemini-4-hydrogen", effort: "high" });
 		expect(harnessForRole(loaded.value.policy, "ci_fix")).toEqual({ kind: "dim" });
 		expect(harnessForRole(loaded.value.policy, "acceptance")).toEqual({ kind: "dim", effort: "medium" });
 
@@ -127,7 +131,7 @@ routing:
 				{ kind: "omp", profile: "tally" },
 				{ kind: "omp", profile: "other", model: "anthropic/claude-sonnet-5-6", effort: "low" },
 			],
-			agy: [{ kind: "agy" }],
+			agy: [{ kind: "agy" }, { kind: "agy", model: "gemini-4-hydrogen", effort: "high" }],
 			dim: [{ kind: "dim" }, { kind: "dim", model: "openrouter/some:free", effort: "high" }],
 		};
 		for (const harness of Object.values(specs).flat()) {

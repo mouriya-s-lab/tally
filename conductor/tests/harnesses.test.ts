@@ -104,22 +104,34 @@ function makeStubWorktrees(repoRoot: string): WorktreeManager {
 
 describe("harness adapters", () => {
 	test("omp seats never override the profile's extensions, skills, rules or tools", () => {
-		const access = { extensionPath: "/repo/tally-gateway.ts", overlayPath: "/tmp/sessions/seat.gateway.yml", model: null };
-		const variants = [
-			buildOmpRpcArgv({ harness: { kind: "omp", profile: "tally" }, access, sessionDir: "/tmp/sessions" }),
-			buildOmpRpcArgv({
-				harness: { kind: "omp", profile: "tally", model: "m", effort: "high" },
-				access: { ...access, model: "tally-gateway/m" },
-				sessionDir: "/tmp/sessions",
-				resume: "/tmp/s.jsonl",
-			}),
+		const plain = buildOmpRpcArgv({ harness: { kind: "omp", profile: "tally" }, sessionDir: "/tmp/sessions" });
+		const withModel = buildOmpRpcArgv({
+			harness: { kind: "omp", profile: "tally", model: "m", effort: "high" },
+			sessionDir: "/tmp/sessions",
+			resume: "/tmp/s.jsonl",
+		});
+		const forbidden = [
+			"--no-extensions",
+			"--no-skills",
+			"--no-rules",
+			"--no-tools",
+			"--extension",
+			"--skills",
+			"--rules",
+			"--tools",
+			"-e",
+			"--config",
+			"--smol=",
+			"--slow=",
+			"--plan=",
 		];
-		for (const argv of variants) {
-			for (const flag of ["--no-extensions", "--no-skills", "--no-rules", "--no-tools", "--extension", "--skills", "--rules", "--tools"]) {
-				expect(argv).not.toContain(flag);
-			}
-			expect(argv.flatMap((arg, i) => (arg === "-e" ? [argv[i + 1]] : []))).toEqual(["/repo/tally-gateway.ts"]);
+		for (const argv of [plain, withModel]) {
+			for (const flag of forbidden) expect(argv).not.toContain(flag);
 		}
+		expect(plain).not.toContain("--model");
+		expect(plain).not.toContain("--thinking");
+		expect(withModel[withModel.indexOf("--model") + 1]).toBe("m");
+		expect(withModel[withModel.indexOf("--thinking") + 1]).toBe("high");
 	});
 
 	test("buildOarSessionOptions passes only cwd, seat env and credential-free loopback MCP URL", () => {
@@ -166,7 +178,7 @@ for await (const chunk of Bun.stdin.stream()) {
 		if (msg.type === "set_host_tools") {
 			write({ id: msg.id, type: "response", command: "set_host_tools", success: true, data: { toolNames: msg.tools.map((t: { name: string }) => t.name) } });
 		} else if (msg.type === "get_state") {
-			write({ id: msg.id, type: "response", command: "get_state", success: true, data: { sessionId: "sess-1", sessionFile, model: { provider: "tally-gateway", id: "anthropic/claude-sonnet-5-6" } } });
+			write({ id: msg.id, type: "response", command: "get_state", success: true, data: { sessionId: "sess-1", sessionFile } });
 		} else if (msg.type === "prompt" && typeof msg.message === "string" && msg.message.startsWith("/wt ")) {
 			wtSeen += 1;
 			write({ id: msg.id, type: "response", command: "prompt", success: false, error: "unexpected /wt" });
@@ -192,7 +204,6 @@ for await (const chunk of Bun.stdin.stream()) {
 		const calls: string[] = [];
 		const opened = await openOmpRpcSession({
 			harness: { kind: "omp", profile: "tally" },
-			gateway,
 			role: "deliver",
 			cwd: preparedCwd,
 			sessionDir: sessionsDir,
@@ -218,7 +229,6 @@ for await (const chunk of Bun.stdin.stream()) {
 		const resumedCalls: string[] = [];
 		const resumed = await openOmpRpcSession({
 			harness: { kind: "omp", profile: "tally" },
-			gateway,
 			role: "deliver",
 			cwd: preparedCwd,
 			sessionDir: sessionsDir,
@@ -256,7 +266,6 @@ process.exit(2);
 		const sessionsDir = join(tempRoot, "sessions-crash");
 		const opened = await openOmpRpcSession({
 			harness: { kind: "omp", profile: "tally" },
-			gateway,
 			role: "deliver",
 			cwd: tempRoot,
 			sessionDir: sessionsDir,
@@ -463,7 +472,7 @@ for await (const chunk of Bun.stdin.stream()) {
 		if (msg.type === "set_host_tools") {
 			write({ id: msg.id, type: "response", command: "set_host_tools", success: true });
 		} else if (msg.type === "get_state") {
-			write({ id: msg.id, type: "response", command: "get_state", success: true, data: { sessionId: "sess-gc", sessionFile: "/tmp/gc.jsonl", model: { provider: "tally-gateway", id: "anthropic/claude-sonnet-5-6" } } });
+			write({ id: msg.id, type: "response", command: "get_state", success: true, data: { sessionId: "sess-gc", sessionFile: "/tmp/gc.jsonl" } });
 		}
 	}
 }
@@ -473,7 +482,6 @@ for await (const chunk of Bun.stdin.stream()) {
 
 		const opened = await openOmpRpcSession({
 			harness: { kind: "omp", profile: "tally" },
-			gateway,
 			role: "deliver",
 			cwd: tempRoot,
 			sessionDir: join(tempRoot, "sessions-gc"),
@@ -527,7 +535,7 @@ for await (const chunk of Bun.stdin.stream()) {
 		if (msg.type === "set_host_tools") {
 			write({ id: msg.id, type: "response", command: "set_host_tools", success: true });
 		} else if (msg.type === "get_state") {
-			write({ id: msg.id, type: "response", command: "get_state", success: true, data: { sessionId: "sess-wu", sessionFile: "/tmp/wu.jsonl", model: { provider: "tally-gateway", id: "anthropic/claude-sonnet-5-6" } } });
+			write({ id: msg.id, type: "response", command: "get_state", success: true, data: { sessionId: "sess-wu", sessionFile: "/tmp/wu.jsonl" } });
 		} else if (msg.type === "prompt" && typeof msg.message === "string" && msg.message.startsWith("/wt ")) {
 			const branch = msg.message.slice(4).trim();
 			const wtPath = (process.env.OMP_WORKTREE_DIR ?? "/tmp") + "/wt-wu";
@@ -659,7 +667,7 @@ for await (const chunk of Bun.stdin.stream()) {
 		if (msg.type === "set_host_tools") {
 			write({ id: msg.id, type: "response", command: "set_host_tools", success: true });
 		} else if (msg.type === "get_state") {
-			write({ id: msg.id, type: "response", command: "get_state", success: true, data: { sessionId: "sess-wua", sessionFile: "/tmp/wua.jsonl", model: { provider: "tally-gateway", id: "anthropic/claude-sonnet-5-6" } } });
+			write({ id: msg.id, type: "response", command: "get_state", success: true, data: { sessionId: "sess-wua", sessionFile: "/tmp/wua.jsonl" } });
 		} else if (msg.type === "prompt" && typeof msg.message === "string" && msg.message.startsWith("/wt ")) {
 			const branch = msg.message.slice(4).trim();
 			const wtPath = (process.env.OMP_WORKTREE_DIR ?? "/tmp") + "/wt-wua";
@@ -756,7 +764,7 @@ for await (const chunk of Bun.stdin.stream()) {
 		if (msg.type === "set_host_tools") {
 			write({ id: msg.id, type: "response", command: "set_host_tools", success: true });
 		} else if (msg.type === "get_state") {
-			write({ id: msg.id, type: "response", command: "get_state", success: true, data: { sessionId: "sess-fu", sessionFile: "/tmp/fu.jsonl", model: { provider: "tally-gateway", id: "anthropic/claude-sonnet-5-6" } } });
+			write({ id: msg.id, type: "response", command: "get_state", success: true, data: { sessionId: "sess-fu", sessionFile: "/tmp/fu.jsonl" } });
 		} else if (msg.type === "prompt" && typeof msg.message === "string" && msg.message.startsWith("/wt ")) {
 			const branch = msg.message.slice(4).trim();
 			const wtPath = (process.env.OMP_WORKTREE_DIR ?? "/tmp") + "/wt-fu";
@@ -891,7 +899,7 @@ for await (const chunk of Bun.stdin.stream()) {
 		if (msg.type === "set_host_tools") {
 			write({ id: msg.id, type: "response", command: "set_host_tools", success: true });
 		} else if (msg.type === "get_state") {
-			write({ id: msg.id, type: "response", command: "get_state", success: true, data: { sessionId: "sess-cap", sessionFile: "/tmp/cap.jsonl", model: { provider: "tally-gateway", id: "anthropic/claude-sonnet-5-6" } } });
+			write({ id: msg.id, type: "response", command: "get_state", success: true, data: { sessionId: "sess-cap", sessionFile: "/tmp/cap.jsonl" } });
 		} else if (msg.type === "prompt" && typeof msg.message === "string" && msg.message.startsWith("/wt ")) {
 			const branch = msg.message.slice(4).trim();
 			const wtPath = (process.env.OMP_WORKTREE_DIR ?? "/tmp") + "/wt-cap";
@@ -983,7 +991,7 @@ for await (const chunk of Bun.stdin.stream()) {
 		if (msg.type === "set_host_tools") {
 			write({ id: msg.id, type: "response", command: "set_host_tools", success: true });
 		} else if (msg.type === "get_state") {
-			write({ id: msg.id, type: "response", command: "get_state", success: true, data: { sessionId: "sess-tt", sessionFile: "/tmp/tt.jsonl", model: { provider: "tally-gateway", id: "anthropic/claude-sonnet-5-6" } } });
+			write({ id: msg.id, type: "response", command: "get_state", success: true, data: { sessionId: "sess-tt", sessionFile: "/tmp/tt.jsonl" } });
 		} else if (msg.type === "prompt" && typeof msg.message === "string" && msg.message.startsWith("/wt ")) {
 			const branch = msg.message.slice(4).trim();
 			const wtPath = (process.env.OMP_WORKTREE_DIR ?? "/tmp") + "/wt-tt";
@@ -1067,7 +1075,7 @@ for await (const chunk of Bun.stdin.stream()) {
 		if (msg.type === "set_host_tools") {
 			write({ id: msg.id, type: "response", command: "set_host_tools", success: true });
 		} else if (msg.type === "get_state") {
-			write({ id: msg.id, type: "response", command: "get_state", success: true, data: { sessionId: "sess-ar", sessionFile: "/tmp/ar.jsonl", model: { provider: "tally-gateway", id: "anthropic/claude-sonnet-5-6" } } });
+			write({ id: msg.id, type: "response", command: "get_state", success: true, data: { sessionId: "sess-ar", sessionFile: "/tmp/ar.jsonl" } });
 		} else if (msg.type === "prompt" && typeof msg.message === "string" && msg.message.startsWith("/wt ")) {
 			const branch = msg.message.slice(4).trim();
 			const wtPath = (process.env.OMP_WORKTREE_DIR ?? "/tmp") + "/wt-ar";
@@ -1251,7 +1259,7 @@ for await (const chunk of Bun.stdin.stream()) {
 		if (msg.type === "set_host_tools") {
 			write({ id: msg.id, type: "response", command: "set_host_tools", success: true });
 		} else if (msg.type === "get_state") {
-			write({ id: msg.id, type: "response", command: "get_state", success: true, data: { sessionId: "sess-stderr", sessionFile: "/tmp/stderr.jsonl", model: { provider: "tally-gateway", id: "anthropic/claude-sonnet-5-6" } } });
+			write({ id: msg.id, type: "response", command: "get_state", success: true, data: { sessionId: "sess-stderr", sessionFile: "/tmp/stderr.jsonl" } });
 		} else if (msg.type === "prompt" && typeof msg.message === "string" && msg.message.startsWith("/wt ")) {
 			wtSeen += 1;
 			write({ id: msg.id, type: "response", command: "prompt", success: false, error: "unexpected /wt" });
@@ -1378,7 +1386,7 @@ describe.skipIf(Bun.which("omp") === null)("real omp seat lifecycle against a mo
 				{ kind: "tool", name: "tally_submit", args: { summary: "after long tool" } },
 			],
 		});
-		expect(turns[0]?.model).toBe("anthropic/claude-sonnet-5-6");
+		expect(turns[0]?.model).toBe("claude-sonnet-5-6");
 		expect(outcome).toMatchObject({ kind: "handed_off", handoff: { kind: "submit", summary: "after long tool" } });
 		expect(turns[1]?.messages).toContain("long-tool-finished");
 		expect(turns[1]?.messages).not.toContain(recovered);

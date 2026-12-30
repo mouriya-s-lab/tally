@@ -10,7 +10,7 @@ export type SeatRole = (typeof SEAT_ROLES)[number];
 
 export type HarnessSpec =
 	| { readonly kind: "omp"; readonly profile: string; readonly model?: string; readonly effort?: string }
-	| { readonly kind: "agy" }
+	| { readonly kind: "agy"; readonly model?: string; readonly effort?: string }
 	| { readonly kind: "dim"; readonly model?: string; readonly effort?: string };
 
 export type GatewayConfig = {

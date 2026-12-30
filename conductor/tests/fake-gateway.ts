@@ -8,57 +8,25 @@ export const DUMMY_GATEWAY_TOKEN = "dummy-gateway-token-for-tests";
 export type FakeGateway = {
 	readonly config: GatewayConfig;
 	readonly dir: string;
-	readonly requests: string[];
 	stop(): void;
 };
 
 export const SERVED_MODELS = ["claude-opus-5-5", "claude-sonnet-5-6", "claude-sonnet-5-5", "claude-haiku-5-5"];
 
-const spec = (provider: string, id: string, over: Readonly<Record<string, unknown>> = {}) => ({
-	id,
-	name: id,
-	provider,
-	api: "anthropic-messages",
-	reasoning: true,
-	thinking: { mode: "anthropic-adaptive", efforts: ["low", "medium", "high"] },
-	input: ["text", "image"],
-	contextWindow: 1_000_000,
-	maxTokens: 128_000,
-	cost: { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 },
-	...over,
-});
-
-const ROSTER = [
-	...SERVED_MODELS.map((id) => spec("anthropic", id)),
-	spec("anthropic", "claude-image", { kind: "image" }),
-	spec("anthropic", "claude-broken", { contextWindow: null }),
-	spec("typesafe", "jev-latest", { kind: "judge" }),
-	"not a model",
-];
-
 export function startFakeGateway(
-	over: {
-		readonly dir?: string;
-		readonly roster?: readonly unknown[];
-		readonly status?: number;
-		readonly answers?: Readonly<Record<string, (body: unknown) => Response>>;
-	} = {},
+	over: { readonly dir?: string; readonly answers?: Readonly<Record<string, (body: unknown) => Response>> } = {},
 ): FakeGateway {
 	if (over.dir !== undefined) mkdirSync(over.dir, { recursive: true });
 	const dir = realpathSync(over.dir ?? mkdtempSync("/tmp/tally-fake-gateway-"));
 	const tokenFile = join(dir, "auth-gateway.token");
 	writeFileSync(tokenFile, `${DUMMY_GATEWAY_TOKEN}\n`, { mode: 0o600 });
-	const requests: string[] = [];
 	const server = Bun.serve({
 		port: 0,
 		hostname: "127.0.0.1",
 		idleTimeout: 0,
 		async fetch(req) {
 			const path = new URL(req.url).pathname;
-			requests.push(path);
 			if (req.headers.get("authorization") !== `Bearer ${DUMMY_GATEWAY_TOKEN}`) return new Response("unauthorized", { status: 401 });
-			if (over.status !== undefined) return new Response("no", { status: over.status });
-			if (path === "/v1/pi/models") return Response.json({ models: over.roster ?? ROSTER });
 			if (path === "/v1/models") {
 				return Response.json({
 					object: "list",
@@ -80,7 +48,6 @@ export function startFakeGateway(
 	return {
 		config: { url: `http://127.0.0.1:${server.port}`, tokenFile },
 		dir,
-		requests,
 		stop() {
 			server.stop(true);
 			rmSync(dir, { recursive: true, force: true });

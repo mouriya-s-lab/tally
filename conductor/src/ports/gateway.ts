@@ -1,5 +1,8 @@
-import { fetchGatewayListing, fetchGatewayModels, isRecord, readGatewayToken } from "../../assets/omp/tally-gateway.ts";
+import { readFile } from "node:fs/promises";
+import { asRecord } from "../domain/fields.ts";
 import type { GatewayConfig, Result } from "../domain/types.ts";
+
+const LISTING_TIMEOUT_MS = 15_000;
 
 export type GatewayModelLimits = {
 	readonly contextWindow: number;
@@ -11,19 +14,39 @@ export type GatewayAccess = {
 	modelLimits(model: string): Result<GatewayModelLimits, string>;
 };
 
-export async function gatewayOmpModels(gateway: GatewayConfig): Promise<Result<ReadonlySet<string>, string>> {
-	const token = await readGatewayToken(gateway.tokenFile);
-	if (!token.ok) return token;
-	const models = await fetchGatewayModels(gateway.url, token.value);
-	return models.ok ? { ok: true, value: new Set(models.value.map((model) => model.id)) } : models;
+async function readGatewayToken(tokenFile: string): Promise<Result<string, string>> {
+	const text = await readFile(tokenFile, "utf8").catch(() => null);
+	if (text === null) return { ok: false, error: `omp auth gateway token file ${tokenFile} cannot be read` };
+	const token = text.trim();
+	if (!/^[\x21-\x7e]+$/.test(token)) return { ok: false, error: `omp auth gateway token file ${tokenFile} holds no usable token` };
+	return { ok: true, value: token };
+}
+
+async function fetchModelListing(url: string, token: string): Promise<Result<unknown, string>> {
+	const response = await fetch(`${url}/v1/models`, {
+		headers: { authorization: `Bearer ${token}` },
+		redirect: "error",
+		signal: AbortSignal.timeout(LISTING_TIMEOUT_MS),
+	}).catch(() => null);
+	if (response === null) return { ok: false, error: `omp auth gateway at ${url} cannot be reached` };
+	if (response.status === 401 || response.status === 403) {
+		return { ok: false, error: `omp auth gateway at ${url} refused the token (HTTP ${response.status})` };
+	}
+	if (!response.ok) return { ok: false, error: `omp auth gateway at ${url} answered HTTP ${response.status} for its model list` };
+	return { ok: true, value: await response.json().catch(() => null) };
 }
 
 export async function openGateway(gateway: GatewayConfig): Promise<Result<GatewayAccess, string>> {
 	const token = await readGatewayToken(gateway.tokenFile);
 	if (!token.ok) return token;
-	const listing = await fetchGatewayListing(gateway.url, "/v1/models", token.value);
+	const listing = await fetchModelListing(gateway.url, token.value);
 	if (!listing.ok) return listing;
-	const models = isRecord(listing.value) && Array.isArray(listing.value.data) ? listing.value.data.filter(isRecord) : [];
+	const payload = asRecord(listing.value, "model list");
+	const rows: readonly unknown[] = payload.ok && Array.isArray(payload.value.data) ? payload.value.data : [];
+	const models = rows.flatMap((row) => {
+		const entry = asRecord(row, "model");
+		return entry.ok ? [entry.value] : [];
+	});
 	return {
 		ok: true,
 		value: {

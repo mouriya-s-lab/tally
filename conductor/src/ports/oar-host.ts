@@ -18,6 +18,8 @@ import type { McpRegistration } from "./mcp-server.ts";
 export type OarSessionAccess = {
 	readonly env: Readonly<Record<string, string>>;
 	readonly launchArgs?: readonly string[];
+	readonly model?: string;
+	readonly effort?: string;
 };
 
 export type OarAccess = {

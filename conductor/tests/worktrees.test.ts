@@ -22,7 +22,7 @@ import {
 	type WorktreeManager,
 	type WorktreeSpec,
 } from "../src/ports/worktrees.ts";
-import { gateway } from "./fixtures.ts";
+import { startMockLlm } from "./mock-llm.ts";
 
 setDefaultTimeout(60_000);
 
@@ -715,16 +715,16 @@ if (args[0] === "new") {
 			expect(preparedOmp.ok).toBe(true);
 			if (!preparedOmp.ok) return;
 			const sessionsDir = join(dir, "sessions");
+			const llm = startMockLlm(dir, []);
 			const ompOpened = await openOmpRpcSession({
 				harness: { kind: "omp", profile: "tally" },
-				gateway,
 				role: "review",
 				cwd: preparedOmp.value.path,
 				sessionDir: sessionsDir,
 				seatId: "seat-live-rpc",
 				worktreeDir: seatDir,
 				handlers,
-				env: { ACME_DESIGN_DIR: wsDesign },
+				env: { ...llm.env, ACME_DESIGN_DIR: wsDesign },
 			});
 			expect(ompOpened.ok).toBe(true);
 			if (!ompOpened.ok) return;
@@ -742,6 +742,7 @@ if (args[0] === "new") {
 			expect(lstatSync(join(dirname(preparedOmp.value.path), "AGENTS.md")).isSymbolicLink()).toBe(true);
 			expect(existsSync(join(preparedOmp.value.path, "..", "acme-design", "traces", "manifest.json"))).toBe(true);
 			await session.dispose();
+			llm.stop();
 
 			const released = await manager.release(preparedOmp.value);
 			expect(released.ok).toBe(true);

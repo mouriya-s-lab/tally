@@ -3424,7 +3424,7 @@ for await (const chunk of Bun.stdin.stream()) {
 		if (msg.type === "set_host_tools") {
 			write({ id: msg.id, type: "response", command: "set_host_tools", success: true });
 		} else if (msg.type === "get_state") {
-			write({ id: msg.id, type: "response", command: "get_state", success: true, data: { sessionId: "sess-wu", sessionFile: join(process.cwd(), "wu.jsonl"), model: { provider: "tally-gateway", id: "anthropic/claude-sonnet-5-6" } } });
+			write({ id: msg.id, type: "response", command: "get_state", success: true, data: { sessionId: "sess-wu", sessionFile: join(process.cwd(), "wu.jsonl") } });
 		} else if (msg.type === "prompt" && typeof msg.message === "string" && msg.message.startsWith("/wt ")) {
 			const br = msg.message.slice(4).trim();
 			const wtBase = process.env.OMP_WORKTREE_DIR ?? "/tmp";
@@ -3741,7 +3741,7 @@ for await (const chunk of Bun.stdin.stream()) {
 		if (msg.type === "set_host_tools") {
 			write({ id: msg.id, type: "response", command: "set_host_tools", success: true });
 		} else if (msg.type === "get_state") {
-			write({ id: msg.id, type: "response", command: "get_state", success: true, data: { sessionId: "sess-scripted", sessionFile: join(process.cwd(), "scripted.jsonl"), model: { provider: "tally-gateway", id: "anthropic/claude-sonnet-5-6" } } });
+			write({ id: msg.id, type: "response", command: "get_state", success: true, data: { sessionId: "sess-scripted", sessionFile: join(process.cwd(), "scripted.jsonl") } });
 		} else if (msg.type === "prompt" && typeof msg.message === "string" && msg.message.startsWith("/wt ")) {
 			const br = msg.message.slice(4).trim();
 			const wtBase = process.env.OMP_WORKTREE_DIR ?? "/tmp";
@@ -4058,7 +4058,7 @@ for await (const chunk of Bun.stdin.stream()) {
 		if (msg.type === "set_host_tools") {
 			write({ id: msg.id, type: "response", command: "set_host_tools", success: true });
 		} else if (msg.type === "get_state") {
-			write({ id: msg.id, type: "response", command: "get_state", success: true, data: { sessionId: "sess-mt", sessionFile: join(process.cwd(), "mt.jsonl"), model: { provider: "tally-gateway", id: "anthropic/claude-sonnet-5-6" } } });
+			write({ id: msg.id, type: "response", command: "get_state", success: true, data: { sessionId: "sess-mt", sessionFile: join(process.cwd(), "mt.jsonl") } });
 		} else if (msg.type === "prompt" && typeof msg.message === "string" && msg.message.startsWith("/wt ")) {
 			const br = msg.message.slice(4).trim();
 			const wtBase = process.env.OMP_WORKTREE_DIR ?? "/tmp";
@@ -4429,7 +4429,7 @@ for await (const chunk of Bun.stdin.stream()) {
 		if (msg.type === "set_host_tools") {
 			write({ id: msg.id, type: "response", command: "set_host_tools", success: true });
 		} else if (msg.type === "get_state") {
-			write({ id: msg.id, type: "response", command: "get_state", success: true, data: { sessionId: "sess-prom", sessionFile: join(process.cwd(), "prom.jsonl"), model: { provider: "tally-gateway", id: "anthropic/claude-sonnet-5-6" } } });
+			write({ id: msg.id, type: "response", command: "get_state", success: true, data: { sessionId: "sess-prom", sessionFile: join(process.cwd(), "prom.jsonl") } });
 		} else if (msg.type === "prompt" && typeof msg.message === "string" && msg.message.startsWith("/wt ")) {
 			const br = msg.message.slice(4).trim();
 			const wtBase = process.env.OMP_WORKTREE_DIR ?? "/tmp";
@@ -4636,7 +4636,7 @@ for await (const chunk of Bun.stdin.stream()) {
 		if (msg.type === "set_host_tools") {
 			write({ id: msg.id, type: "response", command: "set_host_tools", success: true });
 		} else if (msg.type === "get_state") {
-			write({ id: msg.id, type: "response", command: "get_state", success: true, data: { sessionId: "sess-res", sessionFile: join(process.cwd(), "res.jsonl"), model: { provider: "tally-gateway", id: "anthropic/claude-sonnet-5-6" } } });
+			write({ id: msg.id, type: "response", command: "get_state", success: true, data: { sessionId: "sess-res", sessionFile: join(process.cwd(), "res.jsonl") } });
 		} else if (msg.type === "prompt" && typeof msg.message === "string" && msg.message.startsWith("/wt ")) {
 			const br = msg.message.slice(4).trim();
 			const wtBase = process.env.OMP_WORKTREE_DIR ?? "/tmp";
@@ -5005,7 +5005,7 @@ for await (const chunk of Bun.stdin.stream()) {
 		if (msg.type === "set_host_tools") {
 			write({ id: msg.id, type: "response", command: "set_host_tools", success: true });
 		} else if (msg.type === "get_state") {
-			write({ id: msg.id, type: "response", command: "get_state", success: true, data: { sessionId: "sess-acq", sessionFile: join(process.cwd(), "acq.jsonl"), model: { provider: "tally-gateway", id: "anthropic/claude-sonnet-5-6" } } });
+			write({ id: msg.id, type: "response", command: "get_state", success: true, data: { sessionId: "sess-acq", sessionFile: join(process.cwd(), "acq.jsonl") } });
 		} else if (msg.type === "prompt" && typeof msg.message === "string" && msg.message.startsWith("/wt ")) {
 			const br = msg.message.slice(4).trim();
 			const wtBase = process.env.OMP_WORKTREE_DIR ?? "/tmp";
@@ -5184,7 +5184,7 @@ for await (const chunk of Bun.stdin.stream()) {
 		if (msg.type === "set_host_tools") {
 			write({ id: msg.id, type: "response", command: "set_host_tools", success: true });
 		} else if (msg.type === "get_state") {
-			write({ id: msg.id, type: "response", command: "get_state", success: true, data: { sessionId: "sess-cb", sessionFile: join(process.cwd(), "cb.jsonl"), model: { provider: "tally-gateway", id: "anthropic/claude-sonnet-5-6" } } });
+			write({ id: msg.id, type: "response", command: "get_state", success: true, data: { sessionId: "sess-cb", sessionFile: join(process.cwd(), "cb.jsonl") } });
 		} else if (msg.type === "prompt" && typeof msg.message === "string" && msg.message.startsWith("/wt ")) {
 			const br = msg.message.slice(4).trim();
 			const wtBase = process.env.OMP_WORKTREE_DIR ?? "/tmp";
@@ -5415,7 +5415,7 @@ for await (const chunk of Bun.stdin.stream()) {
 		if (msg.type === "set_host_tools") {
 			write({ id: msg.id, type: "response", command: "set_host_tools", success: true });
 		} else if (msg.type === "get_state") {
-			write({ id: msg.id, type: "response", command: "get_state", success: true, data: { sessionId: "sess-d81", sessionFile: join(process.cwd(), "d81.jsonl"), model: { provider: "tally-gateway", id: "anthropic/claude-sonnet-5-6" } } });
+			write({ id: msg.id, type: "response", command: "get_state", success: true, data: { sessionId: "sess-d81", sessionFile: join(process.cwd(), "d81.jsonl") } });
 		} else if (msg.type === "prompt" && typeof msg.message === "string" && msg.message.startsWith("/wt ")) {
 			const br = msg.message.slice(4).trim();
 			const wtBase = process.env.OMP_WORKTREE_DIR ?? "/tmp";
@@ -5537,7 +5537,7 @@ for await (const chunk of Bun.stdin.stream()) {
 		if (msg.type === "set_host_tools") {
 			write({ id: msg.id, type: "response", command: "set_host_tools", success: true });
 		} else if (msg.type === "get_state") {
-			write({ id: msg.id, type: "response", command: "get_state", success: true, data: { sessionId: "sess-d82", sessionFile: join(process.cwd(), "d82.jsonl"), model: { provider: "tally-gateway", id: "anthropic/claude-sonnet-5-6" } } });
+			write({ id: msg.id, type: "response", command: "get_state", success: true, data: { sessionId: "sess-d82", sessionFile: join(process.cwd(), "d82.jsonl") } });
 		} else if (msg.type === "prompt" && typeof msg.message === "string" && msg.message.startsWith("/wt ")) {
 			const br = msg.message.slice(4).trim();
 			const wtBase = process.env.OMP_WORKTREE_DIR ?? "/tmp";
@@ -5613,7 +5613,7 @@ for await (const chunk of Bun.stdin.stream()) {
 		if (msg.type === "set_host_tools") {
 			write({ id: msg.id, type: "response", command: "set_host_tools", success: true });
 		} else if (msg.type === "get_state") {
-			write({ id: msg.id, type: "response", command: "get_state", success: true, data: { sessionId: "sess-a83", sessionFile: join(process.cwd(), "a83.jsonl"), model: { provider: "tally-gateway", id: "anthropic/claude-sonnet-5-6" } } });
+			write({ id: msg.id, type: "response", command: "get_state", success: true, data: { sessionId: "sess-a83", sessionFile: join(process.cwd(), "a83.jsonl") } });
 		} else if (msg.type === "prompt" && typeof msg.message === "string" && msg.message.startsWith("/wt ")) {
 			const br = msg.message.slice(4).trim();
 			const wtBase = process.env.OMP_WORKTREE_DIR ?? "/tmp";

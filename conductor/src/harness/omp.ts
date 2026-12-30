@@ -17,7 +17,6 @@ async function openOmpSession(
 	const openWith = (resume: string | null): Promise<Result<OmpRpcSession, string>> =>
 		openOmpRpcSession({
 			harness,
-			gateway: context.gateway,
 			role: context.role,
 			cwd: context.cwd,
 			sessionDir: join(context.dataDir, "sessions", context.agendaId),

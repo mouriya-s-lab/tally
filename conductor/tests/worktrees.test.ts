@@ -15,6 +15,7 @@ import { dirname, join } from "node:path";
 import { openOmpRpcSession } from "../src/ports/omp-rpc-host.ts";
 import { publishWork } from "../src/ports/published-work.ts";
 import type { SeatToolHandlers } from "../src/ports/seat-tools.ts";
+import { writeSeatInstructions } from "../src/ports/seat-workspace.ts";
 import {
 	createWorktreeManager,
 	listBranchCheckouts,
@@ -479,6 +480,44 @@ describe("kept seat folders", () => {
 		expect(existsSync(join(sibling, "keep.txt"))).toBe(true);
 		expect(gitSync(seat.repoRoot, "worktree", "list", "--porcelain").match(/^worktree /gm)).toHaveLength(1);
 		expect(gitSync(seat.repoRoot, "branch", "--list", BRANCH)).toBe("");
+	});
+});
+
+describe("seat instruction file", () => {
+	const seat = (name: string, repoFiles: readonly string[], workspaceFiles: readonly string[]) => {
+		const folder = join(tempRoot, `instructions-${name}`, "seat");
+		const checkout = join(folder, "app");
+		const workspace = join(tempRoot, `instructions-${name}`, "my ws");
+		mkdirSync(checkout, { recursive: true });
+		mkdirSync(workspace, { recursive: true });
+		for (const file of repoFiles) writeFileSync(join(checkout, file), "repo\n");
+		for (const file of workspaceFiles) writeFileSync(join(workspace, file), "workspace\n");
+		return { folder, checkout, workspace, file: join(folder, "CLAUDE.md") };
+	};
+
+	test("imports the workspace file and a repository AGENTS.md that has no CLAUDE.md beside it", async () => {
+		const s = seat("agents-only", ["AGENTS.md"], ["AGENTS.md"]);
+		await writeSeatInstructions(s.folder, s.checkout, s.workspace);
+		expect(readFileSync(s.file, "utf8")).toBe(
+			`@${s.workspace.replace("my ws", "my\\ ws")}/AGENTS.md\n\n@${join(s.checkout, "AGENTS.md")}\n`,
+		);
+	});
+
+	test("leaves a repository CLAUDE.md to load on its own", async () => {
+		const s = seat("own-claude", ["AGENTS.md", "CLAUDE.md"], ["AGENTS.md"]);
+		await writeSeatInstructions(s.folder, s.checkout, s.workspace);
+		expect(readFileSync(s.file, "utf8")).not.toContain(s.checkout);
+	});
+
+	test("replaces an old link without writing through it, and removes the file when nothing is left to import", async () => {
+		const s = seat("old-link", ["AGENTS.md"], ["CLAUDE.md"]);
+		symlinkSync(join(s.workspace, "CLAUDE.md"), s.file);
+		await writeSeatInstructions(s.folder, s.checkout, s.workspace);
+		expect(readFileSync(join(s.workspace, "CLAUDE.md"), "utf8")).toBe("workspace\n");
+		expect(lstatSync(s.file).isSymbolicLink()).toBe(false);
+		rmSync(join(s.checkout, "AGENTS.md"));
+		await writeSeatInstructions(s.folder, s.checkout, null);
+		expect(existsSync(s.file)).toBe(false);
 	});
 });
 

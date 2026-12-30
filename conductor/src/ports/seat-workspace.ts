@@ -1,4 +1,4 @@
-import { readdir, unlink } from "node:fs/promises";
+import { readdir, rm, unlink, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { repoKey } from "../../../skills/gh-contract/src/contract/index.ts";
 import { slugifyBranch } from "../domain/dsl.ts";
@@ -11,6 +11,7 @@ import {
 	type KeptCheckout,
 	listBranchCheckouts,
 	type PreparedWorktree,
+	pathExists,
 	repoLower,
 	type WorktreeManager,
 	type WorktreePosition,
@@ -48,6 +49,23 @@ type FolderLayout = {
 function keptCompanionPlace(folder: string, spec: WorktreeSpec): CompanionPlace {
 	const worktreeDir = join(folder, ".companions", `${spec.repo.owner}__${spec.repo.name}`.toLowerCase());
 	return { path: join(worktreeDir, basename(spec.repo.name)), worktreeDir };
+}
+
+async function instructionFile(dir: string): Promise<{ readonly name: "CLAUDE.md" | "AGENTS.md"; readonly path: string } | null> {
+	for (const name of ["CLAUDE.md", "AGENTS.md"] as const) {
+		const path = join(dir, name);
+		if (await pathExists(path)) return { name, path };
+	}
+	return null;
+}
+
+export async function writeSeatInstructions(folder: string, checkout: string, workspace: string | null): Promise<void> {
+	const shared = workspace === null ? null : await instructionFile(workspace);
+	const own = await instructionFile(checkout);
+	const imports = [...(shared !== null ? [shared.path] : []), ...(own?.name === "AGENTS.md" ? [own.path] : [])];
+	const file = join(folder, "CLAUDE.md");
+	await rm(file, { force: true });
+	if (imports.length > 0) await writeFile(file, `${imports.map((path) => `@${path.replaceAll(" ", "\\ ")}`).join("\n\n")}\n`);
 }
 
 function withCleanup(error: string, failures: readonly string[]): string {
@@ -161,6 +179,7 @@ export function createSeatWorkspaces(options: {
 			});
 			if (!worktree.ok) return { ok: false, error: withCleanup(worktree.error, await discard()) };
 			prepared.push(worktree.value);
+			await writeSeatInstructions(folder, worktree.value.path, req.workspace ?? null);
 			return { ok: true, value: { folder, worktree: worktree.value, companionPaths, discard } };
 		},
 
@@ -199,6 +218,7 @@ export function createSeatWorkspaces(options: {
 			}
 			await linkSiblings(req, folder, basename(prior.worktree), companionPaths);
 			const { worktree, position } = main.value;
+			await writeSeatInstructions(folder, worktree.path, req.workspace ?? null);
 			return { ok: true, value: { workspace: { folder, worktree, companionPaths }, position } };
 		},
 

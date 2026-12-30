@@ -33,7 +33,7 @@ async function gitOk(args: readonly string[], cwd?: string): Promise<boolean> {
 	}
 }
 
-async function pathExists(target: string): Promise<boolean> {
+export async function pathExists(target: string): Promise<boolean> {
 	return access(target).then(
 		() => true,
 		() => false,
@@ -162,7 +162,7 @@ export type WorktreeManager = {
 	discardStale(worktreeDir: string): Promise<readonly KeptCheckout[]>;
 };
 
-const WORKSPACE_ROOT_FILES = ["AGENTS.md", "TODO.md", "CLAUDE.md"] as const;
+const WORKSPACE_ROOT_FILES = ["AGENTS.md", "TODO.md"] as const;
 
 export function parseRemoteRepo(url: string): Repo | null {
 	const trimmed = url

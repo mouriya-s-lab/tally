@@ -1186,6 +1186,7 @@ describe("agenda daemon with real git, store, seat host and an omp rpc peer", ()
 		const [deliver] = r.entries();
 		expect(deliver?.env?.ACME_DESIGN_DIR).toBe(wsDesign);
 		expect(deliver?.siblings).toContain("AGENTS.md");
+		expect(deliver?.siblings).toContain("CLAUDE.md");
 		expect(deliver?.siblings).toContain("acme-design");
 		expect(deliver?.siblings).toContain("acme-store");
 		expect(deliver?.siblings).not.toContain("acme-app");

@@ -2163,6 +2163,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 							transit: {
 								...state.transit,
 								resourceHeldSince: state.transit.resourceHeldSince ?? at,
+								heldResources: mergeResourceNames(state.transit.heldResources, requestedNames),
 							},
 							updatedAt: at,
 						};
@@ -3687,6 +3688,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 										...s.transit,
 										stage: { kind: "blocked", reason: breakReason },
 										resourceHeldSince: null,
+										heldResources: [],
 										revision: s.transit.revision + 1,
 										updatedAt: now(),
 									},
@@ -4117,8 +4119,10 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 						if (!stillHeld.has(name)) currentlyHeldResourceNames.delete(name);
 					}
 					if (stillHeld.size === 0 && s.transit.resourceHeldSince !== null) {
-						s = { ...s, transit: { ...s.transit, resourceHeldSince: null } };
+						s = { ...s, transit: { ...s.transit, resourceHeldSince: null, heldResources: [] } };
 						resourceHoldWarnedAt = null;
+					} else if (s.transit.heldResources.some((name) => !stillHeld.has(name))) {
+						s = { ...s, transit: { ...s.transit, heldResources: s.transit.heldResources.filter((name) => stillHeld.has(name)) } };
 					}
 				}
 				if (s.transit.resourceHeldSince !== null && resourceHoldWarnedAt !== s.transit.resourceHeldSince) {
@@ -4202,7 +4206,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 							s = escalateWaitStall(s, stall, now());
 							s = {
 								...s,
-								transit: s.transit.resourceHeldSince !== null ? { ...s.transit, resourceHeldSince: null } : s.transit,
+								transit: s.transit.resourceHeldSince !== null ? { ...s.transit, resourceHeldSince: null, heldResources: [] } : s.transit,
 							};
 							currentlyHeldResourceNames.clear();
 							await emit("wait_stalled", stall.reason, stall.targetKey, {
@@ -4265,7 +4269,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 					currentlyHeldResourceNames.clear();
 					s = {
 						...s,
-						transit: s.transit.resourceHeldSince !== null ? { ...s.transit, resourceHeldSince: null } : s.transit,
+						transit: s.transit.resourceHeldSince !== null ? { ...s.transit, resourceHeldSince: null, heldResources: [] } : s.transit,
 					};
 					state = s;
 					if (!options.once) {
@@ -4386,13 +4390,17 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 							launch: rootEffectiveLaunch,
 							cliLaunch: effectiveCliLaunch,
 							priority: hasBugLabel(graph.rootLabels),
-							alreadyHeld: s.transit.resourceHeldSince !== null,
+							heldNames: s.transit.heldResources,
 							onClaimed: async () => {
 								s = {
 									...s,
 									transit: {
 										...s.transit,
 										resourceHeldSince: s.transit.resourceHeldSince ?? claimAt,
+										heldResources: mergeResourceNames(
+											s.transit.heldResources,
+											neededSpecs.map((sp) => sp.name),
+										),
 									},
 								};
 								state = s;

@@ -2980,8 +2980,13 @@ describe("pool dependency cycle detection and read-only resource peek", () => {
 			}),
 		});
 
-		const holding = await tryClaimOrDeferResources(dataDir, "acme/app#3", testbed, 300, { alreadyHeld: true });
+		const holding = await tryClaimOrDeferResources(dataDir, "acme/app#3", testbed, 300, { heldNames: ["testbed"] });
 		expect(holding.ok && holding.value.kind).toBe("claimed");
+		const holdingAnother = await tryClaimOrDeferResources(dataDir, "acme/app#4", [...testbed, "lab-migration:transit"], 305, {
+			heldNames: ["lab-migration"],
+		});
+		expect(holdingAnother.ok && holdingAnother.value).toMatchObject({ kind: "deferred", resourceName: "testbed", holder: "acme/app#2" });
+		await removePoolEntry({ dataDir, reference: "acme/app#4" });
 		const outranking = await tryClaimOrDeferResources(dataDir, "acme/app#3", testbed, 310, { priority: true });
 		expect(outranking.ok && outranking.value.kind).toBe("claimed");
 		const newcomer = await tryClaimOrDeferResources(dataDir, "acme/app#3", testbed, 320);
@@ -3260,7 +3265,10 @@ describe("pool dependency cycle detection and read-only resource peek", () => {
 			});
 
 			const implementing = makeState(1, { status: "running", resources: ["testbed:acceptance"] });
-			await saveAgendaState(dataDir, { ...implementing, transit: { ...implementing.transit, resourceHeldSince: 250 } });
+			await saveAgendaState(dataDir, {
+				...implementing,
+				transit: { ...implementing.transit, resourceHeldSince: 250, heldResources: ["testbed"] },
+			});
 			await tick();
 			expect(rig.spawned).toEqual(["acme/app#1"]);
 
@@ -3269,11 +3277,17 @@ describe("pool dependency cycle detection and read-only resource peek", () => {
 			expect(rig.spawned).toEqual(["acme/app#1"]);
 
 			const waitingCi = withTransit(running, { kind: "waiting_ci", reasons: ["mergeable = UNKNOWN"] }, 400);
-			await saveAgendaState(dataDir, { ...waitingCi, transit: { ...waitingCi.transit, resourceHeldSince: 350 } });
+			await saveAgendaState(dataDir, {
+				...waitingCi,
+				transit: { ...waitingCi.transit, resourceHeldSince: 350, heldResources: ["testbed"] },
+			});
 			await tick();
 			expect(rig.spawned).toEqual(["acme/app#1"]);
 
-			await saveAgendaState(dataDir, waitingCi);
+			await saveAgendaState(dataDir, {
+				...waitingCi,
+				transit: { ...waitingCi.transit, resourceHeldSince: 350, heldResources: ["lab-migration"] },
+			});
 			await tick();
 			expect(rig.spawned).toEqual(["acme/app#1", "acme/app#2"]);
 		} finally {

@@ -156,6 +156,7 @@ export type TransitRecord = {
 	readonly dynamicFindingsByRepo: Readonly<Record<string, number>>;
 	readonly upstreamIssuesFiled: number;
 	readonly resourceHeldSince: Millis | null;
+	readonly heldResources: readonly string[];
 	readonly environment?: EnvironmentRecord;
 	readonly stuck: StuckSteps;
 	readonly attempt: StepAttempt | null;

@@ -290,6 +290,7 @@ function transit(v: unknown, path: string): TransitRecord {
 			r.dynamicFindingsByRepo === undefined ? {} : keyed(r.dynamicFindingsByRepo, `${path}.dynamicFindingsByRepo`, nonNegInt),
 		upstreamIssuesFiled: r.upstreamIssuesFiled === undefined ? 0 : nonNegInt(r.upstreamIssuesFiled, `${path}.upstreamIssuesFiled`),
 		resourceHeldSince: r.resourceHeldSince === undefined ? null : intOrNull(r.resourceHeldSince, `${path}.resourceHeldSince`),
+		heldResources: r.heldResources === undefined ? [] : strings(r.heldResources, `${path}.heldResources`),
 		...(r.environment === undefined ? {} : { environment: environment(r.environment, `${path}.environment`) }),
 		stuck: stuck(r.stuck, `${path}.stuck`),
 		attempt: attempt(r.attempt, `${path}.attempt`),

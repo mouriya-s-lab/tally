@@ -94,6 +94,7 @@ export function newTransit(rootKey: string, now: Millis): TransitRecord {
 		dynamicFindingsByRepo: {},
 		upstreamIssuesFiled: 0,
 		resourceHeldSince: null,
+		heldResources: [],
 		stuck: {},
 		attempt: null,
 		runs: null,
@@ -179,6 +180,7 @@ export function pauseAgenda(state: AgendaState, now: Millis, pausedForResource: 
 			? {
 					...state.transit,
 					resourceHeldSince: null,
+					heldResources: [],
 					...(resetRuns ? { runs: null } : {}),
 				}
 			: state.transit;
@@ -199,7 +201,7 @@ export function stopAgenda(state: AgendaState, now: Millis): AgendaState {
 		...state,
 		status: "stopped",
 		pausedForResource: null,
-		transit: { ...state.transit, resourceHeldSince: null },
+		transit: { ...state.transit, resourceHeldSince: null, heldResources: [] },
 		activeSeats: {},
 		updatedAt: now,
 	};
@@ -1270,6 +1272,7 @@ function resetTransit({ environment: _, ...transit }: TransitRecord, now: Millis
 		dynamicFindingsByRepo: {},
 		upstreamIssuesFiled: 0,
 		resourceHeldSince: null,
+		heldResources: [],
 		attempt: null,
 		runs: null,
 		lastError: null,

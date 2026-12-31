@@ -707,7 +707,7 @@ export function isHoldingResource(spec: ResourceSpec, state: AgendaState | null)
 	if (spec.mode === "acceptance") {
 		return (
 			isAcceptanceStage(kind) ||
-			(kind === "waiting_ci" && state.transit.resourceHeldSince !== null) ||
+			(kind === "waiting_ci" && state.transit.heldResources.includes(spec.name)) ||
 			Object.values(state.activeSeats).some(isAcceptanceSeat)
 		);
 	}
@@ -720,7 +720,10 @@ export function isHoldingResource(spec: ResourceSpec, state: AgendaState | null)
 function occupiesResource(spec: ResourceSpec, state: AgendaState | null): boolean {
 	if (isHoldingResource(spec, state)) return true;
 	return (
-		state !== null && spec.mode === "acceptance" && state.transit.stage.kind === "waiting_items" && state.transit.resourceHeldSince !== null
+		state !== null &&
+		spec.mode === "acceptance" &&
+		state.transit.stage.kind === "waiting_items" &&
+		state.transit.heldResources.includes(spec.name)
 	);
 }
 
@@ -1223,7 +1226,7 @@ export async function tryClaimOrDeferResources(
 		readonly launch?: AgendaLaunch;
 		readonly cliLaunch?: AgendaLaunch;
 		readonly priority?: boolean;
-		readonly alreadyHeld?: boolean;
+		readonly heldNames?: readonly string[];
 		readonly reservationTtlMs?: number;
 		readonly onClaimed?: () => Promise<void>;
 	},
@@ -1267,7 +1270,8 @@ export async function tryClaimOrDeferResources(
 				blocker = { spec, holder };
 				break;
 			}
-			if (opts?.alreadyHeld === true || reserved.some((h) => h.rootKey.toLowerCase() === normalizedRootKey.toLowerCase())) continue;
+			if (opts?.heldNames?.includes(spec.name) || reserved.some((h) => h.rootKey.toLowerCase() === normalizedRootKey.toLowerCase()))
+				continue;
 			const waiter = nextWaiter(prevPool, spec, normalizedRootKey, claimantPriority);
 			if (waiter !== undefined) {
 				blocker = { spec, holder: waiter.rootKey };

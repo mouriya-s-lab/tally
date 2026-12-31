@@ -60,6 +60,7 @@ You submit the order; conductor merges the orders of all trees into one graph, f
 - **An issue must wait**: the notice says for what, how far that is, and where and when this was read. An issue with an unfinished prerequisite does not run at all. Decide whether the prerequisite is a real one; if it is not, drop the wait with `drop_waits` or remove the `Depends on` line from the issue. Put into `note` what the seats must do or avoid meanwhile. Without your decision the issue waits.
 - **Nobody works on the prerequisite**: find out who should. Submitting the wait with `tally_order` also queues a managed issue that is not in the pool yet; otherwise file or repair the issue, or take a route without it.
 - **A prerequisite is done**: conductor has already started or resumed the issue that waited for it. Check whether the plan still fits, for example whether a workaround in a `note` is obsolete.
+- **Your bug fix has landed**: find the open issues whose body the fix made wrong and rewrite only those sentences with `ghc amend`, as the notice says. Do not use `gh issue edit` for this: `ghc amend` checks the new body and posts the diff the other lead works from. Trees that conflict with the fix wait until you submit, so do nothing else first.
 - When another tree has to go first or wait, change the order; do not pause, resume, stop or start that tree.
 - `tally_order` is for scheduling and stays in conductor. Write a `Depends on` line into an issue only for a real behavioral prerequisite.
 

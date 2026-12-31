@@ -3187,6 +3187,43 @@ describe("pool dependency cycle detection and read-only resource peek", () => {
 		}
 	});
 
+	test("a resource registered on a running tree does not take it from the tree that claimed it", async () => {
+		const dataDir = dir("resource-late-registration");
+		const rig = createFakeDaemonRig(dataDir);
+		const resources = ["lab-migration:transit"];
+		const tick = async () => {
+			const result = await reconcilePool({
+				dataDir,
+				isIssueClosed: async () => false,
+				spawn: rig.spawn,
+				pause: rig.pause,
+				checkClosedRoots: false,
+			});
+			if (!result.ok) throw new Error(result.error);
+			return result.value;
+		};
+		const ciWait = { kind: "waiting_ci" as const, reasons: ["ci"] };
+		try {
+			await setPoolMaxParallel({ dataDir, maxParallel: 4 });
+			for (const num of [1, 2]) await enqueuePoolEntry({ dataDir, reference: `acme/app#${num}` });
+			await tick();
+			const claimed = withTransit(makeState(1, { resources }), ciWait, 200);
+			await saveAgendaState(dataDir, {
+				...claimed,
+				transit: { ...claimed.transit, resourceHeldSince: 200, heldResources: ["lab-migration"] },
+			});
+			await saveAgendaState(dataDir, withTransit(makeState(2), ciWait, 100));
+			for (const num of [1, 2]) await enqueuePoolEntry({ dataDir, reference: `acme/app#${num}`, resources });
+
+			const { actions } = await tick();
+			expect(actions.filter((a) => a.kind === "paused_for_resource")).toEqual([
+				{ kind: "paused_for_resource", rootKey: "acme/app#2", resource: "lab-migration:transit", heldBy: "acme/app#1" },
+			]);
+		} finally {
+			await rig.cleanup();
+		}
+	});
+
 	test("trees sharing an environment prepare it one at a time and collect evidence together", async () => {
 		const dataDir = dir("resource-preparing-stage");
 		const rig = createFakeDaemonRig(dataDir);

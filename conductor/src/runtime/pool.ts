@@ -1946,6 +1946,7 @@ export async function reconcilePool(options: PoolReconcileOptions): Promise<Resu
 				readonly idx: number;
 				readonly entry: PoolEntry;
 				readonly spec: ResourceSpec;
+				readonly claimed: boolean;
 				readonly enteredAt: Millis;
 			}[]
 		>();
@@ -1963,6 +1964,7 @@ export async function reconcilePool(options: PoolReconcileOptions): Promise<Resu
 					idx: i,
 					entry,
 					spec,
+					claimed: agendaState?.transit.heldResources.includes(spec.name) === true,
 					enteredAt: resourceEnteredAt(spec, entry, agendaState),
 				});
 				claimsByResource.set(spec.name, list);
@@ -2009,6 +2011,7 @@ export async function reconcilePool(options: PoolReconcileOptions): Promise<Resu
 			const remainingContenders = activeContenders.filter((c) => !pausedIndices.has(c.idx));
 			if (remainingContenders.length <= 1) continue;
 			remainingContenders.sort((a, b) => {
+				if (a.claimed !== b.claimed) return a.claimed ? -1 : 1;
 				if (a.enteredAt !== b.enteredAt) return a.enteredAt - b.enteredAt;
 				if (a.entry.priority !== b.entry.priority) return a.entry.priority ? -1 : 1;
 				const aStart = a.entry.startedAt ?? a.entry.enqueuedAt;

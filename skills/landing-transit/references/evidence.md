@@ -1,6 +1,6 @@
 # 中转分支采证
 
-CI 转绿之后（单仓中转根不取锁直接采证；多仓中转根的标签队列仓库须处于 `merge-queue: processing` + `merge-queue: preparing` 事务锁内），在每个涉及 repo 中转分支当前 HEAD 的干净检出上采证。验收目标按中转根区分：
+CI 转绿之后（标签队列仓库须处于 `merge-queue: processing` + `merge-queue: preparing` 事务锁内），在每个涉及 repo 中转分支当前 HEAD 的干净检出上采证。验收目标按中转根区分：
 
 | 中转根 | 记录采在 | 检查与发布 |
 |---|---|---|
@@ -33,7 +33,7 @@ CI 转绿之后（单仓中转根不取锁直接采证；多仓中转根的标�
 5. **采证暴露新 bug 的归属与放锁（红线）**：
    - **同仓（单 issue 根）或计划树内已计划仓的缺陷**：以 `角色：发现` 挂入当前中转根，按 `../../delivering-issues/references/pr.md` 经新交付 PR 合入同一中转分支并把 `Closes <修复 issue>` 补进对应中转 PR（持锁推进不退队），修完后按第 6 步回放或补采过期项。
    - **其他仓库（单 issue 根的非本仓，或计划树计划仓库集合之外的仓库）的新 bug**：**严禁跨仓挂为当前中转根的 sub-issue**（跨仓挂单会引入外仓 2PL 锁耦合与死锁）。先查目标仓是否已有 open issue（`gh issue list -R <owner/repo> --state open`），已有则直接等待；确无 open issue 且属可交付仓库时，按 `../../writing-issue/SKILL.md` 在目标仓用 `ghc issue create --bug` 创建 **`parent = null` 的独立顶层受管 bug issue**（独立单模板 + `ghc` / `bug` 标签，仅在 `原始意图`/`现场` 散文注明发现源，严禁在 `依赖关系` 反向依赖当前任务）。在 conductor 席位经 `tally_file_upstream_issue` 自动带 `bug` 创建并入池，并调用 `tally_wait_upstream` 登记等待（严禁在 shell 内轮询等待上游单关闭），队列锁由 conductor 释放；其余情况下先释放当前持有的全部未提交队列锁（移除带 `merge-queue: preparing` 的 PR 锁），再经 `Depends on` / `tally-conductor queue add --after` 登记等待。该上游独立单合入默认分支后，重取锁完成采证与落盘；中转 PR 已提交合并队列或部分合并后，这类等待会被拒绝或报为过晚。若早退前修改过外部共享状态应按项目规范复位；验收席位开工前须显式核对并准备所需目标状态后再采证；无写权限的第三方外仓缺陷按外部阻塞上报。
-6. **HEAD 变动后的复用与回放**：`ghc ev check` 支持 L0/L1/L2 等价（相同 tree、`patch-id`/`patch-id -U0` 等价或仅改文档不失效）。采证、发布与证据审查在 CI 转绿后完成（多仓中转根全程持有事务锁），随后运行 `ghc land --tree` 落盘；其间默认分支未变动，或最终步 rebase 保持零上下文补丁 `u0` 不变且检查通过时，直接落盘**不重新采证**。只有解冲突、CI 修复或 rebase 本身确实改变了 `u0`（使 `ghc ev check` 标出过期项）时，才先跑 **`ghc ev replay <目标> --stale-only`** 自动按序重跑过期 `run` 记录，仅人工补采 `attach` 截图或措辞已改的项，再重新发布并重新经证据审查。
+6. **HEAD 变动后的复用与回放**：`ghc ev check` 支持 L0/L1/L2 等价（相同 tree、`patch-id`/`patch-id -U0` 等价或仅改文档不失效）。采证、发布与证据审查在 CI 转绿后完成（标签队列仓库全程持有事务锁），随后运行 `ghc land --tree` 落盘；其间默认分支未变动，或最终步 rebase 保持零上下文补丁 `u0` 不变且检查通过时，直接落盘**不重新采证**。只有解冲突、CI 修复或 rebase 本身确实改变了 `u0`（使 `ghc ev check` 标出过期项）时，才先跑 **`ghc ev replay <目标> --stale-only`** 自动按序重跑过期 `run` 记录，仅人工补采 `attach` 截图或措辞已改的项，再重新发布并重新经证据审查。
 
 ## 发布
 

@@ -3,13 +3,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   addLabel,
-  BUG_LABEL,
   type Comment,
   enqueueNativeMergeQueue,
-  ensureLabel,
   getIssue,
   getPr,
-  hasBugLabel,
   hasGhcLabel,
   type IssueData,
   KEEPALIVE_MARKER,
@@ -253,7 +250,6 @@ export type LandDeps = {
   readonly log: (line: string) => void;
   readonly queueMode?: (repo: Repo, pr: PrData) => Promise<MergeQueueMode>;
   readonly enqueueNative?: (prNodeId: string, expectedHeadOid: string) => Promise<{ readonly ok: boolean; readonly output: string }>;
-  readonly ensureLabel?: (repo: Repo, name: string, color?: string, description?: string) => Promise<void>;
   readonly addLabel?: (ref: Ref, label: string) => Promise<void>;
   readonly removeLabel?: (ref: Ref, label: string) => Promise<void>;
   readonly prQueueSnapshot?: (ref: Ref) => Promise<PrQueueSnapshot>;
@@ -279,7 +275,6 @@ const LAND_DEPS: LandDeps = {
   log: (line) => void process.stdout.write(line),
   queueMode: repoMergeQueueMode,
   enqueueNative: enqueueNativeMergeQueue,
-  ensureLabel,
   addLabel,
   removeLabel,
   prQueueSnapshot,
@@ -842,7 +837,6 @@ export async function landTreeDetailed(root: Ref, o: TreeLandOptions, deps: Land
     if (waited.kind === "blocked") return { kind: "pr_blocked", pr: step.pr, outcome: waited.outcome };
     landedPrs.push(step.pr);
   }
-  const isExpressBug = hasBugLabel(status.root.labels) && status.repos.length <= 1;
   for (const { step, pr } of labelSteps) {
     if (!(pr.labels ?? []).includes(MERGE_QUEUE_LABELS.preparing)) continue;
     const verifiedHead = status.treePrHeads?.[refKey(step.pr)] ?? pr.headRefOid;
@@ -857,10 +851,6 @@ export async function landTreeDetailed(root: Ref, o: TreeLandOptions, deps: Land
     const labels = pr.labels ?? [];
     if (labels.includes(MERGE_QUEUE_LABELS.actionRequired)) {
       await (deps.removeLabel ?? removeLabel)(step.pr, MERGE_QUEUE_LABELS.actionRequired);
-    }
-    if (isExpressBug && !hasBugLabel(labels)) {
-      await (deps.ensureLabel ?? ensureLabel)(step.repo, BUG_LABEL, "d73a4a", "Something isn't working");
-      await (deps.addLabel ?? addLabel)(step.pr, BUG_LABEL);
     }
     if (labels.includes(MERGE_QUEUE_LABELS.preparing)) {
       if (!labels.includes(MERGE_QUEUE_LABELS.ready) && !labels.includes(MERGE_QUEUE_LABELS.processing)) {

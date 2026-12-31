@@ -13,8 +13,8 @@ Delivered items on transit: {{items}}
 ## Lock Ownership
 
 - Read the PR labels before you start: `gh pr view {{prNumber}} --repo {{repoKey}} --json labels`. They tell you whether this seat runs inside a lock.
-- **Without `merge-queue: preparing`: no lock is held.** This is the normal case for a tree whose transit covers one repository, and for `direct` / GitHub `native` merge-queue repositories: the tree queues only after its evidence passes review. The PR may still carry `merge-queue: action-required` from a prior eviction.
-- **With both `merge-queue: processing` and `merge-queue: preparing`: this seat runs inside the held merge-queue transaction lock.** This is the case for a tree whose transit covers several repositories. The lock serializes access to `origin/{{baseBranch}}`, so your rebased branch lands without a second rebase race.
+- **Without `merge-queue: preparing`: no lock is held.** This is the case for `direct` and GitHub `native` merge-queue repositories. The PR may still carry `merge-queue: action-required` from a prior eviction.
+- **With both `merge-queue: processing` and `merge-queue: preparing`: this seat runs inside the held merge-queue transaction lock.** This is the normal case in a label merge-queue repository: every transit PR queues before it is verified. The lock serializes access to `origin/{{baseBranch}}`, so your rebased branch lands without a second rebase race.
 - You MUST NEVER add, remove, or modify any PR labels (`merge-queue:*`, `ghc`, `bug`, etc.).
 
 ## Conflict Details

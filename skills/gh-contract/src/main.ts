@@ -211,7 +211,7 @@ issue 的 --checkout 是现场包对比用的已有检出（可多个）；PR �
   issue: `用法：
   ghc issue create --repo <owner/repo> --title <标题> --body-file <文件|-> [--parent <owner/repo#N>] [--bug] [--json]`,
   "issue create": `用法：ghc issue create --repo <owner/repo> --title <标题> --body-file <文件|-> [--parent <owner/repo#N>] [--bug] [--json]
-先离线运行 ghc lint 校验正文，通过后在目标仓库确保 ghc 标签、创建 issue，并在指定 --parent 时通过 addSubIssue 挂载为子 issue；--bug 仅用于独立单仓 issue（与 --parent 和树根模板互斥），同时打上 bug 标签进入快速通道。`,
+先离线运行 ghc lint 校验正文，通过后在目标仓库确保 ghc 标签、创建 issue，并在指定 --parent 时通过 addSubIssue 挂载为子 issue；--bug 仅用于独立单仓 issue（与 --parent 和树根模板互斥），同时打上 bug 标签。`,
   lint: `用法：
   ghc lint <ref> [--tree] [--json]
   ghc lint --file <草稿.md> [--child] [--repo owner/repo] [--json]

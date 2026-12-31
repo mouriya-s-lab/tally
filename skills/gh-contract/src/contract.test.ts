@@ -12,7 +12,7 @@ import { packComplete, parsePack, renderPack, toPack } from "./evidence/render.t
 import { scanSecrets } from "./evidence/secrets.ts";
 import { clauseText } from "./fetch.ts";
 import { evidenceHeaderFor, type GateHeader, gateEntries, headerFor, latestValid, parseHeader, renderHeader } from "./gate.ts";
-import { BUG_LABEL, type Comment, GHC_LABEL, hasGhcLabel, type IssueData, KEEPALIVE_MARKER, MERGE_QUEUE_LABELS, type MergedPr, parseRollupChecks, type PrData, type PrQueueSnapshot, type PrState, repoHasLabelMergeQueue, repoMergeQueueMode, resetMergeQueueModeCache } from "./github.ts";
+import { type Comment, GHC_LABEL, hasGhcLabel, type IssueData, KEEPALIVE_MARKER, MERGE_QUEUE_LABELS, type MergedPr, parseRollupChecks, type PrData, type PrQueueSnapshot, type PrState, repoHasLabelMergeQueue, repoMergeQueueMode, resetMergeQueueModeCache } from "./github.ts";
 import { treeOf } from "./git.ts";
 import { codeRepo, type IssueBody, owedDigest, parseIssue, parseRoot, type TypedOutcome } from "./issue.ts";
 import { checkWaitDecision, type LandDeps, landOrder, landPipeline, landPipelineDetailed, landPrDetailed, landTreeDetailed, type Pipeline, readbackTree, type ReadbackDeps, rebaseOnto, type RebaseOutcome, waitMergeable } from "./land.ts";
@@ -2954,49 +2954,6 @@ describe("transit status of a single issue root", () => {
         `-${MERGE_QUEUE_LABELS.actionRequired}`,
         `+${MERGE_QUEUE_LABELS.ready}`,
         `-${MERGE_QUEUE_LABELS.preparing}`,
-      ]);
-    });
-
-    test("landTreeDetailed applies bug label before ready on single-repo bug roots without adding preparing", async () => {
-      const sBug = setup({
-        text: NO_CODE,
-        merged: [7],
-        rootOver: { labels: [GHC_LABEL, BUG_LABEL] },
-        pr: {
-          labels: [GHC_LABEL, MERGE_QUEUE_LABELS.actionRequired],
-          checks: [{ name: "test", state: "success" }],
-        },
-      });
-      const ops: string[] = [];
-      const h = landHarness({ 7: ["CLOSED"] });
-      const outcome = await landTreeDetailed(
-        sBug.root.ref,
-        { ...options, enqueueOnly: true },
-        {
-          ...h.deps,
-          queueMode: async () => "label",
-          ensureLabel: async (_r, name, color) => {
-            ops.push(`ensure:${name}:${color ?? ""}`);
-          },
-          removeLabel: async (_ref, label) => {
-            ops.push(`-${label}`);
-          },
-          addLabel: async (_ref, label) => {
-            ops.push(`+${label}`);
-          },
-        },
-        sBug.deps,
-      );
-      expect(outcome).toEqual({
-        kind: "queued",
-        queuedPrs: [{ pr: { repo, number: 90 }, mode: "label" }],
-        landedPrs: [],
-      });
-      expect(ops).toEqual([
-        `-${MERGE_QUEUE_LABELS.actionRequired}`,
-        `ensure:${BUG_LABEL}:d73a4a`,
-        `+${BUG_LABEL}`,
-        `+${MERGE_QUEUE_LABELS.ready}`,
       ]);
     });
 

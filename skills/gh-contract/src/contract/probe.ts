@@ -881,8 +881,6 @@ export async function assessTransit(
     if (missingCloses.length > 0) return { kind: "needs_transit_pr_sync", prs: missingCloses, ...headsField };
   }
 
-  const evidenceBeforeLock = status.repos.length <= 1;
-
   const openEntries: OpenPrEntry[] = [];
   for (const pr of openPrs) {
     const labels = pr.labels ?? [];
@@ -902,7 +900,7 @@ export async function assessTransit(
       if (mode === "label" && hasPreparing && hasProcessing) {
         behindBy = await d.prBehindBy(pr.ref, baseBranch, pr.headRefOid);
       } else if (
-        (mode === "direct" || (evidenceBeforeLock && mode === "label" && !hasPreparing)) &&
+        mode === "direct" &&
         (pr.mergeStateStatus === "DIRTY" ||
           pr.mergeStateStatus === "UNKNOWN" ||
           pr.mergeable === "CONFLICTING" ||
@@ -1004,72 +1002,6 @@ export async function assessTransit(
     if (pending.length > 0) return { kind: "waiting_ci", reasons: pending, ...headsField };
     return null;
   };
-
-  if (evidenceBeforeLock) {
-    if (openUncommittedPreparingPrs.length > 0) {
-      return {
-        kind: "needs_queue_release",
-        prs: openUncommittedPreparingPrs,
-        reason: "单仓中转根在取锁前修绿 CI 与采证，释放残留的 preparing 锁，验收通过后再排队落盘",
-        ...headsField,
-      };
-    }
-    const inQueue = openEntries.filter((x) => x.mq.kind === "in_queue");
-    if (inQueue.length > 0) {
-      return {
-        kind: "waiting_merge_queue",
-        prs: inQueue.map((x) => ({
-          pr: x.pr.ref,
-          mode: x.mode === "native" ? ("native" as const) : ("label" as const),
-          state: x.mq.kind === "in_queue" ? x.mq.state : "ready",
-        })),
-        ...headsField,
-      };
-    }
-    const unrecoverable = openEntries.filter(isUnrecoverableEvicted);
-    if (unrecoverable.length > 0) {
-      return {
-        kind: "blocked",
-        problems: unrecoverable.map(evictedDiagnostic),
-        ...headsField,
-      };
-    }
-    const evictedConflicts = openLabel.filter(
-      (x) => x.mq.kind === "evicted" && (x.mq.reason === "conflict" || x.mq.reason === "patch_changed"),
-    );
-    if (evictedConflicts.length > 0) {
-      const conflicts = evictedConflicts.map((x) => {
-        const ev = x.mq as Extract<PrMergeQueueState, { readonly kind: "evicted" }>;
-        const detail =
-          ev.reason === "patch_changed"
-            ? `merge queue 移出（patch_changed），rebase 后补丁变化，需在中转分支 rebase 后重验：${ev.detail}`
-            : `merge queue 移出（conflict），需在中转分支 rebase 并解决冲突：${ev.detail}`;
-        return activeConflictFor(x, detail);
-      });
-      return {
-        kind: "needs_conflict_resolution",
-        head: conflicts
-          .map((c) => `${repoKey(c.repo)}@${c.headRefOid}`)
-          .sort()
-          .join(","),
-        conflicts,
-        ...headsField,
-      };
-    }
-    const directIssue = assessDirectPrs(openEntries);
-    if (directIssue !== null) return directIssue;
-    const ciIssue = assessChecks(openPrs);
-    if (ciIssue !== null) return ciIssue;
-    const evidence = await evaluateEvidence();
-    if (evidence !== null) return evidence;
-    if (status.blocking.length > 0) {
-      return { kind: "blocked", problems: status.blocking, ...headsField };
-    }
-    if (status.waiting.length > 0) {
-      return { kind: "waiting_ci", reasons: status.waiting.map((p) => `${p.where}: ${p.message}`), ...headsField };
-    }
-    return { kind: "ready_to_land", treePrs: status.treePrs, repos: status.repos, ...headsField };
-  }
 
   const anyLabelCommitting = openLabel.some((x) => x.mq.kind === "in_queue");
   let someRepoMerged = false;

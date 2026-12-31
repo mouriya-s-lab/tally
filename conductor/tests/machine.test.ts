@@ -1516,6 +1516,39 @@ describe("fail-closed dependency partitioning and waiting_external_deps transiti
 		expect(healed.items[c3.key]?.stage).toEqual({ kind: "pending_deps", waitingOn: [] });
 		expect(healed.transit.stage).toEqual({ kind: "waiting_items", unmerged: [c2.key, c3.key] });
 	});
+
+	test("applyDirection records acceptedWaits including superseded raw keys and strips superseded keys from state.waitingOn", () => {
+		let state = initAgenda("t", tree, 10);
+		state = {
+			...state,
+			waitingOn: ["acme/other#1", "acme/child#79"],
+			items: {
+				...state.items,
+				[c2.key]: {
+					...state.items[c2.key]!,
+					stage: { kind: "blocked", reason: "等待外部 issue acme/child#79 关闭，但调度池中没有任务在处理它" },
+				},
+			},
+		};
+		const directed = applyDirection(
+			state,
+			{
+				targetKey: c2.key,
+				instruction: "wait on upstream root",
+				waitingOn: ["acme/root#74"],
+				acceptedWaits: ["acme/root#74", "acme/child#79"],
+				supersededWaits: ["acme/child#79"],
+			},
+			20,
+		);
+		expect(directed.lead.acceptedWaits).toEqual(["acme/root#74", "acme/child#79"]);
+		expect(directed.waitingOn).toEqual(["acme/other#1", "acme/root#74"]);
+		expect(directed.items[c2.key]?.stage).toEqual({
+			kind: "waiting_external_deps",
+			waitingOn: ["acme/root#74"],
+			reason: "wait on upstream root",
+		});
+	});
 });
 
 describe("dynamic findings observability and acceptance circuit breaker", () => {

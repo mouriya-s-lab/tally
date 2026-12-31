@@ -898,21 +898,27 @@ export type LeadDirection = {
 	readonly targetKey: string;
 	readonly instruction: string;
 	readonly waitingOn: readonly string[] | null;
+	readonly acceptedWaits?: readonly string[] | null;
+	readonly supersededWaits?: readonly string[] | null;
 };
 
 export function applyDirection(state: AgendaState, direction: LeadDirection, now: Millis): AgendaState {
 	const { targetKey, instruction, waitingOn } = direction;
+	const acceptedKeys = direction.acceptedWaits ?? waitingOn;
 	const problem = openProblems(state).find((p) => p.targetKey === targetKey)?.reason ?? "";
 	const lead: LeadRecord = {
 		...state.lead,
 		decisions: [...state.lead.decisions, { at: now, targetKey, problem, instruction }].slice(-LEAD_DECISIONS_KEPT),
-		acceptedWaits: waitingOn === null ? state.lead.acceptedWaits : mergeWaitingOn(state.lead.acceptedWaits, waitingOn),
+		acceptedWaits: acceptedKeys === null ? state.lead.acceptedWaits : mergeWaitingOn(state.lead.acceptedWaits, acceptedKeys),
 	};
 	const decided: AgendaState = { ...state, lead, updatedAt: now };
 	if (targetKey === graphKey(state.rootKey)) return { ...decided, graphErrors: [] };
 	if (waitingOn !== null) {
+		const supersededLower = new Set((direction.supersededWaits ?? []).map((k) => k.toLowerCase()));
+		const baseWaitingOn =
+			supersededLower.size === 0 ? state.waitingOn : state.waitingOn.filter((k) => !supersededLower.has(k.toLowerCase()));
 		const stage = { kind: "waiting_external_deps" as const, waitingOn, reason: instruction };
-		return updateTarget({ ...decided, waitingOn: mergeWaitingOn(state.waitingOn, waitingOn) }, targetKey, {
+		return updateTarget({ ...decided, waitingOn: mergeWaitingOn(baseWaitingOn, waitingOn) }, targetKey, {
 			item: (i) => ({ ...resetItem(i, now), stage, guidance: instruction, revision: i.revision + 1 }),
 			transit: (t) => ({ ...resetTransit(t, now), stage, guidance: instruction, revision: t.revision + 1 }),
 		});

@@ -595,11 +595,29 @@ export async function mergeBaseRemote(repo: Repo, base: string, head: string): P
   return str(field(res, "sha"), "compare.merge_base_commit.sha");
 }
 
+const COMMIT_SHA = /^[0-9a-f]{40}$/;
+
+function onceForCommits<V>(store: Map<string, Promise<V>>, repo: Repo, from: string, to: string, load: () => Promise<V>): Promise<V> {
+  if (!COMMIT_SHA.test(from) || !COMMIT_SHA.test(to)) return load();
+  const key = `${repoKey(repo).toLowerCase()} ${from} ${to}`;
+  const known = store.get(key);
+  if (known !== undefined) return known;
+  const pending = load();
+  store.set(key, pending);
+  pending.catch(() => store.delete(key));
+  return pending;
+}
+
+const ancestryByCommits = new Map<string, Promise<boolean>>();
+const changesByCommits = new Map<string, Promise<Changes>>();
+
 /** True when `ancestor` is reachable from `descendant` (or equal), using the compare API. */
-export async function isAncestorRemote(repo: Repo, ancestor: string, descendant: string): Promise<boolean> {
-  const res = obj(await ghJson(["api", `repos/${repoKey(repo)}/compare/${ancestor}...${descendant}`, "--jq", "{status: .status}"]), "compare");
-  const status = str(field(res, "status"), "compare.status");
-  return status === "ahead" || status === "identical";
+export function isAncestorRemote(repo: Repo, ancestor: string, descendant: string, fetchJson: typeof ghJson = ghJson): Promise<boolean> {
+  return onceForCommits(ancestryByCommits, repo, ancestor, descendant, async () => {
+    const res = obj(await fetchJson(["api", `repos/${repoKey(repo)}/compare/${ancestor}...${descendant}`, "--jq", "{status: .status}"]), "compare");
+    const status = str(field(res, "status"), "compare.status");
+    return status === "ahead" || status === "identical";
+  });
 }
 
 /** Paths touched between two commits; `partial` when the list may be missing some (a renamed file lists both its old and new path). */
@@ -609,17 +627,19 @@ export type Changes = { readonly kind: "all" | "partial"; readonly files: readon
 const COMPARE_FILE_LIMIT = 300;
 
 /** Paths changed from `from` to `to` (`from` an ancestor of `to`), from the compare API. */
-export async function changedFilesRemote(repo: Repo, from: string, to: string): Promise<Changes> {
-  const pages = arr(await ghJson(["api", `repos/${repoKey(repo)}/compare/${from}...${to}?per_page=100`, "--paginate", "--slurp"]), "compare pages");
-  const files = pages.flatMap((p) =>
-    arr(field(obj(p, "compare"), "files"), "compare.files").flatMap((f) => {
-      const o = obj(f, "compare.file");
-      const name = str(field(o, "filename"), "compare.file.filename");
-      const previous = strOrNull(field(o, "previous_filename"), "compare.file.previous_filename");
-      return previous === null ? [name] : [name, previous];
-    }),
-  );
-  return { kind: files.length >= COMPARE_FILE_LIMIT ? "partial" : "all", files };
+export function changedFilesRemote(repo: Repo, from: string, to: string, fetchJson: typeof ghJson = ghJson): Promise<Changes> {
+  return onceForCommits(changesByCommits, repo, from, to, async () => {
+    const pages = arr(await fetchJson(["api", `repos/${repoKey(repo)}/compare/${from}...${to}?per_page=100`, "--paginate", "--slurp"]), "compare pages");
+    const files = pages.flatMap((p) =>
+      arr(field(obj(p, "compare"), "files"), "compare.files").flatMap((f) => {
+        const o = obj(f, "compare.file");
+        const name = str(field(o, "filename"), "compare.file.filename");
+        const previous = strOrNull(field(o, "previous_filename"), "compare.file.previous_filename");
+        return previous === null ? [name] : [name, previous];
+      }),
+    );
+    return { kind: files.length >= COMPARE_FILE_LIMIT ? "partial" : "all", files };
+  });
 }
 
 /** File content at a commit, or null when the path does not exist there. */

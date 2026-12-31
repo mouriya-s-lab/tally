@@ -4,6 +4,7 @@ import { join } from "node:path";
 import {
   attachSubIssueOnGitHub,
   BUG_LABEL,
+  changedFilesRemote,
   classifyRateLimit,
   createManagedIssueOnGitHub,
   createOrUpdatePrOnGitHub,
@@ -13,6 +14,7 @@ import {
   getPr,
   ghRestConditional,
   hasBugLabel,
+  isAncestorRemote,
   issueState,
   KEEPALIVE_MARKER,
   latestRateLimit,
@@ -459,6 +461,42 @@ describe("github lean GraphQL reads, REST helpers, and mutations", () => {
     );
     expect(updatedPr.ref.number).toBe(55);
     expect(updatedCalls[1]?.args).toEqual(["api", "-X", "PATCH", "/repos/acme/app/pulls/55", "--input", "-"]);
+  });
+
+  test("the relation of two fixed commits is asked once, while refs, other pairs and failed requests are asked again", async () => {
+    const a = "a1".repeat(20);
+    const b = "b2".repeat(20);
+    let failNext = true;
+    const asked: string[] = [];
+    const answer = async (args: readonly string[]): Promise<unknown> => {
+      const url = args[1] ?? "";
+      asked.push(url);
+      if (failNext) {
+        failNext = false;
+        throw new Error("HTTP 502");
+      }
+      if (url.includes("per_page")) return [{ files: [{ filename: "new.ts", previous_filename: "old.ts" }] }];
+      return { status: url.includes(`${a}...`) ? "ahead" : "behind" };
+    };
+    const forward = `repos/acme/app/compare/${a}...${b}`;
+
+    await expect(isAncestorRemote(repo, a, b, answer)).rejects.toThrow("HTTP 502");
+    expect(await Promise.all([isAncestorRemote(repo, a, b, answer), isAncestorRemote(repo, a, b, answer)])).toEqual([true, true]);
+    expect(await isAncestorRemote(repo, a, b, answer)).toBe(true);
+    expect(asked).toEqual([forward, forward]);
+
+    expect(await isAncestorRemote(repo, b, a, answer)).toBe(false);
+    expect(await isAncestorRemote({ owner: "acme", name: "lib" }, a, b, answer)).toBe(true);
+    expect(asked).toHaveLength(4);
+
+    await isAncestorRemote(repo, "main", b, answer);
+    await isAncestorRemote(repo, "main", b, answer);
+    expect(asked).toHaveLength(6);
+
+    const changes = { kind: "all" as const, files: ["new.ts", "old.ts"] };
+    expect(await changedFilesRemote(repo, a, b, answer)).toEqual(changes);
+    expect(await changedFilesRemote(repo, a, b, answer)).toEqual(changes);
+    expect(asked).toHaveLength(7);
   });
 
   test("ghc issue create CLI validates draft offline and creates/attaches managed child issue with --json", () => {

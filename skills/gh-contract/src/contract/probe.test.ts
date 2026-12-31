@@ -1300,7 +1300,6 @@ describe("assessTransit judges a transit from its items to the landing", () => {
     const evictedGreen = await assess({
       root: issueData(7, { body: NO_CODE }),
       merged: [7],
-      queueMode: labelQueue,
       pr: {
         labels: [MERGE_QUEUE_LABELS.actionRequired],
         ...GREEN,
@@ -1355,7 +1354,6 @@ describe("assessTransit judges a transit from its items to the landing", () => {
     const sameHeadBlocked = await assess({
       root: issueData(7, { body: NO_CODE }),
       merged: [7],
-      queueMode: async () => "label",
       pr: {
         headRefOid: H1,
         labels: [MERGE_QUEUE_LABELS.actionRequired],

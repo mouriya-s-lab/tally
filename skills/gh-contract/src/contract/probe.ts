@@ -1009,7 +1009,7 @@ export async function assessTransit(
     };
   }
 
-  const turn = assessTurns(openLabel) ?? assessTurns(openNative.filter((x) => x.mq.kind === "evicted"));
+  const turn = assessTurns(openLabel) ?? assessTurns([...openNative, ...openDirect].filter((x) => x.mq.kind === "evicted"));
   if (turn !== null) return turn;
 
   const nativeInQueue = openNative.filter((x) => x.mq.kind === "in_queue");

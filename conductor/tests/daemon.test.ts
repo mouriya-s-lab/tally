@@ -1613,7 +1613,7 @@ describe("agenda daemon with real git, store, seat host and an omp rpc peer", ()
 		expect(assessTransitCalls).toBe(2);
 	});
 
-	test("external waits use REST prLabels and prMergeable with zero loadGraph/assessItem churn and fire wait_stalled on deadline", async () => {
+	test("external waits use transitWaits and prMergeable with zero loadGraph/assessItem churn and fire wait_stalled on deadline", async () => {
 		const r = rig("rest-external-wait", "submit");
 		const tree = treeGraph([child(2)], null);
 		const stallPolicy: ConductorPolicy = { ...policy, waitStallTimeoutSeconds: 60, queueWaitStallTimeoutSeconds: 60 };
@@ -1621,7 +1621,7 @@ describe("agenda daemon with real git, store, seat host and an omp rpc peer", ()
 		let loadGraphCalls = 0;
 		let assessItemCalls = 0;
 		let assessTransitCalls = 0;
-		let labelChecks = 0;
+		let turnChecks = 0;
 		const events: AgendaEvent[] = [];
 		const port = contract({
 			loadGraph: async () => {
@@ -1632,10 +1632,10 @@ describe("agenda daemon with real git, store, seat host and an omp rpc peer", ()
 				assessItemCalls += 1;
 				return merged(r);
 			},
-			prLabels: async () => {
-				labelChecks += 1;
+			transitWaits: async () => {
+				turnChecks += 1;
 				clock += 25_000;
-				return [GHC_LABEL, MERGE_QUEUE_LABELS.preparing, MERGE_QUEUE_LABELS.ready];
+				return [{ pr: ref(30), waitingFor: [] }];
 			},
 			assessTransit: async (): Promise<TransitAssessment> => {
 				assessTransitCalls += 1;
@@ -1661,7 +1661,7 @@ describe("agenda daemon with real git, store, seat host and an omp rpc peer", ()
 		expect(res.value.state.status).toBe("paused");
 		expect(loadGraphCalls).toBe(1);
 		expect(assessItemCalls).toBe(1);
-		expect(labelChecks).toBe(3);
+		expect(turnChecks).toBe(3);
 		expect(assessTransitCalls).toBe(1);
 		expect(events.some((e) => e.kind === "wait_stalled")).toBe(true);
 
@@ -1702,29 +1702,29 @@ describe("agenda daemon with real git, store, seat host and an omp rpc peer", ()
 		const tree = treeGraph([child(2)], null);
 		const rlPolicy: ConductorPolicy = { ...policy, waitStallTimeoutSeconds: 60, queueWaitStallTimeoutSeconds: 60 };
 		let clock = 1_000_000;
-		let labelChecks = 0;
+		let turnChecks = 0;
 		let done = false;
 		const events: AgendaEvent[] = [];
 		const port = contract({
 			loadGraph: async () => tree,
 			assessItem: async () => merged(r),
-			prLabels: async () => {
-				labelChecks += 1;
-				if (labelChecks === 1) {
+			transitWaits: async () => {
+				turnChecks += 1;
+				if (turnChecks === 1) {
 					clock += 10_000;
 					throw new Error("gh api failed: HTTP 429 API rate limit exceeded");
 				}
-				if (labelChecks === 2) {
+				if (turnChecks === 2) {
 					clock += 120_000;
 					throw new Error("gh api failed: HTTP 429 API rate limit exceeded");
 				}
-				if (labelChecks === 3) {
+				if (turnChecks === 3) {
 					clock += 240_000;
-					return [GHC_LABEL, MERGE_QUEUE_LABELS.preparing, MERGE_QUEUE_LABELS.ready];
+					return [{ pr: ref(30), waitingFor: [] }];
 				}
 				clock += 10_000;
 				done = true;
-				return [GHC_LABEL, MERGE_QUEUE_LABELS.preparing, MERGE_QUEUE_LABELS.processing];
+				return [];
 			},
 			assessTransit: async (): Promise<TransitAssessment> => {
 				if (done) return { kind: "closed" };
@@ -5168,7 +5168,8 @@ describe("issue DAG displacement and cross-tree order", () => {
 	test("an acceptance seat is ended when a conflicting PR gets ahead, waits, and goes on in the same conversation", async () => {
 		const r = rig("verification-paused", "submit");
 		r.pushBranch("tree/acme-app-1", "transit.txt");
-		const tree = treeGraph([child(2)], null);
+		const acceptance = child(4, { kind: "integration", composed: [ref(2)] });
+		const tree = treeGraph([child(2)], acceptance);
 		const target = `transit:${tree.rootKey}`;
 		const again = Promise.withResolvers<void>();
 		const events: AgendaEvent[] = [];
@@ -5198,7 +5199,7 @@ describe("issue DAG displacement and cross-tree order", () => {
 				transitWaits: async () => (ahead.length === 0 ? [] : [{ pr: ref(30), waitingFor: ahead }]),
 				assessTransit: async (): Promise<TransitAssessment> =>
 					ahead.length === 0
-						? { kind: "needs_evidence", target: ref(30), reasons: ["结果 1 缺少证据"], nextActions: [], check: check(false) }
+						? { kind: "needs_evidence", target: acceptance.ref, reasons: ["结果 1 缺少证据"], nextActions: [], check: check(false) }
 						: { kind: "waiting_merge_queue", prs: [{ pr: ref(30), mode: "label", state: "queued_for_turn", waitingFor: ahead }] },
 			}),
 			seatHost: host.host,

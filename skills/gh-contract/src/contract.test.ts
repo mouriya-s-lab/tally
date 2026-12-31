@@ -23,7 +23,7 @@ import { splitJsonFlag } from "./output.ts";
 import { EMPTY_PATCH, localPatchId, localPatchIds, patchIdOfDiff, patchIdsOfDiff, prDiff, stripDiffContext } from "./patch.ts";
 import { checkPlacement, checkTreePr } from "./pr.ts";
 import { EnvError, UsageError } from "./proc.ts";
-import { type Ref, repoFromRemote } from "./ref.ts";
+import { type Ref, refKey, repoFromRemote } from "./ref.ts";
 import { defaultStep, requirementFor } from "./requirements.ts";
 import { PLAIN_PR_TEMPLATE } from "./template.ts";
 
@@ -2918,7 +2918,7 @@ describe("transit status of a single issue root", () => {
         landedPrs: [],
       });
       expect(opsActive).toEqual([`-${MERGE_QUEUE_LABELS.preparing}`]);
-      expect(hActive.calls.lines.join("")).toContain(`已提交事务（移除 ${MERGE_QUEUE_LABELS.preparing}）`);
+      expect(hActive.calls.lines.join("")).toContain("acme/app#90 已提交落盘");
 
       const sPreparingOnly = setup({
         text: NO_CODE,

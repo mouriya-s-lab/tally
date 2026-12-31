@@ -5,7 +5,6 @@ import { join } from "node:path";
 import {
 	GHC_LABEL,
 	type IssueData,
-	MERGE_QUEUE_LABELS,
 	type Ref,
 	refKey,
 	type TallyGraph,
@@ -16,7 +15,7 @@ import { DEFAULT_POLICY } from "../src/domain/dsl.ts";
 import { launchToCliArgs } from "../src/domain/issue-meta.ts";
 import { applyResult, initAgenda, pauseAgenda, planEffects, reconcileTransit, retryAgenda, stageMark } from "../src/domain/machine.ts";
 import { parkedOn } from "../src/domain/order.ts";
-import { type ConductorPolicy, EMPTY_LAUNCH, type ItemRecord } from "../src/domain/types.ts";
+import { type AgendaState, type ConductorPolicy, EMPTY_LAUNCH, type ItemRecord } from "../src/domain/types.ts";
 import { openOmpRpcSession } from "../src/ports/omp-rpc-host.ts";
 import { createSeatHost, type SeatHost, type SeatLaunchRequest, type SeatOutcome } from "../src/ports/seat-host.ts";
 import type { TallyContractPort } from "../src/ports/tally-contract.ts";
@@ -31,8 +30,8 @@ import {
 	resolveUpstreamIssueToRoot,
 	runAgendaDaemon,
 } from "../src/runtime/daemon.ts";
-import { enqueuePoolEntry, loadPoolState, reconcilePool, savePoolState } from "../src/runtime/pool.ts";
-import { type AgendaEvent, acquireAgendaLock, agendaIdForRef, loadAgendaState, saveAgendaState } from "../src/runtime/store.ts";
+import { enqueuePoolEntry, loadPoolState, reconcilePool } from "../src/runtime/pool.ts";
+import { type AgendaEvent, agendaIdForRef, loadAgendaState, saveAgendaState } from "../src/runtime/store.ts";
 import {
 	answersNotices,
 	check,

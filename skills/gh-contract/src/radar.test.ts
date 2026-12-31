@@ -55,7 +55,7 @@ function basePr(overrides: Partial<RadarPrSnapshot> = {}): RadarPrSnapshot {
     labels: ["ghc"],
     closingIssues: [{ repo: APP, number: 1 }],
     checks: [{ name: "test", state: "success", conclusion: "SUCCESS", startedAt: minsAgo(12), completedAt: minsAgo(10) }],
-    latestKeepaliveAt: null,
+    queueRenewedAt: null,
     ...overrides,
   };
 }
@@ -129,7 +129,7 @@ describe("ghc radar", () => {
           labels: ["ghc", MERGE_QUEUE_LABELS.preparing, MERGE_QUEUE_LABELS.processing],
           updatedAt: minsAgo(5),
           headCommittedAt: minsAgo(95),
-          latestKeepaliveAt: minsAgo(80),
+          queueRenewedAt: minsAgo(80),
         }),
         basePr({
           ref: { repo: APP, number: 14 },
@@ -218,7 +218,7 @@ describe("ghc radar", () => {
     }
   });
 
-  test("respects keepalive lease refresh, evidence/ check exclusion, and GitHub authority over local conductor", async () => {
+  test("respects a renewed queue entry, evidence/ check exclusion, and GitHub authority over local conductor", async () => {
     const tmp = mkdtempSync(join(tmpdir(), "ghc-radar-auth-"));
     try {
       mkdirSync(join(tmp, "agendas", "acme__app__50"), { recursive: true });
@@ -242,7 +242,7 @@ describe("ghc radar", () => {
               labels: ["ghc", MERGE_QUEUE_LABELS.preparing, MERGE_QUEUE_LABELS.processing],
               updatedAt: minsAgo(90),
               headCommittedAt: minsAgo(100),
-              latestKeepaliveAt: minsAgo(10),
+              queueRenewedAt: minsAgo(10),
               checks: [
                 { name: "evidence/manual", state: "failure", conclusion: "FAILURE", startedAt: minsAgo(10), completedAt: minsAgo(9) },
                 { name: "test", state: "success", conclusion: "SUCCESS", startedAt: minsAgo(10), completedAt: minsAgo(9) },

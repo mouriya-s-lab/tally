@@ -8,6 +8,7 @@ import {
 	createTickCache,
 	describeClaim,
 	isBugText,
+	hasBugLabel,
 	hasGhcLabel,
 	type IssueData,
 	isRootText,
@@ -157,7 +158,6 @@ import {
 	acquireAgendaLock,
 	agendaDir,
 	agendaIdForRef,
-	agendaLockHolder,
 	appendAgendaEvent,
 	daemonLogPath,
 	eventsFilePath,
@@ -198,7 +198,6 @@ const DEFAULT_LOW_RATE_LIMIT_THRESHOLD = 400;
 const DEFAULT_QUEUE_ACQUISITION_POLL_MS: readonly number[] = [2_000, 4_000, 8_000, 15_000];
 const MAX_PARENT_CHAIN_DEPTH = 16;
 const LEAD_STUCK_ROUNDS = 3;
-const LEADING_PR_REF_RE = /^([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+#\d+)\b/;
 const MERGEABLE_UNSETTLED_REASON_RE = /^([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+#\d+):\s*mergeable\s*=\s*([A-Z_]+)/;
 const PENDING_CHECK_REASON_RE = /^([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+#\d+)(?::\s*|\s+)(.+?)：pending(?:\b|（|$)/;
 const DEPENDS_ON_LINE_RE = /^\s*(?:[-*]\s*)?Depends on\s*[：:]\s*(.*)$/i;
@@ -248,11 +247,6 @@ export function parseRateLimitHint(error: unknown, nowMs: Millis): RateLimitHint
 		if (Number.isFinite(parsed) && parsed >= 0) remaining = parsed;
 	}
 	return { retryAfterMs, remaining };
-}
-
-function parseLeadingPrRef(text: string): Ref | null {
-	const match = LEADING_PR_REF_RE.exec(text);
-	return match?.[1] !== undefined ? parseRef(match[1]) : null;
 }
 
 export type WaitingCiReasonClassification = {
@@ -823,11 +817,7 @@ type DynamicFindingWarning =
 			readonly data: Readonly<Record<string, unknown>>;
 	  };
 
-type WaitingQueuePr = {
-	readonly pr: Ref;
-	readonly mode: "native" | "label";
-	readonly state: string;
-};
+type WaitingQueuePr = Extract<TransitAssessment, { readonly kind: "waiting_merge_queue" }>["prs"][number];
 
 export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<DaemonResult, string>> {
 	const now = options.now ?? Date.now;
@@ -1209,7 +1199,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 			if (entry.node.kind === "integration") continue;
 			const recorded = recordDynamicFinding(nextState, entry.repo, entry.fromAcceptance, now());
 			nextState = recorded.state;
-			const isStandaloneBug = isBugRoot(nextGraph);
+			const isStandaloneBug = hasBugLabel(nextGraph.rootLabels) && !nextGraph.isTree;
 			const findingsThreshold = isStandaloneBug ? 2 : 3;
 			if (nextState.transit.dynamicFindings >= findingsThreshold) {
 				warnings.push({
@@ -3182,7 +3172,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 							if (result.landTransitMerged === true) needGraphReload = true;
 							dirtyTransit = true;
 						} else if (result.action === "release_queue_transaction") {
-							const isStandaloneBug = isBugRoot(graph);
+							const isStandaloneBug = hasBugLabel(graph.rootLabels) && !graph.isTree;
 							const breakReason =
 								result.note === null && s.transit.stage.kind !== "done"
 									? acceptanceCircuitBreakReason(s.transit, activePolicy, { isStandaloneBug })
@@ -3495,7 +3485,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 								dirtyTransit = false;
 								landAssessed = results.length === 0 && !inflight.has(s.transit.key);
 								waitingQueuePrs = assessment.kind === "waiting_merge_queue" ? assessment.prs : [];
-								const isStandaloneBug = isBugRoot(graph);
+								const isStandaloneBug = hasBugLabel(graph.rootLabels) && !graph.isTree;
 								const mayBreak = assessment.kind === "needs_evidence" || assessment.kind === "evidence_replayable";
 								const breakReason =
 									mayBreak && s.transit.stage.kind !== "done"

@@ -330,7 +330,6 @@ describe("state.json through the store", () => {
 		const parsedBadCliLaunch = parseAgendaState(badCliLaunch);
 		expect(parsedBadCliLaunch.ok).toBe(false);
 		if (!parsedBadCliLaunch.ok) expect(parsedBadCliLaunch.error).toContain("state.cliLaunch.autoReplayEvidence");
-
 	});
 
 	test("a version-3 file written before per-role conversations loads without its role-blind session ids", () => {

@@ -907,7 +907,8 @@ describe("waiting for other trees", () => {
 
 	test("a prerequisite that an acceptance seat found is named by keys the lead can move and drop", async () => {
 		const named: string[] = [];
-		const seen: { readonly issue: string; readonly waitsFor: string; readonly decidedByLead: boolean; readonly note: string | null }[][] = [];
+		const seen: { readonly issue: string; readonly waitsFor: string; readonly decidedByLead: boolean; readonly note: string | null }[][] =
+			[];
 		let acceptances = 0;
 		const { seat } = seatsWith(
 			async (req) => {

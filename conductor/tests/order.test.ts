@@ -91,23 +91,105 @@ describe("one graph over all trees", () => {
 	});
 });
 
-	test("the queue puts inherited urgency, then the longest chain, then age first; a tree passed over too often goes before all of them", async () => {
-		const dataDir = join(root, "queue");
-		for (const n of [1, 2, 3, 4, 5]) await enqueuePoolEntry({ dataDir, reference: key(n), now: () => n });
-		const pool = await loadPoolState(dataDir);
-		if (!pool.ok) throw new Error(pool.error);
-		const ranks = rankTrees(
-			buildOrderGraph([
-				queuedOn(1, []),
-				queuedOn(2, []),
-				queuedOn(3, []),
-				queuedOn(4, []),
-				queuedOn(5, []),
-				queuedOn(6, [4]),
-				queuedOn(7, [5], true),
-			]),
+describe("the lead's order", () => {
+	test("a wait that closes a cycle is refused and names the cycle", async () => {
+		let refused = "";
+		let repaired = false;
+		const delivered = new Set<string>();
+		const tree = treeGraph([child(2, { dependsOn: [ref(3)] }), child(3)], null);
+		const result = await runDag(
+			"cycle-refused",
+			contract({
+				loadGraph: async () => (repaired ? treeGraph([child(2), child(3)], null) : tree),
+				getIssue: async (r) => issueData(r, { parent: r.number === 1 ? null : ref(1) }),
+				assessItem: async (item) => (delivered.has(item.key) ? merged : { kind: "needs_implementation", pr: null, reason: "no PR" }),
+				assessTransit: async () => ({ kind: "closed" }),
+			}),
+			hostFor(async (req) => {
+				if (req.role !== "lead") {
+					delivered.add(req.targetKey);
+					return handedOff;
+				}
+				await req.seatContext();
+				const answer = await req.onOrder!({
+					sequence: null,
+					waits: [{ issue: ref(3), waitsFor: [ref(2)], note: "would close the ring" }],
+					drop: [],
+				});
+				refused = answer.ok ? "" : answer.error;
+				repaired = true;
+				return handedOff;
+			}),
+			tree.root,
 		);
 		expect(refused).toContain("acme/app#2 -> acme/app#3 -> acme/app#2");
+		expect(result.state.status).toBe("completed");
+	});
+
+	test("reversing one edge by dropping it and adding the opposite in the same change is accepted", async () => {
+		const answers: string[] = [];
+		const tree = { ...treeGraph([child(2), child(3)], null), rootDependsOn: [ref(90)] };
+		const result = await runDag(
+			"reverse-edge",
+			contract({
+				loadGraph: async () => tree,
+				getIssue: async (r) => issueData(r, { parent: r.number === 1 ? null : ref(1) }),
+				assessItem: async () => merged,
+				assessTransit: async () => ({ kind: "closed" }),
+			}),
+			hostFor(async (req) => {
+				if (req.role !== "lead") return handedOff;
+				await req.seatContext();
+				const first = await req.onOrder!({
+					sequence: null,
+					waits: [{ issue: ref(2), waitsFor: [ref(3)], note: "3 first" }],
+					drop: [],
+				});
+				answers.push(first.ok ? "ok" : first.error);
+				const second = await req.onOrder!({
+					sequence: null,
+					waits: [{ issue: ref(3), waitsFor: [ref(2)], note: "2 first" }],
+					drop: [{ issue: ref(2), waitsFor: [ref(3)] }],
+				});
+				answers.push(second.ok ? "ok" : second.error);
+				return handedOff;
+			}),
+			tree.root,
+		);
+		expect(answers).toEqual(["ok", "ok"]);
+		expect(result.state.status).toBe("waiting_external_deps");
+		expect(result.state.order.plan.map(({ issue, on, note }) => ({ issue, on, note }))).toEqual([
+			{ issue: "acme/app#3", on: "acme/app#2", note: "2 first" },
+		]);
+	});
+
+	test("startable issues start in the lead's sequence", async () => {
+		const launched: string[] = [];
+		const delivered = new Set<string>();
+		const tree = treeGraph([child(2), child(3), child(4)], null);
+		const result = await runDag(
+			"sequence-order",
+			contract({
+				loadGraph: async () => tree,
+				getIssue: async (r) => issueData(r, { parent: r.number === 1 ? null : ref(1) }),
+				assessItem: async (item) => (delivered.has(item.key) ? merged : { kind: "needs_implementation", pr: null, reason: "no PR" }),
+				assessTransit: async () => ({ kind: "closed" }),
+			}),
+			hostFor(async (req) => {
+				if (req.role !== "lead") {
+					launched.push(req.targetKey);
+					delivered.add(req.targetKey);
+					return handedOff;
+				}
+				await req.seatContext();
+				const ordered = await req.onOrder!({ sequence: [ref(4), ref(3), ref(2)], waits: [], drop: [] });
+				if (!ordered.ok) throw new Error(ordered.error);
+				return handedOff;
+			}),
+			tree.root,
+			{ ...policy, maxConcurrentSeats: 1 },
+		);
+		expect(launched).toEqual(["acme/app#4", "acme/app#3", "acme/app#2"]);
 		expect(result.state.status).toBe("completed");
 	});
 });

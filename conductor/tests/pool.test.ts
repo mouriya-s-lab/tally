@@ -3243,6 +3243,47 @@ describe("pool dependency cycle detection and read-only resource peek", () => {
 		}
 	});
 
+	test("a running tree whose pool registration becomes shared lets sharers in at once, while its own record still says exclusive", async () => {
+		const dataDir = dir("resource-registration-shared");
+		const rig = createFakeDaemonRig(dataDir);
+		const shared = ["testbed:acceptance-shared"];
+		const exclusive = ["testbed:acceptance"];
+		const collecting = (num: number, resources: readonly string[]) =>
+			withTransit(
+				makeState(num, { resources }),
+				{ kind: "collecting_evidence", target: `acme/app#${num}`, reasons: ["need"], nextActions: [] },
+				Date.now(),
+			);
+		const claim = async () => {
+			const result = await tryClaimOrDeferResources(dataDir, "acme/app#2", shared, Date.now());
+			return result.ok ? result.value.kind : result.error;
+		};
+		try {
+			await enqueuePoolEntry({ dataDir, reference: "acme/app#1", resources: exclusive });
+			const started = await reconcilePool({
+				dataDir,
+				isIssueClosed: async () => false,
+				spawn: rig.spawn,
+				pause: rig.pause,
+				checkClosedRoots: false,
+			});
+			expect(started.ok).toBe(true);
+			await saveAgendaState(dataDir, collecting(1, exclusive));
+			await enqueuePoolEntry({ dataDir, reference: "acme/app#2", resources: shared });
+			expect(await claim()).toBe("deferred");
+
+			const pool = await loadPoolState(dataDir);
+			if (!pool.ok) throw new Error(pool.error);
+			await savePoolState(dataDir, {
+				...pool.value,
+				entries: pool.value.entries.map((entry) => (entry.rootKey === "acme/app#1" ? { ...entry, resources: shared } : entry)),
+			});
+			expect(await claim()).toBe("claimed");
+		} finally {
+			await rig.cleanup();
+		}
+	});
+
 	test("a tree that nobody may pass any more starts beyond the ordinary slots, so that it does not leave a free resource idle", async () => {
 		const dataDir = dir("overtaken-tree-gets-slot");
 		const rig = createFakeDaemonRig(dataDir);

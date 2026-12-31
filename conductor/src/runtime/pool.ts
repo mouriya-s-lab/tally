@@ -873,7 +873,17 @@ async function collectActiveHolders(dataDir: string, pool: PoolState, excludeRoo
 		if (info.rootKey.toLowerCase() === excludeLower) continue;
 		const poolEntry = entryById.get(id);
 		const rawResources = [...(poolEntry?.resources ?? []), ...(info.state?.resources ?? [])];
-		const hold = (name: string) => addHolder(holders, name, { rootKey: info.rootKey, shared: usesResourceShared(rawResources, name) });
+		const registered = poolEntry?.resources ?? [];
+		const isRegistered = (name: string) =>
+			registered.some((raw) => {
+				const parsed = parseResourceSpec(raw);
+				return parsed.ok && parsed.value.name === name;
+			});
+		const hold = (name: string) =>
+			addHolder(holders, name, {
+				rootKey: info.rootKey,
+				shared: usesResourceShared(isRegistered(name) ? registered : (info.state?.resources ?? []), name),
+			});
 		for (const raw of rawResources) {
 			const parsed = parseResourceSpec(raw);
 			if (parsed.ok && occupiesResource(parsed.value, info.state)) hold(parsed.value.name);

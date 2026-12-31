@@ -817,17 +817,11 @@ function isReadyForAcceptanceTransit(state: AgendaState | null): boolean {
 	return !isPostAcceptanceStage(state);
 }
 
-function hasLeftResourceStage(spec: ResourceSpec, state: AgendaState | null): boolean {
-	if (spec.mode !== "stage" || state === null) return false;
-	const kind = state.transit.stage.kind;
-	return isAcceptanceStage(kind) && TRANSIT_STAGE_KINDS.indexOf(kind) > TRANSIT_STAGE_KINDS.indexOf(spec.stage);
-}
-
 export function entryNeedsResourceNow(spec: ResourceSpec, entry: PoolEntry, state: AgendaState | null): boolean {
 	if (spec.mode === "whole") return true;
 	if (entry.status === "paused_for_resource" && entry.pausedForResource === spec.raw) return true;
 	if (state !== null && occupiesResource(spec, state)) return true;
-	if (isAcceptanceScoped(spec) && isReadyForAcceptanceTransit(state) && !hasLeftResourceStage(spec, state)) return true;
+	if (spec.mode === "acceptance" && isReadyForAcceptanceTransit(state)) return true;
 	return false;
 }
 

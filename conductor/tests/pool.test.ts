@@ -3228,7 +3228,7 @@ describe("pool dependency cycle detection and read-only resource peek", () => {
 		const dataDir = dir("resource-preparing-stage");
 		const rig = createFakeDaemonRig(dataDir);
 		const resources = ["testbed:acceptance-shared", "build-refs:preparing_environment"];
-		const at = (num: number, stage: "preparing_environment" | "collecting_evidence") => {
+		const at = (num: number, stage: "preparing_environment" | "collecting_evidence" | "waiting_ci") => {
 			const key = `acme/app#${num}`;
 			const merged = {
 				...newItem(key, 100),
@@ -3236,7 +3236,11 @@ describe("pool dependency cycle detection and read-only resource peek", () => {
 			};
 			return withTransit(
 				makeState(num, { resources, items: { [key]: merged } }),
-				stage === "preparing_environment" ? { kind: stage, target: key } : { kind: stage, target: key, reasons: ["need"], nextActions: [] },
+				stage === "preparing_environment"
+					? { kind: stage, target: key }
+					: stage === "waiting_ci"
+						? { kind: stage, reasons: ["ci"] }
+						: { kind: stage, target: key, reasons: ["need"], nextActions: [] },
 				Date.now(),
 			);
 		};
@@ -3265,12 +3269,14 @@ describe("pool dependency cycle detection and read-only resource peek", () => {
 			await saveAgendaState(dataDir, at(1, "preparing_environment"));
 			const claim = await tryClaimOrDeferResources(dataDir, "acme/app#1", resources, Date.now());
 			expect(claim.ok && claim.value.kind).toBe("claimed");
+			await enqueuePoolEntry({ dataDir, reference: "acme/app#3", resources: [...resources, "lab-migration:transit"] });
+			await saveAgendaState(dataDir, { ...pauseAgenda(at(3, "waiting_ci"), 300), pausedForResource: "lab-migration:transit" });
 			await tick();
-			expect(rig.spawned).toEqual(["acme/app#1"]);
+			expect(rig.spawned).toEqual(["acme/app#1", "acme/app#3"]);
 
 			await saveAgendaState(dataDir, at(1, "collecting_evidence"));
 			await tick();
-			expect(rig.spawned).toEqual(["acme/app#1", "acme/app#2"]);
+			expect(rig.spawned).toEqual(["acme/app#1", "acme/app#3", "acme/app#2"]);
 			await saveAgendaState(dataDir, at(2, "preparing_environment"));
 			const second = await tryClaimOrDeferResources(dataDir, "acme/app#2", resources, Date.now());
 			expect(second.ok && second.value.kind).toBe("claimed");

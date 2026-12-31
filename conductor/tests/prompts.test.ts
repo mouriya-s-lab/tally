@@ -145,11 +145,7 @@ describe("built-in seat prompt contracts", () => {
 			expect(protocolPrefix).toContain("tally_wait_upstream");
 			expect(protocolPrefix).toContain("tally_file_upstream_issue");
 			expect(blockerSection).toContain("## Blocker & Escalation Rules");
-			expect(blockerSection).toContain("**Shared execution resources**");
-			expect(blockerSection).toContain("$TALLY_HELD_RESOURCES");
-			expect(blockerSection).toContain("tally_acquire_resource");
-			expect(blockerSection).toContain('{ resources: ["<resource>:acceptance"], reason }');
-			expect(blockerSection).toContain("do not assume the shared environment is clean");
+			expect(blockerSection).toContain("Do not assume the environment is clean");
 			expect(blockerSection).toContain("tally_wait_upstream");
 			expect(blockerSection).toContain('{ issues: ["owner/repo#N", ...], reason }');
 			expect(blockerSection).toContain("NEVER propose scope cuts");
@@ -166,9 +162,7 @@ describe("built-in seat prompt contracts", () => {
 			expect(blockerSection).toContain("测试形态：e2e");
 			expect(blockerSection).toContain("## 依赖关系");
 			expect(blockerSection).toContain("tally_file_upstream_issue");
-			expect(blockerSection).toContain("{ repo, title, body, resources? }");
-			expect(blockerSection).toContain("`resources` is optional");
-			expect(blockerSection).toContain('["<resource>:acceptance"]');
+			expect(blockerSection).toContain("{ repo, title, body }");
 			expect(blockerSection).toContain("NEVER poll, sleep, or loop in the shell");
 			expect(blockerSection).toContain("tally_submit");
 			expect(blockerSection).toContain("product/contract contradiction");
@@ -199,23 +193,17 @@ describe("built-in seat prompt contracts", () => {
 		expect(rendered).toContain("The tally tools commit and push your work");
 	});
 
-	test("deliver, conflict_fix, and acceptance prompts enforce generic contract verification and shared resource locking", async () => {
+	test("deliver, conflict_fix, and acceptance prompts enforce generic contract verification", async () => {
 		const deliverRendered = renderTemplate(await loadPromptTemplate("deliver", null), SAMPLE_VARS.deliver);
 		expect(deliverRendered).toContain("real tests and verification checks according to the repository's docs and issue contract");
 		expect(deliverRendered).toContain("never substitute `--dry-run` or mocks");
-		expect(deliverRendered).toContain("$TALLY_HELD_RESOURCES");
-		expect(deliverRendered).toContain("tally_acquire_resource");
 
 		const conflictFixRendered = renderTemplate(await loadPromptTemplate("conflict_fix", null), SAMPLE_VARS.conflict_fix);
 		expect(conflictFixRendered).toContain("real verification suite according to the repository's own docs and issue contract");
 		expect(conflictFixRendered).toContain("never substitute `--dry-run` or mocks");
-		expect(conflictFixRendered).toContain("$TALLY_HELD_RESOURCES");
-		expect(conflictFixRendered).toContain("tally_acquire_resource");
 
 		const acceptanceRendered = renderTemplate(await loadPromptTemplate("acceptance", null), SAMPLE_VARS.acceptance);
 		expect(acceptanceRendered).toContain("ghc ev check");
-		expect(acceptanceRendered).toContain("$TALLY_HELD_RESOURCES");
-		expect(acceptanceRendered).toContain("tally_acquire_resource");
 	});
 
 	test("review seat prompt renders cleanly without tool/context hygiene and never mentions tally_wait_upstream", async () => {
@@ -228,7 +216,6 @@ describe("built-in seat prompt contracts", () => {
 		expect(rendered).toContain("tally_verdict");
 		expect(rendered).not.toContain("tally_wait_upstream");
 		expect(rendered).not.toContain("tally_file_upstream_issue");
-		expect(rendered).not.toContain("tally_acquire_resource");
 		expect(rendered).not.toContain("## Blocker & Escalation Rules");
 	});
 

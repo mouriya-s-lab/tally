@@ -18,22 +18,27 @@ import {
 	type TransitAssessment,
 } from "../../skills/gh-contract/src/contract/index.ts";
 import { DEFAULT_POLICY } from "../src/domain/dsl.ts";
-import { parseIssueConductorMeta } from "../src/domain/issue-meta.ts";
 import { initAgenda, initPendingAgenda, pauseAgenda, retryAgenda } from "../src/domain/machine.ts";
 import { parkedOn } from "../src/domain/order.ts";
-import { validateResourceScopesAcrossPool } from "../src/domain/resources.ts";
-import { type ActiveSeat, type AgendaState, type ConductorPolicy, EMPTY_LAUNCH, type HarnessSpec } from "../src/domain/types.ts";
+import {
+	type ActiveSeat,
+	type AgendaState,
+	type ConductorPolicy,
+	EMPTY_LAUNCH,
+	type HarnessSpec,
+	type Result,
+} from "../src/domain/types.ts";
 import { createAgyStrategy } from "../src/harness/agy.ts";
 import { isProcessAlive } from "../src/ports/flock.ts";
-import { createSeatHost, type SeatHost, type SeatOutcome } from "../src/ports/seat-host.ts";
+import { createSeatHost, type SeatHost, type SeatLaunchRequest, type SeatOutcome } from "../src/ports/seat-host.ts";
+import type { OrderInput } from "../src/ports/seat-tools.ts";
 import type { TallyContractPort } from "../src/ports/tally-contract.ts";
 import { createWorktreeManager, type WorktreeManager } from "../src/ports/worktrees.ts";
 import { haltAgenda, resumeAgendas, spawnDetachedConductor } from "../src/runtime/cli.ts";
 import { runAgendaDaemon } from "../src/runtime/daemon.ts";
-import { enqueuePoolEntry, loadPoolState, peekActiveResourceHolder, savePoolState, tryClaimOrDeferResources } from "../src/runtime/pool.ts";
+import { enqueuePoolEntry, loadPoolState } from "../src/runtime/pool.ts";
 import {
 	type AgendaEvent,
-	acquireAgendaLock,
 	agendaDir,
 	agendaIdForRef,
 	agendaLockHolder,
@@ -287,7 +292,7 @@ describe("agenda daemon with real git, store, seat host and an omp rpc peer", ()
 		for (const entry of r.entries()) {
 			expect(entry.brief).toContain(`\`${entry.cwd}\``);
 			expect(entry.cwd).not.toBe(r.primaryRepo);
-			expect(entry.cwd.startsWith(join(r.dataDir, "worktrees", agendaIdForRef(spec.ref)))).toBe(true);
+			expect(entry.cwd.startsWith(join(r.dataDir, "seats", agendaIdForRef(spec.ref)))).toBe(true);
 		}
 	}, 60_000);
 
@@ -1094,6 +1099,7 @@ describe("agenda daemon with real git, store, seat host and an omp rpc peer", ()
 					cancelled.push(targetKey);
 					stop(aborted(reason));
 				},
+				displace: () => {},
 				dispose: async () => {},
 			};
 			let finished = false;
@@ -1954,6 +1960,7 @@ describe("continued conversations", () => {
 				return { unpublished: [], failures: [] };
 			},
 			cancelAll: async () => {},
+			displace: () => {},
 			dispose: async () => {},
 		};
 		const pr = prSnap(12);
@@ -2210,7 +2217,13 @@ process.exit(res.ok ? res.value.exitCode : 1);
 			expect(pausedState.value.items["acme/app#7"]?.reviewCycles).toBe(1);
 			expect(pausedState.value.items["acme/app#7"]?.prRef).toEqual(ref(12));
 			expect(pausedState.value.items["acme/app#7"]?.runs).toBeNull();
-			expect(pausedState.value.items["acme/app#7"]?.conversations).toEqual({});
+			expect(pausedState.value.items["acme/app#7"]?.conversations.deliver).toMatchObject({
+				harness: activeSeat.harness,
+				sessionId: activeSeat.sessionId,
+				repo: activeSeat.repo,
+				folder: activeSeat.folder,
+				worktree: activeSeat.worktree,
+			});
 
 			writeFileSync(phaseFile, "complete");
 			const resumed = await resumeAgendas({
@@ -2802,27 +2815,11 @@ describe("seat supervision", () => {
 			},
 		});
 
-		await enqueuePoolEntry({ dataDir: r.dataDir, reference: refKey(tree.root), resources: ["testbed:acceptance"] });
-		const pool = await loadPoolState(r.dataDir);
-		if (!pool.ok) throw new Error(pool.error);
-		await savePoolState(r.dataDir, {
-			...pool.value,
-			entries: pool.value.entries.map((e) => ({ ...e, status: "running", startedAt: 100 })),
-			reservations: { testbed: [{ rootKey: refKey(tree.root), reservedAt: Date.now() }] },
-		});
 		const host = r.seatHost();
-		const heldAtLaunch: (readonly string[])[] = [];
-		const result = await run(r, tree.root, port, {
-			...host,
-			launch: (request, onDone) => {
-				heldAtLaunch.push(request.heldResources ?? []);
-				return host.launch(request, onDone);
-			},
-		});
+		const result = await run(r, tree.root, port, host);
 		expect(result.exitCode).toBe(0);
 		expect(result.state.status).toBe("completed");
 		expect(released).toEqual([]);
-		expect(heldAtLaunch).toEqual([[]]);
 		const entries = r.entries();
 		expect(entries).toHaveLength(1);
 		expect(entries[0]?.role).toBe("conflict_fix");
@@ -3354,7 +3351,7 @@ describe("seat supervision", () => {
 			expect(noWtOpts).toEqual({
 				staleOnly: true,
 				timeoutSeconds: policy.seatToolTimeoutSeconds ?? policy.seatIdleTimeoutSeconds * 3,
-				env: { TALLY_AGENDA_ROOT: "acme/app#1", TALLY_HELD_RESOURCES: "" },
+				env: { TALLY_AGENDA_ROOT: "acme/app#1" },
 			});
 			expect("checkout" in (noWtOpts ?? {})).toBe(false);
 			expect("checkouts" in (noWtOpts ?? {})).toBe(false);
@@ -3484,7 +3481,7 @@ describe("seat supervision", () => {
 		expect(intRes.state.items[cDone.key]?.stage.kind).toBe("merged_to_transit");
 		expect(intRes.state.transit.stage.kind).toBe("waiting_external_deps");
 		expect(new Set(intStateCalls)).toEqual(new Set(["acme/upstream#103"]));
-		expect(intAssessTransitCalls).toBe(1);
+		expect(intAssessTransitCalls).toBe(0);
 		expect(beginLockCalls).toBe(0);
 		const intWaitEv = intRes.events.find((e) => e.kind === "daemon_waiting_external_deps");
 		expect(intWaitEv?.data).toEqual({ waitingOn: ["acme/upstream#103"] });
@@ -3631,8 +3628,7 @@ for await (const chunk of Bun.stdin.stream()) {
 		expect(result.state.transit.stage).toEqual({
 			kind: "waiting_external_deps",
 			waitingOn: ["acme/upstream#77"],
-			reason: "从 evidence 开始等待前置 issue 关闭：acme/upstream#77；open upstream bug",
-			step: "evidence",
+			reason: "等待前置 issue 关闭：acme/upstream#77；open upstream bug",
 		});
 		expect(released).toEqual(["acme/app#30"]);
 		const trace = JSON.parse(readFileSync(tracePath, "utf8")) as Array<{ id: string; isError: boolean; text: string }>;
@@ -3680,8 +3676,7 @@ for await (const chunk of Bun.stdin.stream()) {
 		expect(deliverRes.state.items[spec.key]?.stage).toEqual({
 			kind: "waiting_external_deps",
 			waitingOn: ["acme/upstream#77"],
-			reason: "从 implement 开始等待前置 issue 关闭：acme/upstream#77；open upstream bug",
-			step: "implement",
+			reason: "等待前置 issue 关闭：acme/upstream#77；open upstream bug",
 		});
 		expect(deliverRes.events.some((e) => e.kind === "daemon_waiting_external_deps")).toBe(true);
 	}, 60_000);
@@ -3769,7 +3764,6 @@ for await (const chunk of Bun.stdin.stream()) {
 			ACME_DESIGN_DIR: "/design/path",
 			EXTRA_FLAG: "1",
 			TALLY_AGENDA_ROOT: "acme/app#1",
-			TALLY_HELD_RESOURCES: "",
 		});
 		expect(observed.paths).toHaveLength(2);
 		expect(observed.opts?.checkout).toBe(observed.paths[0]);
@@ -3923,21 +3917,16 @@ for await (const chunk of Bun.stdin.stream()) {
 
 		const otherRepo: Repo = { owner: "acme", name: "other" };
 		const rDeliver = rig("e2e6-deliver-upstream", "submit");
-		const deliverSpec = node(7, {
-			body: "<!-- tally-conductor\nresources:\n  - testbed:acceptance\n-->\n",
-		});
-		const deliverGraph: TallyGraph = {
-			...standaloneGraph(deliverSpec),
-			rootBody: deliverSpec.body,
-		};
+		const deliverSpec = node(7);
+		const deliverGraph: TallyGraph = standaloneGraph(deliverSpec);
 		const deliverScript = writeScriptedOmp(rDeliver.dir, "omp-e2e6-deliver", [
 			{ id: "tc-1", tool: "tally_file_issue", args: { repo: "acme/other", title: "Cross bug", body: "body" } },
 			{ id: "tc-2", tool: "tally_file_issue", args: { title: "Body smuggle", body: "## 上下文\n\n- **Repo**: acme/other\n" } },
-			{ id: "tc-3", tool: "tally_file_upstream_issue", args: { repo: "acme/app", title: "Same repo", body: "body", resources: [] } },
+			{ id: "tc-3", tool: "tally_file_upstream_issue", args: { repo: "acme/app", title: "Same repo", body: "body" } },
 			{
 				id: "tc-4",
 				tool: "tally_file_upstream_issue",
-				args: { repo: "third/readonly", title: "Readonly bug", body: "body", resources: [] },
+				args: { repo: "third/readonly", title: "Readonly bug", body: "body" },
 			},
 			{
 				id: "tc-5",
@@ -3946,13 +3935,12 @@ for await (const chunk of Bun.stdin.stream()) {
 					repo: "acme/other",
 					title: "Upstream 404 bug",
 					body: '<!-- tally-conductor\nenv:\n  UPSTREAM_ONLY: "1"\n-->\nupstream body',
-					resources: [],
 				},
 			},
 			{
 				id: "tc-6",
 				tool: "tally_file_upstream_issue",
-				args: { repo: "acme/other", title: "Upstream 404 bug", body: "duplicate body", resources: [] },
+				args: { repo: "acme/other", title: "Upstream 404 bug", body: "duplicate body" },
 			},
 			{
 				id: "tc-7",
@@ -4015,8 +4003,7 @@ for await (const chunk of Bun.stdin.stream()) {
 		expect(deliverRun.value.state.items["acme/app#7"]?.stage).toEqual({
 			kind: "waiting_external_deps",
 			waitingOn: ["acme/other#22"],
-			reason: "从 implement 开始等待前置 issue 关闭：acme/other#22；waiting on upstream fix",
-			step: "implement",
+			reason: "等待前置 issue 关闭：acme/other#22；waiting on upstream fix",
 		});
 		expect(childCalls).toBe(0);
 		expect(deliverGraph.repos).toEqual([repo]);
@@ -4051,15 +4038,10 @@ for await (const chunk of Bun.stdin.stream()) {
 		expect(deliverPool.ok).toBe(true);
 		if (!deliverPool.ok) throw new Error(deliverPool.error);
 		const upEntry = deliverPool.value.entries.find((e) => e.rootKey === "acme/other#22");
-		const discEntry = deliverPool.value.entries.find((e) => e.rootKey === "acme/app#7");
 		expect(upEntry).toBeDefined();
-		expect(upEntry?.priority).toBe(true);
-		expect(upEntry?.resources).toEqual([]);
 		expect(upEntry?.launch.workspace).toBe("/tmp/ws");
 		expect(upEntry?.launch.env).toEqual({ UPSTREAM_ONLY: "1" });
 		expect(upEntry?.cliLaunch).toEqual(EMPTY_LAUNCH);
-		expect(discEntry).toBeDefined();
-		expect(discEntry?.resources).toEqual(["testbed:acceptance"]);
 
 		const rAcc = rig("e2e6-acceptance-submit-fallback", "submit");
 		rAcc.pushBranch(transitBranch, "transit.txt");
@@ -4069,7 +4051,7 @@ for await (const chunk of Bun.stdin.stream()) {
 			{
 				id: "ac-2",
 				tool: "tally_file_upstream_issue",
-				args: { repo: "acme/other", title: "Backend 500", body: "standalone body", resources: [] },
+				args: { repo: "acme/other", title: "Backend 500", body: "standalone body" },
 			},
 			{ id: "ac-3", tool: "tally_submit", args: { summary: "filed upstream and submitted without wait_upstream" } },
 		]);
@@ -4132,7 +4114,7 @@ for await (const chunk of Bun.stdin.stream()) {
 		const accPool = await loadPoolState(rAcc.dataDir);
 		expect(accPool.ok).toBe(true);
 		if (!accPool.ok) throw new Error(accPool.error);
-		expect(accPool.value.entries.find((e) => e.rootKey === "acme/other#99")?.priority).toBe(true);
+		expect(accPool.value.entries.some((e) => e.rootKey === "acme/other#99")).toBe(true);
 	}, 60_000);
 
 	test("multi-repo planned tree enforces seat/planned repo boundaries across ci_fix, acceptance, and deliver seats", async () => {
@@ -4257,9 +4239,9 @@ for await (const chunk of Bun.stdin.stream()) {
 			{
 				id: "ci-3",
 				tool: "tally_file_upstream_issue",
-				args: { repo: "acme/lib", title: "Planned lib upstream", body: "body", resources: [] },
+				args: { repo: "acme/lib", title: "Planned lib upstream", body: "body" },
 			},
-			{ id: "ci-4", tool: "tally_file_upstream_issue", args: { repo: "acme/third", title: "Third repo bug", body: "body", resources: [] } },
+			{ id: "ci-4", tool: "tally_file_upstream_issue", args: { repo: "acme/third", title: "Third repo bug", body: "body" } },
 			{ id: "ci-5", tool: "tally_wait_upstream", args: { issues: ["acme/third#55"], reason: "waiting on 3rd repo" } },
 		]);
 		const ciChildRepos: string[] = [];
@@ -4321,7 +4303,7 @@ for await (const chunk of Bun.stdin.stream()) {
 			{
 				id: "ma-3",
 				tool: "tally_file_upstream_issue",
-				args: { repo: "acme/third", title: "Third repo acc bug", body: "body", resources: [] },
+				args: { repo: "acme/third", title: "Third repo acc bug", body: "body" },
 			},
 			{ id: "ma-4", tool: "tally_wait_upstream", args: { issues: ["acme/third#56"], reason: "waiting on 3rd repo" } },
 		]);
@@ -4378,12 +4360,12 @@ for await (const chunk of Bun.stdin.stream()) {
 			{
 				id: "md-3",
 				tool: "tally_file_upstream_issue",
-				args: { repo: "acme/lib", title: "Other planned repo upstream", body: "body", resources: [] },
+				args: { repo: "acme/lib", title: "Other planned repo upstream", body: "body" },
 			},
 			{
 				id: "md-4",
 				tool: "tally_file_upstream_issue",
-				args: { repo: "acme/third", title: "Third repo deliver bug", body: "body", resources: [] },
+				args: { repo: "acme/third", title: "Third repo deliver bug", body: "body" },
 			},
 			{ id: "md-5", tool: "tally_wait_upstream", args: { issues: ["acme/third#57"], reason: "waiting on 3rd repo" } },
 		]);
@@ -4474,8 +4456,7 @@ for await (const chunk of Bun.stdin.stream()) {
 		expect(restart1.state.transit.stage).toEqual({
 			kind: "waiting_external_deps",
 			waitingOn: ["acme/other#23"],
-			reason: "从 implement 开始等待前置 issue 关闭：acme/other#23",
-			step: "implement",
+			reason: "等待前置 issue 关闭：acme/other#23",
 		});
 		expect(transitAssessed1).toBe(0);
 
@@ -4529,21 +4510,15 @@ for await (const chunk of Bun.stdin.stream()) {
 		expect(parkedOn(itemRes.state)).toEqual([]);
 	}, 60_000);
 
-	test("tally_wait_upstream auto-promotes eligible open standalone managed issues to bug and enqueues with priority without inheriting discoverer resources", async () => {
+	test("tally_wait_upstream auto-promotes eligible open standalone managed issues to bug and enqueues them", async () => {
 		const r = rig("wait-upstream-promote-bug", "submit");
-		const discovererSpec = node(7, {
-			body: "<!-- tally-conductor\nresources:\n  - testbed:acceptance\n-->\n",
-		});
-		const discovererGraph: TallyGraph = {
-			...standaloneGraph(discovererSpec),
-			rootBody: discovererSpec.body,
-		};
+		const discovererSpec = node(7);
+		const discovererGraph: TallyGraph = standaloneGraph(discovererSpec);
 
 		await enqueuePoolEntry({
 			dataDir: r.dataDir,
 			reference: "acme/other#89",
 			after: ["acme/pre#1"],
-			priority: false,
 		});
 
 		const tracePath = join(r.dir, "promote-trace.json");
@@ -4647,8 +4622,6 @@ for await (const chunk of Bun.stdin.stream()) {
 			"- Depends on: acme/core#12",
 			"",
 			"<!-- tally-conductor",
-			"resources:",
-			"  - other:acceptance",
 			"env:",
 			'  DEP_ONLY: "yes"',
 			"-->",
@@ -4720,580 +4693,17 @@ for await (const chunk of Bun.stdin.stream()) {
 		const entry90 = poolLoaded.value.entries.find((e) => e.rootKey === "acme/tree#90");
 		const entry91 = poolLoaded.value.entries.find((e) => e.rootKey === "acme/unmanaged#91");
 		expect(entry88).toBeDefined();
-		expect(entry88?.priority).toBe(true);
 		expect(entry88?.after).toEqual(["acme/core#12"]);
-		expect(entry88?.resources).toEqual(["other:acceptance"]);
 		expect(entry88?.launch.workspace).toBe("/tmp/ws");
 		expect(entry88?.launch.env).toEqual({ DEP_ONLY: "yes" });
 		expect(entry88?.cliLaunch).toEqual(EMPTY_LAUNCH);
 		expect(entry89).toBeDefined();
-		expect(entry89?.priority).toBe(true);
 		expect(entry89?.after).toEqual(["acme/pre#1"]);
-		expect(entry89?.resources).toEqual([]);
 		expect(entry90).toBeDefined();
-		expect(entry90?.priority).toBe(true);
 		expect(entry91).toBeUndefined();
 	}, 60_000);
 
-	test("tally_file_upstream_issue injects/merges resources into issue body and pool, honors repoResources and resources:[], and tally_wait_upstream unions resources monotonically", async () => {
-		const writeScript = (
-			dir: string,
-			fileName: string,
-			steps: readonly { readonly id: string; readonly tool: string; readonly args: Readonly<Record<string, unknown>> }[],
-		): { readonly bin: string; readonly tracePath: string } => {
-			const tracePath = join(dir, `${fileName}-trace.json`);
-			const bin = join(dir, fileName);
-			writeFileSync(
-				bin,
-				`#!/usr/bin/env bun
-import { mkdirSync, realpathSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
-const write = (obj: unknown) => process.stdout.write(JSON.stringify(obj) + "\\n");
-const tracePath = ${JSON.stringify(tracePath)};
-const steps = ${JSON.stringify(steps)};
-const trace: Array<Record<string, unknown>> = [];
-let stepIdx = 0;
-let promptId = "";
-let aborted = false;
-let buf = "";
-const dec = new TextDecoder();
-const sendNext = () => {
-	if (aborted) return;
-	const step = steps[stepIdx++];
-	if (step === undefined) {
-		write({ type: "prompt_result", id: promptId, agentInvoked: true, status: "completed", sessionSettled: true });
-		return;
-	}
-	write({ type: "host_tool_call", id: step.id, toolCallId: step.id, toolName: step.tool, arguments: step.args });
-};
-for await (const chunk of Bun.stdin.stream()) {
-	buf += dec.decode(chunk, { stream: true });
-	for (let idx = buf.indexOf("\\n"); idx !== -1; idx = buf.indexOf("\\n")) {
-		const line = buf.slice(0, idx).trim();
-		buf = buf.slice(idx + 1);
-		if (line === "") continue;
-		const msg = JSON.parse(line);
-		if (msg.type === "set_host_tools") {
-			write({ id: msg.id, type: "response", command: "set_host_tools", success: true });
-		} else if (msg.type === "get_state") {
-			write({ id: msg.id, type: "response", command: "get_state", success: true, data: { sessionId: "sess-res", sessionFile: join(process.cwd(), "res.jsonl") } });
-		} else if (msg.type === "prompt" && typeof msg.message === "string" && msg.message.startsWith("/wt ")) {
-			const br = msg.message.slice(4).trim();
-			const wtBase = process.env.OMP_WORKTREE_DIR ?? "/tmp";
-			mkdirSync(wtBase, { recursive: true });
-			const target = join(wtBase, "wt-res-" + process.pid + "-" + Math.random().toString(36).slice(2, 6));
-			const res = Bun.spawnSync(["git", "-C", process.cwd(), "worktree", "add", "-b", br, "--quiet", target, "HEAD"]);
-			if (res.exitCode !== 0) throw new Error(res.stderr.toString());
-			const realWt = realpathSync(target);
-			process.chdir(realWt);
-			write({ type: "command_output", text: "Moved to worktree " + realWt + " on branch " + br + " (started)." });
-			write({ id: msg.id, type: "response", command: "prompt", success: true, data: { agentInvoked: false } });
-		} else if (msg.type === "prompt") {
-			promptId = msg.id;
-			aborted = false;
-			write({ id: msg.id, type: "response", command: "prompt", success: true });
-			sendNext();
-		} else if (msg.type === "host_tool_result") {
-			const text = msg.result?.content?.[0]?.text ?? "";
-			trace.push({ id: msg.id, isError: Boolean(msg.isError), text, heldEnv: process.env.TALLY_HELD_RESOURCES ?? "" });
-			writeFileSync(tracePath, JSON.stringify(trace));
-			sendNext();
-		} else if (msg.type === "abort") {
-			aborted = true;
-			write({ id: msg.id, type: "response", command: "abort", success: true });
-			write({ type: "prompt_result", id: promptId, agentInvoked: true, status: "aborted", sessionSettled: true });
-		}
-	}
-}
-`,
-			);
-			chmodSync(bin, 0o755);
-			return { bin, tracePath };
-		};
-
-		const r = rig("upstream-resources-and-wait-union", "submit");
-		const spec = node(7, { key: "acme/app#7", targetBase: "tree/acme-app-7" });
-		const g = standaloneGraph(spec);
-		const otherRepo: Repo = { owner: "acme", name: "other" };
-		const localRepo: Repo = { owner: "acme", name: "local" };
-		const deployRepo: Repo = { owner: "acme", name: "deploy" };
-
-		await enqueuePoolEntry({
-			dataDir: r.dataDir,
-			reference: "acme/other#90",
-			resources: ["existing:acceptance"],
-			now: () => 50,
-		});
-
-		const script = writeScript(r.dir, "omp-up-res", [
-			{ id: "s-0", tool: "tally_seat", args: {} },
-			{
-				id: "s-1",
-				tool: "tally_file_upstream_issue",
-				args: {
-					repo: "acme/other",
-					title: "Testbed bug plain",
-					body: "## 原始意图\n\nNeeds testbed.",
-					resources: ["testbed:acceptance"],
-				},
-			},
-			{
-				id: "s-2",
-				tool: "tally_file_upstream_issue",
-				args: {
-					repo: "acme/other",
-					title: "Testbed bug with meta",
-					body: '## 原始意图\n\nHas env.\n\n<!-- tally-conductor\nenv:\n  FOO: "bar"\n-->',
-					resources: ["testbed:acceptance"],
-				},
-			},
-			{
-				id: "s-3",
-				tool: "tally_file_upstream_issue",
-				args: {
-					repo: "acme/local",
-					title: "Pure local bug",
-					body: "## 原始意图\n\nLocal only.",
-					resources: [],
-				},
-			},
-			{
-				id: "s-4",
-				tool: "tally_file_upstream_issue",
-				args: {
-					repo: "acme/deploy",
-					title: "Deploy default resource bug",
-					body: "## 原始意图\n\nDeploy bug.",
-					resources: [],
-				},
-			},
-			{
-				id: "s-5",
-				tool: "tally_wait_upstream",
-				args: {
-					issues: ["acme/other#90"],
-					reason: "wait with monotonic resource union",
-					resources: ["testbed:acceptance"],
-				},
-			},
-		]);
-
-		let nextNum = 30;
-		const createdBodies = new Map<string, string>();
-		const port = contract({
-			loadGraph: async () => g,
-			assessItem: async () => ({ kind: "needs_implementation", pr: null, reason: "no PR" }),
-			createStandaloneIssue: async (input) => {
-				const num = nextNum++;
-				const createdRef: Ref = { repo: input.repo, number: num };
-				const key = refKey(createdRef);
-				createdBodies.set(key, input.body);
-				return {
-					issue: issueData(createdRef, { title: input.title, body: input.body, parent: null }),
-					node: node(num, {
-						ref: createdRef,
-						key,
-						title: input.title,
-						codeRepo: input.repo,
-						parent: null,
-						targetBase: `tree/${input.repo.owner}-${input.repo.name}-${num}`,
-						body: input.body,
-					}),
-				};
-			},
-			getIssue: async (target) => {
-				if (refKey(target) === "acme/other#90") {
-					return issueData(target, {
-						state: "OPEN",
-						parent: null,
-						labels: [GHC_LABEL],
-						body: "<!-- tally-conductor\nresources:\n  - meta-res:acceptance\n-->\nbody",
-					});
-				}
-				return issueData(target, { state: "OPEN", parent: null, labels: [GHC_LABEL] });
-			},
-			promoteStandaloneBug: async () => true,
-		});
-
-		const res = await runAgendaDaemon({
-			rootRef: g.root,
-			dataDir: r.dataDir,
-			policy,
-			contract: port,
-			seatHost: r.seatHost(script.bin),
-			resources: ["testbed:acceptance"],
-			repoResources: {
-				[repoKey(deployRepo)]: ["testbed:acceptance"],
-				[repoKey(otherRepo)]: ["repo-default:acceptance"],
-			},
-			log: () => {},
-		});
-		expect(res.ok).toBe(true);
-		if (!res.ok) throw new Error(res.error);
-		expect(res.value.exitCode).toBe(0);
-		expect(res.value.state.status).toBe("waiting_external_deps");
-		expect(res.value.state.resources).toEqual(["testbed:acceptance"]);
-		expect(res.value.state.transit.upstreamIssuesFiled).toBe(4);
-
-		const trace = JSON.parse(readFileSync(script.tracePath, "utf8")) as Array<{ id: string; isError: boolean; text: string }>;
-		expect(trace.every((t) => !t.isError)).toBe(true);
-		const seatCtx = JSON.parse(trace[0]!.text) as { resources: string[]; heldResources: string[] };
-		expect(seatCtx.resources).toEqual(["testbed:acceptance"]);
-		expect(seatCtx.heldResources).toEqual([]);
-
-		const r1 = JSON.parse(trace[1]!.text) as { issueKey: string; resources: string[]; notice: string };
-		expect(r1.resources).toEqual(["testbed:acceptance", "repo-default:acceptance"]);
-		expect(r1.notice).toContain("tally_wait_upstream");
-		const body1 = createdBodies.get(r1.issueKey) ?? "";
-		const parsed1 = parseIssueConductorMeta(body1);
-		expect(parsed1.ok && parsed1.value?.resources).toEqual(["testbed:acceptance", "repo-default:acceptance"]);
-
-		const r2 = JSON.parse(trace[2]!.text) as { issueKey: string };
-		const body2 = createdBodies.get(r2.issueKey) ?? "";
-		const parsed2 = parseIssueConductorMeta(body2);
-		expect(parsed2.ok && parsed2.value?.env).toEqual({ FOO: "bar" });
-		expect(parsed2.ok && parsed2.value?.resources).toEqual(["testbed:acceptance", "repo-default:acceptance"]);
-
-		const r3 = JSON.parse(trace[3]!.text) as { issueKey: string; resources: string[] };
-		expect(r3.resources).toEqual([]);
-		expect(createdBodies.get(r3.issueKey)).not.toContain("tally-conductor");
-
-		const r4 = JSON.parse(trace[4]!.text) as { issueKey: string; resources: string[] };
-		expect(r4.resources).toEqual(["testbed:acceptance"]);
-		const parsed4 = parseIssueConductorMeta(createdBodies.get(r4.issueKey) ?? "");
-		expect(parsed4.ok && parsed4.value?.resources).toEqual(["testbed:acceptance"]);
-
-		const poolLoaded = await loadPoolState(r.dataDir);
-		expect(poolLoaded.ok).toBe(true);
-		if (!poolLoaded.ok) throw new Error(poolLoaded.error);
-		expect(poolLoaded.value.entries.find((e) => e.rootKey === r1.issueKey)?.resources).toEqual([
-			"testbed:acceptance",
-			"repo-default:acceptance",
-		]);
-		expect(poolLoaded.value.entries.find((e) => e.rootKey === r3.issueKey)?.resources).toEqual([]);
-		expect(poolLoaded.value.entries.find((e) => e.rootKey === r4.issueKey)?.resources).toEqual(["testbed:acceptance"]);
-		expect(poolLoaded.value.entries.find((e) => e.rootKey === "acme/other#90")?.resources).toEqual([
-			"existing:acceptance",
-			"meta-res:acceptance",
-			"repo-default:acceptance",
-			"testbed:acceptance",
-		]);
-		expect(repoKey(localRepo)).toBe("acme/local");
-	}, 60_000);
-
-	test("synchronous 0ms lease pre-check intercepts collecting_evidence and replaying_evidence without spawning seats or replay, releases 2PL locks, and exits 0", async () => {
-		const r = rig("sync-precheck-zero-race", "submit");
-		const holderRef = ref(50);
-		const holderId = agendaIdForRef(holderRef);
-		const holderLock = await acquireAgendaLock(r.dataDir, holderId, refKey(holderRef));
-		expect(holderLock.ok).toBe(true);
-		if (!holderLock.ok) throw new Error("failed to acquire holder lock");
-		try {
-			const holderState = initPendingAgenda(holderId, refKey(holderRef), 100, EMPTY_LAUNCH, ["testbed:acceptance"]);
-			await saveAgendaState(r.dataDir, {
-				...holderState,
-				transit: {
-					...holderState.transit,
-					stage: { kind: "collecting_evidence", target: refKey(holderRef), reasons: ["busy"], nextActions: [] },
-					updatedAt: 100,
-				},
-			});
-			await enqueuePoolEntry({ dataDir: r.dataDir, reference: refKey(holderRef), resources: ["testbed:acceptance"], now: () => 100 });
-
-			const accSpec = node(51, { key: "acme/app#51", targetBase: "tree/acme-app-51" });
-			const accGraph = standaloneGraph(accSpec);
-			let seatLaunches = 0;
-			const fakeSeatHost: SeatHost = {
-				launch: async () => {
-					seatLaunches += 1;
-					throw new Error("seatHost.launch must never be called when resource pre-check defers");
-				},
-				reclaim: async () => ({ unpublished: [], failures: [] }),
-				discardAgenda: async () => ({ unpublished: [], failures: [] }),
-				cancelAll: async () => {},
-				dispose: async () => {},
-			};
-			const releasedAcc: string[] = [];
-			const eventsAcc: AgendaEvent[] = [];
-			const accPort = contract({
-				loadGraph: async () => accGraph,
-				assessItem: async () => merged(r),
-				assessTransit: async (): Promise<TransitAssessment> => ({
-					kind: "needs_evidence",
-					target: accSpec.ref,
-					reasons: ["need evidence"],
-					nextActions: [],
-					check: check(false),
-				}),
-				openHeldTransitPrs: async () => [ref(510)],
-				releaseTransitTransaction: async (prs) => {
-					releasedAcc.push(...prs.map(refKey));
-				},
-			});
-
-			const accRun = await runAgendaDaemon({
-				rootRef: accGraph.root,
-				dataDir: r.dataDir,
-				policy,
-				contract: accPort,
-				seatHost: fakeSeatHost,
-				resources: ["testbed:acceptance"],
-				log: () => {},
-				onEvent: (ev) => eventsAcc.push(ev),
-			});
-			expect(accRun.ok).toBe(true);
-			if (!accRun.ok) throw new Error(accRun.error);
-			expect(accRun.value.exitCode).toBe(0);
-			expect(accRun.value.state.status).toBe("paused");
-			expect(accRun.value.state.transit.resourceHeldSince).toBeNull();
-			expect(seatLaunches).toBe(0);
-			expect(releasedAcc).toEqual(["acme/app#510"]);
-			expect(eventsAcc.some((e) => e.kind === "resource_deferred" && e.data?.holder === "acme/app#50")).toBe(true);
-
-			const poolAfterAcc = await loadPoolState(r.dataDir);
-			expect(poolAfterAcc.ok).toBe(true);
-			if (!poolAfterAcc.ok) throw new Error(poolAfterAcc.error);
-			const entry51 = poolAfterAcc.value.entries.find((e) => e.rootKey === "acme/app#51");
-			expect(entry51?.status).toBe("paused_for_resource");
-			expect(entry51?.pausedForResource).toBe("testbed:acceptance");
-			expect(entry51?.lastReason).toContain("acme/app#50");
-
-			const repSpec = node(52, { key: "acme/app#52", targetBase: "tree/acme-app-52" });
-			const repGraph = standaloneGraph(repSpec);
-			let replayCalls = 0;
-			const releasedRep: string[] = [];
-			const repPort = contract({
-				loadGraph: async () => repGraph,
-				assessItem: async () => merged(r),
-				assessTransit: async (): Promise<TransitAssessment> => ({
-					kind: "evidence_replayable",
-					target: repSpec.ref,
-					runnableCount: 1,
-					manualCount: 0,
-					check: check(false),
-				}),
-				replayEvidence: async () => {
-					replayCalls += 1;
-					throw new Error("replayEvidence must never run when resource pre-check defers");
-				},
-				openHeldTransitPrs: async () => [ref(520)],
-				releaseTransitTransaction: async (prs) => {
-					releasedRep.push(...prs.map(refKey));
-				},
-			});
-
-			const repRun = await runAgendaDaemon({
-				rootRef: repGraph.root,
-				dataDir: r.dataDir,
-				policy,
-				contract: repPort,
-				seatHost: fakeSeatHost,
-				resources: ["testbed:acceptance"],
-				log: () => {},
-			});
-			expect(repRun.ok).toBe(true);
-			if (!repRun.ok) throw new Error(repRun.error);
-			expect(repRun.value.exitCode).toBe(0);
-			expect(repRun.value.state.status).toBe("paused");
-			expect(replayCalls).toBe(0);
-			expect(releasedRep).toEqual(["acme/app#520"]);
-			const poolAfterRep = await loadPoolState(r.dataDir);
-			expect(poolAfterRep.ok && poolAfterRep.value.entries.find((e) => e.rootKey === "acme/app#52")?.status).toBe("paused_for_resource");
-		} finally {
-			await holderLock.value.release();
-		}
-	}, 60_000);
-
-	test("tally_acquire_resource grants free resource mid-seat and gracefully parks with 2PL lock release when contended", async () => {
-		const writeAcquireOmp = (
-			dir: string,
-			fileName: string,
-			steps: readonly { readonly id: string; readonly tool: string; readonly args: Readonly<Record<string, unknown>> }[],
-		): { readonly bin: string; readonly tracePath: string } => {
-			const tracePath = join(dir, `${fileName}-trace.json`);
-			const bin = join(dir, fileName);
-			writeFileSync(
-				bin,
-				`#!/usr/bin/env bun
-import { mkdirSync, realpathSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
-const write = (obj: unknown) => process.stdout.write(JSON.stringify(obj) + "\\n");
-const tracePath = ${JSON.stringify(tracePath)};
-const steps = ${JSON.stringify(steps)};
-const trace: Array<Record<string, unknown>> = [];
-let stepIdx = 0;
-let promptId = "";
-let aborted = false;
-let buf = "";
-const dec = new TextDecoder();
-const sendNext = () => {
-	if (aborted) return;
-	const step = steps[stepIdx++];
-	if (step === undefined) {
-		write({ type: "prompt_result", id: promptId, agentInvoked: true, status: "completed", sessionSettled: true });
-		return;
-	}
-	write({ type: "host_tool_call", id: step.id, toolCallId: step.id, toolName: step.tool, arguments: step.args });
-};
-for await (const chunk of Bun.stdin.stream()) {
-	buf += dec.decode(chunk, { stream: true });
-	for (let idx = buf.indexOf("\\n"); idx !== -1; idx = buf.indexOf("\\n")) {
-		const line = buf.slice(0, idx).trim();
-		buf = buf.slice(idx + 1);
-		if (line === "") continue;
-		const msg = JSON.parse(line);
-		if (msg.type === "set_host_tools") {
-			write({ id: msg.id, type: "response", command: "set_host_tools", success: true });
-		} else if (msg.type === "get_state") {
-			write({ id: msg.id, type: "response", command: "get_state", success: true, data: { sessionId: "sess-acq", sessionFile: join(process.cwd(), "acq.jsonl") } });
-		} else if (msg.type === "prompt" && typeof msg.message === "string" && msg.message.startsWith("/wt ")) {
-			const br = msg.message.slice(4).trim();
-			const wtBase = process.env.OMP_WORKTREE_DIR ?? "/tmp";
-			mkdirSync(wtBase, { recursive: true });
-			const target = join(wtBase, "wt-acq-" + process.pid + "-" + Math.random().toString(36).slice(2, 6));
-			const res = Bun.spawnSync(["git", "-C", process.cwd(), "worktree", "add", "-b", br, "--quiet", target, "HEAD"]);
-			if (res.exitCode !== 0) throw new Error(res.stderr.toString());
-			const realWt = realpathSync(target);
-			process.chdir(realWt);
-			write({ type: "command_output", text: "Moved to worktree " + realWt + " on branch " + br + " (started)." });
-			write({ id: msg.id, type: "response", command: "prompt", success: true, data: { agentInvoked: false } });
-		} else if (msg.type === "prompt") {
-			promptId = msg.id;
-			aborted = false;
-			write({ id: msg.id, type: "response", command: "prompt", success: true });
-			sendNext();
-		} else if (msg.type === "host_tool_result") {
-			const text = msg.result?.content?.[0]?.text ?? "";
-			trace.push({ id: msg.id, isError: Boolean(msg.isError), text, initialHeldEnv: process.env.TALLY_HELD_RESOURCES ?? "" });
-			writeFileSync(tracePath, JSON.stringify(trace));
-			sendNext();
-		} else if (msg.type === "abort") {
-			aborted = true;
-			write({ id: msg.id, type: "response", command: "abort", success: true });
-			write({ type: "prompt_result", id: promptId, agentInvoked: true, status: "aborted", sessionSettled: true });
-		}
-	}
-}
-`,
-			);
-			chmodSync(bin, 0o755);
-			return { bin, tracePath };
-		};
-
-		const rFree = rig("acquire-resource-free", "submit");
-		rFree.pushBranch("tree/acme-app-61", "t.txt");
-		const freeSpec = node(61, { key: "acme/app#61", targetBase: "tree/acme-app-61" });
-		const freeGraph = standaloneGraph(freeSpec);
-		const freeScript = writeAcquireOmp(rFree.dir, "omp-acq-free", [
-			{ id: "f-1", tool: "tally_acquire_resource", args: { resources: ["testbed:acceptance"], reason: "need testbed" } },
-			{ id: "f-2", tool: "tally_seat", args: {} },
-			{ id: "f-3", tool: "tally_submit", args: { summary: "verified on testbed" } },
-		]);
-		let freeTransitChecks = 0;
-		const freeEvents: AgendaEvent[] = [];
-		const freePort = contract({
-			loadGraph: async () => freeGraph,
-			assessItem: async () => merged(rFree),
-			assessTransit: async (): Promise<TransitAssessment> => {
-				freeTransitChecks += 1;
-				if (freeTransitChecks === 1) {
-					return { kind: "needs_evidence", target: freeSpec.ref, reasons: ["need"], nextActions: [], check: check(false) };
-				}
-				return { kind: "closed" };
-			},
-		});
-		const freeRes = await runAgendaDaemon({
-			rootRef: freeGraph.root,
-			dataDir: rFree.dataDir,
-			policy,
-			contract: freePort,
-			seatHost: rFree.seatHost(freeScript.bin),
-			log: () => {},
-			onEvent: (ev) => freeEvents.push(ev),
-		});
-		expect(freeRes.ok).toBe(true);
-		if (!freeRes.ok) throw new Error(freeRes.error);
-		expect(freeRes.value.exitCode).toBe(0);
-		expect(freeRes.value.state.status).toBe("completed");
-		expect(freeRes.value.state.resources).toEqual(["testbed:acceptance"]);
-		expect(freeEvents.some((e) => e.kind === "resource_acquired")).toBe(true);
-		const freeTrace = JSON.parse(readFileSync(freeScript.tracePath, "utf8")) as Array<{
-			id: string;
-			isError: boolean;
-			text: string;
-			initialHeldEnv: string;
-		}>;
-		expect(freeTrace[0]?.initialHeldEnv).toBe("");
-		expect(JSON.parse(freeTrace[0]!.text)).toMatchObject({ ok: true, status: "granted", heldResources: ["testbed"] });
-		expect(JSON.parse(freeTrace[1]!.text)).toMatchObject({ resources: ["testbed:acceptance"], heldResources: ["testbed"] });
-
-		const rBusy = rig("acquire-resource-busy", "submit");
-		rBusy.pushBranch("tree/acme-app-62", "t.txt");
-		const holderRef = ref(60);
-		const holderId = agendaIdForRef(holderRef);
-		const holderLock = await acquireAgendaLock(rBusy.dataDir, holderId, refKey(holderRef));
-		expect(holderLock.ok).toBe(true);
-		if (!holderLock.ok) throw new Error("failed to acquire holder lock");
-		try {
-			const holderState = initPendingAgenda(holderId, refKey(holderRef), 100, EMPTY_LAUNCH, ["testbed:acceptance"]);
-			await saveAgendaState(rBusy.dataDir, {
-				...holderState,
-				transit: {
-					...holderState.transit,
-					stage: { kind: "collecting_evidence", target: refKey(holderRef), reasons: ["busy"], nextActions: [] },
-					updatedAt: 100,
-				},
-			});
-			await enqueuePoolEntry({ dataDir: rBusy.dataDir, reference: refKey(holderRef), resources: ["testbed:acceptance"], now: () => 100 });
-
-			const busySpec = node(62, { key: "acme/app#62", targetBase: "tree/acme-app-62" });
-			const busyGraph = standaloneGraph(busySpec);
-			const busyScript = writeAcquireOmp(rBusy.dir, "omp-acq-busy", [
-				{ id: "b-1", tool: "tally_acquire_resource", args: { resources: ["testbed:acceptance"], reason: "need testbed" } },
-			]);
-			const releasedBusy: string[] = [];
-			const busyEvents: AgendaEvent[] = [];
-			const busyPort = contract({
-				loadGraph: async () => busyGraph,
-				assessItem: async () => merged(rBusy),
-				assessTransit: async (): Promise<TransitAssessment> => ({
-					kind: "needs_evidence",
-					target: busySpec.ref,
-					reasons: ["need"],
-					nextActions: [],
-					check: check(false),
-				}),
-				openHeldTransitPrs: async () => [ref(620)],
-				releaseTransitTransaction: async (prs) => {
-					releasedBusy.push(...prs.map(refKey));
-				},
-			});
-
-			const busyRes = await runAgendaDaemon({
-				rootRef: busyGraph.root,
-				dataDir: rBusy.dataDir,
-				policy,
-				contract: busyPort,
-				seatHost: rBusy.seatHost(busyScript.bin),
-				log: () => {},
-				onEvent: (ev) => busyEvents.push(ev),
-			});
-			expect(busyRes.ok).toBe(true);
-			if (!busyRes.ok) throw new Error(busyRes.error);
-			expect(busyRes.value.exitCode).toBe(0);
-			expect(busyRes.value.state.status).toBe("paused");
-			expect(busyRes.value.state.resources).toEqual(["testbed:acceptance"]);
-			expect(busyRes.value.state.transit.resourceHeldSince).toBeNull();
-			expect(releasedBusy).toEqual(["acme/app#620"]);
-			expect(busyEvents.some((e) => e.kind === "resource_deferred" && e.data?.holder === "acme/app#60")).toBe(true);
-			const poolAfterBusy = await loadPoolState(rBusy.dataDir);
-			expect(poolAfterBusy.ok && poolAfterBusy.value.entries.find((e) => e.rootKey === "acme/app#62")?.status).toBe("paused_for_resource");
-		} finally {
-			await holderLock.value.release();
-		}
-	}, 60_000);
-
-	test("soft warnings (dynamic_findings_warning, repeated_repo_rework_warning, resource_hold_warning) and hard circuit breaker release 2PL locks, open a problem, and recover cleanly on retry", async () => {
+	test("soft warnings (dynamic_findings_warning, repeated_repo_rework_warning) and hard circuit breaker release 2PL locks, open a problem, and recover cleanly on retry", async () => {
 		const writeAccFindingOmp = (dir: string, fileName: string, counterFile: string): string => {
 			const bin = join(dir, fileName);
 			writeFileSync(
@@ -5406,34 +4816,9 @@ for await (const chunk of Bun.stdin.stream()) {
 			rootLabels: [GHC_LABEL, "bug"],
 		};
 
-		await enqueuePoolEntry({ dataDir: r.dataDir, reference: "acme/app#79", resources: ["testbed:acceptance"], now: () => 10 });
-		const poolBefore = await loadPoolState(r.dataDir);
-		if (!poolBefore.ok) throw new Error(poolBefore.error);
-		await saveAgendaState(
-			r.dataDir,
-			pauseAgenda(initPendingAgenda(agendaIdForRef(ref(79)), "acme/app#79", 10, EMPTY_LAUNCH, ["testbed:acceptance"]), 10),
-		);
-		const waiterEntry = poolBefore.value.entries.find((e) => e.rootKey === "acme/app#79")!;
-		await Bun.write(
-			join(r.dataDir, "pool.json"),
-			`${JSON.stringify({
-				...poolBefore.value,
-				entries: [
-					{
-						...waiterEntry,
-						status: "paused_for_resource",
-						pausedForResource: "testbed:acceptance",
-						pausedForResourceAt: 20,
-						lastReason: "paused for resource testbed:acceptance (held by acme/app#70)",
-					},
-				],
-			})}\n`,
-		);
-
 		let clock = 1_000_000;
 		const cbPolicy: ConductorPolicy = {
 			...policy,
-			warnResourceHoldSeconds: 1,
 			maxBugAcceptanceCycles: 2,
 			maxDynamicFindingsPerRepo: 2,
 		};
@@ -5479,7 +4864,6 @@ for await (const chunk of Bun.stdin.stream()) {
 			policy: cbPolicy,
 			contract: port,
 			seatHost: r.seatHost(bin),
-			resources: ["testbed:acceptance"],
 			now: () => {
 				clock += 100;
 				return clock;
@@ -5498,11 +4882,9 @@ for await (const chunk of Bun.stdin.stream()) {
 		expect(firstRun.value.state.transit.acceptanceCycles).toBe(2);
 		expect(firstRun.value.state.transit.dynamicFindings).toBe(2);
 		expect(firstRun.value.state.transit.dynamicFindingsByRepo).toEqual({ "acme/app": 2 });
-		expect(firstRun.value.state.transit.resourceHeldSince).toBeNull();
 		expect(releasedLocks).toEqual(["acme/app#700"]);
 		expect(events.some((e) => e.kind === "dynamic_findings_warning")).toBe(true);
 		expect(events.some((e) => e.kind === "repeated_repo_rework_warning")).toBe(true);
-		expect(events.some((e) => e.kind === "resource_hold_warning")).toBe(true);
 		expect(events.some((e) => e.kind === "acceptance_circuit_broken")).toBe(true);
 
 		const loadedBlocked = await loadAgendaState(r.dataDir, agendaIdForRef(bugGraph.root));
@@ -5517,7 +4899,6 @@ for await (const chunk of Bun.stdin.stream()) {
 			policy: cbPolicy,
 			contract: port,
 			seatHost: r.seatHost(bin),
-			resources: ["testbed:acceptance"],
 			log: () => {},
 		});
 		expect(secondRun.ok).toBe(true);
@@ -5527,850 +4908,495 @@ for await (const chunk of Bun.stdin.stream()) {
 		expect(secondRun.value.state.transit.acceptanceCycles).toBe(0);
 		expect(secondRun.value.state.transit.dynamicFindings).toBe(0);
 	}, 60_000);
+});
 
-	test("a claimed resource stays with the tree while its deliver seat is being prepared, and is free once that seat ends even if a review still runs", async () => {
-		const r = rig("claim-before-seat", "submit");
-		const tree = treeGraph([child(2), child(3)], null);
-		const rootKey = tree.rootKey;
-		const resources = ["testbed:acceptance"];
-		await enqueuePoolEntry({ dataDir: r.dataDir, reference: rootKey, resources, now: () => 100 });
-		const pool = await loadPoolState(r.dataDir);
-		if (!pool.ok) throw new Error(pool.error);
-		await savePoolState(r.dataDir, {
-			...pool.value,
-			entries: pool.value.entries.map((e) => ({ ...e, status: "running", startedAt: 100 })),
-			reservations: { testbed: [{ rootKey, reservedAt: Date.now() }] },
-		});
-		const holder = async () => {
-			const peek = await peekActiveResourceHolder(r.dataDir, "acme/app#99", resources);
-			if (!peek.ok) throw new Error(peek.error);
-			return peek.value?.holder ?? null;
-		};
+describe("issue DAG displacement and cross-tree order", () => {
+	type HostedSeat = {
+		readonly req: SeatLaunchRequest;
+		readonly seat: ActiveSeat;
+		readonly done: (outcome: SeatOutcome) => void;
+	};
 
-		const holdersDuringPreparation: (string | null)[] = [];
-		let delivered = false;
-		let reviewed = false;
-		const launched = new Map<string, () => void>();
-		const bothLaunched = Promise.withResolvers<void>();
-		const seatHost = answersNotices({
-			launch: async (req, onDone) => {
-				if (req.role === "deliver") holdersDuringPreparation.push(await holder());
+	type DisplacementCall = { readonly targetKey: string; readonly reason: string; readonly running: boolean };
+
+	type ControlledHostOptions = {
+		readonly beforeReady?: (req: SeatLaunchRequest, launched: readonly HostedSeat[]) => Promise<void> | void;
+		readonly afterReady?: (hosted: HostedSeat) => void;
+		readonly unpublished?: (targetKey: string) => string | null;
+		readonly onDisplace?: (call: DisplacementCall) => void;
+		readonly onLead?: (req: SeatLaunchRequest) => void;
+	};
+
+	const within = async <T>(promise: Promise<T>, label: string): Promise<T> => {
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		try {
+			return await Promise.race([
+				promise,
+				new Promise<never>((_, reject) => {
+					timer = setTimeout(() => reject(new Error(`timed out waiting for ${label}`)), 5_000);
+				}),
+			]);
+		} finally {
+			clearTimeout(timer);
+		}
+	};
+
+	const controlledHost = (options: ControlledHostOptions = {}) => {
+		const launched: HostedSeat[] = [];
+		const running = new Map<string, HostedSeat>();
+		const displaced: DisplacementCall[] = [];
+		let counter = 0;
+		const host: SeatHost = {
+			async launch(req, onDone) {
+				const seatId = `seat-${++counter}`;
+				const slug = req.targetKey.replace(/[^A-Za-z0-9]+/g, "-").toLowerCase();
 				const seat: ActiveSeat = {
-					seatId: `seat-${req.role}`,
+					seatId,
 					targetKey: req.targetKey,
 					role: req.role,
 					harness: req.harness,
 					repo: repoKey(req.worktreeSpec.repo),
-					folder: `/kept/${req.role}`,
-					worktree: `/kept/${req.role}/app`,
-					sessionId: null,
+					folder: `/kept/${slug}/${req.role}`,
+					worktree: `/kept/${slug}/${req.role}/app`,
+					sessionId: `session-${seatId}`,
 					pid: null,
 					revision: req.revision,
 					startedAt: Date.now(),
-					heldResources: req.heldResources,
 				};
-				launched.set(req.role, () => onDone(seat, { kind: "aborted", reason: "", sessionId: null }));
+				let ended = false;
+				const hosted: HostedSeat = {
+					req,
+					seat,
+					done: (outcome) => {
+						if (ended) return;
+						ended = true;
+						if (running.get(req.targetKey) === hosted) running.delete(req.targetKey);
+						onDone(seat, outcome);
+					},
+				};
+				launched.push(hosted);
+				if (req.role === "lead") {
+					options.onLead?.(req);
+					await req.seatContext();
+					setImmediate(() =>
+						hosted.done({
+							kind: "handed_off",
+							handoff: { kind: "submit", prRef: null, summary: "arranged" },
+							sessionId: seat.sessionId,
+						}),
+					);
+					return { ok: true, value: seat };
+				}
+				await options.beforeReady?.(req, launched);
+				running.set(req.targetKey, hosted);
+				options.afterReady?.(hosted);
 				return { ok: true, value: seat };
 			},
 			reclaim: async () => ({ unpublished: [], failures: [] }),
 			discardAgenda: async () => ({ unpublished: [], failures: [] }),
 			cancelAll: async () => {},
-			dispose: async () => {},
-		});
-		await saveArranged(r.dataDir, tree);
-		const running = runAgendaDaemon({
-			rootRef: tree.root,
-			dataDir: r.dataDir,
-			policy,
-			contract: contract({
-				loadGraph: async () => tree,
-				assessItem: async (item): Promise<ItemAssessment> => {
-					if (item.key === "acme/app#2") return delivered ? merged(r) : { kind: "needs_implementation", pr: null, reason: "none" };
-					return reviewed
-						? merged(r)
-						: { kind: "needs_review", pr: prSnap(12), review: { kind: "missing", reason: "no review" }, mode: "full" };
-				},
-				assessTransit: async () => ({ kind: "closed" }),
-			}),
-			seatHost,
-			log: () => {},
-			onEvent: (ev) => {
-				if (ev.kind === "seat_launched" && launched.size === 2) bothLaunched.resolve();
+			displace(targetKey, reason) {
+				const call = { targetKey, reason, running: running.has(targetKey) };
+				displaced.push(call);
+				options.onDisplace?.(call);
+				const current = running.get(targetKey);
+				if (current === undefined) return;
+				const unpublished = options.unpublished?.(targetKey) ?? null;
+				queueMicrotask(() => current.done({ kind: "displaced", reason, unpublished, sessionId: current.seat.sessionId }));
 			},
-		});
-		await bothLaunched.promise;
-		expect(holdersDuringPreparation).toEqual([rootKey]);
-		expect(await holder()).toBe(rootKey);
-
-		delivered = true;
-		launched.get("deliver")?.();
-		const deadline = Date.now() + 5_000;
-		while ((await holder()) !== null && Date.now() < deadline) await Bun.sleep(20);
-		expect(await holder()).toBeNull();
-
-		reviewed = true;
-		launched.get("review")?.();
-		const result = await running;
-		expect(result.ok && result.value.state.status).toBe("completed");
-	}, 60_000);
-
-	test("a deliver seat for a defect found during environment preparation does not inherit the environment", async () => {
-		const r = rig("finding-without-environment", "submit");
-		const acceptance = child(4, { kind: "integration", composed: [ref(2)] });
-		const tree = treeGraph([child(2)], acceptance);
-		r.pushBranch(tree.transitBranch, "transit.txt");
-		const filedChild = child(21, { title: "Defect", body: "child body" });
-		const resources = ["testbed:acceptance"];
-		await enqueuePoolEntry({ dataDir: r.dataDir, reference: tree.rootKey, resources, now: () => 100 });
-		const pool = await loadPoolState(r.dataDir);
-		if (!pool.ok) throw new Error(pool.error);
-		await savePoolState(r.dataDir, {
-			...pool.value,
-			entries: pool.value.entries.map((e) => ({ ...e, status: "running", startedAt: 100 })),
-		});
-		const holder = async () => {
-			const peek = await peekActiveResourceHolder(r.dataDir, "acme/app#99", resources);
-			if (!peek.ok) throw new Error(peek.error);
-			return peek.value?.holder ?? null;
-		};
-
-		const held: Record<string, readonly string[]> = {};
-		const stops: Record<string, () => void> = {};
-		let fileDefect: () => void = () => {};
-		let delivered = false;
-		const deliverLaunched = Promise.withResolvers<void>();
-		const seatHost: SeatHost = {
-			launch: async (req, onDone) => {
-				const seat: ActiveSeat = {
-					seatId: `seat-${req.role}`,
-					targetKey: req.targetKey,
-					role: req.role,
-					harness: req.harness,
-					repo: repoKey(req.worktreeSpec.repo),
-					folder: `/kept/${req.role}`,
-					worktree: `/kept/${req.role}/app`,
-					sessionId: null,
-					pid: null,
-					revision: req.revision,
-					startedAt: Date.now(),
-					heldResources: req.heldResources,
-				};
-				held[req.role] = req.heldResources ?? [];
-				stops[req.role] = () => onDone(seat, { kind: "aborted", reason: "", sessionId: null });
-				if (req.role === "env_prep") fileDefect = () => void req.onFileIssue?.({ repo: null, title: "Defect", body: "child body" });
-				return { ok: true, value: seat };
-			},
-			reclaim: async () => ({ unpublished: [], failures: [] }),
-			discardAgenda: async () => ({ unpublished: [], failures: [] }),
-			cancelAll: async () => {},
 			dispose: async () => {},
 		};
-		const running = runAgendaDaemon({
+		return { host, launched, running, displaced };
+	};
+
+	const leadOrder = (launched: readonly HostedSeat[], input: OrderInput): Promise<Result<string, string>> => {
+		const lead = launched.find((entry) => entry.req.role === "lead")?.req;
+		if (lead === undefined || lead.onOrder === undefined) throw new Error("lead order callback is missing");
+		return lead.onOrder(input);
+	};
+
+	test("ordering an open prerequisite before a running issue displaces only that seat, frees its slot and launches the prerequisite", async () => {
+		const r = rig("displace-slot", "submit");
+		const a = child(2);
+		const c = child(4);
+		const b = child(3);
+		const tree = treeGraph([a, c, b], null);
+		const aLaunched = Promise.withResolvers<void>();
+		const cLaunched = Promise.withResolvers<void>();
+		const bLaunched = Promise.withResolvers<void>();
+		const host = controlledHost({
+			afterReady: ({ req }) => {
+				if (req.targetKey === a.key) setImmediate(() => aLaunched.resolve());
+				if (req.targetKey === c.key) setImmediate(() => cLaunched.resolve());
+				if (req.targetKey === b.key) setImmediate(() => bLaunched.resolve());
+			},
+		});
+		const daemon = runAgendaDaemon({
 			rootRef: tree.root,
 			dataDir: r.dataDir,
-			policy,
+			policy: { ...policy, maxConcurrentSeats: 2 },
 			contract: contract({
 				loadGraph: async () => tree,
-				createChildIssue: async (input) => ({
-					issue: {
-						ref: filedChild.ref,
-						nodeId: "I_21",
-						title: input.title,
-						state: "OPEN",
-						stateReason: null,
-						body: input.body,
-						createdAt: "2026-12-01T00:00:00Z",
-						bodyRev: "2026-12-01T00:00:00Z",
-						url: filedChild.url,
-						parent: input.parent,
-						subIssues: [],
-						comments: [],
-						labels: [GHC_LABEL],
-					},
-					node: filedChild,
-				}),
-				assessItem: async (item): Promise<ItemAssessment> =>
-					item.key === filedChild.key && !delivered ? { kind: "needs_implementation", pr: null, reason: "none" } : merged(r),
-				assessTransit: async (): Promise<TransitAssessment> =>
-					delivered
-						? { kind: "closed" }
-						: { kind: "needs_evidence", target: acceptance.ref, reasons: ["need"], nextActions: [], check: check(false) },
+				assessItem: async () => ({ kind: "needs_implementation", pr: null, reason: "还没有 PR" }),
 			}),
-			seatHost,
-			log: () => {},
-			onEvent: (ev) => {
-				if (ev.kind !== "seat_launched") return;
-				if (ev.data?.role === "env_prep") fileDefect();
-				if (ev.data?.role === "deliver") deliverLaunched.resolve();
-			},
-		});
-		await deliverLaunched.promise;
-		expect(held).toEqual({ env_prep: ["testbed"], deliver: [] });
-		expect(await holder()).toBe(tree.rootKey);
-
-		stops.env_prep?.();
-		const deadline = Date.now() + 5_000;
-		while ((await holder()) !== null && Date.now() < deadline) await Bun.sleep(20);
-		expect(await holder()).toBeNull();
-
-		delivered = true;
-		stops.deliver?.();
-		const result = await running;
-		expect(result.ok && result.value.state.status).toBe("completed");
-	}, 60_000);
-
-	test("regression #3: deliver dynamic acquire exposes ActiveSeat.heldResources to competitors, reclaims own reservation, and recordEvidence/replay_evidence get live TALLY_HELD_RESOURCES", async () => {
-		const rDeliver = rig("reg3-deliver-dynamic", "submit");
-		rDeliver.pushBranch("tree/acme-app-81", "t.txt");
-		const dSpec = node(81, { key: "acme/app#81", targetBase: "tree/acme-app-81" });
-		const dGraph = standaloneGraph(dSpec);
-		const gateFile = join(rDeliver.dir, "release-deliver-seat.flag");
-		const dBin = join(rDeliver.dir, "omp-reg3-deliver");
-		writeFileSync(
-			dBin,
-			`#!/usr/bin/env bun
-import { existsSync, mkdirSync, realpathSync } from "node:fs";
-import { join } from "node:path";
-const write = (obj: unknown) => process.stdout.write(JSON.stringify(obj) + "\\n");
-const gateFile = ${JSON.stringify(gateFile)};
-let promptId = "";
-let buf = "";
-const dec = new TextDecoder();
-for await (const chunk of Bun.stdin.stream()) {
-	buf += dec.decode(chunk, { stream: true });
-	for (let idx = buf.indexOf("\\n"); idx !== -1; idx = buf.indexOf("\\n")) {
-		const line = buf.slice(0, idx).trim();
-		buf = buf.slice(idx + 1);
-		if (line === "") continue;
-		const msg = JSON.parse(line);
-		if (msg.type === "set_host_tools") {
-			write({ id: msg.id, type: "response", command: "set_host_tools", success: true });
-		} else if (msg.type === "get_state") {
-			write({ id: msg.id, type: "response", command: "get_state", success: true, data: { sessionId: "sess-d81", sessionFile: join(process.cwd(), "d81.jsonl") } });
-		} else if (msg.type === "prompt" && typeof msg.message === "string" && msg.message.startsWith("/wt ")) {
-			const br = msg.message.slice(4).trim();
-			const wtBase = process.env.OMP_WORKTREE_DIR ?? "/tmp";
-			mkdirSync(wtBase, { recursive: true });
-			const target = join(wtBase, "wt-d81-" + process.pid + "-" + Math.random().toString(36).slice(2, 6));
-			const res = Bun.spawnSync(["git", "-C", process.cwd(), "worktree", "add", "-b", br, "--quiet", target, "HEAD"]);
-			if (res.exitCode !== 0) throw new Error(res.stderr.toString());
-			const realWt = realpathSync(target);
-			process.chdir(realWt);
-			write({ type: "command_output", text: "Moved to worktree " + realWt + " on branch " + br + " (started)." });
-			write({ id: msg.id, type: "response", command: "prompt", success: true, data: { agentInvoked: false } });
-		} else if (msg.type === "prompt") {
-			promptId = msg.id;
-			write({ id: msg.id, type: "response", command: "prompt", success: true });
-			write({ type: "host_tool_call", id: "acq-1", toolCallId: "acq-1", toolName: "tally_acquire_resource", arguments: { resources: ["testbed:acceptance"], reason: "repro on testbed" } });
-		} else if (msg.type === "host_tool_result" && msg.id === "acq-1") {
-			while (!existsSync(gateFile)) await Bun.sleep(20);
-			write({ type: "host_tool_call", id: "sub-1", toolCallId: "sub-1", toolName: "tally_submit", arguments: { summary: "done" } });
-		} else if (msg.type === "host_tool_result" && msg.id === "sub-1") {
-			write({ type: "prompt_result", id: promptId, agentInvoked: true, status: "completed", sessionSettled: true });
-		} else if (msg.type === "abort") {
-			write({ id: msg.id, type: "response", command: "abort", success: true });
-			write({ type: "prompt_result", id: promptId, agentInvoked: true, status: "aborted", sessionSettled: true });
-		}
-	}
-}
-`,
-		);
-		chmodSync(dBin, 0o755);
-
-		let itemDone = false;
-		let acquiredVerified = false;
-		const acquiredSignal = Promise.withResolvers<void>();
-		const dPort = contract({
-			loadGraph: async () => dGraph,
-			assessItem: async () => (itemDone ? merged(rDeliver) : { kind: "needs_implementation", pr: null, reason: "implement" }),
-			assessTransit: async () => ({ kind: "closed" }),
-		});
-
-		const daemonPromise = runAgendaDaemon({
-			rootRef: dGraph.root,
-			dataDir: rDeliver.dataDir,
-			policy,
-			contract: dPort,
-			seatHost: rDeliver.seatHost(dBin),
-			log: () => {},
-			onEvent: (ev) => {
-				if (ev.kind === "resource_acquired") acquiredSignal.resolve();
-			},
-		});
-
-		await acquiredSignal.promise;
-		const persistedWhileRunning = await loadAgendaState(rDeliver.dataDir, agendaIdForRef(dGraph.root));
-		expect(persistedWhileRunning.ok && persistedWhileRunning.value !== null).toBe(true);
-		if (persistedWhileRunning.ok && persistedWhileRunning.value !== null) {
-			const activeList = Object.values(persistedWhileRunning.value.activeSeats);
-			expect(activeList.length).toBe(1);
-			expect(activeList[0]?.role).toBe("deliver");
-			expect(activeList[0]?.heldResources).toEqual(["testbed"]);
-		}
-
-		const competitorDuringDeliver = await tryClaimOrDeferResources(rDeliver.dataDir, "acme/app#99", ["testbed:acceptance"]);
-		expect(competitorDuringDeliver.ok).toBe(true);
-		if (competitorDuringDeliver.ok) {
-			expect(competitorDuringDeliver.value).toEqual({
-				kind: "deferred",
-				resourceName: "testbed",
-				resourceRaw: "testbed:acceptance",
-				holder: "acme/app#81",
-			});
-			acquiredVerified = true;
-		}
-
-		itemDone = true;
-		writeFileSync(gateFile, "go");
-		const dRes = await daemonPromise;
-		expect(acquiredVerified).toBe(true);
-		expect(dRes.ok && dRes.value.state.status === "completed").toBe(true);
-
-		const competitorAfterDeliver = await tryClaimOrDeferResources(rDeliver.dataDir, "acme/app#99", ["testbed:acceptance"]);
-		expect(competitorAfterDeliver).toEqual({ ok: true, value: { kind: "claimed", heldResourceNames: ["testbed"] } });
-
-		const rReserve = rig("reg3-deliver-reclaim-reservation", "submit");
-		rReserve.pushBranch("tree/acme-app-82", "t.txt");
-		const rSpec = node(82, { key: "acme/app#82", targetBase: "tree/acme-app-82" });
-		const rGraph = standaloneGraph(rSpec);
-		const enqRes = await enqueuePoolEntry({
-			dataDir: rReserve.dataDir,
-			reference: "acme/app#82",
-			resources: ["testbed:acceptance"],
-			now: () => 100,
-		});
-		expect(enqRes.ok).toBe(true);
-		const loadedPoolRes = await loadPoolState(rReserve.dataDir);
-		if (!loadedPoolRes.ok) throw new Error(loadedPoolRes.error);
-		await savePoolState(rReserve.dataDir, {
-			...loadedPoolRes.value,
-			entries: loadedPoolRes.value.entries.map((e) => ({ ...e, status: "running", startedAt: 100 })),
-			reservations: { testbed: [{ rootKey: "acme/app#82", reservedAt: Date.now() }] },
-		});
-		const observedEnvPath = join(rReserve.dir, "res-env.json");
-		const rBin = join(rReserve.dir, "omp-reg3-reserve");
-		writeFileSync(
-			rBin,
-			`#!/usr/bin/env bun
-import { mkdirSync, realpathSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
-const write = (obj: unknown) => process.stdout.write(JSON.stringify(obj) + "\\n");
-let promptId = "";
-let buf = "";
-const dec = new TextDecoder();
-for await (const chunk of Bun.stdin.stream()) {
-	buf += dec.decode(chunk, { stream: true });
-	for (let idx = buf.indexOf("\\n"); idx !== -1; idx = buf.indexOf("\\n")) {
-		const line = buf.slice(0, idx).trim();
-		buf = buf.slice(idx + 1);
-		if (line === "") continue;
-		const msg = JSON.parse(line);
-		if (msg.type === "set_host_tools") {
-			write({ id: msg.id, type: "response", command: "set_host_tools", success: true });
-		} else if (msg.type === "get_state") {
-			write({ id: msg.id, type: "response", command: "get_state", success: true, data: { sessionId: "sess-d82", sessionFile: join(process.cwd(), "d82.jsonl") } });
-		} else if (msg.type === "prompt" && typeof msg.message === "string" && msg.message.startsWith("/wt ")) {
-			const br = msg.message.slice(4).trim();
-			const wtBase = process.env.OMP_WORKTREE_DIR ?? "/tmp";
-			mkdirSync(wtBase, { recursive: true });
-			const target = join(wtBase, "wt-d82-" + process.pid + "-" + Math.random().toString(36).slice(2, 6));
-			const res = Bun.spawnSync(["git", "-C", process.cwd(), "worktree", "add", "-b", br, "--quiet", target, "HEAD"]);
-			if (res.exitCode !== 0) throw new Error(res.stderr.toString());
-			const realWt = realpathSync(target);
-			process.chdir(realWt);
-			write({ type: "command_output", text: "Moved to worktree " + realWt + " on branch " + br + " (started)." });
-			write({ id: msg.id, type: "response", command: "prompt", success: true, data: { agentInvoked: false } });
-		} else if (msg.type === "prompt") {
-			promptId = msg.id;
-			writeFileSync(${JSON.stringify(observedEnvPath)}, JSON.stringify({ held: process.env.TALLY_HELD_RESOURCES ?? "", root: process.env.TALLY_AGENDA_ROOT ?? "" }));
-			write({ id: msg.id, type: "response", command: "prompt", success: true });
-			write({ type: "host_tool_call", id: "sub-1", toolCallId: "sub-1", toolName: "tally_submit", arguments: { summary: "ok" } });
-		} else if (msg.type === "host_tool_result") {
-			write({ type: "prompt_result", id: promptId, agentInvoked: true, status: "completed", sessionSettled: true });
-		} else if (msg.type === "abort") {
-			write({ id: msg.id, type: "response", command: "abort", success: true });
-			write({ type: "prompt_result", id: promptId, agentInvoked: true, status: "aborted", sessionSettled: true });
-		}
-	}
-}
-`,
-		);
-		chmodSync(rBin, 0o755);
-
-		let rItemAssess = 0;
-		const rPort = contract({
-			loadGraph: async () => rGraph,
-			assessItem: async () => {
-				rItemAssess += 1;
-				return rItemAssess === 1 ? { kind: "needs_implementation", pr: null, reason: "implement" } : merged(rReserve);
-			},
-			assessTransit: async () => ({ kind: "closed" }),
-		});
-		await saveArranged(rReserve.dataDir, rGraph);
-		const rRes = await runAgendaDaemon({
-			rootRef: rGraph.root,
-			dataDir: rReserve.dataDir,
-			policy,
-			contract: rPort,
-			seatHost: rReserve.seatHost(rBin),
+			seatHost: host.host,
 			log: () => {},
 		});
-		expect(rRes.ok && rRes.value.state.status === "completed").toBe(true);
-		const envSeen = JSON.parse(readFileSync(observedEnvPath, "utf8")) as { held: string; root: string };
-		expect(envSeen).toEqual({ held: "testbed", root: "acme/app#82" });
-		const poolAfterReclaim = await loadPoolState(rReserve.dataDir);
-		expect(poolAfterReclaim.ok && poolAfterReclaim.value.reservations?.testbed).toBeUndefined();
-
-		const rAcc = rig("reg3-record-and-replay-env", "submit");
-		rAcc.pushBranch("tree/acme-app-83", "t.txt");
-		const aSpec = node(83, { key: "acme/app#83", targetBase: "tree/acme-app-83" });
-		const aGraph = standaloneGraph(aSpec);
-		const aBin = join(rAcc.dir, "omp-reg3-acc");
-		writeFileSync(
-			aBin,
-			`#!/usr/bin/env bun
-import { mkdirSync, realpathSync } from "node:fs";
-import { join } from "node:path";
-const write = (obj: unknown) => process.stdout.write(JSON.stringify(obj) + "\\n");
-let promptId = "";
-let buf = "";
-const dec = new TextDecoder();
-for await (const chunk of Bun.stdin.stream()) {
-	buf += dec.decode(chunk, { stream: true });
-	for (let idx = buf.indexOf("\\n"); idx !== -1; idx = buf.indexOf("\\n")) {
-		const line = buf.slice(0, idx).trim();
-		buf = buf.slice(idx + 1);
-		if (line === "") continue;
-		const msg = JSON.parse(line);
-		if (msg.type === "set_host_tools") {
-			write({ id: msg.id, type: "response", command: "set_host_tools", success: true });
-		} else if (msg.type === "get_state") {
-			write({ id: msg.id, type: "response", command: "get_state", success: true, data: { sessionId: "sess-a83", sessionFile: join(process.cwd(), "a83.jsonl") } });
-		} else if (msg.type === "prompt" && typeof msg.message === "string" && msg.message.startsWith("/wt ")) {
-			const br = msg.message.slice(4).trim();
-			const wtBase = process.env.OMP_WORKTREE_DIR ?? "/tmp";
-			mkdirSync(wtBase, { recursive: true });
-			const target = join(wtBase, "wt-a83-" + process.pid + "-" + Math.random().toString(36).slice(2, 6));
-			const res = Bun.spawnSync(["git", "-C", process.cwd(), "worktree", "add", "-b", br, "--quiet", target, "HEAD"]);
-			if (res.exitCode !== 0) throw new Error(res.stderr.toString());
-			const realWt = realpathSync(target);
-			process.chdir(realWt);
-			write({ type: "command_output", text: "Moved to worktree " + realWt + " on branch " + br + " (started)." });
-			write({ id: msg.id, type: "response", command: "prompt", success: true, data: { agentInvoked: false } });
-		} else if (msg.type === "prompt") {
-			promptId = msg.id;
-			write({ id: msg.id, type: "response", command: "prompt", success: true });
-			write({ type: "host_tool_call", id: "acq-1", toolCallId: "acq-1", toolName: "tally_acquire_resource", arguments: { resources: ["testbed:acceptance"], reason: "live e2e" } });
-		} else if (msg.type === "host_tool_result" && msg.id === "acq-1") {
-			write({ type: "host_tool_call", id: "rec-1", toolCallId: "rec-1", toolName: "tally_record_evidence", arguments: { results: [1], shows: "verified live", operated: "ran echo in the seat shell", quotes: ["ok"], command: "echo ok" } });
-		} else if (msg.type === "host_tool_result" && msg.id === "rec-1") {
-			write({ type: "host_tool_call", id: "sub-1", toolCallId: "sub-1", toolName: "tally_submit", arguments: { summary: "recorded" } });
-		} else if (msg.type === "host_tool_result" && msg.id === "sub-1") {
-			write({ type: "prompt_result", id: promptId, agentInvoked: true, status: "completed", sessionSettled: true });
-		} else if (msg.type === "abort") {
-			write({ id: msg.id, type: "response", command: "abort", success: true });
-			write({ type: "prompt_result", id: promptId, agentInvoked: true, status: "aborted", sessionSettled: true });
-		}
-	}
-}
-`,
-		);
-		chmodSync(aBin, 0o755);
-
-		let recordedEnv: Readonly<Record<string, string>> | undefined;
-		let aTransitCalls = 0;
-		const aPort = contract({
-			loadGraph: async () => aGraph,
-			assessItem: async () => merged(rAcc),
-			assessTransit: async (): Promise<TransitAssessment> => {
-				aTransitCalls += 1;
-				if (aTransitCalls <= 2) {
-					return { kind: "needs_evidence", target: aSpec.ref, reasons: ["need"], nextActions: [], check: check(false) };
-				}
-				return { kind: "closed" };
-			},
-			recordRunEvidence: async (input) => {
-				recordedEnv = input.env;
-				return 0;
-			},
-		});
-		const aRes = await runAgendaDaemon({
-			rootRef: aGraph.root,
-			dataDir: rAcc.dataDir,
-			policy,
-			contract: aPort,
-			seatHost: rAcc.seatHost(aBin),
-			launch: { ...EMPTY_LAUNCH, env: { CUSTOM_KEY: "v1" } },
-			log: () => {},
-		});
-		expect(aRes.ok && aRes.value.state.status === "completed").toBe(true);
-		expect(recordedEnv?.CUSTOM_KEY).toBe("v1");
-		expect(recordedEnv?.TALLY_AGENDA_ROOT).toBe("acme/app#83");
-		expect(recordedEnv?.TALLY_HELD_RESOURCES).toBe("testbed");
-		expect(recordedEnv?.TALLY_SEAT_ID).toStartWith("seat-");
-
-		const rReplay = rig("reg3-replay-env", "submit");
-		rReplay.pushBranch("tree/acme-app-84", "t.txt");
-		const repSpec = node(84, { key: "acme/app#84", targetBase: "tree/acme-app-84" });
-		const repGraph = standaloneGraph(repSpec);
-		let replayedEnv: Readonly<Record<string, string>> | undefined;
-		let replayed = false;
-		const repPort = contract({
-			loadGraph: async () => repGraph,
-			assessItem: async () => merged(rReplay),
-			assessTransit: async (): Promise<TransitAssessment> =>
-				replayed
-					? { kind: "closed" }
-					: { kind: "evidence_replayable", target: repSpec.ref, runnableCount: 1, manualCount: 0, check: check(false) },
-			replayEvidence: async (target, opts) => {
-				replayedEnv = opts?.env;
-				replayed = true;
-				return {
-					targetRef: refKey(target),
-					issueRef: refKey(target),
-					replayed: [{ sourceRecordId: "r-1", ok: true, exitCode: 0, command: "bun test" }],
-					manual: [],
-					unpushed: [],
-					check: check(true),
-				};
-			},
-		});
-		const repRes = await runAgendaDaemon({
-			rootRef: repGraph.root,
-			dataDir: rReplay.dataDir,
-			policy,
-			contract: repPort,
-			seatHost: rReplay.seatHost(),
-			launch: { ...EMPTY_LAUNCH, env: { EXTRA: "yes" } },
-			log: () => {},
-		});
-		expect(repRes.ok && repRes.value.state.status === "completed").toBe(true);
-		expect(replayedEnv).toEqual({
-			EXTRA: "yes",
-			TALLY_AGENDA_ROOT: "acme/app#84",
-			TALLY_HELD_RESOURCES: "",
-		});
-	}, 60_000);
-
-	test("regression #4 & #1: corrupted pool.json fails closed without launching acceptance seat and recovers once repaired, while sync defer persists pausedForResource", async () => {
-		const rFail = rig("reg4-fail-closed", "submit");
-		rFail.pushBranch("tree/acme-app-85", "t.txt");
-		const fSpec = node(85, { key: "acme/app#85", targetBase: "tree/acme-app-85" });
-		const fGraph = standaloneGraph(fSpec);
-		mkdirSync(rFail.dataDir, { recursive: true });
-		writeFileSync(join(rFail.dataDir, "pool.json"), "{corrupted-pool-json");
-
-		let seatLaunches = 0;
-		let claimErrorSeen = false;
-		let seatLaunchedBeforeRepair = false;
-		let transitStep = 0;
-		const events: AgendaEvent[] = [];
-		const baseSeatHost = rFail.seatHost();
-		const wrappedSeatHost: SeatHost = {
-			...baseSeatHost,
-			launch: async (req, onDone) => {
-				seatLaunches += 1;
-				if (!claimErrorSeen) seatLaunchedBeforeRepair = true;
-				return baseSeatHost.launch(req, onDone);
-			},
-		};
-		const fPort = contract({
-			loadGraph: async () => fGraph,
-			assessItem: async () => merged(rFail),
-			assessTransit: async (): Promise<TransitAssessment> => {
-				transitStep += 1;
-				if (seatLaunches === 0) {
-					return { kind: "needs_evidence", target: fSpec.ref, reasons: ["need"], nextActions: [], check: check(false) };
-				}
-				return { kind: "closed" };
-			},
-		});
-
-		const fRes = await runAgendaDaemon({
-			rootRef: fGraph.root,
-			dataDir: rFail.dataDir,
-			policy,
-			contract: fPort,
-			seatHost: wrappedSeatHost,
-			resources: ["testbed:acceptance"],
-			log: () => {},
-			onEvent: (ev) => {
-				events.push(ev);
-				if (ev.kind === "resource_claim_error" && !claimErrorSeen) {
-					claimErrorSeen = true;
-					expect(seatLaunches).toBe(0);
-					rmSync(join(rFail.dataDir, "pool.json"), { force: true });
-				}
-			},
-		});
-		expect(fRes.ok).toBe(true);
-		if (!fRes.ok) throw new Error(fRes.error);
-		expect(claimErrorSeen).toBe(true);
-		expect(seatLaunchedBeforeRepair).toBe(false);
-		expect(seatLaunches).toBe(1);
-		expect(transitStep).toBeGreaterThanOrEqual(2);
-		expect(fRes.value.state.status).toBe("completed");
-		expect(events.some((e) => e.kind === "resource_claim_error")).toBe(true);
-
-		const rDefer = rig("reg1-daemon-defer-persist", "submit");
-		rDefer.pushBranch("tree/acme-app-86", "t.txt");
-		const defSpec = node(86, { key: "acme/app#86", targetBase: "tree/acme-app-86" });
-		const defGraph = standaloneGraph(defSpec);
-		const holderId = agendaIdForRef(ref(87));
-		const holderLock = await acquireAgendaLock(rDefer.dataDir, holderId, "acme/app#87");
-		if (!holderLock.ok) throw new Error("failed to acquire holder lock");
 		try {
-			const holderBase = initPendingAgenda(holderId, "acme/app#87", 10, EMPTY_LAUNCH, ["testbed:acceptance"]);
-			await saveAgendaState(rDefer.dataDir, {
-				...holderBase,
-				transit: {
-					...holderBase.transit,
-					stage: { kind: "collecting_evidence", target: "acme/app#87", reasons: ["busy"], nextActions: [] },
-					updatedAt: 10,
+			await within(Promise.all([aLaunched.promise, cLaunched.promise]), "the initial two seats");
+			const ordered = await within(
+				leadOrder(host.launched, { sequence: null, waits: [{ issue: a.ref, waitsFor: [b.ref], note: "wait for #3" }], drop: [] }),
+				"the order",
+			);
+			expect(ordered.ok).toBe(true);
+			await within(bLaunched.promise, "the prerequisite seat");
+			expect(host.displaced.map((entry) => entry.targetKey)).toEqual([a.key]);
+			expect(host.running.has(c.key)).toBe(true);
+			expect(host.launched.filter((entry) => entry.req.targetKey === b.key)).toHaveLength(1);
+		} finally {
+			process.emit("SIGTERM");
+		}
+		const done = await daemon;
+		expect(done.ok).toBe(true);
+		if (!done.ok) return;
+		expect(done.value.state.items[a.key]?.stage).toEqual({ kind: "pending_deps", waitingOn: [b.key] });
+		expect(done.value.state.items[c.key]?.stage.kind).toBe("implementing");
+	}, 60_000);
+
+	test("a displaced issue resumes its previous conversation in the same folder once its prerequisite is merged", async () => {
+		const r = rig("displace-resume", "submit");
+		const a = child(2);
+		const b = child(3);
+		const tree = treeGraph([a, b], null);
+		const aFirst = Promise.withResolvers<void>();
+		const bLaunched = Promise.withResolvers<void>();
+		const aAgain = Promise.withResolvers<void>();
+		let aLaunches = 0;
+		let bMerged = false;
+		const host = controlledHost({
+			afterReady: ({ req, seat, done }) => {
+				if (req.targetKey === a.key) {
+					aLaunches += 1;
+					if (aLaunches === 1) setImmediate(() => aFirst.resolve());
+					else setImmediate(() => aAgain.resolve());
+				}
+				if (req.targetKey === b.key) {
+					setImmediate(() => bLaunched.resolve());
+					setImmediate(() => {
+						bMerged = true;
+						done({
+							kind: "handed_off",
+							handoff: { kind: "submit", prRef: ref(20), summary: "merged" },
+							sessionId: seat.sessionId,
+						});
+					});
+				}
+			},
+		});
+		const daemon = runAgendaDaemon({
+			rootRef: tree.root,
+			dataDir: r.dataDir,
+			policy: { ...policy, maxConcurrentSeats: 1 },
+			contract: contract({
+				loadGraph: async () => tree,
+				assessItem: async (node) =>
+					node.key === b.key && bMerged ? merged(r) : Promise.resolve({ kind: "needs_implementation", pr: null, reason: "还没有 PR" }),
+			}),
+			seatHost: host.host,
+			log: () => {},
+		});
+		try {
+			await within(aFirst.promise, "the first issue seat");
+			const ordered = await within(
+				leadOrder(host.launched, { sequence: null, waits: [{ issue: a.ref, waitsFor: [b.ref], note: "wait for #3" }], drop: [] }),
+				"the order",
+			);
+			expect(ordered.ok).toBe(true);
+			await within(bLaunched.promise, "the prerequisite seat");
+			await within(aAgain.promise, "the resumed seat");
+		} finally {
+			process.emit("SIGTERM");
+		}
+		const done = await daemon;
+		expect(done.ok).toBe(true);
+		if (!done.ok) return;
+		const requests = host.launched.filter((entry) => entry.req.targetKey === a.key);
+		expect(requests).toHaveLength(2);
+		const firstSeat = requests[0]?.seat;
+		const secondRequest = requests[1]?.req;
+		expect(firstSeat?.sessionId).toBeTruthy();
+		expect(secondRequest?.priorConversation).toMatchObject({
+			harness: firstSeat?.harness,
+			sessionId: firstSeat?.sessionId,
+			repo: firstSeat?.repo,
+			folder: firstSeat?.folder,
+			worktree: firstSeat?.worktree,
+		});
+		expect(secondRequest?.priorConversation?.folder).toBe(firstSeat?.folder);
+		expect(done.value.state.items[b.key]?.stage.kind).toBe("merged_to_transit");
+	}, 60_000);
+
+	test("a displacement requested while the launch is still in progress takes effect right after the launch", async () => {
+		const r = rig("displace-during-launch", "submit");
+		const a = child(2);
+		const b = child(3);
+		const tree = treeGraph([a, b], null);
+		const bLaunched = Promise.withResolvers<void>();
+		const preLaunchDisplaced = Promise.withResolvers<void>();
+		const orderResults: Result<string, string>[] = [];
+		let orderedDuringLaunch = false;
+		const host = controlledHost({
+			beforeReady: async (req, launched) => {
+				if (req.targetKey !== a.key || orderedDuringLaunch) return;
+				orderedDuringLaunch = true;
+				orderResults.push(
+					await leadOrder(launched, { sequence: null, waits: [{ issue: a.ref, waitsFor: [b.ref], note: "after launch" }], drop: [] }),
+				);
+				await within(preLaunchDisplaced.promise, "the pre-launch displacement");
+			},
+			afterReady: ({ req }) => {
+				if (req.targetKey === b.key) setImmediate(() => bLaunched.resolve());
+			},
+			onDisplace: (call) => {
+				if (call.targetKey === a.key && !call.running) preLaunchDisplaced.resolve();
+			},
+		});
+		const daemon = runAgendaDaemon({
+			rootRef: tree.root,
+			dataDir: r.dataDir,
+			policy: { ...policy, maxConcurrentSeats: 1 },
+			contract: contract({
+				loadGraph: async () => tree,
+				assessItem: async () => ({ kind: "needs_implementation", pr: null, reason: "还没有 PR" }),
+			}),
+			seatHost: host.host,
+			log: () => {},
+		});
+		try {
+			await within(bLaunched.promise, "the prerequisite launched after the late displacement");
+			expect(orderResults).toHaveLength(1);
+			expect(orderResults[0]?.ok).toBe(true);
+			expect(host.launched.filter((entry) => entry.req.targetKey === a.key)).toHaveLength(1);
+			expect(host.displaced.some((entry) => entry.targetKey === a.key && !entry.running)).toBe(true);
+			expect(host.displaced.some((entry) => entry.targetKey === a.key && entry.running)).toBe(true);
+			expect(host.running.has(a.key)).toBe(false);
+			expect(host.launched.filter((entry) => entry.req.targetKey === b.key)).toHaveLength(1);
+		} finally {
+			process.emit("SIGTERM");
+		}
+		const done = await daemon;
+		expect(done.ok).toBe(true);
+	}, 60_000);
+
+	test("a transit seat is not displaced once its landing has started", async () => {
+		const r = rig("transit-landing-started", "submit");
+		const first = child(2);
+		const second = child(3);
+		const tree = treeGraph([first, second], null);
+		const transitSeat = Promise.withResolvers<string>();
+		const landingRead = Promise.withResolvers<void>();
+		const leadReady = Promise.withResolvers<void>();
+		let landingReads = 0;
+		const host = controlledHost({
+			afterReady: ({ req }) => {
+				if (req.targetKey.startsWith("transit:")) setImmediate(() => transitSeat.resolve(req.targetKey));
+			},
+			onLead: () => leadReady.resolve(),
+		});
+		const daemon = runAgendaDaemon({
+			rootRef: tree.root,
+			dataDir: r.dataDir,
+			policy: { ...policy, maxConcurrentSeats: 1 },
+			contract: contract({
+				loadGraph: async () => tree,
+				assessItem: async () => merged(r),
+				assessTransit: async () => ({ kind: "ci_failed", head: `acme/app@${P1}`, failedChecks: ["test"], prs: [ref(30)] }),
+				issueState: async () => "OPEN",
+				getIssue: async (target) => issueData(target, { state: "OPEN" }),
+				landingStarted: async () => {
+					landingReads += 1;
+					if (landingReads > 1) landingRead.resolve();
+					return landingReads > 1;
 				},
-			});
-			const defPort = contract({
-				loadGraph: async () => defGraph,
-				assessItem: async () => merged(rDefer),
-				assessTransit: async (): Promise<TransitAssessment> => ({
-					kind: "needs_evidence",
-					target: defSpec.ref,
-					reasons: ["need"],
-					nextActions: [],
-					check: check(false),
+			}),
+			seatHost: host.host,
+			log: () => {},
+		});
+		let transitKey = "";
+		try {
+			transitKey = await within(
+				Promise.all([transitSeat.promise, leadReady.promise]).then(([key]) => key),
+				"the transit seat and lead",
+			);
+			const ordered = await within(
+				leadOrder(host.launched, {
+					sequence: null,
+					waits: [{ issue: tree.root, waitsFor: [{ repo: { owner: "acme", name: "other" }, number: 77 }], note: "wait for upstream" }],
+					drop: [],
 				}),
-				openHeldTransitPrs: async () => [],
-			});
-			const defRes = await runAgendaDaemon({
-				rootRef: defGraph.root,
-				dataDir: rDefer.dataDir,
-				policy,
-				contract: defPort,
-				seatHost: rDefer.seatHost(),
-				resources: ["testbed:acceptance"],
-				log: () => {},
-			});
-			expect(defRes.ok).toBe(true);
-			if (!defRes.ok) throw new Error(defRes.error);
-			expect(defRes.value.exitCode).toBe(0);
-			expect(defRes.value.state.status).toBe("paused");
-			expect(defRes.value.state.pausedForResource).toBe("testbed:acceptance");
-			const persisted = await loadAgendaState(rDefer.dataDir, agendaIdForRef(defGraph.root));
-			expect(persisted.ok && persisted.value?.pausedForResource).toBe("testbed:acceptance");
-			const poolAfter = await loadPoolState(rDefer.dataDir);
-			const poolEntry = poolAfter.ok ? poolAfter.value.entries.find((e) => e.rootKey === "acme/app#86") : undefined;
-			expect(poolEntry?.status).toBe("paused_for_resource");
-			expect(poolEntry?.pausedForResource).toBe("testbed:acceptance");
+				"the order",
+			);
+			expect(ordered.ok).toBe(true);
+			await within(landingRead.promise, "the landingStarted check");
 		} finally {
-			await holderLock.value.release();
+			process.emit("SIGTERM");
 		}
+		const done = await daemon;
+		expect(done.ok).toBe(true);
+		expect(host.displaced.filter((entry) => entry.targetKey === transitKey)).toEqual([]);
+		expect(host.running.has(transitKey)).toBe(true);
+		expect(landingReads).toBeGreaterThan(1);
 	}, 60_000);
 
-	test("pre-queue-transaction peek defers to paused_for_resource without calling beginTransitTransaction while acceptance resource is held, and proceeds once released", async () => {
-		const rPeek = rig("pre-queue-peek", "push");
-		const holderRef = ref(90);
-		const holderId = agendaIdForRef(holderRef);
-		const holderLock = await acquireAgendaLock(rPeek.dataDir, holderId, refKey(holderRef));
-		expect(holderLock.ok).toBe(true);
-		if (!holderLock.ok) throw new Error("failed to acquire holder lock");
+	test("a displaced issue with unpublished work is not blocked and resumes after its prerequisite", async () => {
+		const r = rig("displace-unpublished", "submit");
+		const a = child(2);
+		const b = child(3);
+		const tree = treeGraph([a, b], null);
+		const aFirst = Promise.withResolvers<void>();
+		const bLaunched = Promise.withResolvers<void>();
+		const aAgain = Promise.withResolvers<void>();
+		const unpublishedReason = "uncommitted changes in /kept/acme-app-2/deliver";
+		let aLaunches = 0;
+		let bMerged = false;
+		const host = controlledHost({
+			unpublished: (targetKey) => (targetKey === a.key ? unpublishedReason : null),
+			afterReady: ({ req, seat, done }) => {
+				if (req.targetKey === a.key) {
+					aLaunches += 1;
+					if (aLaunches === 1) setImmediate(() => aFirst.resolve());
+					else setImmediate(() => aAgain.resolve());
+				}
+				if (req.targetKey === b.key) {
+					setImmediate(() => bLaunched.resolve());
+					setImmediate(() => {
+						bMerged = true;
+						done({
+							kind: "handed_off",
+							handoff: { kind: "submit", prRef: ref(20), summary: "merged" },
+							sessionId: seat.sessionId,
+						});
+					});
+				}
+			},
+		});
+		const daemon = runAgendaDaemon({
+			rootRef: tree.root,
+			dataDir: r.dataDir,
+			policy: { ...policy, maxConcurrentSeats: 1 },
+			contract: contract({
+				loadGraph: async () => tree,
+				assessItem: async (node) =>
+					node.key === b.key && bMerged ? merged(r) : Promise.resolve({ kind: "needs_implementation", pr: null, reason: "还没有 PR" }),
+			}),
+			seatHost: host.host,
+			log: () => {},
+		});
 		try {
-			await enqueuePoolEntry({ dataDir: rPeek.dataDir, reference: refKey(holderRef), resources: ["testbed:acceptance"], now: () => 10 });
-			const holderBase = initPendingAgenda(holderId, refKey(holderRef), 10, EMPTY_LAUNCH, ["testbed:acceptance"]);
-			await saveAgendaState(rPeek.dataDir, {
-				...holderBase,
-				transit: {
-					...holderBase.transit,
-					stage: { kind: "collecting_evidence", target: refKey(holderRef), reasons: ["busy"], nextActions: [] },
-					updatedAt: 10,
-				},
-			});
-
-			const waiterSpec = node(91, { key: "acme/app#91", targetBase: "tree/acme-app-91" });
-			const waiterGraph = standaloneGraph(waiterSpec);
-			let beginCalls = 0;
-			let begun = false;
-			const earlierLock = ref(905);
-			const released: string[] = [];
-			const events1: AgendaEvent[] = [];
-			const port1 = contract({
-				loadGraph: async () => waiterGraph,
-				assessItem: async () => merged(rPeek),
-				assessTransit: async (): Promise<TransitAssessment> =>
-					begun ? { kind: "closed" } : { kind: "needs_queue_begin", prs: [ref(910)], openPrHeads: rPeek.mainSha },
-				beginTransitTransaction: async () => {
-					beginCalls += 1;
-					begun = true;
-				},
-				openHeldTransitPrs: async () => (released.length === 0 ? [earlierLock] : []),
-				releaseTransitTransaction: async (prs) => {
-					released.push(...prs.map(refKey));
-				},
-			});
-
-			const run1 = await runAgendaDaemon({
-				rootRef: waiterGraph.root,
-				dataDir: rPeek.dataDir,
-				policy,
-				contract: port1,
-				seatHost: rPeek.seatHost(),
-				resources: ["testbed:acceptance"],
-				log: () => {},
-				onEvent: (ev) => events1.push(ev),
-			});
-			expect(run1.ok).toBe(true);
-			if (!run1.ok) throw new Error(run1.error);
-			expect(run1.value.exitCode).toBe(0);
-			expect(run1.value.state.status).toBe("paused");
-			expect(run1.value.state.pausedForResource).toBe("testbed:acceptance");
-			expect(run1.value.state.transit.runs).toBeNull();
-			expect(beginCalls).toBe(0);
-			expect(released).toEqual([refKey(earlierLock)]);
-			expect(
-				events1.some(
-					(e) => e.kind === "resource_deferred" && e.data?.holder === "acme/app#90" && e.data?.resource === "testbed:acceptance",
-				),
-			).toBe(true);
-
-			const poolMid = await loadPoolState(rPeek.dataDir);
-			expect(poolMid.ok).toBe(true);
-			if (!poolMid.ok) throw new Error(poolMid.error);
-			const entry91 = poolMid.value.entries.find((e) => e.rootKey === "acme/app#91");
-			expect(entry91?.status).toBe("paused_for_resource");
-			expect(entry91?.pausedForResource).toBe("testbed:acceptance");
-
-			await saveAgendaState(rPeek.dataDir, {
-				...holderBase,
-				transit: {
-					...holderBase.transit,
-					stage: { kind: "publishing_evidence", target: refKey(holderRef), reason: "ready" },
-					updatedAt: 20,
-				},
-			});
-
-			const run2 = await runAgendaDaemon({
-				rootRef: waiterGraph.root,
-				dataDir: rPeek.dataDir,
-				policy,
-				contract: port1,
-				seatHost: rPeek.seatHost(),
-				resources: ["testbed:acceptance"],
-				log: () => {},
-			});
-			expect(run2.ok).toBe(true);
-			if (!run2.ok) throw new Error(run2.error);
-			expect(run2.value.exitCode).toBe(0);
-			expect(run2.value.state.status).toBe("completed");
-			expect(beginCalls).toBe(1);
+			await within(aFirst.promise, "the first issue seat");
+			const ordered = await within(
+				leadOrder(host.launched, { sequence: null, waits: [{ issue: a.ref, waitsFor: [b.ref], note: "wait for #3" }], drop: [] }),
+				"the order",
+			);
+			expect(ordered.ok).toBe(true);
+			await within(bLaunched.promise, "the prerequisite seat");
+			await within(aAgain.promise, "the resumed seat after unpublished displacement");
 		} finally {
-			await holderLock.value.release();
+			process.emit("SIGTERM");
 		}
+		const done = await daemon;
+		expect(done.ok).toBe(true);
+		if (!done.ok) return;
+		expect(done.value.state.items[a.key]?.stage.kind).toBe("implementing");
+		expect(done.value.state.items[a.key]?.unpublished).toBe(unpublishedReason);
+		expect(host.launched.filter((entry) => entry.req.targetKey === a.key)).toHaveLength(2);
 	}, 60_000);
 
-	test("repeated resource deferrals after begin_queue_transaction reset transit.runs and never trigger maxRunsWithoutProgress blocking", async () => {
-		expect(validateResourceScopesAcrossPool(["testbed:acceptance", "testbed:transit"]).ok).toBe(false);
-		const rBackoff = rig("resource-backoff-runs", "push");
-		const holderRef = ref(92);
-		const holderId = agendaIdForRef(holderRef);
-		const holderLock = await acquireAgendaLock(rBackoff.dataDir, holderId, refKey(holderRef));
-		expect(holderLock.ok).toBe(true);
-		if (!holderLock.ok) throw new Error("failed to acquire holder lock");
+	test("a change ordered by one tree's lead for another tree's issue is applied by that tree's daemon", async () => {
+		const r = rig("cross-tree-order", "submit");
+		const first = node(2);
+		const second = node(8);
+		const firstGraph = standaloneGraph(first);
+		const secondGraph = standaloneGraph(second);
+		await enqueuePoolEntry({ dataDir: r.dataDir, reference: refKey(second.ref) });
+		await saveAgendaState(r.dataDir, initAgenda(agendaIdForRef(second.ref), secondGraph, 100));
+		const firstSeat = Promise.withResolvers<void>();
+		const host1 = controlledHost({
+			afterReady: ({ req }) => {
+				if (req.role === "deliver" && req.targetKey === first.key) setImmediate(() => firstSeat.resolve());
+			},
+		});
+		const daemon1 = runAgendaDaemon({
+			rootRef: first.ref,
+			dataDir: r.dataDir,
+			policy: { ...policy, maxConcurrentSeats: 1 },
+			contract: contract({
+				loadGraph: async () => firstGraph,
+				assessItem: async () => ({ kind: "needs_implementation", pr: null, reason: "还没有 PR" }),
+				issueState: async () => "OPEN",
+				getIssue: async (target) => issueData(target, { state: "OPEN" }),
+			}),
+			seatHost: host1.host,
+			log: () => {},
+		});
 		try {
-			await enqueuePoolEntry({ dataDir: rBackoff.dataDir, reference: refKey(holderRef), resources: ["testbed:acceptance"], now: () => 10 });
-			const holderBase = initPendingAgenda(holderId, refKey(holderRef), 10, EMPTY_LAUNCH, ["testbed:acceptance"]);
-			const setHolderBusy = async (busy: boolean, at: number): Promise<void> => {
-				await saveAgendaState(rBackoff.dataDir, {
-					...holderBase,
-					transit: {
-						...holderBase.transit,
-						stage: busy
-							? { kind: "collecting_evidence", target: refKey(holderRef), reasons: ["busy"], nextActions: [] }
-							: { kind: "waiting_items", unmerged: ["acme/app#92"] },
-						updatedAt: at,
-					},
-				});
-			};
-
-			const targetSpec = node(93, { key: "acme/app#93", targetBase: "tree/acme-app-93" });
-			const targetGraph = standaloneGraph(targetSpec);
-			const strictPolicy: ConductorPolicy = { ...policy, maxRunsWithoutProgress: 2 };
-			let totalBegins = 0;
-			let totalReleases = 0;
-
-			for (let round = 1; round <= 4; round += 1) {
-				await setHolderBusy(false, round * 10);
-				let queueBegunThisRound = false;
-				const roundPort = contract({
-					loadGraph: async () => targetGraph,
-					assessItem: async () => merged(rBackoff),
-					assessTransit: async (): Promise<TransitAssessment> =>
-						queueBegunThisRound
-							? {
-									kind: "needs_evidence",
-									target: targetSpec.ref,
-									reasons: ["need evidence"],
-									nextActions: [],
-									check: check(false),
-									openPrHeads: rBackoff.mainSha,
-								}
-							: { kind: "needs_queue_begin", prs: [ref(930)], openPrHeads: rBackoff.mainSha },
-					beginTransitTransaction: async () => {
-						totalBegins += 1;
-						queueBegunThisRound = true;
-						await setHolderBusy(true, round * 10 + 1);
-					},
-					openHeldTransitPrs: async () => (queueBegunThisRound ? [ref(930)] : []),
-					releaseTransitTransaction: async () => {
-						totalReleases += 1;
-						queueBegunThisRound = false;
-					},
-				});
-
-				const res = await runAgendaDaemon({
-					rootRef: targetGraph.root,
-					dataDir: rBackoff.dataDir,
-					policy: strictPolicy,
-					contract: roundPort,
-					seatHost: rBackoff.seatHost(),
-					resources: ["testbed:acceptance"],
-					log: () => {},
-				});
-				expect(res.ok).toBe(true);
-				if (!res.ok) throw new Error(res.error);
-				expect(res.value.exitCode).toBe(0);
-				expect(res.value.state.status).toBe("paused");
-				expect(res.value.state.pausedForResource).toBe("testbed:acceptance");
-				expect(res.value.state.transit.runs).toBeNull();
+			await within(firstSeat.promise, "the first tree's deliver seat");
+			const ordered = await within(
+				leadOrder(host1.launched, {
+					sequence: null,
+					waits: [{ issue: second.ref, waitsFor: [first.ref], note: "second waits for first" }],
+					drop: [],
+				}),
+				"the cross-tree order",
+			);
+			expect(ordered.ok).toBe(true);
+			if (ordered.ok) {
+				const payload = JSON.parse(ordered.value) as { readonly otherTrees?: Readonly<Record<string, readonly unknown[]>> };
+				expect(payload.otherTrees?.[second.key]).toHaveLength(1);
 			}
-			expect(totalBegins).toBe(4);
-			expect(totalReleases).toBe(4);
-
-			await setHolderBusy(false, 100);
-			let finalBegun = false;
-			const finalPort = contract({
-				loadGraph: async () => targetGraph,
-				assessItem: async () => merged(rBackoff),
-				assessTransit: async (): Promise<TransitAssessment> =>
-					finalBegun ? { kind: "closed" } : { kind: "needs_queue_begin", prs: [ref(930)], openPrHeads: rBackoff.mainSha },
-				beginTransitTransaction: async () => {
-					finalBegun = true;
-				},
+			const pool = await loadPoolState(r.dataDir);
+			if (!pool.ok) throw new Error(pool.error);
+			const entry = pool.value.entries.find((candidate) => candidate.rootKey === second.key);
+			expect(entry?.changes).toHaveLength(1);
+			expect(entry?.changes[0]).toMatchObject({
+				kind: "wait",
+				issue: second.key,
+				on: first.key,
+				root: first.key,
+				by: first.key,
 			});
-			const finalRes = await runAgendaDaemon({
-				rootRef: targetGraph.root,
-				dataDir: rBackoff.dataDir,
-				policy: strictPolicy,
-				contract: finalPort,
-				seatHost: rBackoff.seatHost(),
-				resources: ["testbed:acceptance"],
-				log: () => {},
-			});
-			expect(finalRes.ok).toBe(true);
-			if (!finalRes.ok) throw new Error(finalRes.error);
-			expect(finalRes.value.exitCode).toBe(0);
-			expect(finalRes.value.state.status).toBe("completed");
 		} finally {
-			await holderLock.value.release();
+			process.emit("SIGTERM");
 		}
+		const firstDone = await daemon1;
+		expect(firstDone.ok).toBe(true);
+
+		const host2 = controlledHost();
+		const secondDone = await runAgendaDaemon({
+			rootRef: second.ref,
+			dataDir: r.dataDir,
+			policy: { ...policy, maxConcurrentSeats: 1 },
+			contract: contract({
+				loadGraph: async () => secondGraph,
+				assessItem: async () => ({ kind: "needs_implementation", pr: null, reason: "还没有 PR" }),
+				issueState: async () => "OPEN",
+				getIssue: async (target) => issueData(target, { state: "OPEN" }),
+			}),
+			seatHost: host2.host,
+			log: () => {},
+		});
+		expect(secondDone.ok).toBe(true);
+		if (!secondDone.ok) return;
+		expect(secondDone.value.state.status).toBe("waiting_external_deps");
+		expect(parkedOn(secondDone.value.state)).toEqual([first.key]);
+		expect(secondDone.value.state.items[second.key]?.stage).toMatchObject({
+			kind: "waiting_external_deps",
+			waitingOn: [first.key],
+		});
+		expect(host2.launched.filter((entry) => entry.req.role === "deliver")).toHaveLength(0);
+		const poolAfter = await loadPoolState(r.dataDir);
+		if (!poolAfter.ok) throw new Error(poolAfter.error);
+		expect(poolAfter.value.entries.find((candidate) => candidate.rootKey === second.key)?.changes).toEqual([]);
 	}, 60_000);
 });
 

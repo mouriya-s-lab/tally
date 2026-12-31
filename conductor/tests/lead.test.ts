@@ -12,7 +12,7 @@ import type { OrderInput } from "../src/ports/seat-tools.ts";
 import type { TallyContractPort } from "../src/ports/tally-contract.ts";
 import { runAgendaDaemon } from "../src/runtime/daemon.ts";
 import { enqueuePoolEntry, loadPoolState } from "../src/runtime/pool.ts";
-import { type AgendaEvent, acquireAgendaLock, agendaDir, agendaIdForRef, saveAgendaState } from "../src/runtime/store.ts";
+import { type AgendaEvent, agendaDir, agendaIdForRef, saveAgendaState } from "../src/runtime/store.ts";
 import { check, child, contract, issueData, node, parked, prSnap, ref, saveArranged, standaloneGraph, treeGraph } from "./fixtures.ts";
 
 setDefaultTimeout(20_000);
@@ -55,6 +55,7 @@ function host(seat: Seat, discard: () => FolderReport = () => clean): SeatHost {
 		reclaim: async () => clean,
 		discardAgenda: async () => discard(),
 		cancelAll: async () => {},
+		displace: () => {},
 		dispose: async () => {},
 	};
 }
@@ -419,21 +420,24 @@ describe("waiting for other trees", () => {
 		if (!ordered.ok) throw new Error(ordered.error);
 	};
 
-	test("the lead is told who it waits for, decides to wait later, and the earlier steps run before the tree parks in the pool", async () => {
+	test("the lead is told who it waits for, and a wait it places holds the whole issue until the prerequisite closes", async () => {
 		const roles: string[] = [];
 		let delivered = false;
 		const seat: Seat = async (req) => {
 			roles.push(req.role);
 			if (req.role === "lead") {
 				const brief = await req.brief("/lead", {});
-				expect(brief).toContain(`\`${spec.key}\` 等 \`acme/app#90\``);
-				expect(brief).toContain("GitHub 上为 OPEN");
-				await order(req, {
-					waits: [{ issue: spec.ref, waitsFor: [upstream], fromStep: "evidence", note: "write the code against the draft API" }],
-				});
+				if (!closed) {
+					expect(brief).toContain(`\`${spec.key}\` 等 \`acme/app#90\``);
+					expect(brief).toContain("GitHub 上为 OPEN");
+					await order(req, {
+						waits: [{ issue: spec.ref, waitsFor: [upstream], note: "write the code against the draft API" }],
+					});
+				} else {
+					expect(brief).toContain("前置已关闭");
+				}
 				return handedOff;
 			}
-			expect(await req.brief("/deliver", {})).toContain("write the code against the draft API");
 			delivered = true;
 			return handedOff;
 		};
@@ -448,14 +452,19 @@ describe("waiting for other trees", () => {
 		});
 		const first = await run("later-step", port, host(seat));
 		expect(first.state.status).toBe("waiting_external_deps");
-		expect(roles).toEqual(["lead", "deliver"]);
-		expect(first.state.transit.stage).toMatchObject({ kind: "waiting_external_deps", waitingOn: ["acme/app#90"], step: "evidence" });
+		expect(roles).toEqual(["lead"]);
+		expect(first.state.items[spec.key]?.stage).toMatchObject({
+			kind: "waiting_external_deps",
+			waitingOn: ["acme/app#90"],
+			reason: expect.stringContaining("write the code against the draft API"),
+		});
 		const pool = await loadPoolState(first.dataDir);
 		expect(pool.ok && pool.value.entries.map(({ rootKey }) => rootKey)).toEqual([spec.key]);
 
 		closed = true;
 		const second = await run("later-step", port, host(seat));
 		expect(second.state.status).toBe("completed");
+		expect(delivered).toBe(true);
 	});
 
 	test("a wait the lead inserts while a seat works holds the issue it names, and the running seat finishes", async () => {
@@ -469,7 +478,7 @@ describe("waiting for other trees", () => {
 				expect(idsIn(await noticesOf(req))).toHaveLength(1);
 				await order(req, {
 					sequence: [ref(4), ref(3), ref(2)],
-					waits: [{ issue: ref(3), waitsFor: [upstream], fromStep: "implement", note: "needs its schema" }],
+					waits: [{ issue: ref(3), waitsFor: [upstream], note: "needs its schema" }],
 				});
 				inserted.resolve();
 				return handedOff;
@@ -534,7 +543,7 @@ describe("waiting for other trees", () => {
 				if (req.role !== "lead") return refused === "" ? escalated("needs #90") : handedOff;
 				const answer = await req.onOrder!({
 					sequence: null,
-					waits: [{ issue: ref(2), waitsFor: [upstream], fromStep: "implement", note: "wait" }],
+					waits: [{ issue: ref(2), waitsFor: [upstream], note: "wait" }],
 					drop: [],
 				});
 				refused = answer.ok ? "" : answer.error;
@@ -680,7 +689,7 @@ describe("waiting for other trees", () => {
 		while (JSON.parse(await req.seatContext()).transit.stage.kind !== kind) await Bun.sleep(5);
 	};
 
-	test("a wait before merge lets the issue be written and reviewed, stops its PR there, and lands it once the prerequisite closes", async () => {
+	test("a wait holds the whole issue until the prerequisite closes, then it is written, reviewed, and landed", async () => {
 		let closed = false;
 		let delivered = false;
 		let reviewed = false;
@@ -688,7 +697,7 @@ describe("waiting for other trees", () => {
 		const { seat, roles } = seatsWith(
 			async (req) => {
 				if (!closed) {
-					await order(req, { waits: [{ issue: spec.ref, waitsFor: [upstream], fromStep: "merge", note: "its schema ships first" }] });
+					await order(req, { waits: [{ issue: spec.ref, waitsFor: [upstream], note: "its schema ships first" }] });
 				}
 				return handedOff;
 			},
@@ -716,11 +725,10 @@ describe("waiting for other trees", () => {
 		});
 		const first = await run("wait-before-merge", port, host(seat));
 		expect(first.state.status).toBe("waiting_external_deps");
-		expect(roles).toEqual(["lead", "deliver", "review"]);
+		expect(roles).toEqual(["lead"]);
 		expect(first.state.items[spec.key]?.stage).toMatchObject({
 			kind: "waiting_external_deps",
 			waitingOn: ["acme/app#90"],
-			step: "merge",
 			reason: expect.stringContaining("its schema ships first"),
 		});
 		expect(landed).toBe(0);
@@ -732,14 +740,14 @@ describe("waiting for other trees", () => {
 		expect(roles.filter((role) => role !== "lead")).toEqual(["deliver", "review"]);
 	});
 
-	test("a wait before land lets the evidence be captured, stops the tree there, and lands it once the prerequisite closes", async () => {
+	test("a wait holds the whole tree until the prerequisite closes, then evidence is captured and it is landed", async () => {
 		let closed = false;
 		let accepted = false;
 		let landed = 0;
 		const { seat, roles } = seatsWith(
 			async (req) => {
 				if (!closed) {
-					await order(req, { waits: [{ issue: spec.ref, waitsFor: [upstream], fromStep: "land", note: "released together" }] });
+					await order(req, { waits: [{ issue: spec.ref, waitsFor: [upstream], note: "released together" }] });
 				}
 				return handedOff;
 			},
@@ -765,8 +773,12 @@ describe("waiting for other trees", () => {
 		});
 		const first = await run("wait-before-land", port, host(seat));
 		expect(first.state.status).toBe("waiting_external_deps");
-		expect(roles).toEqual(["lead", "env_prep", "acceptance"]);
-		expect(first.state.transit.stage).toMatchObject({ kind: "waiting_external_deps", waitingOn: ["acme/app#90"], step: "land" });
+		expect(roles).toEqual(["lead"]);
+		expect(first.state.items[spec.key]?.stage).toMatchObject({
+			kind: "waiting_external_deps",
+			waitingOn: ["acme/app#90"],
+			reason: expect.stringContaining("released together"),
+		});
 		expect(landed).toBe(0);
 
 		closed = true;
@@ -792,7 +804,7 @@ describe("waiting for other trees", () => {
 			answers.push(
 				await req.onOrder!({
 					sequence: null,
-					waits: [{ issue: tree.root, waitsFor: [upstream], fromStep: "land", note: "released together" }],
+					waits: [{ issue: tree.root, waitsFor: [upstream], note: "released together" }],
 					drop: [],
 				}),
 			);
@@ -824,7 +836,7 @@ describe("waiting for other trees", () => {
 		const { seat } = seatsWith(async (req) => {
 			if (ordered) return handedOff;
 			await untilStage(req, "waiting_merge_queue");
-			await order(req, { waits: [{ issue: tree.root, waitsFor: [upstream], fromStep: "land", note: "released together" }] });
+			await order(req, { waits: [{ issue: tree.root, waitsFor: [upstream], note: "released together" }] });
 			ordered = true;
 			return handedOff;
 		});
@@ -842,7 +854,7 @@ describe("waiting for other trees", () => {
 			tree.root,
 		);
 		expect(result.state.status).toBe("waiting_external_deps");
-		expect(result.state.transit.stage).toMatchObject({ kind: "waiting_external_deps", step: "land" });
+		expect(result.state.transit.stage).toMatchObject({ kind: "waiting_external_deps", waitingOn: ["acme/app#90"] });
 	});
 
 	test.each([
@@ -895,7 +907,7 @@ describe("waiting for other trees", () => {
 
 	test("a prerequisite that an acceptance seat found is named by keys the lead can move and drop", async () => {
 		const named: string[] = [];
-		const steps: (string | undefined)[] = [];
+		const seen: { readonly issue: string; readonly waitsFor: string; readonly decidedByLead: boolean; readonly note: string | null }[][] = [];
 		let acceptances = 0;
 		const { seat } = seatsWith(
 			async (req) => {
@@ -904,10 +916,10 @@ describe("waiting for other trees", () => {
 				const [waits, waitsFor] = [parseRef(issue), parseRef(on)];
 				if (waits === null || waitsFor === null) return handedOff;
 				const pair = { issue: waits, waitsFor: [waitsFor] };
-				await order(req, { waits: [{ ...pair, fromStep: "land", note: "capture against the old image" }] });
-				steps.push(JSON.parse(await req.seatContext()).order.waits[0]?.fromStep);
+				await order(req, { waits: [{ ...pair, note: "capture against the old image" }] });
+				seen.push(JSON.parse(await req.seatContext()).order.waits);
 				await order(req, { drop: [pair] });
-				steps.push(JSON.parse(await req.seatContext()).order.waits[0]?.fromStep);
+				seen.push(JSON.parse(await req.seatContext()).order.waits);
 				return handedOff;
 			},
 			(role) => {
@@ -931,7 +943,14 @@ describe("waiting for other trees", () => {
 			host(seat),
 		);
 		expect(named).toEqual([spec.key, "acme/app#90"]);
-		expect(steps).toEqual(["land", undefined]);
+		expect(seen[0]).toHaveLength(1);
+		expect(seen[0]?.[0]).toMatchObject({
+			issue: spec.key,
+			waitsFor: "acme/app#90",
+			decidedByLead: true,
+			note: "capture against the old image",
+		});
+		expect(seen[1]).toEqual([]);
 		expect(result.state.status).toBe("completed");
 	});
 
@@ -998,34 +1017,6 @@ describe("waiting for other trees", () => {
 		expect(result.state.order.notices.map(({ id }) => id)).toEqual(["n1"]);
 	});
 
-	test.each(["lab:transit", "lab"])("the lead of a parked tree is told although another tree uses its resource %s", async (resource) => {
-		const name = `told-while-used-${resource.replace(":", "-")}`;
-		const dataDir = join(root, name);
-		const user = ref(50);
-		for (const reference of [spec.key, refKey(user)]) await enqueuePoolEntry({ dataDir, reference, resources: [resource] });
-		const lock = await acquireAgendaLock(dataDir, agendaIdForRef(user), refKey(user));
-		if (!lock.ok) throw new Error("lock held");
-		const using = initAgenda(agendaIdForRef(user), standaloneGraph(node(50)), 1);
-		await saveAgendaState(dataDir, {
-			...using,
-			transit: { ...using.transit, stage: { kind: "waiting_ci", reasons: ["test"] }, heldResources: ["lab"] },
-		});
-		const own = initAgenda(agendaIdForRef(spec.ref), standaloneGraph(waiting), 1);
-		const delivered = { ...own.items[spec.key]!, stage: { kind: "merged_to_transit", mergeCommit: "abc", prNumber: 12 } } as const;
-		const waits = parked({ ...own, resources: [resource], items: { [spec.key]: delivered } }, [refKey(upstream)], 2);
-		await saveAgendaState(dataDir, { ...waits, order: { ...waits.order, told: {} } });
-		const { seat, roles } = seatsWith(async () => handedOff);
-		const result = await run(
-			name,
-			contract({ loadGraph: async () => standaloneGraph(waiting), assessItem: async () => merged }),
-			host(seat),
-		);
-		await lock.value.release();
-		expect(roles).toEqual(["lead"]);
-		expect(result.state.status).toBe("waiting_external_deps");
-		expect(result.state.order.notices).toEqual([]);
-	});
-
 	test("another tree's wait on an issue of this tree that has closed makes no ring and refuses no order", async () => {
 		const tree = treeGraph([child(2, { state: "CLOSED" }), child(3, { dependsOn: [upstream] })], null);
 		const dataDir = join(root, "closed-child");
@@ -1036,7 +1027,7 @@ describe("waiting for other trees", () => {
 		let delivered = false;
 		const { seat, roles } = seatsWith(
 			async (req) => {
-				await order(req, { waits: [{ issue: ref(3), waitsFor: [upstream], fromStep: "merge", note: "write it now" }] });
+				await order(req, { waits: [{ issue: ref(3), waitsFor: [upstream], note: "write it now" }] });
 				return handedOff;
 			},
 			() => {
@@ -1061,8 +1052,12 @@ describe("waiting for other trees", () => {
 			tree.root,
 		);
 		expect(result.kinds).not.toContain("problem_opened");
-		expect(roles).toEqual(["lead", "deliver"]);
+		expect(roles).toEqual(["lead"]);
 		expect(result.state.status).toBe("waiting_external_deps");
+		expect(result.state.items["acme/app#3"]?.stage).toMatchObject({
+			kind: "waiting_external_deps",
+			waitingOn: ["acme/app#90"],
+		});
 		expect(reads.filter((key) => key === "acme/app#2")).toHaveLength(1);
 		expect(reads).not.toContain("acme/ext#5");
 	});

@@ -717,6 +717,13 @@ export function isHoldingResource(spec: ResourceSpec, state: AgendaState | null)
 	return kind === spec.stage;
 }
 
+function occupiesResource(spec: ResourceSpec, state: AgendaState | null): boolean {
+	if (isHoldingResource(spec, state)) return true;
+	return (
+		state !== null && spec.mode === "acceptance" && state.transit.stage.kind === "waiting_items" && state.transit.resourceHeldSince !== null
+	);
+}
+
 function resourceEnteredAt(spec: ResourceSpec, entry: PoolEntry, state: AgendaState | null): Millis {
 	if (spec.mode === "whole" || state === null) return entry.startedAt ?? entry.enqueuedAt;
 	if (spec.mode === "acceptance") {
@@ -724,6 +731,8 @@ function resourceEnteredAt(spec: ResourceSpec, entry: PoolEntry, state: AgendaSt
 		const kind = state.transit.stage.kind;
 		if (isAcceptanceStage(kind)) {
 			times.push(state.transit.updatedAt);
+		} else if (kind === "waiting_items" && state.transit.resourceHeldSince !== null) {
+			times.push(state.transit.resourceHeldSince);
 		}
 		for (const seat of Object.values(state.activeSeats)) {
 			if (isAcceptanceSeat(seat) || seat.heldResources?.includes(spec.name)) times.push(seat.startedAt);
@@ -804,7 +813,7 @@ function isReadyForAcceptanceTransit(state: AgendaState | null): boolean {
 export function entryNeedsResourceNow(spec: ResourceSpec, entry: PoolEntry, state: AgendaState | null): boolean {
 	if (spec.mode === "whole") return true;
 	if (entry.status === "paused_for_resource" && entry.pausedForResource === spec.raw) return true;
-	if (state !== null && isHoldingResource(spec, state)) return true;
+	if (state !== null && occupiesResource(spec, state)) return true;
 	if (isAcceptanceScoped(spec) && isReadyForAcceptanceTransit(state)) return true;
 	return false;
 }
@@ -895,7 +904,7 @@ async function collectActiveHolders(dataDir: string, pool: PoolState, excludeRoo
 		const hold = (name: string) => addHolder(holders, name, { rootKey: info.rootKey, shared: usesResourceShared(rawResources, name) });
 		for (const raw of rawResources) {
 			const parsed = parseResourceSpec(raw);
-			if (parsed.ok && isHoldingResource(parsed.value, info.state)) hold(parsed.value.name);
+			if (parsed.ok && occupiesResource(parsed.value, info.state)) hold(parsed.value.name);
 		}
 		for (const seat of Object.values(info.state?.activeSeats ?? {})) {
 			for (const name of seat.heldResources ?? []) hold(name);
@@ -1921,7 +1930,7 @@ export async function reconcilePool(options: PoolReconcileOptions): Promise<Resu
 			if (ref === null) continue;
 			const agendaState = agendaStates.get(agendaIdForRef(ref)) ?? null;
 			for (const spec of parseEntryResources(entry)) {
-				if (!isHoldingResource(spec, agendaState)) continue;
+				if (!occupiesResource(spec, agendaState)) continue;
 				const list = claimsByResource.get(spec.name) ?? [];
 				list.push({
 					idx: i,
@@ -2027,7 +2036,7 @@ export async function reconcilePool(options: PoolReconcileOptions): Promise<Resu
 			const agendaState = agendaStates.get(agendaIdForRef(ref)) ?? null;
 			for (const spec of parseEntryResources(entry)) {
 				const holder = { rootKey: entry.rootKey, shared: isSharedUse(spec) };
-				if (isHoldingResource(spec, agendaState)) {
+				if (occupiesResource(spec, agendaState)) {
 					addHolder(heldResources, spec.name, holder);
 				} else if (entryNeedsResourceNow(spec, entry, agendaState)) {
 					addHolder(inFlightResourceGates, spec.name, holder);

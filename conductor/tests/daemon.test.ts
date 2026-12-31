@@ -29,7 +29,7 @@ import type { TallyContractPort } from "../src/ports/tally-contract.ts";
 import { createWorktreeManager, type WorktreeManager } from "../src/ports/worktrees.ts";
 import { haltAgenda, resumeAgendas, spawnDetachedConductor } from "../src/runtime/cli.ts";
 import { runAgendaDaemon } from "../src/runtime/daemon.ts";
-import { enqueuePoolEntry, loadPoolState, savePoolState, tryClaimOrDeferResources } from "../src/runtime/pool.ts";
+import { enqueuePoolEntry, loadPoolState, peekActiveResourceHolder, savePoolState, tryClaimOrDeferResources } from "../src/runtime/pool.ts";
 import {
 	type AgendaEvent,
 	acquireAgendaLock,
@@ -5404,6 +5404,91 @@ for await (const chunk of Bun.stdin.stream()) {
 		expect(secondRun.value.state.status).toBe("completed");
 		expect(secondRun.value.state.transit.acceptanceCycles).toBe(0);
 		expect(secondRun.value.state.transit.dynamicFindings).toBe(0);
+	}, 60_000);
+
+	test("a claimed resource stays with the tree while its deliver seat is being prepared, and is free once that seat ends even if a review still runs", async () => {
+		const r = rig("claim-before-seat", "submit");
+		const tree = treeGraph([child(2), child(3)], null);
+		const rootKey = tree.rootKey;
+		const resources = ["testbed:acceptance"];
+		await enqueuePoolEntry({ dataDir: r.dataDir, reference: rootKey, resources, now: () => 100 });
+		const pool = await loadPoolState(r.dataDir);
+		if (!pool.ok) throw new Error(pool.error);
+		await savePoolState(r.dataDir, {
+			...pool.value,
+			entries: pool.value.entries.map((e) => ({ ...e, status: "running", startedAt: 100 })),
+			reservations: { testbed: [{ rootKey, reservedAt: Date.now() }] },
+		});
+		const holder = async () => {
+			const peek = await peekActiveResourceHolder(r.dataDir, "acme/app#99", resources);
+			if (!peek.ok) throw new Error(peek.error);
+			return peek.value?.holder ?? null;
+		};
+
+		const holdersDuringPreparation: (string | null)[] = [];
+		let delivered = false;
+		let reviewed = false;
+		const launched = new Map<string, () => void>();
+		const bothLaunched = Promise.withResolvers<void>();
+		const seatHost: SeatHost = {
+			launch: async (req, onDone) => {
+				if (req.role === "deliver") holdersDuringPreparation.push(await holder());
+				const seat: ActiveSeat = {
+					seatId: `seat-${req.role}`,
+					targetKey: req.targetKey,
+					role: req.role,
+					harness: req.harness,
+					repo: repoKey(req.worktreeSpec.repo),
+					folder: `/kept/${req.role}`,
+					worktree: `/kept/${req.role}/app`,
+					sessionId: null,
+					pid: null,
+					revision: req.revision,
+					startedAt: Date.now(),
+					heldResources: req.heldResources,
+				};
+				launched.set(req.role, () => onDone(seat, { kind: "aborted", reason: "", sessionId: null }));
+				return { ok: true, value: seat };
+			},
+			reclaim: async () => ({ unpublished: [], failures: [] }),
+			discardAgenda: async () => ({ unpublished: [], failures: [] }),
+			cancelAll: async () => {},
+			dispose: async () => {},
+		};
+		const running = runAgendaDaemon({
+			rootRef: tree.root,
+			dataDir: r.dataDir,
+			policy,
+			contract: contract({
+				loadGraph: async () => tree,
+				assessItem: async (item): Promise<ItemAssessment> => {
+					if (item.key === "acme/app#2") return delivered ? merged(r) : { kind: "needs_implementation", pr: null, reason: "none" };
+					return reviewed
+						? merged(r)
+						: { kind: "needs_review", pr: prSnap(12), review: { kind: "missing", reason: "no review" }, mode: "full" };
+				},
+				assessTransit: async () => ({ kind: "closed" }),
+			}),
+			seatHost,
+			log: () => {},
+			onEvent: (ev) => {
+				if (ev.kind === "seat_launched" && launched.size === 2) bothLaunched.resolve();
+			},
+		});
+		await bothLaunched.promise;
+		expect(holdersDuringPreparation).toEqual([rootKey]);
+		expect(await holder()).toBe(rootKey);
+
+		delivered = true;
+		launched.get("deliver")?.();
+		const deadline = Date.now() + 5_000;
+		while ((await holder()) !== null && Date.now() < deadline) await Bun.sleep(20);
+		expect(await holder()).toBeNull();
+
+		reviewed = true;
+		launched.get("review")?.();
+		const result = await running;
+		expect(result.ok && result.value.state.status).toBe("completed");
 	}, 60_000);
 
 	test("regression #3: deliver dynamic acquire exposes ActiveSeat.heldResources to competitors, reclaims own reservation, and recordEvidence/replay_evidence get live TALLY_HELD_RESOURCES", async () => {

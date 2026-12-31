@@ -3088,6 +3088,11 @@ describe("pool dependency cycle detection and read-only resource peek", () => {
 				pausedForResource: "testbed:acceptance",
 			});
 
+			const implementing = makeState(1, { status: "running", resources: ["testbed:acceptance"] });
+			await saveAgendaState(dataDir, { ...implementing, transit: { ...implementing.transit, resourceHeldSince: 250 } });
+			await tick();
+			expect(rig.spawned).toEqual(["acme/app#1"]);
+
 			await saveAgendaState(dataDir, withTransit(running, { kind: "opening_transit_prs", missingRepos: [] }, 300));
 			await tick();
 			expect(rig.spawned).toEqual(["acme/app#1"]);

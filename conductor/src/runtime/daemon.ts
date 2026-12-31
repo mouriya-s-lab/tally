@@ -4092,10 +4092,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 					for (const name of [...currentlyHeldResourceNames]) {
 						if (!stillHeld.has(name)) currentlyHeldResourceNames.delete(name);
 					}
-				}
-				if (seats.size === 0 && inflight.size === 0 && holdingResourceSpecs(s.resources, s).length === 0) {
-					currentlyHeldResourceNames.clear();
-					if (s.transit.resourceHeldSince !== null) {
+					if (stillHeld.size === 0 && s.transit.resourceHeldSince !== null) {
 						s = { ...s, transit: { ...s.transit, resourceHeldSince: null } };
 						resourceHoldWarnedAt = null;
 					}

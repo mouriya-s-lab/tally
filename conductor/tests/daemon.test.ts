@@ -6154,6 +6154,8 @@ for await (const chunk of Bun.stdin.stream()) {
 			const waiterGraph = standaloneGraph(waiterSpec);
 			let beginCalls = 0;
 			let begun = false;
+			const earlierLock = ref(905);
+			const released: string[] = [];
 			const events1: AgendaEvent[] = [];
 			const port1 = contract({
 				loadGraph: async () => waiterGraph,
@@ -6163,6 +6165,10 @@ for await (const chunk of Bun.stdin.stream()) {
 				beginTransitTransaction: async () => {
 					beginCalls += 1;
 					begun = true;
+				},
+				openHeldTransitPrs: async () => (released.length === 0 ? [earlierLock] : []),
+				releaseTransitTransaction: async (prs) => {
+					released.push(...prs.map(refKey));
 				},
 			});
 
@@ -6183,6 +6189,7 @@ for await (const chunk of Bun.stdin.stream()) {
 			expect(run1.value.state.pausedForResource).toBe("testbed:acceptance");
 			expect(run1.value.state.transit.runs).toBeNull();
 			expect(beginCalls).toBe(0);
+			expect(released).toEqual([refKey(earlierLock)]);
 			expect(
 				events1.some(
 					(e) => e.kind === "resource_deferred" && e.data?.holder === "acme/app#90" && e.data?.resource === "testbed:acceptance",

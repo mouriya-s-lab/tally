@@ -786,6 +786,10 @@ function isPostAcceptanceStage(state: AgendaState | null): boolean {
 	);
 }
 
+function hasPassedAcceptance(state: AgendaState | null): boolean {
+	return isPostAcceptanceStage(state) && state?.transit.stage.kind !== "waiting_merge_queue";
+}
+
 function isRepairingTransit(state: AgendaState | null): boolean {
 	const kind = state?.transit.stage.kind;
 	return kind === "resolving_conflicts" || kind === "fixing_ci";
@@ -855,7 +859,7 @@ async function pruneReservations(
 		if (
 			specsForName.length > 0 &&
 			specsForName.every(isAcceptanceScoped) &&
-			(isPostAcceptanceStage(agendaState) || isRepairingTransit(agendaState))
+			(hasPassedAcceptance(agendaState) || isRepairingTransit(agendaState))
 		) {
 			continue;
 		}

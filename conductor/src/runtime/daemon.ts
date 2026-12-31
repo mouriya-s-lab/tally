@@ -4306,6 +4306,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 						lastTickUnreadable += 1;
 					} else if (peek.value !== null) {
 						if (seats.size > 0) await options.seatHost.cancelAll("paused for resource");
+						await releaseHeldTransitLocks(s, graph);
 						currentlyHeldResourceNames.clear();
 						dynamicHeldByTarget.clear();
 						s = pauseAgenda(s, now(), peek.value.resourceRaw);

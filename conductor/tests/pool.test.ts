@@ -2969,6 +2969,13 @@ describe("pool dependency cycle detection and read-only resource peek", () => {
 
 			await saveAgendaState(
 				dataDir,
+				withTransit(running, { kind: "waiting_merge_queue", prs: ["acme/app#20 (label:queued_for_turn)"] }, 350),
+			);
+			expect((await tick()).reservations?.testbed?.map((r) => r.rootKey)).toEqual(["acme/app#1"]);
+			expect(rig.spawned).toEqual(["acme/app#1"]);
+
+			await saveAgendaState(
+				dataDir,
 				withTransit(
 					running,
 					{

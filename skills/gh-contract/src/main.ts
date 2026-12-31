@@ -76,6 +76,8 @@ const HELP = `ghc — GitHub issue/PR 内容契约
                                               证据审查结论 comment 的第一行（绑定最新证据包）
   ghc gate list <交付 PR|中转 PR|总体验收 issue> [--json]
                                               列出审查结论与有效性（交付 PR 对当前 patch，证据审查对最新证据包）
+  ghc queue <enter|leave|show> <中转根> [--json]
+                                              给中转根的中转 PR 排标签合并队列、让出排队，或查看是否轮到与在等哪些 PR（show 未轮到时退出 1）
   ghc merge-ready <PR> [--issue <ref>] [--head <sha>] [--json]
                                               带 ghc 标签的交付 PR 需要 --issue <ref> 并走完整契约检查；未打 ghc 标签的 PR 跳过契约检查，仅检查 OPEN/可合并
   ghc merge-ready <中转根> --tree [--json]
@@ -885,7 +887,7 @@ async function main(argv: readonly string[], json: boolean): Promise<number> {
       const actions: Readonly<Record<string, QueueAction>> = { enter: "enter", leave: "leave", show: "show" };
       const action = sub === undefined ? undefined : actions[sub];
       if (action === undefined) throw new UsageError("queue 需要一个动作：enter、leave 或 show");
-      const f = parseFlags(tailArgs(sub, rest), [], []);
+      const f = parseFlags(rest, [], []);
       ensureMaxPositional(f, 1, "queue");
       return queueCommand(parseRefArg(f.positional[0], "中转根"), action, json);
     }

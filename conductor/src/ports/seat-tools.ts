@@ -152,7 +152,7 @@ const ALL_DEFINITIONS: Readonly<Record<SeatToolName, SeatToolDefinition>> = {
 	tally_file_upstream_issue: {
 		name: "tally_file_upstream_issue",
 		description:
-			'Validate and create a standalone top-level (parent = null) managed bug issue with `--label ghc` in another deliverable repository and auto-enqueue it for independent pool scheduling. Specify optional `resources` (for example `["<resource>:acceptance"]`) whenever verification requires exclusive access to a shared execution resource or testbed; omit `resources` or pass `[]` when worktree-local or isolated verification completely verifies the fix without touching shared external state. NEVER poll or sleep in the shell waiting for the newly filed upstream issue to close — follow up with tally_wait_upstream to release held locks and park until it lands.',
+			'Validate and create a standalone top-level (parent = null) managed bug issue with `--label ghc` in another deliverable repository and auto-enqueue it for independent pool scheduling. The resources configured for the target repository are added on their own; pass `resources` (for example `["<resource>:acceptance"]`) only when verification has to change what other trees also use, because that tree then uses the resource alone. NEVER poll or sleep in the shell waiting for the newly filed upstream issue to close — follow up with tally_wait_upstream to release held locks and park until it lands.',
 		parameters: {
 			type: "object",
 			properties: {
@@ -171,7 +171,7 @@ const ALL_DEFINITIONS: Readonly<Record<SeatToolName, SeatToolDefinition>> = {
 					type: "array",
 					items: { type: "string" },
 					description:
-						'Optional shared resource specs (for example `["<resource>:acceptance"]`): pass them whenever verification modifies or depends on a shared execution resource or testbed; omit or pass `[]` when verification is fully self-contained in an isolated worktree or sandbox.',
+						'Optional resource specs for exclusive use (for example `["<resource>:acceptance"]`): pass them only when verification has to change what other trees also use. The resources configured for the target repository are added on their own.',
 				},
 			},
 			required: ["repo", "title", "body"],

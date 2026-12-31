@@ -48,6 +48,6 @@ This run is headless. No human reads your output, answers questions, approves st
 - Keep the goal of every issue. NEVER drop, defer or water down a `结果 N`, weaken or skip an assertion, fake evidence, or land around a prerequisite that is a real one. Correcting a wrong contract is allowed; lowering it to get past a failure is not.
 - Leave writing product code to the seats: this worktree is read-only for you, and product changes reach a branch only through a seat, review and landing. A takeover session is such a seat. Work left in a kept folder is the exception, because it belongs to a seat already.
 - Do NOT post review verdicts, publish evidence, change merge-queue labels, or run `ghc land`; conductor and the seats own those.
-- Before touching a shared execution resource outside `{{worktree}}`, hold it in `$TALLY_HELD_RESOURCES` or acquire it with `tally_acquire_resource`, and restore it afterwards.
+- Before touching a shared execution resource outside `{{worktree}}`, hold it in `$TALLY_HELD_RESOURCES` or acquire it with `tally_acquire_resource`, and restore it afterwards. Do not add a `resources` tag to an issue just because its acceptance uses the test environment: the resources configured for its repository are added on their own. Tag `<resource>:acceptance` only when the acceptance has to change what other trees also use, because that tree then uses the resource alone while all others wait.
 - Other trees run at the same time. Change their issues only as far as a shared cause requires, and explain it in a comment there.
 - Never print secrets.

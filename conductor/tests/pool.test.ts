@@ -2993,7 +2993,7 @@ describe("pool dependency cycle detection and read-only resource peek", () => {
 		}
 	});
 
-	test("trees that share a resource run acceptance together, and an exclusive tree waits for them and then goes before later sharers", async () => {
+	test("trees waiting to share a free resource start together, and an exclusive tree waits for them and then goes before later sharers", async () => {
 		const dataDir = dir("resource-shared-use");
 		const rig = createFakeDaemonRig(dataDir);
 		const shared = ["testbed:acceptance-shared"];
@@ -3004,9 +3004,9 @@ describe("pool dependency cycle detection and read-only resource peek", () => {
 				{ kind: "collecting_evidence", target: `acme/app#${num}`, reasons: ["need"], nextActions: [] },
 				Date.now(),
 			);
-		const wait = async (num: number, resources: readonly string[]) => {
+		const wait = async (num: number, resources: readonly string[], since = num * 100) => {
 			await enqueuePoolEntry({ dataDir, reference: `acme/app#${num}`, resources });
-			await saveAgendaState(dataDir, { ...pauseAgenda(collecting(num, resources), num * 100), pausedForResource: resources[0]! });
+			await saveAgendaState(dataDir, { ...pauseAgenda(collecting(num, resources), since), pausedForResource: resources[0]! });
 		};
 		const tick = async () => {
 			const result = await reconcilePool({
@@ -3027,6 +3027,7 @@ describe("pool dependency cycle detection and read-only resource peek", () => {
 		try {
 			await setPoolMaxParallel({ dataDir, maxParallel: 8 });
 			await wait(1, shared);
+			await wait(3, exclusive, 150);
 			await wait(2, shared);
 			const woken = await tick();
 			expect(rig.spawned).toEqual(["acme/app#1", "acme/app#2"]);
@@ -3037,7 +3038,6 @@ describe("pool dependency cycle detection and read-only resource peek", () => {
 				const claim = await tryClaimOrDeferResources(dataDir, `acme/app#${num}`, shared, Date.now());
 				expect(claim.ok && claim.value.kind).toBe("claimed");
 			}
-			await wait(3, exclusive);
 			await wait(4, shared);
 			await tick();
 			expect(rig.spawned).toEqual(["acme/app#1", "acme/app#2"]);

@@ -2084,6 +2084,7 @@ export async function reconcilePool(options: PoolReconcileOptions): Promise<Resu
 		);
 		const compareWaiters = compareResourceWaiters(blockedTreeCounts(entries));
 		const exclusiveWaiters = new Map<string, string>();
+		const usedBefore = new Set([...heldResources.keys(), ...Object.keys(nextReservations)]);
 		for (const tierPriority of [true, false]) {
 			const pausedCandidates = entries
 				.map((entry, idx) => ({ entry, idx }))
@@ -2101,7 +2102,8 @@ export async function reconcilePool(options: PoolReconcileOptions): Promise<Resu
 				let blocker: { readonly spec: ResourceSpec; readonly holder: string } | null = null;
 				for (const spec of specs) {
 					if (!entryNeedsResourceNow(spec, entry, agendaState)) continue;
-					const holder = resumeBlocker(spec, entry.rootKey) ?? (isSharedUse(spec) ? exclusiveWaiters.get(spec.name) : undefined);
+					const joinsLate = isSharedUse(spec) && usedBefore.has(spec.name);
+					const holder = resumeBlocker(spec, entry.rootKey) ?? (joinsLate ? exclusiveWaiters.get(spec.name) : undefined);
 					if (holder !== undefined) {
 						blocker = { spec, holder };
 						break;

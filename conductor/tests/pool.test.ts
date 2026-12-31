@@ -1372,6 +1372,113 @@ for (;;) {
 		]);
 	});
 
+	test.each([
+		["one item has no prerequisite", [], undefined],
+		["one item's only prerequisite is closed", [makeRef(51, "ext", "repo")], undefined],
+		["every item still waits", [makeRef(50, "ext", "repo")], ["ext/repo#50", "ext/repo#52"]],
+	] as const)("a tree is not held back by the prerequisites of its other items when %s", async (_name, firstDeps, expected) => {
+		const node = (num: number, dependsOn: readonly Ref[]): TallyGraph["nodes"][number] => ({
+			ref: makeRef(num),
+			key: `acme/app#${num}`,
+			title: `Item ${num}`,
+			state: "OPEN",
+			kind: "standard",
+			parent: makeRef(10),
+			codeRepo: { owner: "acme", name: "app" },
+			targetBase: "tree/acme-app-10",
+			dependsOn,
+			composed: [],
+			faces: ["cli"],
+			hasExternalFace: false,
+			bodyRev: "rev",
+			url: `https://github.com/acme/app/issues/${num}`,
+		});
+		const graph: TallyGraph = {
+			root: makeRef(10),
+			rootKey: "acme/app#10",
+			rootTitle: "Root",
+			rootState: "OPEN",
+			isTree: true,
+			transitBranch: "tree/acme-app-10",
+			repos: [{ owner: "acme", name: "app" }],
+			plannedRepos: [{ owner: "acme", name: "app" }],
+			nodes: [node(11, firstDeps), node(12, [makeRef(11), makeRef(52, "ext", "repo")])],
+			integrationNode: null,
+			lintErrors: [],
+		};
+		const added = await preflightQueueAdd({
+			dataDir: dir(`preflight-startable-${firstDeps[0]?.number ?? "none"}`),
+			reference: "acme/app#10",
+			cliLaunch: EMPTY_LAUNCH,
+			deps: { loadGraph: async () => graph, getIssueState: async (r) => (r.number === 51 ? "CLOSED" : "OPEN") },
+		});
+		if (!added.ok) throw new Error(added.error);
+		expect(added.value.after).toEqual(expected as string[] | undefined);
+	});
+
+	test("a waiting tree starts again as soon as one item's prerequisites are closed, and keeps the other waits", async () => {
+		const dataDir = dir("partial-external-wake");
+		const rig = createFakeDaemonRig(dataDir);
+		const closedIssues = new Set<string>();
+		const checked: string[] = [];
+		const isIssueClosed = async (r: Ref): Promise<boolean> => {
+			checked.push(refKey(r));
+			return closedIssues.has(refKey(r));
+		};
+		const treeKey = "acme/app#30";
+		const treeId = agendaIdForRef(makeRef(30));
+		const waiting = (key: string, waitingOn: readonly string[]) => ({
+			...newItem(key, 10),
+			stage: { kind: "waiting_external_deps" as const, waitingOn, reason: "needs upstream" },
+		});
+		const tick = async (at: number) => {
+			const res = await reconcilePool({
+				dataDir,
+				spawn: rig.spawn,
+				pause: rig.pause,
+				isIssueClosed,
+				checkClosedRoots: false,
+				now: () => at,
+			});
+			if (!res.ok) throw new Error(res.error);
+			return res.value.state.entries.find((e) => e.rootKey === treeKey);
+		};
+		try {
+			await setPoolMaxParallel({ dataDir, maxParallel: 3 });
+			await enqueuePoolEntry({ dataDir, reference: "acme/app#40", now: () => 5 });
+			await enqueuePoolEntry({ dataDir, reference: treeKey, after: ["acme/app#40", "ext/repo#1"], now: () => 6 });
+			await saveAgendaState(dataDir, {
+				...initPendingAgenda(treeId, treeKey, 10, EMPTY_LAUNCH),
+				status: "waiting_external_deps",
+				waitingOn: ["acme/app#40", "ext/repo#1"],
+				items: {
+					"acme/app#31": waiting("acme/app#31", ["ext/repo#1"]),
+					"acme/app#32": waiting("acme/app#32", ["acme/app#40"]),
+				},
+			});
+
+			const held = await tick(100);
+			expect(held?.status).toBe("waiting_external_deps");
+			expect(held?.lastReason).toBe("waiting on after: acme/app#40");
+			expect(rig.spawned).toEqual(["acme/app#40"]);
+			expect(checked).not.toContain("acme/app#40");
+
+			closedIssues.add("ext/repo#1");
+			expect((await tick(200))?.status).toBe("running");
+			expect(rig.spawned).toEqual(["acme/app#40", treeKey]);
+			const woken = await loadAgendaState(dataDir, treeId);
+			if (!woken.ok || woken.value === null) throw new Error("agenda state missing");
+			expect(woken.value.status).toBe("running");
+			expect(woken.value.items["acme/app#32"]?.stage).toEqual({
+				kind: "waiting_external_deps",
+				waitingOn: ["acme/app#40"],
+				reason: "needs upstream",
+			});
+		} finally {
+			await rig.cleanup();
+		}
+	});
+
 	test("CLI ls and status display codeRev drift tags, JSON drift fields, and waiting_external_deps waitingOn", async () => {
 		const dataDir = dir("cli-drift-and-wait");
 		const configPath = join(dataDir, "conductor.yml");

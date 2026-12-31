@@ -1613,6 +1613,15 @@ function errMsg(error: unknown): string {
 	return error instanceof Error ? error.message : String(error);
 }
 
+function itemWaitsWithoutLocalWork(state: AgendaState | null, activeRootKeys: ReadonlySet<string>): readonly (readonly string[])[] {
+	if (state?.status !== "waiting_external_deps") return [];
+	return Object.values(state.items).flatMap(({ stage }) =>
+		stage.kind === "waiting_external_deps" && stage.waitingOn.length > 0 && !stage.waitingOn.some((key) => activeRootKeys.has(key))
+			? [stage.waitingOn]
+			: [],
+	);
+}
+
 export async function reconcilePool(options: PoolReconcileOptions): Promise<Result<PoolReconcileResult, string>> {
 	const now = options.now ?? Date.now;
 	const isIssueClosed = options.isIssueClosed ?? isGitHubIssueClosed;
@@ -1661,8 +1670,12 @@ export async function reconcilePool(options: PoolReconcileOptions): Promise<Resu
 				!isStoppedNonWait &&
 				(entry.status === "queued" || entry.status === "waiting_external_deps" || summary?.status === "waiting_external_deps");
 			const hasFreeSlotForEntry = aliveSnap.size < slotLimitFor(entry, snap.value.maxParallel);
-			if (!alive && !hasLocalBlocker && isWaitCandidate && hasFreeSlotForEntry) {
-				for (const depKey of entry.after) {
+			if (!alive && isWaitCandidate && hasFreeSlotForEntry) {
+				const stateSnap = hasLocalBlocker && summary !== null ? await loadAgendaState(options.dataDir, agendaId) : null;
+				const keys = hasLocalBlocker
+					? itemWaitsWithoutLocalWork(stateSnap?.ok ? stateSnap.value : null, localActiveRootKeysSnap).flat()
+					: entry.after;
+				for (const depKey of keys) {
 					const depRef = parseRef(depKey);
 					if (depRef !== null) refsToCheck.set(depKey, depRef);
 				}
@@ -2204,21 +2217,40 @@ export async function reconcilePool(options: PoolReconcileOptions): Promise<Resu
 				const agendaId = agendaIdForRef(ref);
 				let agendaState = agendaStates.get(agendaId) ?? null;
 
+				const localWaitingAfter = after.filter((depKey) => localActiveRootKeys.has(depKey));
+				const itemWaits = itemWaitsWithoutLocalWork(agendaState, localActiveRootKeys);
+				if (localWaitingAfter.length > 0 && itemWaits.length === 0) {
+					entries[idx] = updateEntry(entry, { lastReason: `waiting on after: ${localWaitingAfter.join(", ")}` }, ts);
+					continue;
+				}
+
 				const slotLimit = slotLimitFor(entry, prevPool.maxParallel);
 				if (liveAgendaIds.size >= slotLimit) {
 					entries[idx] = updateEntry(entry, { lastReason: `waiting for slot (max-parallel=${slotLimit})` }, ts);
 					continue;
 				}
 
-				const localWaitingAfter = after.filter((depKey) => localActiveRootKeys.has(depKey));
-				if (localWaitingAfter.length > 0) {
+				let itemReady = false;
+				for (const waits of itemWaits) {
+					const closed = await Promise.all(
+						waits.map(async (key) => {
+							const waited = parseRef(key);
+							return waited !== null && (await checkClosed(waited)) === true;
+						}),
+					);
+					if (closed.every(Boolean)) {
+						itemReady = true;
+						break;
+					}
+				}
+				if (!itemReady && localWaitingAfter.length > 0) {
 					entries[idx] = updateEntry(entry, { lastReason: `waiting on after: ${localWaitingAfter.join(", ")}` }, ts);
 					continue;
 				}
 
 				const waitingAfter: string[] = [];
 				let afterError = false;
-				for (const depKey of after) {
+				for (const depKey of localWaitingAfter.length > 0 ? [] : after) {
 					const depRef = parseRef(depKey);
 					if (depRef === null) continue;
 					const closed = await checkClosed(depRef);
@@ -2229,7 +2261,8 @@ export async function reconcilePool(options: PoolReconcileOptions): Promise<Resu
 				}
 				const needsLead =
 					entry.status === "queued" && !afterError && waitingAfter.some((depKey) => !attendedItemKeys.has(depKey.toLowerCase()));
-				if (waitingAfter.length > 0 && !needsLead) {
+				const keepsOtherWaits = itemReady && (localWaitingAfter.length > 0 || waitingAfter.length > 0);
+				if (waitingAfter.length > 0 && !needsLead && !itemReady) {
 					const prefix = afterError ? "waiting on after (check pending)" : "waiting on after";
 					entries[idx] = updateEntry(entry, { lastReason: `${prefix}: ${waitingAfter.join(", ")}` }, ts);
 					continue;
@@ -2256,7 +2289,11 @@ export async function reconcilePool(options: PoolReconcileOptions): Promise<Resu
 
 				if (!breaksCycle && agendaState !== null && agendaState.status === "waiting_external_deps") {
 					const cleared = await mutateStoppedAgendaState(options.dataDir, ref, (latest) =>
-						latest.status === "waiting_external_deps" ? clearAgendaExternalWait(latest, ts) : null,
+						latest.status !== "waiting_external_deps"
+							? null
+							: keepsOtherWaits
+								? { ...latest, status: "running", pausedAt: null, pausedForResource: null, updatedAt: ts }
+								: clearAgendaExternalWait(latest, ts),
 					);
 					if (cleared === null) {
 						entries[idx] = updateEntry(entry, { lastReason: "failed to acquire agenda lock to clear external wait" }, ts);

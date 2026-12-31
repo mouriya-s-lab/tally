@@ -725,7 +725,8 @@ export function reconcileTransit(
 			break;
 		}
 		case "needs_evidence_publish": {
-			next = { kind: "publishing_evidence", target: refKey(assessment.target), reason: assessment.reason };
+			const awaitsLeadTakeover = rec.stage.kind === "collecting_evidence" && rec.attempt === null && leadTakesOver(rec, "acceptance");
+			next = awaitsLeadTakeover ? rec.stage : { kind: "publishing_evidence", target: refKey(assessment.target), reason: assessment.reason };
 			break;
 		}
 		case "needs_evidence_review":

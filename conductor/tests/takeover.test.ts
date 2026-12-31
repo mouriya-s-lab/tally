@@ -161,6 +161,28 @@ describe("counting how often a step got stuck", () => {
 		expect(stuckCount(rejected.transit.stuck, "acceptance")).toBe(1);
 	});
 
+	test("an acceptance seat that escalates for the third time reaches the lead even when every record is already there", () => {
+		const needsEvidence: TransitAssessment = {
+			kind: "needs_evidence",
+			target: ref(30),
+			reasons: ["r"],
+			nextActions: [],
+			check: check(false),
+			openPrHeads: H1,
+		};
+		const complete: TransitAssessment = { kind: "needs_evidence_publish", target: ref(30), reason: "complete", openPrHeads: H1 };
+		let state = assessTransit(transitReady(), needsEvidence);
+		state = assessTransit(finish(state, transitKey, "env_prep", handedOff), needsEvidence);
+		for (let i = 0; i < 2; i += 1) {
+			state = assessTransit(direct(finish(state, transitKey, "acceptance", escalated), transitKey), needsEvidence);
+			state = assessTransit(finish(state, transitKey, "env_prep", handedOff), needsEvidence);
+		}
+		state = assessTransit(finish(state, transitKey, "acceptance", escalated), complete);
+		expect(launch(state)).toEqual(["acceptance by lead"]);
+		state = assessTransit(finish(state, transitKey, "acceptance", handedOff), complete);
+		expect(state.transit.stage.kind).toBe("publishing_evidence");
+	});
+
 	test("cancelled seats do not count, unpublished work counts but goes to the lead first, and retry clears the count", () => {
 		let state = assessItem(fresh(), needsWork);
 		state = finish(state, spec.key, "deliver", { kind: "aborted", reason: "paused" });

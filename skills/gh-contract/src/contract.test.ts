@@ -1585,6 +1585,59 @@ describe("evidence pack", () => {
     expect(rendered).toContain("### 结果 2 · 删功能 · cli");
   });
 
+  test("a result recorded on two faces publishes both record sets, whichever was taken last", async () => {
+    const text = standard({ faces: ["service", "data"], outcomes: ["- 结果 1 [新]：接口写入后可读回", "- 结果 2 [新]：迁移后字段存在"] });
+    const body = standardBody(text);
+    const [o1, o2] = [body.outcomes[0]!, body.outcomes[1]!];
+    const at = (minute: number) => `2026-11-03T00:0${minute}:00.000Z`;
+    const service = (["request", "log"] as const).map((step, i) =>
+      recordFor(o1, {
+        id: `svc-${step}`,
+        face: "service",
+        step,
+        startedAt: at(i),
+        attachments: [{ source: `${step}.png`, url: `https://example.com/${step}.png`, contentType: "image/png", bytes: 10 }],
+      }),
+    );
+    const data = (["migrate", "readback"] as const).map((step, i) => recordFor(o1, { id: `data-${step}`, face: "data", step, startedAt: at(i + 3) }));
+    const second = (["migrate", "readback"] as const).map((step, i) => recordFor(o2, { id: `two-${step}`, face: "data", step, startedAt: at(i + 6) }));
+    const third = recordFor(o2, { id: "two-request", face: "service", step: "request", startedAt: at(5) });
+    const single = await checkEvidence(issueData(text), body, [...service, ...data, ...second, third], { kind: "integration", merges: [] });
+    expect(single.complete).toBe(true);
+    expect(single.warnings.some((w) => w.includes("结果 2 在 service 面也有记录，但不齐全（log missing）"))).toBe(true);
+    const pack = toPack(single, "2026-11-03T00:00:02Z");
+    const rendered = renderPack(pack, [], single);
+    expect(parsePack(rendered)).toEqual(pack);
+    expect(packComplete(pack)).toBe(true);
+    expect([pack.linked, pack.total]).toEqual([2, 2]);
+    expect([...pack.records].sort()).toEqual(["data-migrate", "data-readback", "svc-log", "svc-request", "two-migrate", "two-readback"]);
+    expect(rendered).toContain('src="https://example.com/request.png"');
+  });
+
+  test("a record covering several results is shown once and long commands stay bounded, and the pack still parses back", async () => {
+    const text = standard({ faces: ["cli"], outcomes: ["- 结果 1 [新]：a", "- 结果 2 [新]：b"] });
+    const body = standardBody(text);
+    const [o1, o2] = [body.outcomes[0]!, body.outcomes[1]!];
+    const command = `sh -c '\n${"echo a | cat; ".repeat(5000)}'`;
+    const base = recordFor(o1, { attachments: [{ source: "a.png", url: "https://example.com/a.png", contentType: "image/png", bytes: 10 }] });
+    if (base.capture.kind !== "run") throw new Error("expected a run record");
+    const record = {
+      ...base,
+      results: [o1, o2].map((o) => ({ id: o.id, digest: o.digest })),
+      capture: { ...base.capture, command },
+    } as EvidenceRecord;
+    const check = await checkEvidence(issueData(text), body, [record], { kind: "integration", merges: [] });
+    const pack = toPack(check, "2026-11-03T00:00:02Z");
+    const none = { text: "", total: 0, shown: 0, cut: false };
+    const rendered = renderPack(pack, [{ record, stdout: none, stderr: none }], check);
+    expect(parsePack(rendered)).toEqual(pack);
+    expect(packComplete(pack)).toBe(true);
+    expect(rendered.split("https://example.com/a.png")).toHaveLength(2);
+    expect(rendered).toContain("看点：同一条记录，内容与截图见结果 1");
+    expect(rendered).toContain(`（命令共 ${command.length} 字符）`);
+    expect(rendered.length).toBeLessThan(45000);
+  });
+
   test("an edited comment that lost its header is not a pack", () => {
     expect(parsePack("## 证据包\n\n| a | b |\n|---|---|\n")).toBeNull();
   });
@@ -3989,6 +4042,7 @@ describe("evidence equivalence, secret shift-left and replay", () => {
             outcome: body.outcomes[0]!,
             face: "agent-config",
             kind: "新",
+            supplements: [],
             proof: {
               kind: "records",
               orderProblem: null,

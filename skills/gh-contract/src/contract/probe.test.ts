@@ -732,7 +732,7 @@ describe("assessTransit judges a transit from its items to the landing", () => {
     expectedOutcomeCount: 1,
     skippedOutcomes: [],
     recordsLoaded: 1,
-    outcomes: [{ outcome, face: "cli", kind: "新", proof }],
+    outcomes: [{ outcome, face: "cli", kind: "新", proof, supplements: [] }],
     acceptances: [],
     unseenFaces: [],
     complete: true,

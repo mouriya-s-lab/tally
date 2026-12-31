@@ -6,7 +6,7 @@ import { type Face, isFace, isKind, type Kind, templateOf } from "../model.ts";
 import { isPatchId, type PatchId } from "../patch.ts";
 import { parseRepo, type Repo, refKey, repoKey } from "../ref.ts";
 import { isStep, type Step } from "../requirements.ts";
-import { type AcceptanceStatus, type CheckResult, type OutcomeStatus, type StepStatus, outcomeVerdict } from "./check.ts";
+import { type AcceptanceStatus, type CheckResult, type Observation, type OutcomeStatus, type StepStatus, outcomeVerdict } from "./check.ts";
 import type { Comment } from "../github.ts";
 import { type EvidenceRecord, recordStep, recordSubject } from "./record.ts";
 
@@ -73,10 +73,19 @@ function recordText(s: StepStatus): string {
   }
 }
 
-const commandOf = (s: StepStatus): string | null => (s.kind === "linked" && s.record.capture.kind === "run" ? s.record.capture.command : null);
+const ROW_COMMAND_CHARS = 120;
+const PACK_COMMAND_CHARS = 40000;
+
+function commandOf(s: StepStatus): string | null {
+  if (s.kind !== "linked" || s.record.capture.kind !== "run") return null;
+  const line = s.record.capture.command.replace(/\s+/g, " ").trim();
+  return line.length > ROW_COMMAND_CHARS ? `${line.slice(0, ROW_COMMAND_CHARS)}…` : line;
+}
+
+const observations = (x: OutcomeStatus): readonly Observation[] => [x, ...x.supplements];
 
 export const linkedRecords = (check: CheckResult): EvidenceRecord[] =>
-  [...check.outcomes.flatMap((x) => x.proof.steps.map((s) => s.status)), ...check.acceptances.map((x) => x.status)].flatMap((s) =>
+  [...check.outcomes.flatMap((x) => observations(x).flatMap((o) => o.proof.steps.map((s) => s.status))), ...check.acceptances.map((x) => x.status)].flatMap((s) =>
     s.kind === "linked" ? [s.record] : [],
   );
 
@@ -88,18 +97,20 @@ export const recordsDigest = (ids: readonly string[]): string =>
 export function toPack(check: CheckResult, generatedAt: string): Pack {
   const rows: PackRow[] = [];
   for (const x of check.outcomes) {
-    for (const s of x.proof.steps) {
-      const misordered = x.proof.orderProblem !== null && s.status.kind === "linked";
-      rows.push({
-        shape: "steps",
-        result: x.outcome.id,
-        kind: x.kind,
-        face: x.face,
-        step: s.rule.step,
-        status: misordered ? "无效" : STATUS_TEXT[s.status.kind],
-        command: commandOf(s.status),
-        record: misordered ? `顺序错误：${x.proof.orderProblem}` : recordText(s.status),
-      });
+    for (const o of observations(x)) {
+      for (const s of o.proof.steps) {
+        const misordered = o.proof.orderProblem !== null && s.status.kind === "linked";
+        rows.push({
+          shape: "steps",
+          result: x.outcome.id,
+          kind: o.kind,
+          face: o.face,
+          step: s.rule.step,
+          status: misordered ? "无效" : STATUS_TEXT[s.status.kind],
+          command: commandOf(s.status),
+          record: misordered ? `顺序错误：${o.proof.orderProblem}` : recordText(s.status),
+        });
+      }
     }
   }
   for (const x of check.acceptances) {
@@ -144,14 +155,16 @@ function fence(text: string): string {
 type Tail = { readonly text: string; readonly total: number; readonly shown: number; readonly cut: boolean };
 export type RecordDetail = { readonly record: EvidenceRecord; readonly stdout: Tail; readonly stderr: Tail };
 
-function renderDetail(d: RecordDetail): string {
+function renderDetail(d: RecordDetail, commandChars: number): string {
   const r = d.record;
   const out: string[] = [];
   const what = `${recordSubject(r)} ${recordStep(r)}`;
   if (r.capture.kind === "run") {
     const c = r.capture.completion;
     const exit = c.kind === "exited" ? `exit ${c.code}` : c.kind === "timeout" ? `超时 ${c.seconds}s` : `信号 ${c.signal}`;
-    out.push(`<details><summary>${what} · ${exit} · <code>${html(r.capture.command)}</code></summary>`, "");
+    const full = r.capture.command;
+    const command = full.length > commandChars ? `${full.slice(0, commandChars)}…（命令共 ${full.length} 字符）` : full;
+    out.push(`<details><summary>${what} · ${exit} · <code>${html(command)}</code></summary>`, "");
     const clean = r.checkouts.every((x) => x.cleanAfter) ? "工作区干净" : "运行后工作区有改动";
     out.push(`cwd \`${r.capture.cwd}\` · ${r.capture.shell} · ${r.startedAt} – ${r.endedAt} · ${clean} · 记录 \`${r.id}\``, "");
     for (const [name, t] of [["stdout", d.stdout], ["stderr", d.stderr]] as const) {
@@ -168,13 +181,19 @@ function renderDetail(d: RecordDetail): string {
   return out.join("\n");
 }
 
-function renderStatus(step: string, st: StepStatus): string[] {
+type Shown = Map<string, string>;
+
+function renderStatus(step: string, st: StepStatus, subject: string, shown: Shown): string[] {
   if (st.kind !== "linked") {
     const idNote = st.kind === "missing" ? "" : `（记录 \`${st.record.id}\`）`;
     return [`- **${step}**${idNote}：${st.kind === "missing" ? "没有记录" : st.reason}`];
   }
   const r = st.record;
-  const out = [`- **${step}**（\`${r.checkouts[0]?.head.slice(0, 7) ?? "?"}\`，记录 \`${r.id}\`）看点：${r.shows.replace(/\n/g, " ")}`];
+  const lead = `- **${step}**（\`${r.checkouts[0]?.head.slice(0, 7) ?? "?"}\`，记录 \`${r.id}\`）看点：`;
+  const earlier = shown.get(r.id);
+  if (earlier !== undefined) return [`${lead}同一条记录，内容与截图见${earlier}`];
+  shown.set(r.id, subject);
+  const out = [`${lead}${r.shows.replace(/\n/g, " ")}`];
   if (r.operated !== null) out.push(`  - 真实操作自证：${r.operated.replace(/\n/g, " ")}`);
   if (r.capture.kind === "run") for (const q of r.capture.quotes) out.push(...q.split("\n").map((line) => `  > ${line}`), "");
   return out;
@@ -185,18 +204,25 @@ function renderImages(statuses: readonly StepStatus[]): string[] {
   return images.length === 0 ? [] : ["", ...images.map((a) => `<img width="480" src="${a.url}">`)];
 }
 
-function renderAcceptance(x: AcceptanceStatus): string[] {
+function renderAcceptance(x: AcceptanceStatus, shown: Shown): string[] {
   const { id, service, text } = x.acceptance;
-  return ["", `### 验收 ${id} · ${service}`, "", `> ${text.replace(/\n/g, " ")}`, "", ...renderStatus("accept", x.status), ...renderImages([x.status])];
+  return ["", `### 验收 ${id} · ${service}`, "", `> ${text.replace(/\n/g, " ")}`, "", ...renderStatus("accept", x.status, `验收 ${id}`, shown), ...renderImages([x.status])];
 }
 
-/** One result: its template, what each record lets a reviewer see, and the screenshots. */
-function renderOutcome(x: OutcomeStatus): string[] {
+function renderObservation(o: Observation, subject: string, shown: Shown): string[] {
+  const fresh = o.proof.steps.map((s) => s.status).filter((s) => s.kind === "linked" && !shown.has(s.record.id));
+  const out = o.proof.steps.flatMap((s) => renderStatus(s.rule.step, s.status, subject, shown));
+  if (o.proof.orderProblem !== null) out.push(`- **顺序错误**：${o.proof.orderProblem}`);
+  out.push(...renderImages(fresh));
+  return out;
+}
+
+function renderOutcome(x: OutcomeStatus, shown: Shown): string[] {
   const out: string[] = ["", `### 结果 ${x.outcome.id} · ${templateOf(x.kind)} · ${x.face}`, "", `> ${x.outcome.text.replace(/\n/g, " ")}`, ""];
   if (x.kind !== x.outcome.kind) out.push(`issue 给这条结果标的是 [${x.outcome.kind}]，证据按 [${x.kind}] 采集。`, "");
-  for (const s of x.proof.steps) out.push(...renderStatus(s.rule.step, s.status));
-  if (x.proof.orderProblem !== null) out.push(`- **顺序错误**：${x.proof.orderProblem}`);
-  out.push(...renderImages(x.proof.steps.map((s) => s.status)));
+  const subject = `结果 ${x.outcome.id}`;
+  out.push(...renderObservation(x, subject, shown));
+  for (const o of x.supplements) out.push("", `#### ${subject} 在 ${o.face} 面的记录`, "", ...renderObservation(o, subject, shown));
   return out;
 }
 
@@ -217,9 +243,11 @@ export function renderPack(pack: Pack, details: readonly RecordDetail[], check: 
     const subject = r.shape === "accept" ? `验收 ${r.acceptance} | — | — | accept` : `${r.result} | ${r.kind} | ${r.face} | ${r.step}`;
     out.push(`| ${subject} | ${r.status} | ${r.command !== null ? cellCode(r.command) : "—"} | ${cellText(r.record)} |`);
   }
-  for (const x of check.outcomes) out.push(...renderOutcome(x));
-  for (const x of check.acceptances) out.push(...renderAcceptance(x));
-  if (details.length > 0) out.push("", ...details.map((d) => renderDetail(d)).join("\n\n").split("\n"));
+  const shown: Shown = new Map();
+  for (const x of check.outcomes) out.push(...renderOutcome(x, shown));
+  for (const x of check.acceptances) out.push(...renderAcceptance(x, shown));
+  const commandChars = Math.floor(PACK_COMMAND_CHARS / Math.max(1, details.length));
+  if (details.length > 0) out.push("", ...details.map((d) => renderDetail(d, commandChars)).join("\n\n").split("\n"));
   return `${out.join("\n")}\n`;
 }
 

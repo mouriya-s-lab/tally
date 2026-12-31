@@ -79,12 +79,15 @@ export type Proof = {
   readonly orderProblem: string | null;
 };
 
-export type OutcomeStatus = {
-  readonly outcome: TypedOutcome;
-  /** The face and template the evidence follows: those of the newest record for this wording, else the issue's own. */
+export type Observation = {
   readonly face: Face;
   readonly kind: Kind;
   readonly proof: Proof;
+};
+
+export type OutcomeStatus = Observation & {
+  readonly outcome: TypedOutcome;
+  readonly supplements: readonly Observation[];
 };
 
 export type AcceptanceStatus = { readonly acceptance: Acceptance; readonly status: StepStatus };
@@ -486,7 +489,10 @@ export async function checkEvidence(
   const nextActions: string[] = [];
   const issueRef = refKey(issue.ref);
 
-  async function evaluateOutcome(o: TypedOutcome, face: Face, kind: Kind): Promise<OutcomeStatus> {
+  const newestOn = (o: TypedOutcome, faces: readonly Face[]): ResultRecord | undefined =>
+    records.filter((r) => takenFor(r, o) && faces.includes(r.face)).sort(newestFirst)[0];
+
+  async function observe(o: TypedOutcome, face: Face, kind: Kind): Promise<Observation> {
     const req = requirementFor(face);
     const steps: { rule: StepRule; status: StepStatus }[] = [];
     for (const rule of req.steps) steps.push({ rule, status: await stepStatus(o, face, kind, rule, records, mode, a) });
@@ -501,42 +507,52 @@ export async function checkEvidence(
         }
       }
     }
-    return { outcome: o, face, kind, proof: { kind: "records", steps, orderProblem } };
+    return { face, kind, proof: { kind: "records", steps, orderProblem } };
   }
 
   for (const o of body.outcomes) {
-    const lead = records.filter((r) => takenFor(r, o) && body.scope.faces.includes(r.face)).sort(newestFirst)[0];
+    const lead = newestOn(o, body.scope.faces);
     const face = lead?.face ?? fallbackFace;
     if (face === undefined) {
       skippedOutcomes.push({ id: o.id, text: o.text, reason: "issue 的「## 影响范围」未声明任何有效面，无法确定观察步骤" });
       continue;
     }
     const kind = lead?.kind ?? o.kind;
-    outcomes.push(await evaluateOutcome(o, face, kind));
+    outcomes.push({ outcome: o, ...(await observe(o, face, kind)), supplements: [] });
   }
 
-  const coveredExtraFaces = new Set<Face>();
   for (const f of body.scope.faces) {
     if (outcomes.some((x) => x.face === f)) continue;
-    let reassigned = false;
     for (let i = 0; i < outcomes.length; i++) {
       const current = outcomes[i] as OutcomeStatus;
-      const candidateLead = records.filter((r) => takenFor(r, current.outcome) && r.face === f).sort(newestFirst)[0];
-      if (candidateLead === undefined) continue;
-      const alt = await evaluateOutcome(current.outcome, f, candidateLead.kind);
+      if (!outcomes.some((other, j) => j !== i && other.face === current.face)) continue;
+      const lead = newestOn(current.outcome, [f]);
+      if (lead === undefined) continue;
+      const alt = await observe(current.outcome, f, lead.kind);
       if (outcomeVerdict(alt) !== "linked") continue;
-      const faceAppearsElsewhere = outcomes.some((other, j) => j !== i && other.face === current.face);
-      if (faceAppearsElsewhere) {
-        outcomes[i] = alt;
-        reassigned = true;
-        break;
-      }
-      coveredExtraFaces.add(f);
+      outcomes[i] = { ...current, ...alt };
+      break;
     }
-    if (reassigned) coveredExtraFaces.delete(f);
   }
 
-  const unseenFaces = body.scope.faces.filter((f) => !outcomes.some((x) => x.face === f) && !coveredExtraFaces.has(f));
+  for (const [i, x] of outcomes.entries()) {
+    const supplements: Observation[] = [];
+    for (const f of body.scope.faces) {
+      if (f === x.face) continue;
+      const lead = newestOn(x.outcome, [f]);
+      if (lead === undefined) continue;
+      const other = await observe(x.outcome, f, lead.kind);
+      if (outcomeVerdict(other) === "linked") {
+        supplements.push(other);
+        continue;
+      }
+      const lacking = other.proof.steps.filter((s) => s.status.kind !== "linked").map((s) => `${s.rule.step} ${s.status.kind}`);
+      warnings.push(`结果 ${x.outcome.id} 在 ${f} 面也有记录，但不齐全（${other.proof.orderProblem ?? lacking.join("、")}），不会进入证据包`);
+    }
+    if (supplements.length > 0) outcomes[i] = { ...x, supplements };
+  }
+
+  const unseenFaces = body.scope.faces.filter((f) => !outcomes.some((x) => x.face === f || x.supplements.some((s) => s.face === f)));
 
   const appliedAt =
     outcomes
@@ -632,7 +648,7 @@ export async function checkEvidence(
   };
 }
 
-export function outcomeVerdict(x: OutcomeStatus): StepStatus["kind"] {
+export function outcomeVerdict(x: Observation): StepStatus["kind"] {
   const worst = x.proof.steps.reduce<StepStatus["kind"]>((acc, s) => (RANK[s.status.kind] > RANK[acc] ? s.status.kind : acc), "linked");
   return x.proof.orderProblem !== null && worst === "linked" ? "invalid" : worst;
 }
@@ -686,6 +702,9 @@ export function describe(r: CheckResult, opts?: DescribeOptions): string {
       lines.push(`  结果 ${x.outcome.id} ${kindNote(x)} ${x.face} ${s.rule.step}: ${s.status.kind}（${statusDetail(s.status)}）`);
     }
     if (x.proof.orderProblem !== null) lines.push(`  结果 ${x.outcome.id} 顺序错误：${x.proof.orderProblem}`);
+    for (const o of x.supplements) {
+      for (const s of o.proof.steps) lines.push(`  结果 ${x.outcome.id} [${o.kind}] ${o.face} ${s.rule.step}: ${s.status.kind}（${statusDetail(s.status)}）`);
+    }
   }
   for (const x of r.acceptances) lines.push(`  验收 ${x.acceptance.id} ${x.acceptance.service} accept: ${x.status.kind}（${statusDetail(x.status)}）`);
   for (const sk of r.skippedOutcomes ?? []) lines.push(`  结果 ${sk.id}：未检查（${sk.reason}）`);

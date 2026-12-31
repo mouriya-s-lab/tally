@@ -19,9 +19,9 @@
    - **严禁跨仓挂为当前中转根的 sub-issue**（`sub-issue` 是共享同一中转分支与 2PL 队列锁的事务成员边，跨仓挂单会扩张事务仓库集合并引发跨仓锁耦合与死锁）。
    - 先执行 `gh issue list -R <owner/repo> --state open` 核对目标仓是否已有 open issue；已有则直接等待该上游。
    - 确无 open issue 且目标仓可交付时，按 `../../writing-issue/SKILL.md` 在目标仓用 `ghc issue create --bug` 创建 **`parent = null` 的独立顶层受管 bug issue**（独立单模板 + `ghc` / `bug` 标签，仅在 `原始意图`/`现场` 散文注明发现源，严禁在 `依赖关系` 反向依赖当前中转根或树内节点）。
-   - 通过 `Depends on` / `tally-conductor queue add --after`（或在 conductor 席位经 `tally_file_upstream_issue` 自动带 `bug` 创建并入池 + `tally_wait_upstream` 登记等待）等待该上游独立单合入默认分支后继续；中转 PR 已提交合并队列或部分合并后，这类等待会被拒绝或报为过晚；若目标仓为无写权限的第三方外仓，按第 3 节外部阻塞上报。
+   - 释放当前任务持有的全部未提交队列锁（移除带 `merge-queue: preparing` 的 PR 锁），通过 `Depends on` / `tally-conductor queue add --after`（或在 conductor 席位经 `tally_file_upstream_issue` 自动带 `bug` 创建并入池 + `tally_wait_upstream` 登记等待，队列锁由 conductor 释放）等待该上游独立单合入默认分支后，再重新按全序取锁并继续推进；中转 PR 已提交合并队列或部分合并后，这类等待会被拒绝或报为过晚；若目标仓为无写权限的第三方外仓，按第 3 节外部阻塞上报。
 
 ## 3. 止损
 
 - 同一条中转分支在 3 个不同 HEAD 上检查仍失败时停止循环，向操作员报告：失败检查与日志原行、已合入的修复 PR、每个剩余原因的复现结果与下一步方案。
-- 只有外部 owner 的故障可以在此之前报告为阻塞：无写权限的第三方外部仓库缺陷、runner 不可用、权限或认证失败、网络或第三方服务故障。报告写明故障边界与证据，并完成其余可做的部分；本仓及可交付仓库的代码、测试、门禁与配置失败都不属于此类（可交付其他仓库的新 bug 按第 2 节第 3 步独立立单并等待）。
+- 只有外部 owner 的故障可以在此之前报告为阻塞：无写权限的第三方外部仓库缺陷、runner 不可用、权限或认证失败、网络或第三方服务故障。报告写明故障边界与证据，并完成其余可做的部分；本仓及可交付仓库的代码、测试、门禁与配置失败都不属于此类（可交付其他仓库的新 bug 按第 2 节第 3 步独立立单并放锁等待）。

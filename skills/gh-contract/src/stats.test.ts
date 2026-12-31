@@ -69,7 +69,6 @@ describe("ghc stats", () => {
         },
         durationsMs: {
           seatActiveMs: 3_000_000,
-          resourceWaitMs: 600_000,
           externalWaitMs: 0,
           queueAndCiWaitMs: 1_200_000,
         },
@@ -108,7 +107,6 @@ describe("ghc stats", () => {
         },
         durationsMs: {
           seatActiveMs: 1_000_000,
-          resourceWaitMs: 0,
           externalWaitMs: 500_000,
           queueAndCiWaitMs: 300_000,
         },
@@ -364,7 +362,6 @@ describe("ghc stats", () => {
         expect(report.conductorTelemetry.durationsMs).toEqual({
           wallClockMs: 10_800_000,
           seatActiveMs: 4_000_000,
-          resourceWaitMs: 600_000,
           externalWaitMs: 500_000,
           queueAndCiWaitMs: 1_500_000,
         });
@@ -434,7 +431,6 @@ describe("ghc stats", () => {
           },
           durationsMs: {
             seatActiveMs: 1_200_000,
-            resourceWaitMs: 0,
             externalWaitMs: 0,
             queueAndCiWaitMs: 300_000,
           },

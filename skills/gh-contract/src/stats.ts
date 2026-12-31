@@ -79,7 +79,6 @@ export type ConductorHistorySummary =
       readonly durationsMs: {
         readonly wallClockMs: number;
         readonly seatActiveMs: number;
-        readonly resourceWaitMs: number;
         readonly externalWaitMs: number;
         readonly queueAndCiWaitMs: number;
       };
@@ -275,7 +274,6 @@ type ParsedHistoryRecord = {
   };
   readonly durationsMs: {
     readonly seatActiveMs: number;
-    readonly resourceWaitMs: number;
     readonly externalWaitMs: number;
     readonly queueAndCiWaitMs: number;
   };
@@ -343,10 +341,9 @@ function parseHistoryRecord(line: string): ParsedHistoryRecord | null {
   }
 
   const seatActiveMs = nonNegNum(d.seatActiveMs);
-  const resourceWaitMs = nonNegNum(d.resourceWaitMs);
   const externalWaitMs = nonNegNum(d.externalWaitMs);
   const queueAndCiWaitMs = nonNegNum(d.queueAndCiWaitMs);
-  if (seatActiveMs === null || resourceWaitMs === null || externalWaitMs === null || queueAndCiWaitMs === null) {
+  if (seatActiveMs === null || externalWaitMs === null || queueAndCiWaitMs === null) {
     return null;
   }
 
@@ -410,7 +407,6 @@ function parseHistoryRecord(line: string): ParsedHistoryRecord | null {
     },
     durationsMs: {
       seatActiveMs,
-      resourceWaitMs,
       externalWaitMs,
       queueAndCiWaitMs,
     },
@@ -487,7 +483,6 @@ export async function readConductorHistorySummary(
   const durationsMs = {
     wallClockMs: 0,
     seatActiveMs: 0,
-    resourceWaitMs: 0,
     externalWaitMs: 0,
     queueAndCiWaitMs: 0,
   };
@@ -526,7 +521,6 @@ export async function readConductorHistorySummary(
 
     durationsMs.wallClockMs += rec.wallClockMs;
     durationsMs.seatActiveMs += rec.durationsMs.seatActiveMs;
-    durationsMs.resourceWaitMs += rec.durationsMs.resourceWaitMs;
     durationsMs.externalWaitMs += rec.durationsMs.externalWaitMs;
     durationsMs.queueAndCiWaitMs += rec.durationsMs.queueAndCiWaitMs;
 

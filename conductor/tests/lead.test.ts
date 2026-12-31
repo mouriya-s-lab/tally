@@ -392,6 +392,196 @@ describe("waiting for other trees", () => {
 		);
 		expect(result.state.status).toBe("completed");
 	});
+
+	test("waiting on a child issue whose root is in the pool parks in waiting_external_deps without problem_opened or lead, and resumes once closed", async () => {
+		const extChild: Ref = { repo: { owner: "acme", name: "other" }, number: 79 };
+		const extRoot: Ref = { repo: { owner: "acme", name: "upstream" }, number: 74 };
+		const childItem = child(120, { dependsOn: [extChild] });
+		const tree = treeGraph([childItem], null);
+		await enqueuePoolEntry({ dataDir: join(root, "pooled-child-wait"), reference: refKey(extRoot) });
+
+		let childClosed = false;
+		let leadCalls = 0;
+		const port = contract({
+			loadGraph: async () => tree,
+			issueState: async (r) => (refKey(r) === refKey(extChild) && childClosed ? "CLOSED" : "OPEN"),
+			getIssue: async (r) => {
+				if (refKey(r) === refKey(extChild)) {
+					return issueData(r, { state: childClosed ? "CLOSED" : "OPEN", parent: extRoot });
+				}
+				if (refKey(r) === refKey(extRoot)) {
+					return issueData(r, { state: "OPEN", parent: null });
+				}
+				return issueData(r);
+			},
+			assessItem: async () => merged,
+			assessTransit: async () => ({ kind: "closed" }),
+		});
+		const seatHost = host(async (req) => {
+			if (req.role === "lead") leadCalls += 1;
+			throw new Error(`unexpected seat ${req.role}`);
+		});
+
+		const parked = await run("pooled-child-wait", port, seatHost, tree.root);
+		expect(parked.state.status).toBe("waiting_external_deps");
+		expect(parked.state.waitingOn).toEqual([refKey(extChild)]);
+		expect(parked.kinds).not.toContain("problem_opened");
+		expect(leadCalls).toBe(0);
+
+		childClosed = true;
+		const resumed = await run("pooled-child-wait", port, seatHost, tree.root);
+		expect(resumed.state.status).toBe("completed");
+		expect(leadCalls).toBe(0);
+	});
+
+	test("lead direction for an unpooled child issue covers the raw child across graph reloads and daemon restarts without reopening on child or transit", async () => {
+		const extChild: Ref = { repo: { owner: "acme", name: "other" }, number: 79 };
+		const extRoot: Ref = { repo: { owner: "acme", name: "upstream" }, number: 74 };
+		const childItem = child(120, { dependsOn: [extChild] });
+		const tree = treeGraph([childItem], null);
+
+		let closed = false;
+		let leadRounds = 0;
+		const port = contract({
+			loadGraph: async () => tree,
+			issueState: async () => (closed ? "CLOSED" : "OPEN"),
+			getIssue: async (r) => {
+				if (refKey(r) === refKey(extChild)) {
+					return issueData(r, { state: closed ? "CLOSED" : "OPEN", parent: extRoot });
+				}
+				if (refKey(r) === refKey(extRoot)) {
+					return issueData(r, { state: closed ? "CLOSED" : "OPEN", parent: null, labels: [] });
+				}
+				return issueData(r);
+			},
+			assessItem: async () => merged,
+			assessTransit: async () => ({ kind: "closed" }),
+		});
+		const seatHost = host(async (req) => {
+			if (req.role !== "lead") throw new Error(`unexpected seat ${req.role}`);
+			leadRounds += 1;
+			const problems = await problemsOf(req);
+			expect(problems).toEqual([
+				{
+					targetKey: childItem.key,
+					reason: `等待外部 issue ${refKey(extChild)} 关闭，但调度池中没有任务在处理它`,
+				},
+			]);
+			const directed = await req.onDirect!({
+				target: childItem.key,
+				instruction: "wait for upstream tree",
+				waitFor: [extChild],
+				takeOverClaim: false,
+			});
+			expect(directed.ok).toBe(true);
+			return handedOff;
+		});
+
+		const first = await run("unpooled-child-lead", port, seatHost, tree.root);
+		expect(first.state.status).toBe("waiting_external_deps");
+		expect(first.state.waitingOn).toEqual([refKey(extRoot)]);
+		expect(first.state.lead.acceptedWaits).toEqual([refKey(extRoot), refKey(extChild)]);
+		expect(first.events.filter((e) => e.kind === "problem_opened")).toHaveLength(1);
+		expect(leadRounds).toBe(1);
+
+		const second = await run("unpooled-child-lead", port, seatHost, tree.root);
+		expect(second.state.status).toBe("waiting_external_deps");
+		expect(second.state.waitingOn).toEqual([refKey(extRoot)]);
+		expect(second.kinds).not.toContain("problem_opened");
+		expect(leadRounds).toBe(1);
+
+		closed = true;
+		const third = await run("unpooled-child-lead", port, seatHost, tree.root);
+		expect(third.state.status).toBe("completed");
+		expect(leadRounds).toBe(1);
+	});
+
+	test("lead direction passing root directly also covers the child issue in body across reloads", async () => {
+		const extChild: Ref = { repo: { owner: "acme", name: "other" }, number: 79 };
+		const extRoot: Ref = { repo: { owner: "acme", name: "upstream" }, number: 74 };
+		const childItem = child(120, { dependsOn: [extChild] });
+		const tree = treeGraph([childItem], null);
+
+		let closed = false;
+		let leadRounds = 0;
+		const port = contract({
+			loadGraph: async () => tree,
+			issueState: async () => (closed ? "CLOSED" : "OPEN"),
+			getIssue: async (r) => {
+				if (refKey(r) === refKey(extChild)) {
+					return issueData(r, { state: closed ? "CLOSED" : "OPEN", parent: extRoot });
+				}
+				if (refKey(r) === refKey(extRoot)) {
+					return issueData(r, { state: closed ? "CLOSED" : "OPEN", parent: null, labels: [] });
+				}
+				return issueData(r);
+			},
+			assessItem: async () => merged,
+			assessTransit: async () => ({ kind: "closed" }),
+		});
+		const seatHost = host(async (req) => {
+			if (req.role !== "lead") throw new Error(`unexpected seat ${req.role}`);
+			leadRounds += 1;
+			const directed = await req.onDirect!({
+				target: childItem.key,
+				instruction: "wait for upstream root",
+				waitFor: [extRoot],
+				takeOverClaim: false,
+			});
+			expect(directed.ok).toBe(true);
+			return handedOff;
+		});
+
+		const first = await run("unpooled-child-lead-root", port, seatHost, tree.root);
+		expect(first.state.status).toBe("waiting_external_deps");
+		expect(first.state.waitingOn).toEqual([refKey(extRoot)]);
+		expect(first.events.filter((e) => e.kind === "problem_opened")).toHaveLength(1);
+		expect(leadRounds).toBe(1);
+
+		const second = await run("unpooled-child-lead-root", port, seatHost, tree.root);
+		expect(second.state.status).toBe("waiting_external_deps");
+		expect(second.state.waitingOn).toEqual([refKey(extRoot)]);
+		expect(second.kinds).not.toContain("problem_opened");
+		expect(leadRounds).toBe(1);
+
+		closed = true;
+		const third = await run("unpooled-child-lead-root", port, seatHost, tree.root);
+		expect(third.state.status).toBe("completed");
+	});
+
+	test("waiting on a child issue whose root forms a pool dependency cycle still reports a cycle", async () => {
+		const extChild: Ref = { repo: { owner: "acme", name: "other" }, number: 79 };
+		const extRoot: Ref = { repo: { owner: "acme", name: "upstream" }, number: 74 };
+		const childItem = child(120, { dependsOn: [extChild] });
+		const tree = treeGraph([childItem], null);
+		await enqueuePoolEntry({ dataDir: join(root, "child-cycle"), reference: refKey(extRoot), after: [tree.rootKey] });
+
+		let broken = false;
+		const seatHost = host(async (req) => {
+			const [problem] = await problemsOf(req);
+			expect(problem?.targetKey).toBe(childItem.key);
+			expect(problem?.reason).toContain("依赖成环");
+			expect(problem?.reason).toContain(`${tree.rootKey} -> ${refKey(extRoot)} -> ${tree.rootKey}`);
+			broken = true;
+			return decideAll("drop cyclic dependency")(req);
+		});
+		const result = await run(
+			"child-cycle",
+			contract({
+				loadGraph: async () => (broken ? treeGraph([child(120)], null) : tree),
+				getIssue: async (r) => {
+					if (refKey(r) === refKey(extChild)) return issueData(r, { state: "OPEN", parent: extRoot });
+					if (refKey(r) === refKey(extRoot)) return issueData(r, { state: "OPEN", parent: null });
+					return issueData(r);
+				},
+				assessItem: async () => merged,
+				assessTransit: async () => ({ kind: "closed" }),
+			}),
+			seatHost,
+			tree.root,
+		);
+		expect(result.state.status).toBe("completed");
+	});
 });
 
 describe("a root that somebody else holds", () => {

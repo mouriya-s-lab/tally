@@ -61,7 +61,17 @@ import { type Diagnostic, err, proofOf } from "../model.ts";
 import { type PatchId, type PatchIds, prPatchIds } from "../patch.ts";
 import { checkBody, checkIdentity, checkNoCode, checkPlacement, firstLine } from "../pr.ts";
 import { ghJson, UsageError } from "../proc.ts";
-import { enterQueue, leaveQueue, moveInQueue, QUEUE_STORE, type QueuePlace, readPlace, renewEntry, type StoredEntry } from "../queue-entry.ts";
+import {
+  enterQueue,
+  type LeftPlace,
+  leaveQueue,
+  moveInQueue,
+  QUEUE_STORE,
+  type QueuePlace,
+  readPlace,
+  renewEntry,
+  type StoredEntry,
+} from "../queue-entry.ts";
 import { arr, field, num, obj, str } from "../json.ts";
 import { type Ref, type Repo, refKey, repoKey, sameRef, sameRepo, treeBranch } from "../ref.ts";
 import type {
@@ -1126,7 +1136,27 @@ export async function transitWaits(graph: TallyGraph, deps: TransitTurnDeps = TR
   return waits;
 }
 
-export const leaveTransitQueue = (graph: TallyGraph): Promise<void> => leaveQueue(graph.root, graph.repos);
+export type FinishQueueDeps = {
+  readonly leaveQueue: (root: Ref, repos: readonly Repo[]) => Promise<readonly LeftPlace[]>;
+  readonly addLabels: (ref: Ref, labels: readonly string[]) => Promise<void>;
+  readonly removeLabel: (ref: Ref, label: string) => Promise<void>;
+};
+
+const FINISH_QUEUE_DEPS: FinishQueueDeps = { leaveQueue, addLabels, removeLabel };
+
+export async function finishQueue(root: Ref, repos: readonly Repo[], deps: FinishQueueDeps = FINISH_QUEUE_DEPS): Promise<readonly Ref[]> {
+  const left = await deps.leaveQueue(root, repos);
+  for (const { pr, bug } of left) {
+    if (!bug) continue;
+    await deps.addLabels(pr, [MERGE_QUEUE_LABELS.preparing]);
+    await deps.removeLabel(pr, MERGE_QUEUE_LABELS.preparing);
+  }
+  return left.map(({ pr }) => pr);
+}
+
+export async function leaveTransitQueue(graph: TallyGraph): Promise<void> {
+  await finishQueue(graph.root, graph.repos);
+}
 
 export type HeldTransitPrsDeps = {
   readonly prsFrom: (repo: Repo, head: string, state: "open" | "merged") => Promise<Ref[]>;

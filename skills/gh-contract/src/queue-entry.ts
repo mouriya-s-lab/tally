@@ -198,11 +198,17 @@ export async function moveInQueue(
   }
 }
 
-export async function leaveQueue(root: Ref, repos: readonly Repo[], store: QueueStore = QUEUE_STORE): Promise<void> {
+export type LeftPlace = { readonly pr: Ref; readonly bug: boolean };
+
+export async function leaveQueue(root: Ref, repos: readonly Repo[], store: QueueStore = QUEUE_STORE): Promise<readonly LeftPlace[]> {
+  const left: LeftPlace[] = [];
   for (const repo of repos) {
     const entry = await store.readEntry(repo, root);
-    if (entry !== null) await store.write(repo, root, entry.id, null);
+    if (entry === null) continue;
+    await store.write(repo, root, entry.id, null);
+    left.push({ pr: { repo, number: entry.pr }, bug: entry.bug });
   }
+  return left;
 }
 
 export async function readPlace(root: Ref, pr: Ref, base: string, store: QueueStore = QUEUE_STORE): Promise<QueuePlace> {

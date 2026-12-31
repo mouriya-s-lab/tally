@@ -1,5 +1,5 @@
 import { claimRoot } from "./claim.ts";
-import { beginTransitTransaction, loadTallyGraph, prMergeQueueState, releaseTransitTransaction } from "./contract/probe.ts";
+import { beginTransitTransaction, finishQueue, loadTallyGraph, prMergeQueueState, releaseTransitTransaction } from "./contract/probe.ts";
 import type { PrMergeQueueState } from "./contract/protocol.ts";
 import { getIssue, getPr, type MergeQueueMode, type PrData, prsFrom, repoMergeQueueMode } from "./github.ts";
 import { type CommandStatus, writeJson } from "./output.ts";
@@ -15,6 +15,7 @@ export type QueueCommandDeps = {
   readonly place: (root: Ref, pr: Ref, base: string) => Promise<QueuePlace>;
   readonly enter: (root: Ref, prs: readonly Ref[]) => Promise<void>;
   readonly leave: (root: Ref, prs: readonly Ref[]) => Promise<void>;
+  readonly finish: (root: Ref) => Promise<readonly Ref[]>;
 };
 
 async function openTransitPrs(root: Ref): Promise<readonly PrData[]> {
@@ -29,6 +30,7 @@ const DEPS: QueueCommandDeps = {
   place: readPlace,
   enter: beginTransitTransaction,
   leave: releaseTransitTransaction,
+  finish: async (root) => finishQueue(root, (await loadTallyGraph(root)).repos),
 };
 
 export type QueueRow = { readonly pr: Ref; readonly state: PrMergeQueueState };
@@ -60,8 +62,15 @@ function describeState(state: PrMergeQueueState): string {
 }
 
 export async function runQueue(root: Ref, action: QueueAction, deps: QueueCommandDeps = DEPS): Promise<QueueReport> {
+  const open = await deps.openPrs(root);
+  if (open.length === 0 && action === "leave") {
+    const finished = await deps.finish(root);
+    if (finished.length > 0) {
+      return { status: "pass", summary: `已删除落盘后保留的排队记录，等它的中转根可以继续：${finished.map(refKey).join("、")}`, rows: [] };
+    }
+  }
   const queued: PrData[] = [];
-  for (const pr of await deps.openPrs(root)) {
+  for (const pr of open) {
     if ((await deps.queueMode(pr.ref.repo, pr)) === "label") queued.push(pr);
   }
   if (queued.length === 0) return { status: "noop", summary: `${refKey(root)} 没有需要排标签合并队列的 open 中转 PR`, rows: [] };

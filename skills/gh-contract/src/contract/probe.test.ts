@@ -30,6 +30,7 @@ import {
   prMergeQueueState,
   renewTransitLeases,
   probePrLight,
+  finishQueue,
   releaseTransitTransaction,
   samePrLightSnapshot,
   transitWaits,
@@ -1744,6 +1745,32 @@ describe("assessTransit judges a transit from its items to the landing", () => {
       { ref: { repo: libRepo, number: 91 }, label: MERGE_QUEUE_LABELS.preparing },
       { ref: { repo: libRepo, number: 91 }, label: MERGE_QUEUE_LABELS.ready },
     ]);
+  });
+
+  test("finishing removes the entries first and then makes the queue of a bug PR compare again", async () => {
+    const appPlace = { repo, number: 90 };
+    const calls: string[] = [];
+    const finish = (bug: boolean) =>
+      finishQueue(ref, [repo], {
+        leaveQueue: async () => {
+          calls.push("leave");
+          return [{ pr: appPlace, bug }];
+        },
+        addLabels: async (r, labels) => {
+          calls.push(`+${labels.join(",")} ${refKey(r)}`);
+        },
+        removeLabel: async (r, label) => {
+          calls.push(`-${label} ${refKey(r)}`);
+        },
+      });
+    expect(await finish(true)).toEqual([appPlace]);
+    expect(calls.splice(0)).toEqual([
+      "leave",
+      `+${MERGE_QUEUE_LABELS.preparing} acme/app#90`,
+      `-${MERGE_QUEUE_LABELS.preparing} acme/app#90`,
+    ]);
+    await finish(false);
+    expect(calls).toEqual(["leave"]);
   });
 
   test("landingStarted is true only when a repo has a merged transit PR and no open one", async () => {

@@ -2618,6 +2618,21 @@ describe("transit status of a single issue root", () => {
       expect(calls.sleeps).toEqual([20_000]);
     });
 
+    test("a landed tree leaves the queue at once, except a bug issue, whose place is kept until the issues it affects are amended", async () => {
+      const left = async (text: string): Promise<{ readonly kind: string; readonly left: number }> => {
+        const pack = await packComment(text, { head: HEAD, patch: P1 });
+        const s = setup({ text, merged: [7], pr: { ...GREEN, comments: [pack, evidenceVerdict(10, pack, "pass")] }, records: true });
+        const { deps } = landHarness({ 7: ["CLOSED"] });
+        let count = 0;
+        const leaveQueue = async () => {
+          count += 1;
+        };
+        return { kind: (await landTreeDetailed(s.root.ref, options, { ...deps, leaveQueue }, s.deps)).kind, left: count };
+      };
+      expect(await left(AGENT_CONFIG)).toEqual({ kind: "merged", left: 1 });
+      expect(await left(`类型：bug\n${AGENT_CONFIG}`)).toEqual({ kind: "merged", left: 0 });
+    });
+
     test("a single issue root with a sub-issue reads both back, and one that never closes fails the landing", async () => {
       const sub = subIssue(8);
       const s = setup({ text: NO_CODE, subs: [sub], merged: [7, 8], pr: { checks: [{ name: "test", state: "success" }] } });

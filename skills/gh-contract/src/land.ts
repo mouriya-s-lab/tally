@@ -37,7 +37,7 @@ import {
   unmergedFiles,
 } from "./git.ts";
 import { clearClosedClaim } from "./claim.ts";
-import { codeRepo } from "./issue.ts";
+import { codeRepo, isBugText } from "./issue.ts";
 import { formatDiagnostic } from "./lint.ts";
 import { assessUnlabeledPrMergeReady, prMergeReady, TREE_DEPS, type TreeDeps, treeStatus } from "./merge.ts";
 import { type Diagnostic, err } from "./model.ts";
@@ -254,7 +254,7 @@ export type LandDeps = {
   readonly prQueueSnapshot?: (ref: Ref) => Promise<PrQueueSnapshot>;
   readonly prMergeable?: (ref: Ref) => Promise<PrData["mergeable"]>;
   readonly commitQueued?: (root: Ref, prs: readonly Ref[]) => Promise<void>;
-  readonly leaveQueue?: (root: Ref, repos: readonly Repo[]) => Promise<void>;
+  readonly leaveQueue?: (root: Ref, repos: readonly Repo[]) => Promise<unknown>;
 };
 
 const LAND_DEPS: LandDeps = {
@@ -846,7 +846,10 @@ export async function landTreeDetailed(root: Ref, o: TreeLandOptions, deps: Land
   const issues = [status.root.ref, ...status.root.subIssues.map((s) => s.ref)];
   const readback = await readbackTree(issues, o.pollSeconds, o.timeoutSeconds, deps);
   deps.log(`readback\t${readback.detail}\n`);
-  if (readback.ok) await deps.leaveQueue?.(rootIssue.ref, status.repos);
+  if (readback.ok) {
+    if (!isBugText(status.root.body)) await deps.leaveQueue?.(rootIssue.ref, status.repos);
+    else deps.log(`merge-queue\t冲突的中转根仍在等 ${refKey(rootIssue.ref)}：修订受影响的 issue 后运行 ghc queue leave ${refKey(rootIssue.ref)}\n`);
+  }
   return readback.ok ? { kind: "merged", landedPrs } : { kind: "readback_failed", detail: readback.detail };
 }
 

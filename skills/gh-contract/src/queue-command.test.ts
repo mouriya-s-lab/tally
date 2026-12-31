@@ -45,6 +45,10 @@ const scene = (places: Readonly<Record<string, QueuePlace>>) => {
     place: async (_root, pr) => places[pr.repo.name] ?? OUT,
     enter: record("enter"),
     leave: record("leave"),
+    finish: async () => {
+      calls.push("finish");
+      return [{ repo: { owner: "acme", name: "app" }, number: 90 }];
+    },
   };
   return { deps, calls };
 };
@@ -64,6 +68,17 @@ describe("ghc queue", () => {
     const { deps, calls } = scene({ app: placeOf("committed"), lib: placeOf("verifying") });
     await runQueue(root, "leave", deps);
     expect(calls).toEqual(["leave acme/lib#91"]);
+  });
+
+  test("leave ends the wait for a landed tree, and only once no transit PR is open", async () => {
+    const { deps, calls } = scene({ app: placeOf("committed") });
+    await runQueue(root, "leave", deps);
+    expect(calls).toEqual([]);
+    const landed = { ...deps, openPrs: async () => [] };
+    expect((await runQueue(root, "show", landed)).status).toBe("noop");
+    expect(calls).toEqual([]);
+    expect((await runQueue(root, "leave", landed)).status).toBe("pass");
+    expect(calls).toEqual(["finish"]);
   });
 
   test("show passes only when every PR may proceed", async () => {

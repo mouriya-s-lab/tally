@@ -3,7 +3,7 @@
 ## 修订与 comment 层
 
 - **活跃正文**：事实错误、过期引用与作废前提直接替换正文，不留删除线或新旧对照；改后跑 `ghc lint`。改写某条预期结果仅令该条证据过期。
-- **bug 修复使正文不再成立**：bug issue 合入关闭后，只改受影响的句子，用 `ghc amend <issue> --because <bug issue> --body-file <新正文>` 写回；它替换正文并回复 diff，其余由负责该 issue 的会话或 conductor 主席位处理。
+- **bug 修复使正文不再成立**：bug issue 合入关闭后，只改受影响的句子，用 `ghc amend <issue> --because <bug issue> --body-file <新正文>` 写回；它替换正文并回复 diff，其余由负责该 issue 的会话或 conductor 主席位处理。由负责该 bug issue 的一方修改；与它冲突的中转根等修改结束才继续，交互会话改完后运行 `ghc queue leave <bug issue>`（没有要改的也运行），conductor 自动处理。
 - **不可变记录**：已落地 issue/PR 正文、已发 comment 与 review thread 不回写；移出已被引用的编号时保留原号并写去向。
 - **决策 comment**（append-only）：记录裁决、依据、被否方案及理由、影响正文段落；被 child 继承的条款首行标 `§N`，child 在 `必须先读` 引用 `owner/repo#<树根> 决策 <comment-id> §N`。
 - **设计修正 comment**（append-only）：写「收回 X，改为 Y」、依据与受影响正文，新条款接续编号 `§N`，同步替换树根与受影响活跃 child 正文和契约引用。

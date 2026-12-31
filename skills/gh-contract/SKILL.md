@@ -32,7 +32,7 @@ disable-model-invocation: true
 | `ghc gate header <交付 PR> --result …` | diff 审查结论 comment 的第一行（未打 `ghc` 标签跳过并退出 0） |
 | `ghc gate header <中转 PR\|总体验收 issue> --result PASS\|FAIL` | 证据审查结论 comment 的第一行，绑定最新证据包与它展示的记录集合 |
 | `ghc gate list <交付 PR\|中转 PR\|总体验收 issue>` | 交付 PR 的 diff 审查结论对当前补丁是否仍有效；中转 PR 或总体验收 issue 的证据审查结论是否绑定最新证据包（未打 `ghc` 标签跳过并退出 0） |
-| `ghc queue enter / leave / show <中转根>` | 在标签合并队列仓库给中转根排队、让出排队（号保留）、查看是否轮到与在等哪些 PR（`show` 未轮到或与默认分支冲突时退出 1）；conductor 席位只能 `show` |
+| `ghc queue enter / leave / show <中转根>` | 在标签合并队列仓库给中转根排队、让出排队（号保留；对已落盘的 bug 中转根则结束它对冲突中转根的阻挡）、查看是否轮到与在等哪些 PR（`show` 未轮到或与默认分支冲突时退出 1）；conductor 席位只能 `show` |
 | `ghc merge-ready <PR> [--issue <ref>]` | 带 `ghc` 标签的交付 PR 须带 `--issue <ref>`（校验身份、落点、有效 `PASS`，不看检查与证据）；未打 `ghc` 标签的普通 PR 直接传 `<PR>`（跳过全部契约检查，仅核对 `OPEN` 与 `MERGEABLE`） |
 | `ghc merge-ready <中转根> --tree` | 中转 PR 落盘默认分支的前提：带 `ghc` 标签时核对交付全部合入、中转 PR 检查全绿、证据覆盖当前补丁且最新证据包有证据审查 `PASS`；未打 `ghc` 标签时跳过契约检查仅核对中转分支 PR 可合并 |
 | `ghc land <PR> [--issue <ref>]` | 带 `ghc` 标签的交付 PR 须带 `--issue <ref>`（必要时 rebase、不等检查、squash 合入中转分支并读回 MERGED）；未打 `ghc` 标签的普通 PR 直接传 `<PR>`（跳过全部契约检查，仅托管合并：指向默认分支按仓库配置走原生 Merge Queue / `mouriya-devops/merge-queue` 标签队列直接打 `merge-queue: ready` 自动提交，带 `bug` 标签的排在其他 PR 前面 / 直接 rebase + squash，指向非默认分支直接 rebase + squash） |

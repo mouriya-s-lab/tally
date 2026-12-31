@@ -41,7 +41,7 @@ Closes <owner>/<repo>#<中转根>
 - **等待**：`show` 退出 1 时列出要等的 PR，它们合入或让出后重新查看；等待期间不修 CI、不采证。
 - **与默认分支冲突**：轮到时队列把中转分支 rebase 到最新默认分支一次；`show` 报与默认分支冲突时，在中转分支 `git rebase origin/<base>` 解冲突、本地验证后 `git push --force-with-lease`，不需要让出。
 - **新提交会重新比对**：中转分支或前面的分支有新提交后，队列用新的补丁重新比对；原来轮到的可能变为等待，此时停下验收，轮到后继续。默认分支前进而没有冲突时，验收不受影响。
-- **bug PR 优先**：用 bug 模板的中转根排在其他中转根前面。已轮到的中转根若与它冲突，停下验收等它合入；没有冲突的照常进行。
+- **bug PR 优先**：用 bug 模板的中转根排在其他中转根前面。已轮到的中转根若与它冲突，停下验收，等它合入并修订完受影响的 issue；没有冲突的照常进行。
 - **让出**：停下或改做别的事时运行 `ghc queue leave <中转根>`，号保留，再次 `enter` 时沿用。连续 90 分钟既没有新提交也没有刷新排队的中转 PR 不再挡住后面的；`leave` 后重新 `enter` 即刷新。
 - 排队状态只由 `ghc queue` 与 `ghc land` 写入，不手工增删 `merge-queue:` 标签。
 
@@ -60,7 +60,8 @@ Closes <owner>/<repo>#<中转根>
    - **没有队列的仓库先落盘**（同组内先外仓后根仓）；任一个失败就返回阻塞，不提交任何标签队列仓。
    - **标签队列仓库**：把全部仓库的排队记录改为已提交，由队列完成最终 rebase、校验与 squash 落盘。中转根改为已提交而冲突的 bug PR 尚未合入时，它等 bug PR 先合入。
    - **GitHub 原生 Merge Queue**：此时入队等待队列落盘。
-3. 被队列移出（`merge-queue: action-required`）或 `ghc land` 退出 1 时按原因分流：
+3. 中转根是 bug issue 时，落盘后先按 `../writing-issue/references/amend.md` 修订正文不再成立的开放 issue，再运行 `ghc queue leave <中转根>`；在此之前与它冲突的中转根一直等待，最长 90 分钟。
+4. 被队列移出（`merge-queue: action-required`）或 `ghc land` 退出 1 时按原因分流：
    - **可恢复**（`conflict`、`stale`、`checks_failed`、`checks_cancelled`、`patch_changed`、`update_failed`）：`ghc queue enter <中转根>` 重新排队，轮到后解冲突、修绿，补采过期证据并重审，再重跑 `ghc land`。
    - **不可恢复**（`fork_pr`、未知原因或同一 HEAD 连续 3 次被移出）：`ghc queue leave <中转根>` 并转人工介入。
    - **没有队列的仓库冲突或 `u0` 改变**：在对应中转分支解决冲突或同步最新 HEAD，CI 绿且过期证据补采重发并经证据审查 `PASS` 后再重跑 `ghc land`。

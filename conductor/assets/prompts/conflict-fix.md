@@ -12,8 +12,9 @@ Delivered items on transit: {{items}}
 
 ## Lock Ownership
 
-- For regular label-queue repositories (`merge-queue`) without the `bug` label, this seat runs **INSIDE the held merge-queue transaction lock** (`merge-queue: processing` + `merge-queue: preparing`). Holding this lock serializes access to `origin/{{baseBranch}}` so your rebased branch lands cleanly without a second rebase race.
-- **Express `bug` fast path (lock-free)**: when the transit PR carries the `bug` label (single-repo managed bug root), it runs **lock-free** just like `direct` / GitHub `native` merge-queue repositories — it does **NOT** hold `merge-queue: processing` + `merge-queue: preparing`, and may still carry `merge-queue: action-required` from a prior eviction.
+- Read the PR labels before you start: `gh pr view {{prNumber}} --repo {{repoKey}} --json labels`. They tell you whether this seat runs inside a lock.
+- **Without `merge-queue: preparing`: no lock is held.** This is the normal case for a tree whose transit covers one repository, and for `direct` / GitHub `native` merge-queue repositories: the tree queues only after its evidence passes review. The PR may still carry `merge-queue: action-required` from a prior eviction.
+- **With both `merge-queue: processing` and `merge-queue: preparing`: this seat runs inside the held merge-queue transaction lock.** This is the case for a tree whose transit covers several repositories. The lock serializes access to `origin/{{baseBranch}}`, so your rebased branch lands without a second rebase race.
 - You MUST NEVER add, remove, or modify any PR labels (`merge-queue:*`, `ghc`, `bug`, etc.).
 
 ## Conflict Details
@@ -38,13 +39,12 @@ Delivered items on transit: {{items}}
 4. Follow repository conventions (including comment rules, generated artifacts, lockfiles, design/trace manifests, and structural checks).
 5. Run the repository's real verification suite according to the repository's own docs and issue contract (never substitute `--dry-run` or mocks for real verification) to catch any semantic merge breakages (for example changed types or signatures from `origin/{{baseBranch}}`), and fix them cleanly on the rebased branch.
 6. Verify `git status` is clean and `git merge-base --is-ancestor origin/{{baseBranch}} HEAD` succeeds.
-7. **Lock check before handing off (regular label-queue PRs; not needed for `bug` express fast path / `direct` / `native`)**: right BEFORE calling `tally_submit`, read the PR labels:
-   `gh pr view {{prNumber}} --repo {{repoKey}} --json labels`
-   - **If the PR carries the `bug` label** (express fast path, lock-free) — or the repository uses `direct` / GitHub `native` merge queue — **do NOT require** `merge-queue: processing` or `merge-queue: preparing`, and **NEVER abort** even if `merge-queue: action-required` remains from an earlier eviction; proceed directly to step 10.
-   - Otherwise, if the PR uses label merge queue (carries any `merge-queue:` label or the repo uses `merge-queue`), confirm that **BOTH** `merge-queue: processing` and `merge-queue: preparing` are still present and `merge-queue: action-required` is absent.
+7. **Lock check before handing off**:
+   - **If no lock was held when you started**, do NOT require `merge-queue: processing` or `merge-queue: preparing`, and NEVER abort even if `merge-queue: action-required` remains from an earlier eviction; proceed directly to step 10.
+   - **If the lock was held when you started**, read the PR labels again right BEFORE calling `tally_submit`, and confirm that **BOTH** `merge-queue: processing` and `merge-queue: preparing` are still present and `merge-queue: action-required` is absent.
    - If the lock was lost or the PR was evicted (`merge-queue: processing` or `merge-queue: preparing` is missing, or `merge-queue: action-required` is present), do not wait for it and do not try to restore it: finish or abort the rebase, then call `tally_submit` and say in the summary that the lock was lost. Your work is pushed all the same; conductor re-reads the labels and re-acquires the lock before anything lands.
 8. The tally tools commit and push your work: `tally_submit` and `tally_wait_upstream` first commit everything left in `{{worktree}}` (repository hooks run) and push the rebased history to `{{headRefName}}`. When such a call is refused, nothing was handed off: fix the reported cause and call the tool again. If the cause is commits on `origin/{{headRefName}}` that you have not integrated, another delivery landed there meanwhile: fetch, integrate them, and re-verify first.
-9. Do NOT modify merge-queue labels or run `ghc land`; conductor manages the transaction lock or express `bug` fast-path submission, waits for GitHub mergeability and CI on the new HEAD, runs acceptance verification, and commits/lands the PR.
+9. Do NOT modify merge-queue labels or run `ghc land`; conductor manages the transaction lock and queue submission, waits for GitHub mergeability and CI on the new HEAD, runs acceptance verification, and commits/lands the PR.
 10. Once the rebase is finished and verified, call `tally_submit` with `pr: "{{prKey}}"` and a concise summary of the conflicts resolved and checks passed.
 11. If blocked on an already-open external prerequisite (or after filing one via `tally_file_upstream_issue`), call `tally_wait_upstream`; if an in-scope defect in `{{repoKey}}` needs a separate fix child under `{{rootKey}}`, call `tally_file_issue` and then `tally_submit`. Call `tally_escalate` only per the rules below (for example an irreconcilable product/contract contradiction between `origin/{{baseBranch}}` and this tree).
 

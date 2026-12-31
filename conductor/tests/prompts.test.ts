@@ -180,12 +180,12 @@ describe("built-in seat prompt contracts", () => {
 		}
 	});
 
-	test("conflict_fix prompt documents lock-free express bug fast path exemption", async () => {
+	test("conflict_fix prompt requires the transaction lock only when the PR held it at the start", async () => {
 		const template = await loadPromptTemplate("conflict_fix", null);
 		const rendered = renderTemplate(template, SAMPLE_VARS.conflict_fix);
 
-		expect(rendered).toContain("Express `bug` fast path (lock-free)");
-		expect(rendered).toContain("If the PR carries the `bug` label");
+		expect(rendered).toContain("Without `merge-queue: preparing`: no lock is held.");
+		expect(rendered).toContain("If the lock was held when you started");
 		expect(rendered).toContain("do NOT require");
 		expect(rendered).toContain("NEVER abort");
 		expect(rendered).toContain("merge-queue: action-required");

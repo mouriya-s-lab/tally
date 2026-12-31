@@ -881,7 +881,7 @@ export async function assessTransit(
     if (missingCloses.length > 0) return { kind: "needs_transit_pr_sync", prs: missingCloses, ...headsField };
   }
 
-  const isExpressBug = hasBugLabel(root.labels) && status.repos.length <= 1;
+  const evidenceBeforeLock = status.repos.length <= 1;
 
   const openEntries: OpenPrEntry[] = [];
   for (const pr of openPrs) {
@@ -902,7 +902,7 @@ export async function assessTransit(
       if (mode === "label" && hasPreparing && hasProcessing) {
         behindBy = await d.prBehindBy(pr.ref, baseBranch, pr.headRefOid);
       } else if (
-        (mode === "direct" || (isExpressBug && mode === "label" && !hasPreparing)) &&
+        (mode === "direct" || (evidenceBeforeLock && mode === "label" && !hasPreparing)) &&
         (pr.mergeStateStatus === "DIRTY" ||
           pr.mergeStateStatus === "UNKNOWN" ||
           pr.mergeable === "CONFLICTING" ||
@@ -1005,12 +1005,12 @@ export async function assessTransit(
     return null;
   };
 
-  if (isExpressBug) {
+  if (evidenceBeforeLock) {
     if (openUncommittedPreparingPrs.length > 0) {
       return {
         kind: "needs_queue_release",
         prs: openUncommittedPreparingPrs,
-        reason: "bug 快速通道无需持有 preparing 事务锁，释放残留 preparing 锁后直通验证与快速合入",
+        reason: "单仓中转根在取锁前修绿 CI 与采证，释放残留的 preparing 锁，验收通过后再排队落盘",
         ...headsField,
       };
     }

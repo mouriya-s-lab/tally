@@ -1,4 +1,5 @@
 import { appendFile, mkdir, open, readdir, readFile } from "node:fs/promises";
+import { homedir } from "node:os";
 import { basename, join } from "node:path";
 import { parseRef, parseRepo, repoKey } from "../../../skills/gh-contract/src/contract/index.ts";
 import { type AgendaState, type Millis, type Result, SEAT_ROLES, type SeatRole } from "../domain/types.ts";
@@ -8,6 +9,8 @@ import { type AgendaEvent, historyFilePath, historyLockFilePath, readAllAgendaEv
 export { historyFilePath };
 
 export const AGENDA_HISTORY_VERSION = 1 as const;
+
+const AGY_HOME = join(homedir(), ".gemini", "antigravity-cli");
 
 export type AgendaHistoryOutcome = "completed" | "blocked" | "awaiting_human" | "stopped";
 
@@ -74,6 +77,7 @@ export type RecordAgendaHistoryOptions = {
 	readonly knownRepos?: readonly string[];
 	readonly stopFailures?: readonly string[];
 	readonly recordedAt?: string;
+	readonly agyHome?: string;
 };
 
 export type ConductorHistoryFilter = {
@@ -438,6 +442,28 @@ function extractUsageFromEntry(obj: Readonly<Record<string, unknown>>): Extracte
 	return { input, output, cacheRead, cacheWrite, total, costUsd };
 }
 
+function extractAgyStepUsage(step: Readonly<Record<string, unknown>>): ExtractedTurnUsage | null {
+	if (typeof step.input_tokens !== "number") return null;
+	const input = nonNegInt(step.input_tokens);
+	const output = nonNegInt(step.output_tokens);
+	const cacheRead = nonNegInt(step.cache_read_tokens);
+	return { input, output, cacheRead, cacheWrite: 0, total: input + output + cacheRead, costUsd: 0 };
+}
+
+function* jsonlRecords(raw: string): Generator<Readonly<Record<string, unknown>>> {
+	for (const rawLine of raw.split("\n")) {
+		const line = rawLine.trim();
+		if (line === "") continue;
+		let parsed: unknown;
+		try {
+			parsed = JSON.parse(line);
+		} catch {
+			continue;
+		}
+		if (isRecord(parsed)) yield parsed;
+	}
+}
+
 function inferRoleFromPromptText(text: string): SeatRole | null {
 	if (text.includes("Review Seat") || text.includes("Evidence Review")) return "review";
 	if (text.includes("CI Fix Seat")) return "ci_fix";
@@ -484,7 +510,12 @@ function candidateSessionIds(filePath: string, headerSessionId: string | null): 
 	return out;
 }
 
-export async function extractAgendaTokens(dataDir: string, agendaId: string, events: readonly AgendaEvent[]): Promise<AgendaHistoryTokens> {
+export async function extractAgendaTokens(
+	dataDir: string,
+	agendaId: string,
+	events: readonly AgendaEvent[],
+	agyHome: string = AGY_HOME,
+): Promise<AgendaHistoryTokens> {
 	const seatRoleBySeatId = new Map<string, SeatRole>();
 	const seatRoleBySessionId = new Map<string, SeatRole>();
 	const launchedByRole = new Map<SeatRole, number>();
@@ -531,6 +562,16 @@ export async function extractAgendaTokens(dataDir: string, agendaId: string, eve
 		return cur;
 	};
 
+	const addTurn = (usage: ExtractedTurnUsage): void => {
+		turns += 1;
+		inputTokens += usage.input;
+		outputTokens += usage.output;
+		cacheReadTokens += usage.cacheRead;
+		cacheWriteTokens += usage.cacheWrite;
+		totalTokens += usage.total;
+		costUsd += usage.costUsd;
+	};
+
 	for (const filePath of files) {
 		const raw = await readFile(filePath, "utf8").catch(() => null);
 		if (raw === null) continue;
@@ -541,17 +582,7 @@ export async function extractAgendaTokens(dataDir: string, agendaId: string, eve
 		let fileTotalTokens = 0;
 		let fileCostUsd = 0;
 
-		for (const rawLine of raw.split("\n")) {
-			const line = rawLine.trim();
-			if (line === "") continue;
-			let parsed: unknown;
-			try {
-				parsed = JSON.parse(line);
-			} catch {
-				continue;
-			}
-			if (!isRecord(parsed)) continue;
-
+		for (const parsed of jsonlRecords(raw)) {
 			if (parsed.type === "session") {
 				if (typeof parsed.id === "string" && parsed.id !== "") headerSessionId = parsed.id;
 				if (isSeatRole(parsed.seatRole)) headerRole = parsed.seatRole;
@@ -570,13 +601,7 @@ export async function extractAgendaTokens(dataDir: string, agendaId: string, eve
 
 			const usage = extractUsageFromEntry(parsed);
 			if (usage !== null) {
-				turns += 1;
-				inputTokens += usage.input;
-				outputTokens += usage.output;
-				cacheReadTokens += usage.cacheRead;
-				cacheWriteTokens += usage.cacheWrite;
-				totalTokens += usage.total;
-				costUsd += usage.costUsd;
+				addTurn(usage);
 				fileTurns += 1;
 				fileTotalTokens += usage.total;
 				fileCostUsd += usage.costUsd;
@@ -601,6 +626,20 @@ export async function extractAgendaTokens(dataDir: string, agendaId: string, eve
 			agg.turns += fileTurns;
 			agg.totalTokens += fileTotalTokens;
 			agg.costUsd += fileCostUsd;
+		}
+	}
+
+	for (const [sessionId, role] of seatRoleBySessionId) {
+		const transcript = join(agyHome, "brain", sessionId, ".system_generated", "logs", "transcript.jsonl");
+		const raw = await readFile(transcript, "utf8").catch(() => null);
+		if (raw === null) continue;
+		const agg = ensureRole(role);
+		for (const step of jsonlRecords(raw)) {
+			const usage = extractAgyStepUsage(step);
+			if (usage === null) continue;
+			addTurn(usage);
+			agg.turns += 1;
+			agg.totalTokens += usage.total;
 		}
 	}
 
@@ -638,7 +677,7 @@ export async function buildAgendaHistoryRecord(options: RecordAgendaHistoryOptio
 	const { dataDir, state, outcome, reason, finishedAt, knownRepos, stopFailures = [] } = options;
 	const events = await readAllAgendaEvents(dataDir, state.agendaId);
 	const durationsMs = computeDurationsFromEvents(events, finishedAt);
-	const tokens = await extractAgendaTokens(dataDir, state.agendaId, events);
+	const tokens = await extractAgendaTokens(dataDir, state.agendaId, events, options.agyHome);
 	const reviewCycles = Object.values(state.items).reduce((sum, item) => sum + nonNegInt(item.reviewCycles), 0);
 
 	return {

@@ -574,6 +574,80 @@ describe("conductor history ledger & stats", () => {
 		expect(tokens.byRole.conflict_fix).toEqual({ seatRuns: 1, turns: 0, totalTokens: 0, costUsd: 0 });
 	});
 
+	test("archived tokens include agy conversations once each, alongside omp sessions", async () => {
+		const dir = join(root, "agy-tokens");
+		const dataDir = join(dir, "data");
+		const agyHome = join(dir, "agy");
+		const agendaId = "acme__app__41";
+		const state = initPendingAgenda(agendaId, "acme/app#41", 1_000);
+		const ompDir = sessionAgendaDir(dataDir, agendaId);
+		mkdirSync(ompDir, { recursive: true });
+		writeFileSync(
+			join(ompDir, "2026-12-20_omp-sess.jsonl"),
+			`${JSON.stringify({ type: "session", id: "omp-sess" })}\n${JSON.stringify({
+				type: "message",
+				message: {
+					role: "assistant",
+					usage: { input: 10, output: 5, cacheRead: 100, cacheWrite: 20, totalTokens: 135, cost: { total: 0.02 } },
+				},
+			})}\n`,
+		);
+		const writeAgy = (sessionId: string, lines: readonly string[]): void => {
+			const logs = join(agyHome, "brain", sessionId, ".system_generated", "logs");
+			mkdirSync(logs, { recursive: true });
+			writeFileSync(join(logs, "transcript.jsonl"), lines.join("\n"));
+		};
+		const step = (step_index: number, input_tokens: number, cache_read_tokens: number, output_tokens: number): string =>
+			JSON.stringify({ step_index, source: "MODEL", type: "PLANNER_RESPONSE", input_tokens, cache_read_tokens, output_tokens });
+		writeAgy("agy-deliver", [
+			JSON.stringify({ step_index: 0, source: "USER_EXPLICIT", type: "USER_INPUT", content: "Deliver Seat" }),
+			step(1, 40_000, 0, 400),
+			JSON.stringify({ step_index: 2, source: "MODEL", type: "GENERIC", content: "tool output" }),
+			step(3, 2_000, 40_000, 600),
+			'{"step_index":4,"input_tok',
+		]);
+		writeAgy("agy-accept", [step(1, 1_000, 0, 100)]);
+		writeAgy("not-this-tree", [step(1, 9_000_000, 0, 1)]);
+
+		const launched = (role: string, via: string, seatId: string, sessionId: string): AgendaEvent => ({
+			at: "2026-12-20T00:00:00Z",
+			kind: "seat_launched",
+			detail: `${role} via ${via}`,
+			data: { seatId, role, sessionId },
+		});
+		mkdirSync(agendaDir(dataDir, agendaId), { recursive: true });
+		writeFileSync(
+			join(agendaDir(dataDir, agendaId), "events.jsonl"),
+			`${[
+				launched("deliver", "agy", "seat-1", "agy-deliver"),
+				launched("review", "omp:tally", "seat-2", "omp-sess"),
+				launched("deliver", "agy", "seat-3", "agy-deliver"),
+				launched("acceptance", "agy", "seat-4", "agy-accept"),
+				launched("env_prep", "agy", "seat-5", "agy-transcript-gone"),
+			]
+				.map((event) => JSON.stringify(event))
+				.join("\n")}\n`,
+		);
+
+		const { tokens } = await recordAgendaHistory({ dataDir, agyHome, state, outcome: "completed", reason: null, finishedAt: 2_000 });
+		expect(tokens).toEqual({
+			seatRuns: 5,
+			turns: 4,
+			inputTokens: 43_010,
+			outputTokens: 1_105,
+			cacheReadTokens: 40_100,
+			cacheWriteTokens: 20,
+			totalTokens: 84_235,
+			costUsd: 0.02,
+			byRole: {
+				deliver: { seatRuns: 2, turns: 2, totalTokens: 83_000, costUsd: 0 },
+				review: { seatRuns: 1, turns: 1, totalTokens: 135, costUsd: 0.02 },
+				env_prep: { seatRuns: 1, turns: 0, totalTokens: 0, costUsd: 0 },
+				acceptance: { seatRuns: 1, turns: 1, totalTokens: 1_100, costUsd: 0 },
+			},
+		});
+	});
+
 	test("tally-conductor stats CLI supports --since, --repo, --config, --json, text summary, and preserves existing commands", () => {
 		const dir = join(root, "cli-stats");
 		const dataDir = join(dir, "data");

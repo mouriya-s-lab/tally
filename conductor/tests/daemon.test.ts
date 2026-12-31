@@ -61,6 +61,7 @@ import {
 	prSnap,
 	ref,
 	repo,
+	saveArranged,
 	standaloneGraph,
 	treeGraph,
 	withOmp,
@@ -1390,6 +1391,7 @@ describe("agenda daemon with real git, store, seat host and an omp rpc peer", ()
 		});
 		const fastPolicy: ConductorPolicy = { ...policy, recomputeIntervalSeconds: 0.05 };
 		const events: AgendaEvent[] = [];
+		await saveArranged(r.dataDir, bodyGraph);
 		const res = await runAgendaDaemon({
 			rootRef: specWithBody.ref,
 			dataDir: r.dataDir,
@@ -1927,6 +1929,7 @@ describe("continued conversations", () => {
 			dispose: async () => {},
 		};
 		const pr = prSnap(12);
+		await saveArranged(r.dataDir, graph);
 		const res = await runAgendaDaemon({
 			rootRef: spec.ref,
 			dataDir: r.dataDir,
@@ -5546,6 +5549,7 @@ for await (const chunk of Bun.stdin.stream()) {
 			cancelAll: async () => {},
 			dispose: async () => {},
 		});
+		await saveArranged(r.dataDir, tree);
 		const running = runAgendaDaemon({
 			rootRef: tree.root,
 			dataDir: r.dataDir,
@@ -5874,6 +5878,7 @@ for await (const chunk of Bun.stdin.stream()) {
 			},
 			assessTransit: async () => ({ kind: "closed" }),
 		});
+		await saveArranged(rReserve.dataDir, rGraph);
 		const rRes = await runAgendaDaemon({
 			rootRef: rGraph.root,
 			dataDir: rReserve.dataDir,

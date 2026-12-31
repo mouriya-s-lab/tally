@@ -21,7 +21,7 @@ import {
 } from "../src/runtime/history.ts";
 import { enqueuePoolEntry } from "../src/runtime/pool.ts";
 import { type AgendaEvent, agendaDir, agendaIdForRef, saveAgendaState, sessionAgendaDir, worktreeAgendaDir } from "../src/runtime/store.ts";
-import { answersNotices, contract, node, prSnap, ref, standaloneGraph } from "./fixtures.ts";
+import { answersNotices, contract, node, prSnap, ref, saveArranged, standaloneGraph } from "./fixtures.ts";
 
 setDefaultTimeout(60_000);
 
@@ -220,6 +220,7 @@ describe("conductor history ledger & stats", () => {
 			},
 		});
 
+		await saveArranged(dataDir, g);
 		const res = await runAgendaDaemon({
 			rootRef: issueRef,
 			dataDir,
@@ -397,6 +398,7 @@ describe("conductor history ledger & stats", () => {
 			async cancelAll() {},
 			async dispose() {},
 		};
+		await saveArranged(dataDir, stopGraph);
 		const stopRes = await runAgendaDaemon({
 			rootRef: stopRef,
 			dataDir,

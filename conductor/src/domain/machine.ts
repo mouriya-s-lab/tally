@@ -8,7 +8,18 @@ import {
 	type TransitAssessment,
 } from "../../../skills/gh-contract/src/contract/index.ts";
 import { harnessOf } from "../harness/index.ts";
-import { currentStep, dropNotices, EMPTY_ORDER, inSequence, isParked, isSettled, recordWaits, reopenWaits, waitingIssue } from "./order.ts";
+import {
+	awaitsArrangement,
+	currentStep,
+	dropNotices,
+	EMPTY_ORDER,
+	inSequence,
+	isParked,
+	isSettled,
+	recordWaits,
+	reopenWaits,
+	waitingIssue,
+} from "./order.ts";
 import { parseResourceSpec } from "./resources.ts";
 import { addStuck, clearStuck, leadTakesOver, STUCK_BEFORE_TAKEOVER, stepOf, stuckCount, takeoverFailed } from "./takeover.ts";
 import {
@@ -1240,6 +1251,7 @@ export function planEffects(
 		const mark = stageMark(item.stage, item.prHead);
 		switch (item.stage.kind) {
 			case "implementing":
+				if (item.prRef === null && item.unpublished === undefined && awaitsArrangement(state)) break;
 				effects.push({
 					kind: "launch_seat",
 					targetKey: item.key,

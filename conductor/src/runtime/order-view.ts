@@ -128,7 +128,7 @@ export function describeWaits(reports: readonly WaitReport[]): string {
 function describeNotice(rootKey: string, notice: LeadNotice, reports: readonly WaitReport[]): string {
 	switch (notice.kind) {
 		case "arrange":
-			return "这棵树刚开始，请提交 issue 的先后顺序与等待关系。";
+			return "这棵树刚开始。请确认每个 issue 的做法已经确定，并提交先后顺序与等待关系；在你交接之前，还没有 PR 的 issue 不会开工。";
 		case "must_wait": {
 			const waits = notice.waits.map(({ issue, on, step }) => {
 				const report = reports.find((candidate) => sameKey(candidate.issue, issue) && sameKey(candidate.waitsFor, on));

@@ -13,7 +13,7 @@ import type { TallyContractPort } from "../src/ports/tally-contract.ts";
 import { runAgendaDaemon } from "../src/runtime/daemon.ts";
 import { enqueuePoolEntry, loadPoolState } from "../src/runtime/pool.ts";
 import { type AgendaEvent, acquireAgendaLock, agendaDir, agendaIdForRef, saveAgendaState } from "../src/runtime/store.ts";
-import { check, child, contract, issueData, node, parked, prSnap, ref, standaloneGraph, treeGraph } from "./fixtures.ts";
+import { check, child, contract, issueData, node, parked, prSnap, ref, saveArranged, standaloneGraph, treeGraph } from "./fixtures.ts";
 
 setDefaultTimeout(20_000);
 
@@ -113,6 +113,7 @@ describe("the lead solves what the seats cannot", () => {
 			delivered = true;
 			return handedOff;
 		};
+		await saveArranged(join(root, "escalated"), graph);
 		const result = await run(
 			"escalated",
 			contract({
@@ -149,6 +150,7 @@ describe("the lead solves what the seats cannot", () => {
 			delivered = true;
 			return handedOff;
 		};
+		await saveArranged(join(root, "takeover"), graph);
 		const result = await run(
 			"takeover",
 			contract({
@@ -195,6 +197,7 @@ describe("the lead solves what the seats cannot", () => {
 			delivered = true;
 			return handedOff;
 		};
+		await saveArranged(join(root, "takeover-fails"), graph);
 		const result = await run(
 			"takeover-fails",
 			contract({
@@ -323,6 +326,89 @@ describe("the lead solves what the seats cannot", () => {
 	});
 });
 
+describe("the lead settles the approach before an issue starts", () => {
+	test("a single issue is not started while the lead decides or after it crashed, and its seat then gets the body the lead wrote", async () => {
+		const roles: string[] = [];
+		const bodies: string[] = [];
+		let body = "keep the setting somewhere";
+		let delivered = false;
+		const seat: Seat = async (req) => {
+			roles.push(req.role);
+			if (req.role === "lead") {
+				expect(await req.brief("/lead", {})).toContain("请确认每个 issue 的做法已经确定");
+				await Bun.sleep(100);
+				expect(roles).not.toContain("deliver");
+				if (roles.length === 1) return escalated("process exited");
+				body = "keep the setting in the project table";
+				return handedOff;
+			}
+			bodies.push(await req.brief("/deliver", {}));
+			delivered = true;
+			return handedOff;
+		};
+		const result = await run(
+			"approach",
+			contract({
+				loadGraph: async () => standaloneGraph(node(7, { body })),
+				assessItem: async () => (delivered ? merged : { kind: "needs_implementation", pr: null, reason: "no PR" }),
+				assessTransit: async () => ({ kind: "closed" }),
+			}),
+			host(seat),
+		);
+		expect(result.state.status).toBe("completed");
+		expect(roles).toEqual(["lead", "lead", "deliver"]);
+		expect(bodies[0]).toContain("keep the setting in the project table");
+	});
+
+	test("no seat starts from the old body when the issues cannot be read right after the lead handed off", async () => {
+		const bodies: string[] = [];
+		let edited = false;
+		let failed = false;
+		const result = await run(
+			"approach-unreadable",
+			contract({
+				loadGraph: async () => {
+					if (edited && !failed) {
+						failed = true;
+						throw new Error("gh: HTTP 502 Bad Gateway");
+					}
+					return standaloneGraph(node(7, { body: edited ? "new body" : "old body" }));
+				},
+				assessItem: async () => (bodies.length > 0 ? merged : { kind: "needs_implementation", pr: null, reason: "no PR" }),
+				assessTransit: async () => ({ kind: "closed" }),
+			}),
+			host(async (req) => {
+				const brief = await req.brief("/seat", {});
+				if (req.role === "lead") edited = true;
+				else bodies.push(brief);
+				return handedOff;
+			}),
+		);
+		expect(result.state.status).toBe("completed");
+		expect(failed).toBe(true);
+		expect(bodies).toHaveLength(1);
+		expect(bodies[0]).toContain("new body");
+	});
+
+	test("a single issue that already has a PR goes on without a lead round", async () => {
+		const roles: string[] = [];
+		const result = await run(
+			"approach-has-pr",
+			contract({
+				loadGraph: async () => graph,
+				assessItem: async () => (roles.length > 0 ? merged : { kind: "needs_implementation", pr: prSnap(12), reason: "fix the review" }),
+				assessTransit: async () => ({ kind: "closed" }),
+			}),
+			host(async (req) => {
+				roles.push(req.role);
+				return handedOff;
+			}),
+		);
+		expect(result.state.status).toBe("completed");
+		expect(roles).toEqual(["deliver"]);
+	});
+});
+
 describe("waiting for other trees", () => {
 	const upstream = ref(90);
 	const waiting = node(7, { dependsOn: [upstream] });
@@ -398,7 +484,9 @@ describe("waiting for other trees", () => {
 				loadGraph: async () => tree,
 				getIssue: async (r) => issueData(r, { labels: [] }),
 				assessItem: async (item) =>
-					delivered.has(refKey(item.ref)) ? merged : { kind: "needs_implementation", pr: null, reason: "no PR" },
+					delivered.has(refKey(item.ref))
+						? merged
+						: { kind: "needs_implementation", pr: item.key === "acme/app#2" ? prSnap(12) : null, reason: "unfinished" },
 			}),
 			host(seat),
 			tree.root,
@@ -466,6 +554,7 @@ describe("waiting for other trees", () => {
 			return told.length === 1 ? escalated("process exited") : handedOff;
 		};
 		const port = contract({ loadGraph: async () => standaloneGraph(waiting), assessItem: async () => merged });
+		await saveArranged(join(root, "notice-once"), standaloneGraph(waiting));
 		const first = await run("notice-once", port, host(seat));
 		expect(first.state.status).toBe("waiting_external_deps");
 		expect(told).toEqual([["n1"], ["n1"]]);
@@ -501,6 +590,7 @@ describe("waiting for other trees", () => {
 					? { kind: "closed" }
 					: { kind: "needs_evidence", target: spec.ref, reasons: ["none"], nextActions: [], check: check(false) },
 		});
+		await saveArranged(join(root, "two-prerequisites"), standaloneGraph(both));
 		await run("two-prerequisites", port, host(seat));
 		expect(kinds).toEqual(["must_wait"]);
 		closed.add("acme/app#90");
@@ -849,6 +939,7 @@ describe("waiting for other trees", () => {
 	});
 
 	test("a parked tree whose lead keeps failing gives its slot back until the next round is due and keeps the notice", async () => {
+		await saveArranged(join(root, "lead-backoff"), standaloneGraph(waiting));
 		const { seat, roles } = seatsWith(async () => escalated("gateway down"));
 		const result = await pausedIfStuck(
 			run("lead-backoff", contract({ loadGraph: async () => standaloneGraph(waiting), assessItem: async () => merged }), host(seat)),

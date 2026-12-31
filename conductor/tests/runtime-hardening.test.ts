@@ -53,7 +53,17 @@ import {
 	tryClaimOrDeferResources,
 } from "../src/runtime/pool.ts";
 import { type AgendaEvent, acquireAgendaLock, agendaIdForRef, loadAgendaState, saveAgendaState } from "../src/runtime/store.ts";
-import { answersNotices, check, gateway, issueData, contract as makeContractPort, pauseAtProblem, prSnap, withOmp } from "./fixtures.ts";
+import {
+	answersNotices,
+	check,
+	gateway,
+	issueData,
+	contract as makeContractPort,
+	pauseAtProblem,
+	prSnap,
+	saveArranged,
+	withOmp,
+} from "./fixtures.ts";
 
 const rootTmp = mkdtempSync(join(tmpdir(), "tally-runtime-hardening-"));
 afterAll(() => {
@@ -1880,6 +1890,7 @@ for await (const chunk of Bun.stdin.stream()) {
 			assessTransit: async () => ({ kind: "closed" }),
 		});
 
+		await saveArranged(dataDir, graph);
 		const res = await runAgendaDaemon({
 			rootRef: graph.root,
 			dataDir,
@@ -2410,7 +2421,7 @@ describe("workspace .tally/conductor.yml config, host-key rejection, and precede
 					};
 				},
 			}),
-			seatHost: makeHost(firstSeats, "submit"),
+			seatHost: answersNotices(makeHost(firstSeats, "submit")),
 			log: () => {},
 			onEvent: pauseAtProblem,
 		});
@@ -2638,6 +2649,7 @@ describe("workspace .tally/conductor.yml config, host-key rejection, and precede
 		};
 		let childSeatLaunches = 0;
 		const childEvents: AgendaEvent[] = [];
+		await saveArranged(childDataDir, childTreeGraph);
 		const childRes = await runAgendaDaemon({
 			rootRef,
 			dataDir: childDataDir,

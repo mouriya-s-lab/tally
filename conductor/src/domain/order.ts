@@ -379,6 +379,16 @@ export function askForOrder(state: AgendaState, now: Millis): AgendaState {
 	return { ...state, order: withNotices(state.order, [{ kind: "arrange" }], now) };
 }
 
+export function awaitsArrangement(state: AgendaState): boolean {
+	return state.order.notices.some((notice) => notice.kind === "arrange");
+}
+
+export function dropNeedlessArrangement(state: AgendaState): AgendaState {
+	const [only, ...others] = Object.values(state.items);
+	if (only === undefined || others.length > 0 || (only.prRef === null && !isSettled(only)) || !awaitsArrangement(state)) return state;
+	return { ...state, order: { ...state.order, notices: state.order.notices.filter((notice) => notice.kind !== "arrange") } };
+}
+
 export function dropNotices(state: AgendaState, seen: readonly string[]): AgendaState {
 	if (seen.length === 0) return state;
 	return { ...state, order: { ...state.order, notices: state.order.notices.filter((notice) => !seen.includes(notice.id)) } };

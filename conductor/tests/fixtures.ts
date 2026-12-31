@@ -10,6 +10,7 @@ import {
 	type TallyNodeSpec,
 	treeBranch,
 } from "../../skills/gh-contract/src/contract/index.ts";
+import { initAgenda } from "../src/domain/machine.ts";
 import { applyHolds, dropNotices, recordWaits, refreshOrder } from "../src/domain/order.ts";
 import type { ActiveSeat, AgendaState, GatewayConfig, SeatConversation } from "../src/domain/types.ts";
 import { HARNESSES } from "../src/harness/index.ts";
@@ -17,7 +18,7 @@ import { createOmpStrategy } from "../src/harness/omp.ts";
 import type { HarnessTable } from "../src/harness/strategy.ts";
 import type { SeatHost } from "../src/ports/seat-host.ts";
 import type { TallyContractPort } from "../src/ports/tally-contract.ts";
-import type { AgendaEvent } from "../src/runtime/store.ts";
+import { type AgendaEvent, agendaIdForRef, saveAgendaState } from "../src/runtime/store.ts";
 import { configDirEnv, dropProviderKeys, removeAtExit, startFakeGateway, writeOmpProfile } from "./fake-gateway.ts";
 
 export const repo = { owner: "acme", name: "app" };
@@ -242,6 +243,9 @@ export function parked(state: AgendaState, keys: readonly string[], now: number,
 	);
 	return { ...applyHolds(quiet, new Set(), new Set(), now), status: "waiting_external_deps", updatedAt: now };
 }
+
+export const saveArranged = (dataDir: string, graph: TallyGraph): Promise<void> =>
+	saveAgendaState(dataDir, initAgenda(agendaIdForRef(graph.root), graph, 1));
 
 export function answersNotices(inner: SeatHost): SeatHost {
 	return {

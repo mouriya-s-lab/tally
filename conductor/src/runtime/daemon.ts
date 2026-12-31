@@ -71,8 +71,10 @@ import {
 	applyHolds,
 	applyOrder,
 	askForOrder,
+	awaitsArrangement,
 	childPrerequisites,
 	declareWaits,
+	dropNeedlessArrangement,
 	externalWaits,
 	isAttended,
 	isSettled,
@@ -3334,7 +3336,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 				declaredWaits(loadedGraph, loadedGraph.nodes, loadedGraph.rootDependsOn ?? []),
 				treeKeys,
 			);
-			if (prevItemKeys.size === 0 && itemNodes(loadedGraph).filter((node) => node.state === "OPEN").length > 1) {
+			if (prevItemKeys.size === 0 && itemNodes(loadedGraph).some((node) => node.state === "OPEN")) {
 				next = askForOrder(next, now());
 			}
 			const syncedItems = { ...next.items };
@@ -3585,8 +3587,10 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 				const drained = results.splice(0);
 				for (const result of drained) {
 					const effectiveResult = normalizeEffectResult(result);
+					const arranging = awaitsArrangement(s);
 					s = applyResult(s, effectiveResult, now());
 					if (result.targetKey === s.lead.key) {
+						if (arranging && !awaitsArrangement(s)) graphUnverified = true;
 						seatFiledIssue.delete(result.targetKey);
 						reloadGraphNextTick = true;
 						triggerWake();
@@ -3919,7 +3923,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 					}
 				}
 
-				s = heldNow({ ...s, items });
+				s = dropNeedlessArrangement(heldNow({ ...s, items }));
 
 				const unmerged = unsettledItems(s);
 				if (unmerged.length > 0) {

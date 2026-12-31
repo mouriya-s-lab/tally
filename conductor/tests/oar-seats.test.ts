@@ -13,7 +13,6 @@ import type { WorktreeSpec } from "../src/ports/worktrees.ts";
 import { DUMMY_GATEWAY_TOKEN } from "./fake-gateway.ts";
 import { type SeatModel, startSeatModel } from "./mock-responses.ts";
 import {
-	callTool,
 	conversationOf,
 	createRig,
 	type Finished,
@@ -53,23 +52,13 @@ describe("seats with kept folders", () => {
 		const r = rig("env");
 		const s = script(async (turn) => {
 			if (s.inputs.length > 1) return submit(turn);
-			await callTool(turn.options, "tally_acquire_resource", { resources: ["testbed:acceptance"], reason: "needed" });
 			turn.exit(1);
 		});
 		const host = r.host({ agy: createAgyStrategy({ runtime: s.runtime }) });
-		const finished = await runSeat(
-			host,
-			request(r, {
-				env: { APP_ENV: "staging" },
-				onAcquireResource: async () => ({ ok: true, value: { kind: "granted", message: "ok", heldResources: ["testbed"] } }),
-			}),
-		);
+		const finished = await runSeat(host, request(r, { env: { APP_ENV: "staging" } }));
 		await host.dispose();
 		const common = { APP_ENV: "staging", TALLY_SEAT_ID: finished.seat.seatId, TALLY_AGENDA_ROOT: "acme/app#7" };
-		expect(s.opened.map((o) => o.env)).toEqual([
-			{ ...common, TALLY_HELD_RESOURCES: "" },
-			{ ...common, TALLY_HELD_RESOURCES: "testbed" },
-		]);
+		expect(s.opened.map((o) => o.env)).toEqual([common, common]);
 		expect(s.opened[1]?.resume).toBe(finished.outcome.sessionId ?? "");
 		expect(finished.outcome.kind).toBe("handed_off");
 	});
@@ -293,8 +282,8 @@ describe("seats with kept folders", () => {
 		const back = await runSeat(host, request(r, { priorConversation: conversationOf(first) }));
 		await host.dispose();
 		expect(between.outcome.kind).toBe("handed_off");
-		expect(between.seat.folder).toBe(join(r.dataDir, "worktrees", "acme__app__7", between.seat.seatId));
-		expect(existsSync(between.seat.folder)).toBe(false);
+		expect(between.seat.folder).toBe(join(keptSeatsAgendaDir(r.dataDir, "acme__app__7"), between.seat.seatId));
+		expect(existsSync(between.seat.folder)).toBe(true);
 		expect(back.seat.worktree).toBe(first.seat.worktree);
 		expect(back.outcome.sessionId).toBe(first.outcome.sessionId);
 		expect(git(r.remote, "show", "tally/acme-app-7:draft.txt")).toBe("draft");
@@ -375,7 +364,7 @@ function filesHolding(dir: string, text: string): readonly string[] {
 
 describe.skipIf(dimBin === null)("dim seats on the installed dim with a local model in place of the gateway", () => {
 	const socketOf = (r: Rig, folderId: string): string => join(dimHomePath(r.dataDir, "acme__app__7", folderId), "rust", "daemon.sock");
-	const probe = `printf 'seat=%s app=%s held=%s token=%s' "$TALLY_SEAT_ID" "$APP_ENV" "$TALLY_HELD_RESOURCES" "\${TALLY_GATEWAY_TOKEN:-unset}"`;
+	const probe = `printf 'seat=%s app=%s token=%s' "$TALLY_SEAT_ID" "$APP_ENV" "\${TALLY_GATEWAY_TOKEN:-unset}"`;
 
 	test("shell commands see this seat's environment and not the token, the request carries low effort, and a resumed seat sees new values", async () => {
 		const r = rig("dim-env");
@@ -398,13 +387,13 @@ describe.skipIf(dimBin === null)("dim seats on the installed dim with a local mo
 				{ kind: "openai-responses", baseUrl: `${gateway.url}/v1`, models: [{ contextWindow: 1_000_000, config: { maxTokens: 32_000 } }] },
 			],
 		});
-		const second = await seatWithShell({ env: { APP_ENV: "two" }, heldResources: ["testbed"], priorConversation: conversationOf(first) });
+		const second = await seatWithShell({ env: { APP_ENV: "two" }, priorConversation: conversationOf(first) });
 		await host.dispose();
 
 		expect(second.outcome.sessionId).toBe(first.outcome.sessionId);
 		expect(second.seat.worktree).toBe(first.seat.worktree);
-		expect(seen[0]).toContain(`seat=${first.seat.seatId} app=one held= token=unset`);
-		expect(seen[1]).toContain(`seat=${second.seat.seatId} app=two held=testbed token=unset`);
+		expect(seen[0]).toContain(`seat=${first.seat.seatId} app=one token=unset`);
+		expect(seen[1]).toContain(`seat=${second.seat.seatId} app=two token=unset`);
 		expect(new Set(model.efforts())).toEqual(new Set(["low"]));
 		expect(model.lastInput()).toContain("THE BRIEF");
 		expect(filesHolding(r.dataDir, DUMMY_GATEWAY_TOKEN)).toEqual([]);

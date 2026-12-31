@@ -143,7 +143,6 @@ describe("launcher", () => {
 					spawned.push(opts.reference);
 					return { kind: "started", pid: process.pid, logPath: "/tmp/w.log" };
 				},
-				pause: async () => {},
 				fallbackIntervalMs: 60_000,
 				pidWatchIntervalMs: 50,
 				debounceMs: 10,

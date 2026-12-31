@@ -114,7 +114,6 @@ describe("shared notes", () => {
 			spawn: async () => {
 				throw new Error("nothing should start");
 			},
-			pause: async () => {},
 		});
 		expect(result.ok).toBe(true);
 		expect(posted).toHaveLength(1);

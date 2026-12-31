@@ -439,7 +439,6 @@ describe("serveLauncher resident alert monitor", () => {
 			pool: {
 				isIssueClosed: async () => false,
 				spawn: async () => ({ kind: "started", pid: process.pid, logPath: "/tmp/p.log" }),
-				pause: async () => {},
 				fallbackIntervalMs: 60_000,
 				pidWatchIntervalMs: 60_000,
 				debounceMs: 10,
@@ -462,11 +461,6 @@ describe("serveLauncher resident alert monitor", () => {
 				target: "acme/app#2",
 				detail: "LIVE wait stall on waiting_ci",
 			});
-			await appendAgendaEvent(dataDir, "acme__app__2", {
-				kind: "resource_hold_warning",
-				target: "acme/app#2",
-				detail: "LIVE resource hold exceeded threshold",
-			});
 			await appendAgendaEvent(dataDir, "acme__app__3", {
 				kind: "acceptance_circuit_broken",
 				target: "acme/app#3",
@@ -483,14 +477,7 @@ describe("serveLauncher resident alert monitor", () => {
 				detail: "completed normally",
 			});
 
-			const expectedEvents = new Set([
-				"dependency_cycle",
-				"lead_stuck",
-				"wait_stalled",
-				"resource_hold_warning",
-				"acceptance_circuit_broken",
-				"seat_unpublished",
-			]);
+			const expectedEvents = new Set(["dependency_cycle", "lead_stuck", "wait_stalled", "acceptance_circuit_broken", "seat_unpublished"]);
 			await waitFor(() => {
 				const seen = new Set(receiver.requests.map((r) => r.payload.event));
 				return [...expectedEvents].every((ev) => seen.has(ev));
@@ -513,7 +500,6 @@ describe("serveLauncher resident alert monitor", () => {
 			expect(cycle!.payload.targets).toContain("acme/app#11");
 
 			expect(byEvent.get("wait_stalled")?.payload.severity).toBe("warning");
-			expect(byEvent.get("resource_hold_warning")?.payload.severity).toBe("warning");
 			expect(byEvent.get("acceptance_circuit_broken")?.payload.severity).toBe("warning");
 			expect(byEvent.get("seat_unpublished")?.payload.severity).toBe("warning");
 
@@ -656,7 +642,6 @@ describe("serveLauncher resident alert monitor", () => {
 			pool: {
 				isIssueClosed: async () => false,
 				spawn: async () => ({ kind: "started", pid: process.pid, logPath: "/tmp/d.log" }),
-				pause: async () => {},
 				fallbackIntervalMs: 60_000,
 				pidWatchIntervalMs: 60_000,
 				debounceMs: 10,

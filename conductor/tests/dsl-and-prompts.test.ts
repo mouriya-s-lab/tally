@@ -5,12 +5,10 @@ import { join } from "node:path";
 import { continuableConversation, DEFAULT_POLICY, harnessForRole, parsePolicyYaml } from "../src/domain/dsl.ts";
 import { applyMetaToLaunch, launchToCliArgs, mergeAgendaLaunch, parseIssueConductorMeta } from "../src/domain/issue-meta.ts";
 import { loadPromptTemplate, renderTemplate } from "../src/domain/prompts.ts";
-import { parseResourceSpec, TRANSIT_STAGE_KINDS } from "../src/domain/resources.ts";
 import { EMPTY_LAUNCH, type HarnessSpec } from "../src/domain/types.ts";
 import { parseHarnessSpec } from "../src/harness/index.ts";
 import type { HarnessKind, HarnessSpecOf } from "../src/harness/strategy.ts";
 import { loadConductorConfig, loadWorkspaceConductorConfig } from "../src/runtime/config.ts";
-import { formatConductorMetaYaml } from "../src/runtime/daemon.ts";
 import { conversation } from "./fixtures.ts";
 
 const tempRoot = mkdtempSync("/tmp/tally-conductor-dsl-");
@@ -141,15 +139,16 @@ routing:
 		}
 	});
 
-	test("a conversation continues only for the same role, harness and repository, and never for omp", () => {
+	test("a conversation continues only for the same role, harness and repository, for every harness", () => {
 		const dim: HarnessSpec = { kind: "dim" };
 		const review = conversation("r", { harness: dim });
 		const conversations = { review, deliver: conversation("omp-session") };
 		expect(continuableConversation(conversations, "review", { ...dim, effort: "high" }, "acme/app")).toEqual(review);
 		expect(continuableConversation(conversations, "review", dim, "acme/lib")).toBeNull();
 		expect(continuableConversation(conversations, "review", { kind: "agy" }, "acme/app")).toBeNull();
+		expect(continuableConversation(conversations, "deliver", { kind: "omp", profile: "tally" }, "acme/app")).toEqual(conversations.deliver);
+		expect(continuableConversation(conversations, "deliver", { kind: "omp", profile: "other" }, "acme/app")).toBeNull();
 		expect(continuableConversation(conversations, "deliver", dim, "acme/app")).toBeNull();
-		expect(continuableConversation(conversations, "deliver", { kind: "omp", profile: "tally" }, "acme/app")).toBeNull();
 		expect(continuableConversation(conversations, "acceptance", dim, "acme/app")).toBeNull();
 	});
 
@@ -232,56 +231,19 @@ routing:
 		expect(parsePolicyYaml("seatMaxRuntimeSeconds: 3.14").ok).toBe(false);
 	});
 
-	test("parses resource specs from domain dsl including waiting_external_deps stage", () => {
-		expect(TRANSIT_STAGE_KINDS).toContain("waiting_external_deps");
-		expect(parseResourceSpec(" testbed ")).toEqual({ ok: true, value: { raw: "testbed", name: "testbed", mode: "whole" } });
-		expect(parseResourceSpec("testbed:acceptance")).toEqual({
-			ok: true,
-			value: { raw: "testbed:acceptance", name: "testbed", mode: "acceptance" },
-		});
-		expect(parseResourceSpec("testbed:transit")).toEqual({
-			ok: true,
-			value: { raw: "testbed:transit", name: "testbed", mode: "transit" },
-		});
-		expect(parseResourceSpec("testbed:waiting_external_deps")).toEqual({
-			ok: true,
-			value: { raw: "testbed:waiting_external_deps", name: "testbed", mode: "stage", stage: "waiting_external_deps" },
-		});
-		expect(parseResourceSpec("").ok).toBe(false);
-		expect(parseResourceSpec("testbed:bogus").ok).toBe(false);
-		expect(parseResourceSpec("bad tag").ok).toBe(false);
-	});
-
-	test("issue conductor meta accepts normalized resources, optional autoReplayEvidence, and explicitly rejects after", () => {
-		const body = [
-			"<!-- tally-conductor",
-			"workspace: /Users/dev/acme",
-			"resources:",
-			"  - ' testbed:acceptance '",
-			"  - gpu-node",
-			"  - testbed:acceptance",
-			"-->",
-			'<!-- tally-conductor {"resources": ["gpu-node", "ci:transit"]} -->',
-		].join("\n");
-		const parsed = parseIssueConductorMeta(body);
-		expect(parsed).toEqual({
+	test("issue conductor meta accepts optional autoReplayEvidence, and explicitly rejects after", () => {
+		const omitted = parseIssueConductorMeta("<!-- tally-conductor\nworkspace: /tmp/ws\n-->");
+		expect(omitted).toEqual({
 			ok: true,
 			value: {
-				workspace: "/Users/dev/acme",
+				workspace: "/tmp/ws",
 				repos: {},
 				env: {},
 				harness: null,
 				promptsDir: null,
-				resources: ["testbed:acceptance", "gpu-node", "ci:transit"],
 			},
 		});
-
-		const omitted = parseIssueConductorMeta("<!-- tally-conductor\nworkspace: /tmp/ws\n-->");
-		expect(omitted.ok).toBe(true);
-		if (omitted.ok) {
-			expect(omitted.value?.resources).toEqual([]);
-			expect("autoReplayEvidence" in (omitted.value ?? {})).toBe(false);
-		}
+		if (omitted.ok) expect("autoReplayEvidence" in (omitted.value ?? {})).toBe(false);
 
 		const withReplay = parseIssueConductorMeta("<!-- tally-conductor\nautoReplayEvidence: false\n-->");
 		expect(withReplay).toEqual({
@@ -292,7 +254,6 @@ routing:
 				env: {},
 				harness: null,
 				promptsDir: null,
-				resources: [],
 				autoReplayEvidence: false,
 			},
 		});
@@ -302,18 +263,9 @@ routing:
 			expect(mergeAgendaLaunch(merged, { autoReplayEvidence: true }).autoReplayEvidence).toBe(true);
 			expect("autoReplayEvidence" in mergeAgendaLaunch(EMPTY_LAUNCH, {})).toBe(false);
 		}
-		const formatted = `<!-- tally-conductor\n${formatConductorMetaYaml({ autoReplayEvidence: false, resources: ["testbed:acceptance"] })}\n-->`;
-		const roundTripped = parseIssueConductorMeta(formatted);
-		expect(roundTripped.ok).toBe(true);
-		if (roundTripped.ok) {
-			expect(roundTripped.value?.autoReplayEvidence).toBe(false);
-			expect(roundTripped.value?.resources).toEqual(["testbed:acceptance"]);
-		}
 
 		expect(parseIssueConductorMeta("<!-- tally-conductor\nautoReplayEvidence: 'no'\n-->").ok).toBe(false);
 		expect(parseIssueConductorMeta("<!-- tally-conductor\nresources: testbed:acceptance\n-->").ok).toBe(false);
-		expect(parseIssueConductorMeta("<!-- tally-conductor\nresources:\n  - 123\n-->").ok).toBe(false);
-		expect(parseIssueConductorMeta("<!-- tally-conductor\nresources:\n  - testbed:unknown\n-->").ok).toBe(false);
 
 		const rejectedAfter = parseIssueConductorMeta("<!-- tally-conductor\nafter:\n  - acme/app#459\n-->");
 		expect(rejectedAfter.ok).toBe(false);

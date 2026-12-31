@@ -1,8 +1,10 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { refKey } from "../../skills/gh-contract/src/contract/index.ts";
 import type { SeatRole } from "../src/domain/types.ts";
+import { createOmpStrategy } from "../src/harness/omp.ts";
+import { keptSeatsAgendaDir } from "../src/ports/kept-seats.ts";
 import { startConductorMcpServer } from "../src/ports/mcp-server.ts";
 import { buildOarSessionOptions } from "../src/ports/oar-host.ts";
 import { buildOmpRpcArgv, openOmpRpcSession } from "../src/ports/omp-rpc-host.ts";
@@ -30,7 +32,7 @@ function makeHandlers(calls: string[]): SeatToolHandlers {
 			return { ok: true, value: JSON.stringify({ issueKey: "acme/app#99", url: "https://github.com/acme/app/issues/99" }) };
 		},
 		async fileUpstreamIssue(input) {
-			calls.push(`fileUpstreamIssue:${input.repo.owner}/${input.repo.name}:${input.title}:[${input.resources.join(",")}]`);
+			calls.push(`fileUpstreamIssue:${input.repo.owner}/${input.repo.name}:${input.title}`);
 			return {
 				ok: true,
 				value: JSON.stringify({
@@ -52,13 +54,8 @@ function makeHandlers(calls: string[]): SeatToolHandlers {
 			return { ok: true, value: "ok" };
 		},
 		async waitUpstream(input) {
-			const resPart = input.resources !== undefined ? `:[${input.resources.join(",")}]` : "";
-			calls.push(`waitUpstream:${input.issues.map(refKey).join(",")}:${input.reason}${resPart}`);
+			calls.push(`waitUpstream:${input.issues.map(refKey).join(",")}:${input.reason}`);
 			return { ok: true, value: JSON.stringify({ ok: true }) };
-		},
-		async acquireResource(input) {
-			calls.push(`acquireResource:[${input.resources.join(",")}]:${input.reason}`);
-			return { ok: true, value: JSON.stringify({ ok: true, status: "granted", resources: input.resources }) };
 		},
 		async escalate(input) {
 			calls.push(`escalate:${input.reason}`);
@@ -149,6 +146,33 @@ describe("harness adapters", () => {
 		expect("model" in opts).toBe(false);
 		expect("effort" in opts).toBe(false);
 		expect("systemPrompt" in opts).toBe(false);
+	});
+
+	test("omp resuming a session whose file is missing reports session_gone", async () => {
+		const dataDir = join(tempRoot, "omp-missing-session");
+		const sessionDir = join(dataDir, "sessions", "agenda-missing");
+		mkdirSync(sessionDir, { recursive: true });
+		const opened = await createOmpStrategy().open(
+			{
+				dataDir,
+				agendaId: "agenda-missing",
+				seatId: "seat-missing",
+				role: "deliver",
+				folder: join(tempRoot, "missing-folder"),
+				cwd: tempRoot,
+				resume: "gone-session",
+				gateway,
+				handlers: makeHandlers([]),
+				seatEnv: () => ({}),
+				mcp: () => Promise.reject(new Error("unused")),
+				now: () => 0,
+			},
+			{ kind: "omp", profile: "tally" },
+		);
+		expect(opened).toEqual({
+			ok: false,
+			error: { kind: "session_gone", error: "omp session gone-session not found", stopFailure: null },
+		});
 	});
 
 	test("openOmpRpcSession runs in pre-prepared cwd without /wt, honors --session-dir, executes host_tool_call, and appends stderr to <seatId>.stderr.log", async () => {
@@ -349,7 +373,6 @@ process.exit(2);
 			});
 			const deliverListJson = (await deliverListRes.json()) as { result: { tools: Array<{ name: string }> } };
 			expect(deliverListJson.result.tools.map((t) => t.name)).toContain("tally_file_upstream_issue");
-			expect(deliverListJson.result.tools.map((t) => t.name)).toContain("tally_acquire_resource");
 
 			const defaultResCall = await fetch(deliverReg.url, {
 				method: "POST",
@@ -360,28 +383,12 @@ process.exit(2);
 					method: "tools/call",
 					params: {
 						name: "tally_file_upstream_issue",
-						arguments: { repo: "other/lib", title: "Default resources", body: "standalone body" },
+						arguments: { repo: "other/lib", title: "Default upstream", body: "standalone body" },
 					},
 				}),
 			});
 			const defaultResJson = (await defaultResCall.json()) as { result: { isError: boolean } };
 			expect(defaultResJson.result.isError).toBe(false);
-
-			const invalidResCall = await fetch(deliverReg.url, {
-				method: "POST",
-				headers: { "content-type": "application/json" },
-				body: JSON.stringify({
-					jsonrpc: "2.0",
-					id: 40,
-					method: "tools/call",
-					params: {
-						name: "tally_file_upstream_issue",
-						arguments: { repo: "other/lib", title: "Bad resources", body: "standalone body", resources: "testbed:acceptance" },
-					},
-				}),
-			});
-			const invalidResJson = (await invalidResCall.json()) as { result: { isError: boolean } };
-			expect(invalidResJson.result.isError).toBe(true);
 
 			const upstreamCallRes = await fetch(deliverReg.url, {
 				method: "POST",
@@ -392,7 +399,7 @@ process.exit(2);
 					method: "tools/call",
 					params: {
 						name: "tally_file_upstream_issue",
-						arguments: { repo: "other/lib", title: "Fix upstream 404", body: "standalone body", resources: ["testbed:acceptance"] },
+						arguments: { repo: "other/lib", title: "Fix upstream 404", body: "standalone body" },
 					},
 				}),
 			});
@@ -402,47 +409,7 @@ process.exit(2);
 				issueKey: "other/lib#42",
 				url: "https://github.com/other/lib/issues/42",
 			});
-
-			const acquireEmptyRes = await fetch(deliverReg.url, {
-				method: "POST",
-				headers: { "content-type": "application/json" },
-				body: JSON.stringify({
-					jsonrpc: "2.0",
-					id: 6,
-					method: "tools/call",
-					params: {
-						name: "tally_acquire_resource",
-						arguments: { resources: [], reason: "empty" },
-					},
-				}),
-			});
-			expect(((await acquireEmptyRes.json()) as { result: { isError: boolean } }).result.isError).toBe(true);
-
-			const acquireCallRes = await fetch(deliverReg.url, {
-				method: "POST",
-				headers: { "content-type": "application/json" },
-				body: JSON.stringify({
-					jsonrpc: "2.0",
-					id: 7,
-					method: "tools/call",
-					params: {
-						name: "tally_acquire_resource",
-						arguments: { resources: ["testbed:acceptance"], reason: "need live E2E" },
-					},
-				}),
-			});
-			const acquireCallJson = (await acquireCallRes.json()) as { result: { isError: boolean; content: Array<{ text: string }> } };
-			expect(acquireCallJson.result.isError).toBe(false);
-			expect(JSON.parse(acquireCallJson.result.content[0]!.text)).toEqual({
-				ok: true,
-				status: "granted",
-				resources: ["testbed:acceptance"],
-			});
-			expect(deliverCalls).toEqual([
-				"fileUpstreamIssue:other/lib:Default resources:[]",
-				"fileUpstreamIssue:other/lib:Fix upstream 404:[testbed:acceptance]",
-				"acquireResource:[testbed:acceptance]:need live E2E",
-			]);
+			expect(deliverCalls).toEqual(["fileUpstreamIssue:other/lib:Default upstream", "fileUpstreamIssue:other/lib:Fix upstream 404"]);
 		} finally {
 			await server.close();
 		}
@@ -561,7 +528,6 @@ for await (const chunk of Bun.stdin.stream()) {
 				arguments: {
 					issues: ["other/lib#7", "other/lib#7", "other/api#3"],
 					reason: "upstream bug open",
-					resources: ["testbed:acceptance", "testbed:acceptance"],
 				},
 			});
 		} else if (msg.type === "host_tool_result" && msg.id === "tc-2") {
@@ -591,7 +557,7 @@ for await (const chunk of Bun.stdin.stream()) {
 			harnesses: withOmp(fakeOmp),
 			abortGraceMs: 500,
 		});
-		const seenCalls: Array<{ readonly issues: readonly string[]; readonly reason: string; readonly resources?: readonly string[] }> = [];
+		const seenCalls: Array<{ readonly issues: readonly string[]; readonly reason: string }> = [];
 		const done = Promise.withResolvers<SeatOutcome>();
 		try {
 			const launched = await host.launch(
@@ -610,7 +576,6 @@ for await (const chunk of Bun.stdin.stream()) {
 						seenCalls.push({
 							issues: input.issues.map(refKey),
 							reason: input.reason,
-							...(input.resources !== undefined ? { resources: input.resources } : {}),
 						});
 						if (input.issues.some((r) => refKey(r) === "acme/app#1")) {
 							return { ok: false, error: "Issue acme/app#1 is inside the current tree" };
@@ -631,13 +596,12 @@ for await (const chunk of Bun.stdin.stream()) {
 						{ repo: { owner: "other", name: "api" }, number: 3 },
 					],
 					reason: "upstream bug open",
-					resources: ["testbed:acceptance"],
 				},
 				sessionId: "sess-wu",
 			});
 			expect(seenCalls).toEqual([
 				{ issues: ["acme/app#1"], reason: "closed or in-tree" },
-				{ issues: ["other/lib#7", "other/api#3"], reason: "upstream bug open", resources: ["testbed:acceptance"] },
+				{ issues: ["other/lib#7", "other/api#3"], reason: "upstream bug open" },
 			]);
 			const trace = JSON.parse(readFileSync(tracePath, "utf8")) as Array<Record<string, unknown>>;
 			expect(trace).toEqual([{ id: "tc-1", isError: true }, { id: "tc-2", isError: false }, { aborted: true }]);
@@ -778,7 +742,7 @@ for await (const chunk of Bun.stdin.stream()) {
 				id: "tc-1",
 				toolCallId: "c1",
 				toolName: "tally_file_upstream_issue",
-				arguments: { repo: "other/lib", title: "Fix upstream 404", body: "standalone body", resources: ["testbed:acceptance"] },
+				arguments: { repo: "other/lib", title: "Fix upstream 404", body: "standalone body" },
 			});
 		} else if (msg.type === "host_tool_result" && msg.id === "tc-1") {
 			const text = msg.result?.content?.[0]?.text ?? "";
@@ -807,7 +771,7 @@ for await (const chunk of Bun.stdin.stream()) {
 			harnesses: withOmp(fakeOmp),
 			abortGraceMs: 500,
 		});
-		const seen: Array<{ readonly repo: string; readonly title: string; readonly body: string; readonly resources: readonly string[] }> = [];
+		const seen: Array<{ readonly repo: string; readonly title: string; readonly body: string }> = [];
 		try {
 			const wiredDone = Promise.withResolvers<SeatOutcome>();
 			const wiredLaunch = await host.launch(
@@ -825,7 +789,6 @@ for await (const chunk of Bun.stdin.stream()) {
 							repo: `${input.repo.owner}/${input.repo.name}`,
 							title: input.title,
 							body: input.body,
-							resources: input.resources,
 						});
 						return { ok: true, value: JSON.stringify({ issueKey: "other/lib#42" }) };
 					},
@@ -844,7 +807,7 @@ for await (const chunk of Bun.stdin.stream()) {
 				},
 				sessionId: "sess-fu",
 			});
-			expect(seen).toEqual([{ repo: "other/lib", title: "Fix upstream 404", body: "standalone body", resources: ["testbed:acceptance"] }]);
+			expect(seen).toEqual([{ repo: "other/lib", title: "Fix upstream 404", body: "standalone body" }]);
 
 			const absentDone = Promise.withResolvers<SeatOutcome>();
 			const absentLaunch = await host.launch(
@@ -1053,189 +1016,6 @@ for await (const chunk of Bun.stdin.stream()) {
 		}
 	});
 
-	test("seat host bridges tally_acquire_resource (granted, paused_for_resource, absent) and injects authoritative resource fence env", async () => {
-		const fakeOmp = join(tempRoot, "fake-omp-acquire-resource");
-		writeFileSync(
-			fakeOmp,
-			`#!/usr/bin/env bun
-const write = (obj: unknown) => process.stdout.write(JSON.stringify(obj) + "\\n");
-let buf = "";
-let promptId = "";
-let mode = "granted";
-const dec = new TextDecoder();
-for await (const chunk of Bun.stdin.stream()) {
-	buf += dec.decode(chunk, { stream: true });
-	for (;;) {
-		const idx = buf.indexOf("\\n");
-		if (idx === -1) break;
-		const line = buf.slice(0, idx).trim();
-		buf = buf.slice(idx + 1);
-		if (!line) continue;
-		const msg = JSON.parse(line);
-		if (msg.type === "set_host_tools") {
-			write({ id: msg.id, type: "response", command: "set_host_tools", success: true });
-		} else if (msg.type === "get_state") {
-			write({ id: msg.id, type: "response", command: "get_state", success: true, data: { sessionId: "sess-ar", sessionFile: "/tmp/ar.jsonl" } });
-		} else if (msg.type === "prompt" && typeof msg.message === "string" && msg.message.startsWith("/wt ")) {
-			const branch = msg.message.slice(4).trim();
-			const wtPath = (process.env.OMP_WORKTREE_DIR ?? "/tmp") + "/wt-ar";
-			write({ type: "command_output", text: "Moved to worktree " + wtPath + " on branch " + branch + " (started)." });
-			write({ id: msg.id, type: "response", command: "prompt", success: true, data: { agentInvoked: false } });
-		} else if (msg.type === "prompt") {
-			promptId = msg.id;
-			mode = String(msg.message);
-			write({ id: msg.id, type: "response", command: "prompt", success: true });
-			write({
-				type: "host_tool_call",
-				id: "tc-1",
-				toolCallId: "c1",
-				toolName: "tally_acquire_resource",
-				arguments: { resources: ["testbed:acceptance"], reason: "need live testbed" },
-			});
-		} else if (msg.type === "host_tool_result" && msg.id === "tc-1") {
-			const text = msg.result?.content?.[0]?.text ?? "";
-			const envSummary = JSON.stringify({
-				seatId: process.env.TALLY_SEAT_ID ?? null,
-				root: process.env.TALLY_AGENDA_ROOT ?? null,
-				held: process.env.TALLY_HELD_RESOURCES ?? null,
-			});
-			if (mode !== "wait") {
-				write({
-					type: "host_tool_call",
-					id: "tc-2",
-					toolCallId: "c2",
-					toolName: "tally_submit",
-					arguments: { summary: "ar:" + String(msg.isError) + ":" + text + "|env:" + envSummary },
-				});
-			}
-		} else if (msg.type === "host_tool_result" && msg.id === "tc-2") {
-			write({ type: "prompt_result", id: promptId, agentInvoked: true, status: "completed", sessionSettled: true });
-		} else if (msg.type === "abort") {
-			write({ id: msg.id, type: "response", command: "abort", success: true });
-			if (promptId !== "") {
-				write({ type: "prompt_result", id: promptId, agentInvoked: true, status: "aborted", sessionSettled: true });
-				promptId = "";
-			}
-		}
-	}
-}
-`,
-		);
-		chmodSync(fakeOmp, 0o755);
-
-		const dataDir = join(tempRoot, "seat-host-ar");
-		const host = createSeatHost({
-			dataDir,
-			worktrees: makeStubWorktrees(join(dataDir, "repo")),
-			gateway,
-			idleTimeoutMs: 5_000,
-			harnesses: withOmp(fakeOmp),
-			abortGraceMs: 500,
-		});
-		try {
-			const grantedDone = Promise.withResolvers<SeatOutcome>();
-			const grantedCalls: Array<{ readonly resources: readonly string[]; readonly reason: string }> = [];
-			const grantedLaunch = await host.launch(
-				{
-					agendaId: "agenda-ar-granted",
-					agendaRootKey: "acme/app#1",
-					targetKey: "acme/app#1",
-					role: "acceptance",
-					revision: 1,
-					harness: { kind: "omp", profile: "tally" },
-					worktreeSpec: { kind: "branch", repo: { owner: "acme", name: "app" }, targetBase: "main", branchName: "tally/ar-granted" },
-					env: { TALLY_HELD_RESOURCES: "spoofed", TALLY_SEAT_ID: "spoofed-seat" },
-					heldResources: ["testbed:acceptance"],
-					brief: () => "granted",
-					seatContext: async () => "{}",
-					onAcquireResource: async (input) => {
-						grantedCalls.push(input);
-						return { ok: true, value: { kind: "granted", message: "testbed acquired" } };
-					},
-					onVerdict: async () => ({ ok: false, error: "unused" }),
-					onRecordEvidence: async () => ({ ok: false, error: "unused" }),
-				},
-				(_seat, outcome) => grantedDone.resolve(outcome),
-			);
-			expect(grantedLaunch.ok).toBe(true);
-			const grantedOutcome = await grantedDone.promise;
-			expect(grantedOutcome.kind).toBe("handed_off");
-			if (grantedOutcome.kind === "handed_off" && grantedOutcome.handoff.kind === "submit") {
-				const [arPart, envPart] = grantedOutcome.handoff.summary.split("|env:");
-				expect(arPart).toBe(
-					'ar:false:{"ok":true,"status":"granted","resources":["testbed:acceptance"],"heldResources":["testbed:acceptance"],"message":"testbed acquired"}',
-				);
-				const envObj = JSON.parse(envPart!) as { seatId: string; root: string; held: string };
-				expect(envObj.seatId).toStartWith("seat-");
-				expect(envObj.root).toBe("acme/app#1");
-				expect(envObj.held).toBe("testbed");
-			}
-			expect(grantedCalls).toMatchObject([{ resources: ["testbed:acceptance"], reason: "need live testbed" }]);
-
-			const waitDone = Promise.withResolvers<SeatOutcome>();
-			const waitLaunch = await host.launch(
-				{
-					agendaId: "agenda-ar-wait",
-					agendaRootKey: "acme/app#2",
-					targetKey: "acme/app#2",
-					role: "acceptance",
-					revision: 1,
-					harness: { kind: "omp", profile: "tally" },
-					worktreeSpec: { kind: "branch", repo: { owner: "acme", name: "app" }, targetBase: "main", branchName: "tally/ar-wait" },
-					brief: () => "wait",
-					seatContext: async () => "{}",
-					onAcquireResource: async () => ({
-						ok: true,
-						value: { kind: "paused_for_resource", message: "testbed held by other agenda" },
-					}),
-					onVerdict: async () => ({ ok: false, error: "unused" }),
-					onRecordEvidence: async () => ({ ok: false, error: "unused" }),
-				},
-				(_seat, outcome) => waitDone.resolve(outcome),
-			);
-			expect(waitLaunch.ok).toBe(true);
-			expect(await waitDone.promise).toEqual({
-				kind: "handed_off",
-				handoff: {
-					kind: "acquire_resource_wait",
-					resources: ["testbed:acceptance"],
-					reason: "need live testbed",
-				},
-				sessionId: "sess-ar",
-			});
-
-			const absentDone = Promise.withResolvers<SeatOutcome>();
-			const absentLaunch = await host.launch(
-				{
-					agendaId: "agenda-ar-absent",
-					targetKey: "acme/app#3",
-					role: "deliver",
-					revision: 1,
-					harness: { kind: "omp", profile: "tally" },
-					worktreeSpec: { kind: "branch", repo: { owner: "acme", name: "app" }, targetBase: "main", branchName: "tally/ar-absent" },
-					env: { TALLY_HELD_RESOURCES: "testbed" },
-					brief: () => "absent",
-					seatContext: async () => "{}",
-					onVerdict: async () => ({ ok: false, error: "unused" }),
-					onRecordEvidence: async () => ({ ok: false, error: "unused" }),
-				},
-				(_seat, outcome) => absentDone.resolve(outcome),
-			);
-			expect(absentLaunch.ok).toBe(true);
-			const absentOutcome = await absentDone.promise;
-			expect(absentOutcome.kind).toBe("handed_off");
-			if (absentOutcome.kind === "handed_off" && absentOutcome.handoff.kind === "submit") {
-				const [arPart, envPart] = absentOutcome.handoff.summary.split("|env:");
-				expect(arPart).toBe("ar:true:tally_acquire_resource is not available for this seat");
-				const envObj = JSON.parse(envPart!) as { seatId: string; root: string; held: string };
-				expect(envObj.root).toBe("agenda-ar-absent");
-				expect(envObj.held).toBe("");
-			}
-		} finally {
-			await host.dispose();
-		}
-	});
-
 	test("seat host prepares seat worktree before spawning omp without /wt and writes seat stderr log under sessions/<agendaId>", async () => {
 		const fakeOmp = join(tempRoot, "fake-omp-seat-stderr");
 		writeFileSync(
@@ -1291,7 +1071,12 @@ for await (const chunk of Bun.stdin.stream()) {
 			harnesses: withOmp(fakeOmp),
 			abortGraceMs: 500,
 		});
-		const done = Promise.withResolvers<{ readonly seatId: string; readonly worktree: string; readonly outcome: SeatOutcome }>();
+		const done = Promise.withResolvers<{
+			readonly seatId: string;
+			readonly folder: string;
+			readonly worktree: string;
+			readonly outcome: SeatOutcome;
+		}>();
 		try {
 			const launched = await host.launch(
 				{
@@ -1306,7 +1091,7 @@ for await (const chunk of Bun.stdin.stream()) {
 					onVerdict: async () => ({ ok: false, error: "unused" }),
 					onRecordEvidence: async () => ({ ok: false, error: "unused" }),
 				},
-				(seat, outcome) => done.resolve({ seatId: seat.seatId, worktree: seat.worktree, outcome }),
+				(seat, outcome) => done.resolve({ seatId: seat.seatId, folder: seat.folder, worktree: seat.worktree, outcome }),
 			);
 			expect(launched.ok).toBe(true);
 			const finished = await done.promise;
@@ -1315,6 +1100,8 @@ for await (const chunk of Bun.stdin.stream()) {
 				expect(finished.outcome.handoff.summary).toContain("wt:0|cwd:");
 				expect(finished.outcome.handoff.summary).toEndWith(finished.worktree);
 			}
+			expect(finished.folder).toBe(join(keptSeatsAgendaDir(dataDir, "agenda-stderr"), finished.seatId));
+			expect(existsSync(finished.folder)).toBe(true);
 			const stderrLog = join(dataDir, "sessions", "agenda-stderr", `${finished.seatId}.stderr.log`);
 			expect(readFileSync(stderrLog, "utf8")).toContain("seat-diagnostic-stderr-line");
 		} finally {

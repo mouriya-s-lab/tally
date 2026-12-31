@@ -5,8 +5,7 @@ import type { ScriptedTurn } from "@botiverse/oar/testing";
 import { initAgenda } from "../src/domain/machine.ts";
 import { createAgyStrategy } from "../src/harness/agy.ts";
 import type { HarnessTable } from "../src/harness/strategy.ts";
-import { worktreeAgendaDir } from "../src/ports/kept-seats.ts";
-import type { AcquireResourceOutcome } from "../src/ports/seat-host.ts";
+import { keptSeatsAgendaDir } from "../src/ports/kept-seats.ts";
 import { listBranchCheckouts } from "../src/ports/worktrees.ts";
 import { haltAgenda } from "../src/runtime/cli.ts";
 import { enqueuePoolEntry, reconcilePool } from "../src/runtime/pool.ts";
@@ -52,7 +51,6 @@ const remoteBranches = (r: Rig): string => git(r.remote, "for-each-ref", "--form
 const draft = (turn: ScriptedTurn, file = "draft.txt"): void => writeFileSync(join(turn.options.cwd, file), `${file}\n`);
 
 const kept = (s: Script): Partial<HarnessTable> => ({ agy: createAgyStrategy({ runtime: s.runtime }) });
-const perSeat = (s: Script): Partial<HarnessTable> => ({ agy: { ...createAgyStrategy({ runtime: s.runtime }), seatFolder: "per_seat" } });
 
 function startConflictingRebase(r: Rig, checkout: string): void {
 	const file = "README.md";
@@ -94,7 +92,6 @@ describe("a writing seat's tools commit and push", () => {
 		const tools = {
 			tally_submit: { summary: "done" },
 			tally_wait_upstream: { issues: ["ext/lib#4"], reason: "blocked" },
-			tally_acquire_resource: { resources: ["testbed:acceptance"], reason: "needed" },
 			tally_open_pr: { title: "t", body: "b" },
 		};
 		for (const [tool, args] of Object.entries(tools)) {
@@ -121,11 +118,6 @@ describe("a writing seat's tools commit and push", () => {
 					onWaitUpstream: async () => {
 						effects.push(`wait on ${remoteBranches(r)}`);
 						return { ok: true, value: undefined };
-					},
-					onAcquireResource: async ({ mayPause }): Promise<{ readonly ok: true; readonly value: AcquireResourceOutcome }> => {
-						if (!mayPause) return { ok: true, value: { kind: "would_pause" } };
-						effects.push(`pause on ${remoteBranches(r)}`);
-						return { ok: true, value: { kind: "paused_for_resource", message: "held" } };
 					},
 				}),
 			);
@@ -182,7 +174,7 @@ describe("work left by a writing seat that ended without publishing it", () => {
 			worked.resolve();
 			await new Promise<void>(() => {});
 		});
-		const paused = r.host(perSeat(waiting));
+		const paused = r.host(kept(waiting));
 		const aborted = runSeat(paused, request(r));
 		await worked.promise;
 		await paused.cancelAll("pausing");
@@ -190,7 +182,7 @@ describe("work left by a writing seat that ended without publishing it", () => {
 		expect(pausedEnd.outcome).toMatchObject({ kind: "aborted", reason: "pausing" });
 		expect(onRemote(r, "paused.txt")).toBe("paused.txt");
 		expect(git(r.remote, "log", "-1", "--format=%s", BRANCH)).toBe("chore: save deliver work for acme/app#7");
-		expect(existsSync(pausedEnd.seat.folder)).toBe(false);
+		expect(existsSync(pausedEnd.seat.folder)).toBe(true);
 
 		const slow = script(async (turn) => {
 			draft(turn, "limit.txt");
@@ -226,7 +218,7 @@ describe("work left by a writing seat that ended without publishing it", () => {
 			rejectPushes(r);
 			answers.push(await callTool(turn.options, "tally_escalate", { reason: "cannot push" }));
 		});
-		const host = r.host(perSeat(s));
+		const host = r.host(kept(s));
 		const { seat, outcome } = await runSeat(host, request(r));
 		await host.dispose();
 		expect(answers.map((a) => a.isError)).toEqual([false]);
@@ -289,41 +281,39 @@ describe("work left by a writing seat that ended without publishing it", () => {
 	});
 
 	test("a seat in another repository with the same branch name leaves a running seat's folder alone", async () => {
-		for (const [policy, strategies] of Object.entries({ kept, perSeat })) {
-			const r = rig(`same-name-${policy}`);
-			const lib = join(root, `same-name-${policy}`, "lib.git");
-			git(root, "clone", "--quiet", "--bare", r.remote, lib);
-			const drafted = Promise.withResolvers<string>();
-			const release = Promise.withResolvers<void>();
-			const s = script(async (turn) => {
-				if (turn.options.cwd.endsWith("/app")) {
-					draft(turn);
-					drafted.resolve(turn.options.cwd);
-					await release.promise;
-				}
-				await submit(turn);
-			});
-			const host = r.host(strategies(s));
-			const running = runSeat(host, request(r));
-			const checkout = await drafted.promise;
+		const r = rig("same-name");
+		const lib = join(root, "same-name", "lib.git");
+		git(root, "clone", "--quiet", "--bare", r.remote, lib);
+		const drafted = Promise.withResolvers<string>();
+		const release = Promise.withResolvers<void>();
+		const s = script(async (turn) => {
+			if (turn.options.cwd.endsWith("/app")) {
+				draft(turn);
+				drafted.resolve(turn.options.cwd);
+				await release.promise;
+			}
+			await submit(turn);
+		});
+		const host = r.host(kept(s));
+		const running = runSeat(host, request(r));
+		const checkout = await drafted.promise;
 
-			const inLib = request(r, {
-				targetKey: "acme/lib#9",
-				worktreeSpec: { ...r.spec, kind: "branch", branchName: BRANCH, repo: { owner: "acme", name: "lib" }, remoteUrl: lib },
-			});
-			expect((await runSeat(host, inLib)).outcome.kind).toBe("handed_off");
-			expect(git(checkout, "status", "--porcelain")).toBe("?? draft.txt");
-			expect(remoteBranches(r)).toBe("main");
+		const inLib = request(r, {
+			targetKey: "acme/lib#9",
+			worktreeSpec: { ...r.spec, kind: "branch", branchName: BRANCH, repo: { owner: "acme", name: "lib" }, remoteUrl: lib },
+		});
+		expect((await runSeat(host, inLib)).outcome.kind).toBe("handed_off");
+		expect(git(checkout, "status", "--porcelain")).toBe("?? draft.txt");
+		expect(remoteBranches(r)).toBe("main");
 
-			const second = await host.launch(request(r), () => {});
-			expect(second).toEqual({ ok: false, error: `Another running seat works on ${BRANCH} in acme/app` });
-			expect(git(checkout, "status", "--porcelain")).toBe("?? draft.txt");
+		const second = await host.launch(request(r), () => {});
+		expect(second).toEqual({ ok: false, error: `Another running seat works on ${BRANCH} in acme/app` });
+		expect(git(checkout, "status", "--porcelain")).toBe("?? draft.txt");
 
-			release.resolve();
-			expect((await running).outcome.kind).toBe("handed_off");
-			await host.dispose();
-			expect(onRemote(r, "draft.txt")).toBe("draft.txt");
-		}
+		release.resolve();
+		expect((await running).outcome.kind).toBe("handed_off");
+		await host.dispose();
+		expect(onRemote(r, "draft.txt")).toBe("draft.txt");
 	});
 
 	test("when the target moves to another branch, the old work is pushed to the old branch first, and no seat starts until it is", async () => {
@@ -379,7 +369,7 @@ describe("work left by a writing seat that ended without publishing it", () => {
 		expect(readFileSync(join(first.seat.worktree, "draft.txt"), "utf8")).toBe("draft.txt\n");
 	});
 
-	test("a per-seat folder kept after a rejected push survives startup, pause, stop, purge and the pool, and goes once it is pushed", async () => {
+	test("a kept folder left after a rejected push survives startup, pause, stop, purge and the pool, keeps its pushed work and is removed on discard", async () => {
 		const r = rig("survives");
 		let hook = "";
 		const s = script(async (turn) => {
@@ -387,7 +377,7 @@ describe("work left by a writing seat that ended without publishing it", () => {
 			hook = rejectPushes(r);
 			await callTool(turn.options, "tally_escalate", { reason: "stuck" });
 		});
-		const host = r.host(perSeat(s));
+		const host = r.host(kept(s));
 		const { seat } = await runSeat(host, request(r));
 		const survived = (): void => expect(readFileSync(join(seat.worktree, "draft.txt"), "utf8")).toBe("draft.txt\n");
 		const left = { folder: seat.folder, path: seat.worktree, repo: "acme/app", branch: BRANCH };
@@ -405,8 +395,7 @@ describe("work left by a writing seat that ended without publishing it", () => {
 
 		await enqueuePoolEntry({ dataDir: r.dataDir, reference: "acme/app#7" });
 		const spawn = async () => ({ kind: "started" as const, pid: 1, logPath: "" });
-		const pause = async (): Promise<void> => {};
-		const reconciled = await reconcilePool({ dataDir: r.dataDir, spawn, pause, isIssueClosed: async () => true });
+		const reconciled = await reconcilePool({ dataDir: r.dataDir, spawn, isIssueClosed: async () => true });
 		expect(reconciled.ok && reconciled.value.actions).toMatchObject([
 			{ kind: "error", detail: expect.stringContaining(seat.worktree) },
 			{ kind: "removed", reason: "issue_closed" },
@@ -422,9 +411,59 @@ describe("work left by a writing seat that ended without publishing it", () => {
 
 		rmSync(hook);
 		expect(await host.reclaim(AGENDA)).toEqual({ unpublished: [], failures: [] });
-		await host.dispose();
-		expect(existsSync(worktreeAgendaDir(r.dataDir, AGENDA))).toBe(false);
 		expect(onRemote(r, "draft.txt")).toBe("draft.txt");
+		expect(existsSync(seat.folder)).toBe(true);
+		expect(await host.discardAgenda(AGENDA)).toEqual({ unpublished: [], failures: [] });
+		await host.dispose();
+		expect(existsSync(keptSeatsAgendaDir(r.dataDir, AGENDA))).toBe(false);
+	});
+
+	test("displace stops only the named target, publishes its work and ends it as displaced", async () => {
+		const r = rig("displace");
+		const firstDrafted = Promise.withResolvers<void>();
+		const secondDrafted = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const s = script(async (turn) => {
+			if (turn.input === "FIRST") {
+				draft(turn, "first.txt");
+				firstDrafted.resolve();
+				await new Promise<void>(() => {});
+				return;
+			}
+			draft(turn, "second.txt");
+			secondDrafted.resolve();
+			await release.promise;
+			await submit(turn);
+		});
+		const host = r.host(kept(s));
+		const first = runSeat(host, request(r, { brief: () => "FIRST" }));
+		await firstDrafted.promise;
+		const second = runSeat(
+			host,
+			request(r, {
+				targetKey: "acme/app#8",
+				worktreeSpec: { ...r.spec, kind: "branch", branchName: "tally/acme-app-8" },
+				brief: () => "SECOND",
+			}),
+		);
+		await secondDrafted.promise;
+		let secondEnded = false;
+		void second.then(() => {
+			secondEnded = true;
+		});
+		host.displace("acme/app#7", "prerequisite reopened");
+		const ended = await first;
+		expect(ended.outcome).toMatchObject({
+			kind: "displaced",
+			reason: "prerequisite reopened",
+			unpublished: null,
+			sessionId: expect.any(String),
+		});
+		expect(onRemote(r, "first.txt")).toBe("first.txt");
+		expect(secondEnded).toBe(false);
+		release.resolve();
+		expect((await second).outcome.kind).toBe("handed_off");
+		await host.dispose();
 	});
 
 	test("a daemon start publishes what a killed daemon left in kept folders, also with a stale index lock", async () => {

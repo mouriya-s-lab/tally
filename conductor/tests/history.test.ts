@@ -86,6 +86,7 @@ function makeFakeSeatHost(
 			return { unpublished: [], failures: [] };
 		},
 		async cancelAll() {},
+		displace() {},
 		async dispose() {},
 	};
 }
@@ -116,7 +117,6 @@ function makeSampleRecord(over: Partial<AgendaHistoryRecord> = {}): AgendaHistor
 		},
 		durationsMs: {
 			seatActiveMs: 25_000,
-			resourceWaitMs: 5_000,
 			externalWaitMs: 0,
 			queueAndCiWaitMs: 10_000,
 		},
@@ -349,6 +349,7 @@ describe("conductor history ledger & stats", () => {
 				return { unpublished: [], failures: [] };
 			},
 			async cancelAll() {},
+			displace() {},
 			async dispose() {},
 		};
 		const pauseRes = await runAgendaDaemon({
@@ -396,6 +397,7 @@ describe("conductor history ledger & stats", () => {
 				return { unpublished: [], failures: [] };
 			},
 			async cancelAll() {},
+			displace() {},
 			async dispose() {},
 		};
 		await saveArranged(dataDir, stopGraph);
@@ -466,14 +468,13 @@ describe("conductor history ledger & stats", () => {
 		expect(await loadAgendaHistory(dataDir)).toHaveLength(2);
 	});
 
-	test("computeDurationsFromEvents deterministically extracts seat, resource, external, and queue/CI waits without double counting", () => {
+	test("computeDurationsFromEvents deterministically extracts seat, external, and queue/CI waits without double counting", () => {
 		const t0 = 1_735_000_000_000;
 		const at = (sec: number): string => new Date(t0 + sec * 1_000).toISOString();
 		const events: AgendaEvent[] = [
 			{ at: at(0), kind: "daemon_started", detail: "boot" },
 			{ at: at(10), kind: "seat_launched", target: "acme/app#1", detail: "deliver via omp:tally", data: { seatId: "s1", role: "deliver" } },
 			{ at: at(40), kind: "seat_handed_off", target: "acme/app#1", detail: "submit", data: { seatId: "s1", role: "deliver" } },
-			{ at: at(50), kind: "resource_deferred", target: "transit:acme/app#1", detail: "held by other" },
 			{ at: at(80), kind: "daemon_started", detail: "resumed" },
 			{ at: at(85), kind: "daemon_waiting_external_deps", detail: "waiting on acme/lib#2" },
 			{ at: at(145), kind: "daemon_started", detail: "resumed" },
@@ -507,7 +508,6 @@ describe("conductor history ledger & stats", () => {
 		const d = computeDurationsFromEvents(events, t0 + 230_000);
 		expect(d).toEqual({
 			seatActiveMs: 30_000,
-			resourceWaitMs: 30_000,
 			externalWaitMs: 60_000,
 			queueAndCiWaitMs: 65_000,
 		});
@@ -665,7 +665,7 @@ describe("conductor history ledger & stats", () => {
 			finishedAt: nowMs - 2 * dayMs,
 			wallClockMs: 10_000,
 			cycles: { review: 1, ciFix: 1, conflictFix: 0, acceptance: 1, evidenceReview: 0, dynamicFindings: 1, upstreamIssuesFiled: 0 },
-			durationsMs: { seatActiveMs: 4_000, resourceWaitMs: 1_000, externalWaitMs: 0, queueAndCiWaitMs: 2_000 },
+			durationsMs: { seatActiveMs: 4_000, externalWaitMs: 0, queueAndCiWaitMs: 2_000 },
 			tokens: {
 				seatRuns: 2,
 				turns: 4,
@@ -691,7 +691,7 @@ describe("conductor history ledger & stats", () => {
 			finishedAt: nowMs - 1 * dayMs,
 			wallClockMs: 30_000,
 			cycles: { review: 2, ciFix: 0, conflictFix: 1, acceptance: 2, evidenceReview: 1, dynamicFindings: 0, upstreamIssuesFiled: 1 },
-			durationsMs: { seatActiveMs: 12_000, resourceWaitMs: 3_000, externalWaitMs: 5_000, queueAndCiWaitMs: 6_000 },
+			durationsMs: { seatActiveMs: 12_000, externalWaitMs: 5_000, queueAndCiWaitMs: 6_000 },
 			tokens: {
 				seatRuns: 3,
 				turns: 6,
@@ -717,7 +717,7 @@ describe("conductor history ledger & stats", () => {
 			finishedAt: nowMs - 20 * dayMs,
 			wallClockMs: 50_000,
 			cycles: { review: 3, ciFix: 0, conflictFix: 0, acceptance: 0, evidenceReview: 0, dynamicFindings: 0, upstreamIssuesFiled: 0 },
-			durationsMs: { seatActiveMs: 20_000, resourceWaitMs: 0, externalWaitMs: 0, queueAndCiWaitMs: 0 },
+			durationsMs: { seatActiveMs: 20_000, externalWaitMs: 0, queueAndCiWaitMs: 0 },
 			tokens: {
 				seatRuns: 1,
 				turns: 2,
@@ -763,7 +763,6 @@ describe("conductor history ledger & stats", () => {
 		});
 		expect(parsedAll.durationsMs).toEqual({
 			seatActiveMs: 36_000,
-			resourceWaitMs: 4_000,
 			externalWaitMs: 5_000,
 			queueAndCiWaitMs: 8_000,
 		});

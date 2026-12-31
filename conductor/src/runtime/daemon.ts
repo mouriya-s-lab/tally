@@ -626,6 +626,16 @@ function evidencePrOf(graph: TallyGraph, { stage }: AgendaState["transit"]): Ref
 	return parseRef(stage.target);
 }
 
+const LEASE_CHECK_INTERVAL_MS = 10 * 60 * 1000;
+
+const LOCKED_WORK: ReadonlySet<AgendaState["transit"]["stage"]["kind"]> = new Set([
+	"preparing_environment",
+	"replaying_evidence",
+	"collecting_evidence",
+	"publishing_evidence",
+	"reviewing_evidence",
+]);
+
 function holdingResourceSpecs(resources: readonly string[], currentState: AgendaState): readonly ResourceSpec[] {
 	return parseResourcesSilent(resources).filter((spec) => isHoldingResource(spec, currentState));
 }
@@ -1118,6 +1128,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 	const deferredResourceByTarget = new Map<string, { readonly resourceRaw: string; readonly holder: string }>();
 	let landUnderway = false;
 	let partlyLanded = false;
+	let leasesCheckedAt: Millis = 0;
 	let pendingUpstreamFiledCount = 0;
 	let resourceHoldWarnedAt: Millis | null = null;
 	let circuitBreakEmittedForKey: string | null = null;
@@ -3864,6 +3875,22 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 						}
 					}
 
+					if (
+						!rateLimitHitThisTick &&
+						LOCKED_WORK.has(s.transit.stage.kind) &&
+						inflight.has(s.transit.key) &&
+						now() - leasesCheckedAt >= LEASE_CHECK_INTERVAL_MS
+					) {
+						try {
+							const renewed = await contract.renewTransitLeases(graph);
+							leasesCheckedAt = now();
+							if (renewed.length > 0) await emit("transit_leases_renewed", renewed.map(refKey).join(", "), s.transit.key);
+						} catch (error) {
+							unreadable += 1;
+							if (await recordGitHubError(error, "assess_error", s.transit.key)) rateLimitHitThisTick = true;
+						}
+					}
+
 					const evidencePr = evidencePrOf(graph, s.transit);
 					const evidenceSeatRunning = [...seats.values()].some((seat) => seat.targetKey === s.transit.key);
 					if (evidencePr !== null && evidenceSeatRunning && !rateLimitHitThisTick) {
@@ -4481,7 +4508,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 					graph !== null &&
 					(openPrerequisites(state, closedKeys()).length > 0 ||
 						state.order.cycles.length > 0 ||
-						(inflight.has(state.transit.key) && evidencePrOf(graph, state.transit) !== null))
+						(inflight.has(state.transit.key) && LOCKED_WORK.has(state.transit.stage.kind)))
 				) {
 					const winner = await Promise.race([
 						wakeup.promise.then(() => "wake" as const),

@@ -700,6 +700,19 @@ function latestQueueActivityMs(pr: PrData): number | null {
   return latest;
 }
 
+export async function renewQueueLease(
+  pr: PrData,
+  nowMs: number,
+  post: (ref: Ref) => Promise<void> = postQueueKeepalive,
+): Promise<boolean> {
+  const labels = pr.labels ?? [];
+  if (!labels.includes(MERGE_QUEUE_LABELS.preparing) || !labels.includes(MERGE_QUEUE_LABELS.processing)) return false;
+  const latestActivityMs = latestQueueActivityMs(pr);
+  if (latestActivityMs === null || nowMs - latestActivityMs < LEASE_RENEW_THRESHOLD_MS) return false;
+  await post(pr.ref);
+  return true;
+}
+
 export async function landTreeDetailed(root: Ref, o: TreeLandOptions, deps: LandDeps = LAND_DEPS, tree: TreeDeps = TREE_DEPS): Promise<TreeLandOutcome> {
   const rootIssue = await tree.getIssue(root);
   if (!hasGhcLabel(rootIssue.labels)) {
@@ -804,11 +817,7 @@ export async function landTreeDetailed(root: Ref, o: TreeLandOptions, deps: Land
   }
   const nowMs = deps.now();
   for (const { step, pr } of labelSteps) {
-    const labels = pr.labels ?? [];
-    if (!labels.includes(MERGE_QUEUE_LABELS.preparing) || !labels.includes(MERGE_QUEUE_LABELS.processing)) continue;
-    const latestActivityMs = latestQueueActivityMs(pr);
-    if (latestActivityMs !== null && nowMs - latestActivityMs >= LEASE_RENEW_THRESHOLD_MS) {
-      await (deps.postQueueKeepalive ?? postQueueKeepalive)(step.pr);
+    if (await renewQueueLease(pr, nowMs, deps.postQueueKeepalive)) {
       deps.log(`merge-queue\t${refKey(step.pr)} 事务租约临近过期，已发送 keepalive 续期\n`);
     }
   }

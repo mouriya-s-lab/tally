@@ -55,7 +55,7 @@ import {
   removeLabel,
 } from "../github.ts";
 import { codeRepo, type IssueBody, isRootText, owedDigest, parseIssue, parseRoot, shapeOf } from "../issue.ts";
-import { type LandOutcome, landPrDetailed, type TreeLandOutcome, landTreeDetailed } from "../land.ts";
+import { type LandOutcome, landPrDetailed, renewQueueLease, type TreeLandOutcome, landTreeDetailed } from "../land.ts";
 import { checkTree, isDynamicFindingChild, plannedReposOfTree } from "../lint.ts";
 import { packCoverage, packCoverageProblem, TREE_DEPS, type TreeDeps, type TreeStatus, transitPackProblems, treeStatus } from "../merge.ts";
 import { missingTreePrCloses, type OpenedTreePr, openTreePrs, type SyncedTreePrCloses, syncTreePrCloses } from "../tree-pr.ts";
@@ -1390,6 +1390,26 @@ export async function landingStarted(
     if ((await deps.prsFrom(repo, graph.transitBranch, "open")).length === 0) return true;
   }
   return false;
+}
+
+export type RenewLeasesDeps = {
+  readonly prsFrom: HeldTransitPrsDeps["prsFrom"];
+  readonly getPr: (ref: Ref) => Promise<PrData>;
+  readonly now: () => number;
+  readonly postQueueKeepalive?: (ref: Ref) => Promise<void>;
+};
+
+export async function renewTransitLeases(
+  graph: TallyGraph,
+  deps: RenewLeasesDeps = { prsFrom, getPr, now: Date.now },
+): Promise<readonly Ref[]> {
+  const renewed: Ref[] = [];
+  for (const repo of graph.repos) {
+    for (const prRef of await deps.prsFrom(repo, graph.transitBranch, "open")) {
+      if (await renewQueueLease(await deps.getPr(prRef), deps.now(), deps.postQueueKeepalive)) renewed.push(prRef);
+    }
+  }
+  return renewed;
 }
 
 export async function openMissingTreePrs(rootRef: Ref, repos: readonly Repo[]): Promise<readonly OpenedTreePr[]> {

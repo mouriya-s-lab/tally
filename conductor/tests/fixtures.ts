@@ -226,6 +226,7 @@ export function contract(over: Partial<TallyContractPort>): TallyContractPort {
 		releaseTransitTransaction: unexpected("releaseTransitTransaction"),
 		openHeldTransitPrs: async () => [],
 		landingStarted: async () => false,
+		renewTransitLeases: async () => [],
 		recordRunEvidence: unexpected("recordRunEvidence"),
 		recordAttachEvidence: unexpected("recordAttachEvidence"),
 		...over,

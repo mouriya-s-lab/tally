@@ -1059,7 +1059,7 @@ describe("agenda daemon with real git, store, seat host and an omp rpc peer", ()
 		expect(recorded).toEqual(["acme/app#7"]);
 	}, 60_000);
 
-	test("evidence work on a single issue stops as soon as its transit PR conflicts, while acceptance of an issue tree is left alone", async () => {
+	test("evidence work renews the merge locks it holds, and stops on a transit conflict only for a single issue", async () => {
 		const observe = async (name: string, evidenceGraph: TallyGraph, target: Ref) => {
 			const r = rig(name, "submit");
 			const head = r.pushBranch(evidenceGraph.transitBranch, "transit.txt");
@@ -1100,6 +1100,7 @@ describe("agenda daemon with real git, store, seat host and an omp rpc peer", ()
 			const port = contract({
 				loadGraph: async () => evidenceGraph,
 				assessItem: async () => merged(r),
+				renewTransitLeases: async () => [ref(30)],
 				prMergeable: async () => {
 					conflictReads += 1;
 					return conflictReads < 3 ? "MERGEABLE" : "CONFLICTING";
@@ -1130,7 +1131,8 @@ describe("agenda daemon with real git, store, seat host and an omp rpc peer", ()
 				}
 			});
 			expect(result.state.status).toBe("completed");
-			return { roles, cancelled, conflictReads, outdated: result.events.filter((e) => e.kind === "evidence_outdated").length };
+			const count = (kind: string): number => result.events.filter((e) => e.kind === kind).length;
+			return { roles, cancelled, conflictReads, outdated: count("evidence_outdated"), renewed: count("transit_leases_renewed") };
 		};
 
 		expect(await observe("evidence-conflict-single", graph, ref(30))).toEqual({
@@ -1138,6 +1140,7 @@ describe("agenda daemon with real git, store, seat host and an omp rpc peer", ()
 			cancelled: [`transit:${spec.key}`],
 			conflictReads: 3,
 			outdated: 1,
+			renewed: 1,
 		});
 		const acceptance = child(4, { kind: "integration", composed: [ref(2)] });
 		expect(await observe("evidence-conflict-tree", treeGraph([child(2)], acceptance), acceptance.ref)).toEqual({
@@ -1145,6 +1148,7 @@ describe("agenda daemon with real git, store, seat host and an omp rpc peer", ()
 			cancelled: [],
 			conflictReads: 0,
 			outdated: 0,
+			renewed: 1,
 		});
 	}, 60_000);
 

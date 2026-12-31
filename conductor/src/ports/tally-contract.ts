@@ -55,6 +55,7 @@ import {
 	readClaim,
 	releaseClaim,
 	releaseTransitTransaction,
+	renewTransitLeases,
 	replayTargetEvidence,
 	type SyncedTreePrCloses,
 	syncOpenTreePrCloses,
@@ -112,6 +113,7 @@ export type TallyContractPort = {
 	releaseTransitTransaction(prs: readonly Ref[]): Promise<void>;
 	openHeldTransitPrs(graph: TallyGraph): Promise<readonly Ref[]>;
 	landingStarted(graph: TallyGraph): Promise<boolean>;
+	renewTransitLeases(graph: TallyGraph): Promise<readonly Ref[]>;
 	postComment(target: Ref, body: string): Promise<string>;
 	recordRunEvidence: typeof evRun;
 	recordAttachEvidence: typeof evAttach;
@@ -152,6 +154,7 @@ export function createLiveTallyContractPort(): TallyContractPort {
 		releaseTransitTransaction,
 		openHeldTransitPrs,
 		landingStarted: (graph) => landingStarted(graph),
+		renewTransitLeases: (graph) => renewTransitLeases(graph),
 		postComment,
 		recordRunEvidence: evRun,
 		recordAttachEvidence: evAttach,

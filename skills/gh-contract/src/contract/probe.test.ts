@@ -4,7 +4,7 @@ import { transitMerge } from "../evidence/publish.ts";
 import type { EvidenceRecord } from "../evidence/record.ts";
 import { renderPack, toPack } from "../evidence/render.ts";
 import { evidenceHeaderFor, renderHeader } from "../gate.ts";
-import { BUG_LABEL, type Comment, GHC_LABEL, type IssueData, MERGE_QUEUE_LABELS, type MergeQueueMode, type MergedPr, type PrData } from "../github.ts";
+import { BUG_LABEL, type Comment, GHC_LABEL, type IssueData, KEEPALIVE_MARKER, MERGE_QUEUE_LABELS, type MergeQueueMode, type MergedPr, type PrData } from "../github.ts";
 import { parseIssue, type TypedOutcome } from "../issue.ts";
 import type { TreeDeps } from "../merge.ts";
 import type { PatchIds } from "../patch.ts";
@@ -27,6 +27,7 @@ import {
   landingStarted,
   openHeldTransitPrs,
   prMergeQueueState,
+  renewTransitLeases,
   probePrLight,
   promoteStandaloneIssueToBug,
   releaseTransitTransaction,
@@ -2092,6 +2093,50 @@ describe("assessTransit judges a transit from its items to the landing", () => {
     expect(await started({ open: 1, merged: 0 }, { open: 0, merged: 1 })).toBe(true);
     expect(await started({ open: 1, merged: 1 }, { open: 1, merged: 0 })).toBe(false);
     expect(await started({ open: 0, merged: 0 }, { open: 0, merged: 0 })).toBe(false);
+  });
+
+  test("renewTransitLeases posts a keepalive only on held PRs that have been quiet for 75 minutes", async () => {
+    const g: TallyGraph = {
+      root: ref,
+      rootKey: refKey(ref),
+      rootTitle: "root",
+      rootState: "OPEN",
+      isTree: true,
+      transitBranch: TRANSIT,
+      repos: [repo],
+      plannedRepos: [repo],
+      nodes: [],
+      integrationNode: null,
+      lintErrors: [],
+    };
+    const held = [MERGE_QUEUE_LABELS.preparing, MERGE_QUEUE_LABELS.processing];
+    const minutesAgo = (minutes: number): string => new Date(Date.parse("2026-12-16T12:00:00Z") - minutes * 60_000).toISOString();
+    const keepalive = (minutes: number): Comment => ({
+      id: 1,
+      author: "bot",
+      body: KEEPALIVE_MARKER,
+      createdAt: minutesAgo(minutes),
+      url: "https://github.com/acme/app/pull/1#issuecomment-1",
+    });
+    const cases: Readonly<Record<number, Partial<PrData>>> = {
+      1: { labels: held, headCommittedAt: minutesAgo(75), comments: [] },
+      2: { labels: held, headCommittedAt: minutesAgo(74), comments: [] },
+      3: { labels: held, headCommittedAt: minutesAgo(200), comments: [keepalive(10)] },
+      4: { labels: held, headCommittedAt: minutesAgo(200), comments: [keepalive(80)] },
+      5: { labels: [MERGE_QUEUE_LABELS.processing], headCommittedAt: minutesAgo(200), comments: [] },
+      6: { labels: [MERGE_QUEUE_LABELS.preparing, MERGE_QUEUE_LABELS.ready], headCommittedAt: minutesAgo(200), comments: [] },
+    };
+    const posted: number[] = [];
+    const renewed = await renewTransitLeases(g, {
+      prsFrom: async () => Object.keys(cases).map((number): Ref => ({ repo, number: Number(number) })),
+      getPr: async (prRef) => ({ ...cases[prRef.number], ref: prRef }) as PrData,
+      now: () => Date.parse("2026-12-16T12:00:00Z"),
+      postQueueKeepalive: async (prRef) => {
+        posted.push(prRef.number);
+      },
+    });
+    expect(posted).toEqual([1, 4]);
+    expect(renewed.map((r) => r.number)).toEqual([1, 4]);
   });
 
   test("openHeldTransitPrs returns only open transit PRs carrying uncommitted preparing label across graph repos", async () => {

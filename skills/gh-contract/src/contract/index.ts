@@ -153,6 +153,7 @@ export {
   promoteStandaloneIssueToBug,
   publishTargetEvidence,
   releaseTransitTransaction,
+  renewTransitLeases,
   replayTargetEvidence,
   samePrLightSnapshot,
   syncOpenTreePrCloses,

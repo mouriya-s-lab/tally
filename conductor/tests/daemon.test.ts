@@ -5179,7 +5179,9 @@ describe("issue DAG displacement and cross-tree order", () => {
 			afterReady: ({ req, seat, done }) => {
 				seats.push(req.role);
 				if (req.role === "env_prep") {
-					setImmediate(() => done({ kind: "handed_off", handoff: { kind: "submit", prRef: null, summary: "ready" }, sessionId: seat.sessionId }));
+					setImmediate(() =>
+						done({ kind: "handed_off", handoff: { kind: "submit", prRef: null, summary: "ready" }, sessionId: seat.sessionId }),
+					);
 				} else if (seats.filter((role) => role === "acceptance").length === 1) ahead = [77];
 				else setImmediate(() => again.resolve());
 			},
@@ -5212,7 +5214,9 @@ describe("issue DAG displacement and cross-tree order", () => {
 			process.emit("SIGTERM");
 		}
 		expect((await daemon).ok).toBe(true);
-		expect(host.displaced.filter((call) => call.running)).toEqual([{ targetKey: target, reason: expect.stringContaining("#77"), running: true }]);
+		expect(host.displaced.filter((call) => call.running)).toEqual([
+			{ targetKey: target, reason: expect.stringContaining("#77"), running: true },
+		]);
 		expect(events.some((e) => e.kind === "verification_paused" && e.detail.includes("#77"))).toBe(true);
 		const acceptances = host.launched.filter((entry) => entry.req.role === "acceptance");
 		expect(acceptances).toHaveLength(2);

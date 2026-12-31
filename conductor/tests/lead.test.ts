@@ -411,7 +411,10 @@ describe("the lead settles the approach before an issue starts", () => {
 });
 
 describe("after a bug fix has landed", () => {
-	const rounds = async (name: string, body: string): Promise<{ readonly status: string; readonly notices: readonly string[]; readonly left: number }> => {
+	const rounds = async (
+		name: string,
+		body: string,
+	): Promise<{ readonly status: string; readonly notices: readonly string[]; readonly left: number }> => {
 		const notices: string[] = [];
 		let leads = 0;
 		const result = await run(

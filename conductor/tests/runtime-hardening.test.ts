@@ -745,7 +745,10 @@ describe("waiting for a turn in the merge queue", () => {
 			assessTransit: async (): Promise<TransitAssessment> => {
 				if (begun.length === 0) return { kind: "needs_queue_begin", prs: all };
 				if (turned) return { kind: "closed" };
-				return { kind: "waiting_merge_queue", prs: all.map((pr) => ({ pr, mode: "label" as const, state: "queued_for_turn", waitingFor: [] })) };
+				return {
+					kind: "waiting_merge_queue",
+					prs: all.map((pr) => ({ pr, mode: "label" as const, state: "queued_for_turn", waitingFor: [] })),
+				};
 			},
 		});
 

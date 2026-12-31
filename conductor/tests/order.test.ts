@@ -163,6 +163,49 @@ describe("the lead's order", () => {
 		]);
 	});
 
+	test("a prerequisite is dropped in the round that removed it from the issue body, and only then", async () => {
+		const answers: string[] = [];
+		const delivered = new Set<string>();
+		let inBody = true;
+		const result = await runDag(
+			"drop-after-body-edit",
+			contract({
+				loadGraph: async () => treeGraph([child(2, { dependsOn: inBody ? [ref(90)] : [] })], null),
+				issueState: async () => "OPEN",
+				getIssue: async (r) =>
+					issueData(r, {
+						parent: r.number === 2 ? ref(1) : null,
+						body: r.number === 2 && inBody ? "## 依赖关系\n\n- Depends on: acme/app#90\n" : "",
+					}),
+				assessItem: async (item) => (delivered.has(item.key) ? merged : { kind: "needs_implementation", pr: null, reason: "no PR" }),
+				assessTransit: async () => ({ kind: "closed" }),
+			}),
+			hostFor(async (req) => {
+				if (req.role !== "lead") {
+					delivered.add(req.targetKey);
+					return handedOff;
+				}
+				await req.seatContext();
+				const pair = { issue: ref(2), waitsFor: [ref(90)] };
+				const change = async (input: Partial<Parameters<NonNullable<typeof req.onOrder>>[0]>) => {
+					const answer = await req.onOrder!({ sequence: null, waits: [], drop: [], ...input });
+					answers.push(answer.ok ? "ok" : answer.error);
+				};
+				await change({ waits: [{ ...pair, note: "arranged earlier" }] });
+				await change({ drop: [pair] });
+				inBody = false;
+				await change({ drop: [pair] });
+				return handedOff;
+			}),
+			ref(1),
+		);
+		expect(answers).toEqual(["ok", expect.stringContaining("because its issue body says so"), "ok"]);
+		expect(result.state.order.waits).toEqual([]);
+		expect(result.state.order.plan).toEqual([]);
+		expect([...delivered]).toEqual(["acme/app#2"]);
+		expect(result.state.status).toBe("completed");
+	});
+
 	test("a chain inside a tree runs issue after issue without troubling the lead again", async () => {
 		const launched: string[] = [];
 		const problems: unknown[] = [];

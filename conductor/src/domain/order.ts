@@ -450,7 +450,7 @@ export function applyOrder(state: AgendaState, change: OrderChange): AgendaState
 		order: {
 			...order,
 			sequence: change.sequence ?? order.sequence,
-			waits: order.waits.filter((wait) => wait.source.kind === "issue" || !dropped.has(pairKey(wait))),
+			waits: order.waits.filter((wait) => !dropped.has(pairKey(wait))),
 			plan: [...order.plan.filter((wait) => !replaced.has(pairKey(wait))), ...change.waits],
 		},
 	};

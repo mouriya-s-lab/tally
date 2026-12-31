@@ -1799,10 +1799,18 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 						const wait = known.find((candidate) => sameKey(candidate.issue, key) && sameKey(candidate.on, on));
 						if (wait === undefined) return { ok: false, error: `${key} does not wait for ${on}` };
 						if (wait.sources.some((source) => source.kind === "issue")) {
-							return {
-								ok: false,
-								error: `${wait.issue} waits for ${wait.on} because its issue body says so; remove the Depends on line there if it is not a real prerequisite`,
-							};
+							let inBody: readonly string[];
+							try {
+								inBody = extractIssueDependsOnKeys(await contract.getIssue(entry.issue));
+							} catch (error) {
+								return { ok: false, error: `${wait.issue} could not be read, so nothing was changed: ${message(error)}` };
+							}
+							if (inBody.some((declared) => sameKey(declared, on))) {
+								return {
+									ok: false,
+									error: `${wait.issue} waits for ${wait.on} because its issue body says so; remove the Depends on line there first if it is not a real prerequisite, then drop the wait again`,
+								};
+							}
 						}
 						if (other === null) drop.push({ issue: wait.issue, on: wait.on });
 						else queueChange(other.rootKey, { kind: "drop", issue: wait.issue, on: wait.on });

@@ -853,11 +853,11 @@ export async function reconcilePool(options: PoolReconcileOptions): Promise<Resu
 		const wokenState = async (entry: PoolEntry, state: AgendaState): Promise<AgendaState | null> => {
 			const known = takeQueuedWaits(state, entry.after, entry.changes, ts);
 			const closed = new Set(knownClosed);
-			if (liveAgendaIds.size < prevPool.maxParallel) {
-				for (const { on } of openPrerequisites(known, closed)) {
-					const waited = localActiveRootKeys.has(on) ? null : parseRef(on);
-					if (waited !== null && (await checkClosed(waited)) === true) closed.add(on.toLowerCase());
-				}
+			const unread = openPrerequisites(known, closed).filter(({ on }) => !localActiveRootKeys.has(on));
+			if (unread.length > 0 && liveAgendaIds.size >= prevPool.maxParallel) return null;
+			for (const { on } of unread) {
+				const waited = parseRef(on);
+				if (waited !== null && (await checkClosed(waited)) === true) closed.add(on.toLowerCase());
 			}
 			const attended = ({ on, root }: { readonly on: string; readonly root: string }): boolean => isAttended(graph, on, root);
 			const cycles = cyclesOf.get(entry.rootKey) ?? [];

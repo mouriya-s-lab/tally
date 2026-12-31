@@ -160,7 +160,8 @@ const ALL_DEFINITIONS: Readonly<Record<SeatToolName, SeatToolDefinition>> = {
 						required: ["issue", "waits_for"],
 						additionalProperties: false,
 					},
-					description: "Waits to remove. One that comes from a `Depends on` line in an issue is removed by editing that issue.",
+					description:
+						"Waits to remove. For one that comes from a `Depends on` line in an issue, remove that line first, then pass the wait here.",
 				},
 			},
 			additionalProperties: false,

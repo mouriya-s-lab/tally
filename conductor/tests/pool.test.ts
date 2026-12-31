@@ -1285,6 +1285,48 @@ for (;;) {
 		}
 	});
 
+	test("a tree held by an unfinished prerequisite says so while no slot is free, even after another prerequisite's tree left the pool", async () => {
+		const dataDir = dir("held-without-slot");
+		const rig = createFakeDaemonRig(dataDir);
+		const checked: string[] = [];
+		const treeKey = "acme/app#30";
+		const treeId = agendaIdForRef(makeRef(30));
+		const tick = async () => {
+			const res = await reconcilePool({
+				clearClosedClaim: noClaim,
+				dataDir,
+				spawn: rig.spawn,
+				isIssueClosed: async (r) => {
+					checked.push(refKey(r));
+					return refKey(r) === "acme/app#41";
+				},
+				checkClosedRoots: false,
+			});
+			if (!res.ok) throw new Error(res.error);
+			return res.value.state.entries.find((e) => e.rootKey === treeKey);
+		};
+		try {
+			await setPoolMaxParallel({ dataDir, maxParallel: 1 });
+			await enqueuePoolEntry({ dataDir, reference: "acme/app#40", now: () => 5 });
+			await tick();
+			await enqueuePoolEntry({ dataDir, reference: treeKey, now: () => 6 });
+			const waiting = parked(initPendingAgenda(treeId, treeKey, 10, EMPTY_LAUNCH), ["acme/app#40", "acme/app#41"], 11);
+			const told = { "acme/app#30 acme/app#40": "attended", "acme/app#30 acme/app#41": "attended" } as const;
+			await saveAgendaState(dataDir, { ...waiting, order: { ...waiting.order, told } });
+
+			expect((await tick())?.lastReason).toBe("waiting on: acme/app#40, acme/app#41");
+			expect(rig.spawned).toEqual(["acme/app#40"]);
+			expect(checked).not.toContain("acme/app#41");
+
+			await setPoolMaxParallel({ dataDir, maxParallel: 2 });
+			expect((await tick())?.status).toBe("waiting_external_deps");
+			expect(checked).toContain("acme/app#41");
+			expect(rig.spawned).toEqual(["acme/app#40"]);
+		} finally {
+			await rig.cleanup();
+		}
+	});
+
 	test("CLI ls and status display codeRev drift tags, JSON drift fields, and waiting_external_deps waitingOn", async () => {
 		const dataDir = dir("cli-drift-and-wait");
 		const configPath = join(dataDir, "conductor.yml");

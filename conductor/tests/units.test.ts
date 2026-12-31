@@ -163,7 +163,7 @@ describe("seat tool dispatch", () => {
 			expect(upstreamDef?.description).toContain("NEVER poll");
 			expect(upstreamDef?.description).toContain("tally_wait_upstream");
 			const upstreamProps = upstreamDef?.parameters.properties as Record<string, { readonly description?: string }> | undefined;
-			expect(upstreamProps?.body?.description).toContain("ghc template --scene");
+			expect(upstreamProps?.body?.description).toContain("ghc template --bug --scene");
 			expect(upstreamProps?.body?.description).toContain("--dry-run");
 			const waitDef = defs.find((t) => t.name === "tally_wait_upstream");
 			expect(waitDef?.parameters.required).toEqual(["issues", "reason"]);

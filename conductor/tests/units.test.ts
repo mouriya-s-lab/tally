@@ -488,12 +488,7 @@ describe("state.json codec", () => {
 			...state,
 			items: {
 				...state.items,
-				[c2.key]: reconcileItem(
-					state.items[c2.key]!,
-					{ kind: "assessed", assessment: { kind: "waiting_mergeable", pr: prSnap(20) } },
-					DEFAULT_POLICY,
-					2,
-				),
+				[c2.key]: reconcileItem(state.items[c2.key]!, { kind: "waiting_mergeable", pr: prSnap(20) }, DEFAULT_POLICY, 2),
 				[c3.key]: { ...state.items[c3.key]!, stage: { kind: "merged_to_transit", mergeCommit: "a".repeat(40), prNumber: 21 } },
 			},
 			activeSeats: {

@@ -27,7 +27,7 @@ const ITEM_STAGES: Record<ItemStage["kind"], ItemStage> = {
 	publishing: { kind: "publishing", prKey: "acme/app#12", reasons: ["正文缺少 ## 实现说明"] },
 	reviewing: { kind: "reviewing", prKey: "acme/app#12", mode: "incremental", cycle: 2 },
 	waiting_mergeable: { kind: "waiting_mergeable", prKey: "acme/app#12" },
-	waiting_external_deps: { kind: "waiting_external_deps", waitingOn: ["acme/upstream#9"], reason: "waiting upstream" },
+	waiting_external_deps: { kind: "waiting_external_deps", waitingOn: ["acme/upstream#9"], reason: "waiting upstream", step: "merge" },
 	landing: { kind: "landing", prKey: "acme/app#12" },
 	merged_to_transit: { kind: "merged_to_transit", mergeCommit: "f".repeat(40), prNumber: 12 },
 	done: { kind: "done" },
@@ -69,8 +69,17 @@ const TRANSIT_STAGES: Record<TransitStage["kind"], TransitStage> = {
 		cycle: 2,
 	},
 	landing: { kind: "landing", treePrs: ["acme/app#30"] },
-	waiting_merge_queue: { kind: "waiting_merge_queue", prs: ["acme/app#30 (native:QUEUED)", "acme/lib#31 (label:processing)"] },
-	waiting_external_deps: { kind: "waiting_external_deps", waitingOn: ["acme/upstream#9", "acme/lib#4"], reason: "upstream open" },
+	waiting_merge_queue: {
+		kind: "waiting_merge_queue",
+		prs: ["acme/app#30 (native:QUEUED)", "acme/lib#31 (label:processing)"],
+		submitted: true,
+	},
+	waiting_external_deps: {
+		kind: "waiting_external_deps",
+		waitingOn: ["acme/upstream#9", "acme/lib#4"],
+		reason: "upstream open",
+		step: "land",
+	},
 	done: { kind: "done" },
 	blocked: { kind: "blocked", reason: "no progress" },
 };
@@ -136,7 +145,6 @@ describe("state.json through the store", () => {
 				pausedAt: stage.kind === "done" || stage.kind === "waiting_external_deps" ? null : 42,
 				pausedForResource: stage.kind === "collecting_evidence" ? "testbed:acceptance" : null,
 				resources: ["testbed:acceptance"],
-				waitingOn: stage.kind === "waiting_external_deps" ? ["acme/upstream#9", "acme/lib#4"] : [],
 				launch: {
 					configPath: "/tmp/conductor.yml",
 					harness: { kind: "omp", profile: "tally" },
@@ -180,7 +188,31 @@ describe("state.json through the store", () => {
 					retryAt: 99,
 					lastError: "crashed",
 					decisions: [{ at: 7, targetKey: "acme/app#2", problem: "timed out", instruction: "commit each step" }],
-					acceptedWaits: ["acme/upstream#9"],
+				},
+				order: {
+					sequence: ["acme/app#2"],
+					waits: [
+						{ issue: "acme/app#2", on: "acme/up#1", root: "acme/up#1", step: "implement", source: { kind: "issue" }, at: 1 },
+						{ issue: "acme/app#1", on: "acme/up#2", root: "acme/up#2", step: "implement", source: { kind: "queue" }, at: 2 },
+						{
+							issue: "acme/app#2",
+							on: "acme/up#3",
+							root: "acme/up#4",
+							step: "merge",
+							source: { kind: "seat", role: "deliver", reason: "needs the new API" },
+							at: 3,
+						},
+					],
+					plan: [{ issue: "acme/app#2", on: "acme/up#1", root: "acme/up#1", step: "evidence", note: "write the code first", at: 4 }],
+					holds: { "acme/app#2": { step: "merge", on: ["acme/up#3"], done: ["acme/up#9"], since: 5 } },
+					told: { "acme/app#2 acme/up#3": "attended" },
+					cycles: [["acme/app#1", "acme/up#4", "acme/app#1"]],
+					notices: [
+						{ kind: "arrange", id: "n1", at: 6 },
+						{ kind: "must_wait", id: "n2", at: 7, waits: [{ issue: "acme/app#2", on: "acme/up#3", step: "merge" }] },
+						{ kind: "unblocked", id: "n3", at: 8, released: [{ issue: "acme/app#2", step: "implement", closed: ["acme/up#9"] }] },
+					],
+					nextNotice: 4,
 				},
 			};
 			await saveAgendaState(dataDir, state);
@@ -247,13 +279,13 @@ describe("state.json through the store", () => {
 		delete withoutConflictFields.transit.upstreamIssuesFiled;
 		delete withoutConflictFields.transit.resourceHeldSince;
 		delete withoutConflictFields.resources;
-		delete withoutConflictFields.waitingOn;
+		delete withoutConflictFields.order;
 		delete withoutConflictFields.pausedForResource;
 		const parsedCompat = parseAgendaState(withoutConflictFields);
 		expect(parsedCompat.ok).toBe(true);
 		if (parsedCompat.ok) {
 			expect(parsedCompat.value.resources).toEqual([]);
-			expect(parsedCompat.value.waitingOn).toEqual([]);
+			expect(parsedCompat.value.order).toEqual(b.order);
 			expect(parsedCompat.value.pausedForResource).toBeNull();
 			expect(parsedCompat.value.transit.conflictFixCycles).toBe(0);
 			expect(parsedCompat.value.transit.conflictHeadsByPr).toEqual({});
@@ -290,11 +322,11 @@ describe("state.json through the store", () => {
 		expect(parsedBadResourceHeldSince.ok).toBe(false);
 		if (!parsedBadResourceHeldSince.ok) expect(parsedBadResourceHeldSince.error).toContain("state.transit.resourceHeldSince");
 
-		const badWaitingOn = JSON.parse(JSON.stringify(b));
-		badWaitingOn.waitingOn = [123];
-		const parsedBadWaitingOn = parseAgendaState(badWaitingOn);
-		expect(parsedBadWaitingOn.ok).toBe(false);
-		if (!parsedBadWaitingOn.ok) expect(parsedBadWaitingOn.error).toContain("state.waitingOn[0]");
+		const badOrder = JSON.parse(JSON.stringify(b));
+		badOrder.order.waits = [{ issue: "acme/app#2", on: "acme/up#1", root: "acme/up#1", step: "someday", source: { kind: "issue" }, at: 1 }];
+		const parsedBadOrder = parseAgendaState(badOrder);
+		expect(parsedBadOrder.ok).toBe(false);
+		if (!parsedBadOrder.ok) expect(parsedBadOrder.error).toContain("state.order.waits[0].step");
 
 		const badWaitStage = JSON.parse(JSON.stringify(b));
 		badWaitStage.transit.stage = { kind: "waiting_external_deps", waitingOn: ["acme/upstream#1"] };

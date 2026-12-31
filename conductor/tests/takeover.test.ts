@@ -24,7 +24,7 @@ const escalated: SeatResult = { kind: "escalated", reason: "timed out" };
 
 const assessItem = (state: AgendaState, assessment: ItemAssessment): AgendaState => ({
 	...state,
-	items: { [spec.key]: reconcileItem(state.items[spec.key]!, { kind: "assessed", assessment }, policy, 1) },
+	items: { [spec.key]: reconcileItem(state.items[spec.key]!, assessment, policy, 1) },
 });
 const assessTransit = (state: AgendaState, assessment: TransitAssessment): AgendaState => ({
 	...state,
@@ -40,8 +40,7 @@ const finish = (state: AgendaState, targetKey: string, role: SeatRole, result: S
 		target === undefined ? stageMark(state.transit.stage, state.transit.openPrHeads ?? null) : stageMark(target.stage, target.prHead);
 	return applyResult(state, { kind: "seat_finished", targetKey, seatId: "s", mark, role, conversation: null, result }, 2);
 };
-const direct = (state: AgendaState, targetKey: string): AgendaState =>
-	applyDirection(state, { targetKey, instruction: "try again", waitingOn: null }, 3);
+const direct = (state: AgendaState, targetKey: string): AgendaState => applyDirection(state, { targetKey, instruction: "try again" }, 3);
 const fresh = (): AgendaState => initAgenda("a", graph, 0);
 const transitReady = (): AgendaState => {
 	const state = fresh();

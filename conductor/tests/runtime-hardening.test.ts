@@ -25,6 +25,7 @@ import {
 	retryAgenda,
 	stageMark,
 } from "../src/domain/machine.ts";
+import { parkedOn } from "../src/domain/order.ts";
 import { parseResourceSpec } from "../src/domain/resources.ts";
 import { type AgendaState, type ConductorPolicy, EMPTY_LAUNCH, type ItemRecord, type TransitStage } from "../src/domain/types.ts";
 import { openOmpRpcSession } from "../src/ports/omp-rpc-host.ts";
@@ -35,7 +36,6 @@ import { haltAgenda, preflightQueueAdd, resumeAgendas } from "../src/runtime/cli
 import { loadWorkspaceConductorConfig, mergeRepoResources } from "../src/runtime/config.ts";
 import {
 	classifyWaitingCiReasons,
-	findUpstreamDependencyCycle,
 	formatWaitUpstreamResponse,
 	isGitHubRateLimitError,
 	parseRateLimitHint,
@@ -53,7 +53,7 @@ import {
 	tryClaimOrDeferResources,
 } from "../src/runtime/pool.ts";
 import { type AgendaEvent, acquireAgendaLock, agendaIdForRef, loadAgendaState, saveAgendaState } from "../src/runtime/store.ts";
-import { check, gateway, issueData, contract as makeContractPort, pauseAtProblem, prSnap, withOmp } from "./fixtures.ts";
+import { answersNotices, check, gateway, issueData, contract as makeContractPort, pauseAtProblem, prSnap, withOmp } from "./fixtures.ts";
 
 const rootTmp = mkdtempSync(join(tmpdir(), "tally-runtime-hardening-"));
 afterAll(() => {
@@ -574,6 +574,7 @@ describe("P0-2b: pool entryNeedsResourceNow gates transit-ready trees on busy or
 			startedAt: null,
 			pausedForResource: null,
 			pausedForResourceAt: null,
+			overtaken: 0,
 			lastReason: null,
 			updatedAt: 10,
 		};
@@ -595,7 +596,6 @@ describe("P0-2b: pool entryNeedsResourceNow gates transit-ready trees on busy or
 			{ kind: "waiting_items", unmerged: [] },
 			{ kind: "beginning_queue_transaction", prs: [ref(10)] },
 			{ kind: "waiting_ci", reasons: ["ci"] },
-			{ kind: "waiting_external_deps", waitingOn: ["acme/other#9"], reason: "wait" },
 		];
 		for (const stage of allMergedStages) {
 			const readyTransit: AgendaState = {
@@ -608,6 +608,16 @@ describe("P0-2b: pool entryNeedsResourceNow gates transit-ready trees on busy or
 			};
 			expect(entryNeedsResourceNow(spec, entry, readyTransit)).toBe(true);
 		}
+
+		const heldBack: AgendaState = {
+			...emptyItems,
+			items: { "acme/app#2": makeItem("acme/app#2", { kind: "merged_to_transit", mergeCommit: "a", prNumber: 12 }) },
+			transit: {
+				...emptyItems.transit,
+				stage: { kind: "waiting_external_deps", waitingOn: ["acme/other#9"], reason: "wait", step: "evidence" },
+			},
+		};
+		expect(entryNeedsResourceNow(spec, entry, heldBack)).toBe(false);
 
 		const postAcc: AgendaState = {
 			...emptyItems,
@@ -793,7 +803,7 @@ describe("P0-3: waitUpstreamFor resolves child issues to rootOwner and rejects c
 		if (!sameTreeGrandchild.ok) expect(sameTreeGrandchild.error).toContain("belongs to the current tree");
 	});
 
-	test("daemon waitUpstreamFor normalizes child ref to rootOwner in waitingOn, pool.json after, and promotes standalone rootOwner", async () => {
+	test("daemon waitUpstreamFor waits for the root that owns a child issue and promotes standalone rootOwner", async () => {
 		const dataDir = makeDir("p0-3-daemon-root-norm");
 		const spec = makeNode(301);
 		const graph = makeStandaloneGraph(spec);
@@ -802,7 +812,7 @@ describe("P0-3: waitUpstreamFor resolves child issues to rootOwner and rejects c
 		const promoted: string[] = [];
 		const events: AgendaEvent[] = [];
 		const closedRootErrors: string[] = [];
-		const seatHost: SeatHost = {
+		const seatHost = answersNotices({
 			launch: async (req, onDone) => {
 				const seat = {
 					seatId: "seat-up-1",
@@ -821,10 +831,11 @@ describe("P0-3: waitUpstreamFor resolves child issues to rootOwner and rejects c
 					const rejected = await req.onWaitUpstream!({ issues: [ref(40, "ext")], reason: "stale child" });
 					if (!rejected.ok) closedRootErrors.push(rejected.error);
 					const accepted = await req.onWaitUpstream!({ issues: [ref(30, "ext")], reason: "blocked on child" });
-					expect(accepted.ok).toBe(true);
+					if (!accepted.ok || accepted.value === undefined || typeof accepted.value === "string")
+						throw new Error("the wait was not accepted");
 					onDone(seat, {
 						kind: "handed_off",
-						handoff: { kind: "wait_upstream", issues: [ref(30, "ext")], reason: "blocked on child" },
+						handoff: { kind: "wait_upstream", issues: accepted.value.resolvedIssues, reason: "blocked on child" },
 						sessionId: "sess-up",
 					});
 				});
@@ -834,7 +845,7 @@ describe("P0-3: waitUpstreamFor resolves child issues to rootOwner and rejects c
 			discardAgenda: async () => ({ unpublished: [], failures: [] }),
 			cancelAll: async () => {},
 			dispose: async () => {},
-		};
+		});
 		const port = makeContractPort({
 			loadGraph: async () => graph,
 			assessItem: async () => ({ kind: "needs_implementation", pr: null, reason: "wip" }),
@@ -869,11 +880,12 @@ describe("P0-3: waitUpstreamFor resolves child issues to rootOwner and rejects c
 		expect(closedRootErrors[0] ?? "").toContain("CLOSED");
 		expect(res.value.exitCode).toBe(0);
 		expect(res.value.state.status).toBe("waiting_external_deps");
-		expect(res.value.state.waitingOn).toEqual(["acme/ext#1"]);
+		expect(parkedOn(res.value.state)).toEqual(["acme/ext#1"]);
 		expect(res.value.state.items[spec.key]?.stage).toEqual({
 			kind: "waiting_external_deps",
 			waitingOn: ["acme/ext#1"],
-			reason: "blocked on child",
+			reason: "从 implement 开始等待前置 issue 关闭：acme/ext#1；blocked on child",
+			step: "implement",
 		});
 		expect(promoted).toEqual(["acme/ext#1"]);
 		expect(events.some((e) => e.kind === "upstream_resolved_to_root" && e.data?.resolvedToRoot === "acme/ext#1")).toBe(true);
@@ -881,9 +893,7 @@ describe("P0-3: waitUpstreamFor resolves child issues to rootOwner and rejects c
 		const pool = await loadPoolState(dataDir);
 		expect(pool.ok).toBe(true);
 		if (!pool.ok) return;
-		const selfEntry = pool.value.entries.find((e) => e.rootKey === spec.key);
 		const rootEntry = pool.value.entries.find((e) => e.rootKey === "acme/ext#1");
-		expect(selfEntry?.after).toEqual(["acme/ext#1"]);
 		expect(rootEntry?.priority).toBe(true);
 	});
 });
@@ -1549,39 +1559,6 @@ describe("R2 hardening regressions (P0 #1-#2, P1 #3-#4, P2 path safety)", () => 
 	});
 
 	test("P1 #3: waitUpstreamFor blocks pool transitive and body Depends on cycles, promotes tree rootOwner in pool without bug label, and normalizes on SIGUSR1 pause", async () => {
-		const cycleEntries: PoolEntry[] = [
-			{
-				rootKey: "acme/tree#459",
-				priority: false,
-				after: ["acme/mid#50"],
-				resources: [],
-				launch: EMPTY_LAUNCH,
-				enqueuedAt: 1,
-				startedAt: null,
-				pausedForResource: null,
-				pausedForResourceAt: null,
-				status: "queued",
-				lastReason: null,
-				updatedAt: 1,
-			},
-			{
-				rootKey: "acme/mid#50",
-				priority: false,
-				after: ["acme/e2e#4"],
-				resources: [],
-				launch: EMPTY_LAUNCH,
-				enqueuedAt: 2,
-				startedAt: null,
-				pausedForResource: null,
-				pausedForResourceAt: null,
-				status: "queued",
-				lastReason: null,
-				updatedAt: 2,
-			},
-		];
-		const detected = findUpstreamDependencyCycle("acme/e2e#4", new Set(["acme/e2e#4"]), "acme/tree#459", [], cycleEntries);
-		expect(detected).toEqual(["acme/e2e#4", "acme/tree#459", "acme/mid#50", "acme/e2e#4"]);
-
 		const dataDir = makeDir("r2-p1-3-cycle-and-root-promote");
 		const spec = makeNode(4, { ref: ref(4, "e2e") });
 		const graph = makeStandaloneGraph(spec);
@@ -1592,7 +1569,7 @@ describe("R2 hardening regressions (P0 #1-#2, P1 #3-#4, P2 path safety)", () => 
 
 		const promotedBugCalls: string[] = [];
 		const callbackResults: { readonly label: string; readonly ok: boolean; readonly detail: string }[] = [];
-		const seatHost: SeatHost = {
+		const seatHost = answersNotices({
 			launch: async (req, onDone) => {
 				const seat = {
 					seatId: "seat-p1-3",
@@ -1634,7 +1611,7 @@ describe("R2 hardening regressions (P0 #1-#2, P1 #3-#4, P2 path safety)", () => 
 
 					onDone(seat, {
 						kind: "handed_off",
-						handoff: { kind: "wait_upstream", issues: [ref(801, "e2e")], reason: "child of valid upstream tree root" },
+						handoff: { kind: "wait_upstream", issues: [ref(800, "tree")], reason: "child of valid upstream tree root" },
 						sessionId: "sess-p1-3",
 					});
 					process.emit("SIGUSR1", "SIGUSR1");
@@ -1645,7 +1622,7 @@ describe("R2 hardening regressions (P0 #1-#2, P1 #3-#4, P2 path safety)", () => 
 			discardAgenda: async () => ({ unpublished: [], failures: [] }),
 			cancelAll: async () => {},
 			dispose: async () => {},
-		};
+		});
 		const port = makeContractPort({
 			loadGraph: async () => graph,
 			assessItem: async () => ({ kind: "needs_implementation", pr: null, reason: "wip" }),
@@ -1692,13 +1669,12 @@ describe("R2 hardening regressions (P0 #1-#2, P1 #3-#4, P2 path safety)", () => 
 			{
 				label: "pool_cycle",
 				ok: false,
-				detail:
-					"Circular upstream dependency detected: acme/e2e#4 -> acme/tree#459 -> acme/mid#50 -> acme/e2e#4; refusing to wait on acme/tree#459",
+				detail: "Circular upstream dependency detected: acme/e2e#4 -> acme/tree#459 -> acme/mid#50 -> acme/e2e#4; refusing to wait",
 			},
 			{
 				label: "body_cycle",
 				ok: false,
-				detail: "Circular upstream dependency detected: acme/e2e#4 -> acme/tree#460 -> acme/e2e#4; refusing to wait on acme/tree#460",
+				detail: "Circular upstream dependency detected: acme/e2e#4 -> acme/tree#460 -> acme/e2e#4; refusing to wait",
 			},
 			{
 				label: "valid_tree_root",
@@ -1707,11 +1683,12 @@ describe("R2 hardening regressions (P0 #1-#2, P1 #3-#4, P2 path safety)", () => 
 			},
 		]);
 		expect(promotedBugCalls).toEqual([]);
-		expect(res.value.state.waitingOn).toEqual(["acme/tree#800"]);
-		expect(res.value.state.items[spec.key]?.stage).toEqual({
+		expect(parkedOn(res.value.state)).toEqual(["acme/tree#800"]);
+		expect(res.value.state.items[spec.key]?.stage).toMatchObject({
 			kind: "waiting_external_deps",
 			waitingOn: ["acme/tree#800"],
-			reason: "child of valid upstream tree root",
+			reason: expect.stringContaining("child of valid upstream tree root"),
+			step: "implement",
 		});
 		const poolAfter = await loadPoolState(dataDir);
 		expect(poolAfter.ok).toBe(true);
@@ -2789,7 +2766,7 @@ describe("workspace .tally/conductor.yml config, host-key rejection, and precede
 		};
 
 		let createdNum = 910;
-		const seatHost: SeatHost = {
+		const seatHost = answersNotices({
 			launch: async (req, onDone) => {
 				const seat = {
 					seatId: "seat-upstream-iso",
@@ -2840,7 +2817,7 @@ describe("workspace .tally/conductor.yml config, host-key rejection, and precede
 			discardAgenda: async () => ({ unpublished: [], failures: [] }),
 			cancelAll: async () => {},
 			dispose: async () => {},
-		};
+		});
 
 		const port = makeContractPort({
 			loadGraph: async () => graph,

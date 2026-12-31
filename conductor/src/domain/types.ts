@@ -59,13 +59,60 @@ export type ConductorPolicy = {
 
 export type RunMark = { readonly mark: string; readonly count: number };
 
+export const WAIT_STEPS = ["implement", "merge", "evidence", "land"] as const;
+
+export type WaitStep = (typeof WAIT_STEPS)[number];
+
+export type WaitSource =
+	{ readonly kind: "issue" } | { readonly kind: "queue" } | { readonly kind: "seat"; readonly role: SeatRole; readonly reason: string };
+
+export type WaitPair = { readonly issue: string; readonly on: string; readonly step: WaitStep };
+
+export type KnownWait = WaitPair & { readonly root: string; readonly source: WaitSource; readonly at: Millis };
+
+export type PlannedWait = WaitPair & { readonly root: string; readonly note: string; readonly at: Millis };
+
+export type Hold = {
+	readonly step: WaitStep;
+	readonly on: readonly string[];
+	readonly done: readonly string[];
+	readonly since: Millis;
+};
+
+export type ReleasedIssue = { readonly issue: string; readonly step: WaitStep; readonly closed: readonly string[] };
+
+export type NoticeBody =
+	| { readonly kind: "arrange" }
+	| { readonly kind: "must_wait"; readonly waits: readonly WaitPair[] }
+	| { readonly kind: "unblocked"; readonly released: readonly ReleasedIssue[] };
+
+export type LeadNotice = NoticeBody & { readonly id: string; readonly at: Millis };
+
+export type Attendance = "attended" | "unattended";
+
+export type OrderRecord = {
+	readonly sequence: readonly string[];
+	readonly waits: readonly KnownWait[];
+	readonly plan: readonly PlannedWait[];
+	readonly holds: Readonly<Record<string, Hold>>;
+	readonly told: Readonly<Record<string, Attendance>>;
+	readonly cycles: readonly (readonly string[])[];
+	readonly notices: readonly LeadNotice[];
+	readonly nextNotice: number;
+};
+
 export type ItemStage =
-	| { readonly kind: "pending_deps"; readonly waitingOn: readonly string[] }
+	| { readonly kind: "pending_deps"; readonly waitingOn: readonly string[]; readonly step?: "merge" }
 	| { readonly kind: "implementing"; readonly prKey: string | null; readonly reason: string }
 	| { readonly kind: "publishing"; readonly prKey: string; readonly reasons: readonly string[] }
 	| { readonly kind: "reviewing"; readonly prKey: string; readonly mode: "full" | "incremental"; readonly cycle: number }
 	| { readonly kind: "waiting_mergeable"; readonly prKey: string }
-	| { readonly kind: "waiting_external_deps"; readonly waitingOn: readonly string[]; readonly reason: string }
+	| {
+			readonly kind: "waiting_external_deps";
+			readonly waitingOn: readonly string[];
+			readonly reason: string;
+			readonly step: WaitStep;
+	  }
 	| { readonly kind: "landing"; readonly prKey: string }
 	| { readonly kind: "merged_to_transit"; readonly mergeCommit: string; readonly prNumber: number }
 	| { readonly kind: "done" }
@@ -107,8 +154,13 @@ export type TransitStage =
 	| { readonly kind: "publishing_evidence"; readonly target: string; readonly reason: string }
 	| { readonly kind: "reviewing_evidence"; readonly target: string; readonly packUrl: string; readonly cycle: number }
 	| { readonly kind: "landing"; readonly treePrs: readonly string[] }
-	| { readonly kind: "waiting_merge_queue"; readonly prs: readonly string[] }
-	| { readonly kind: "waiting_external_deps"; readonly waitingOn: readonly string[]; readonly reason: string }
+	| { readonly kind: "waiting_merge_queue"; readonly prs: readonly string[]; readonly submitted?: true }
+	| {
+			readonly kind: "waiting_external_deps";
+			readonly waitingOn: readonly string[];
+			readonly reason: string;
+			readonly step: WaitStep;
+	  }
 	| { readonly kind: "done" }
 	| { readonly kind: "blocked"; readonly reason: string };
 
@@ -182,7 +234,6 @@ export type LeadRecord = {
 	readonly retryAt: Millis | null;
 	readonly lastError: string | null;
 	readonly decisions: readonly LeadDecision[];
-	readonly acceptedWaits: readonly string[];
 };
 
 export const AGENDA_STATE_VERSION = 3 as const;
@@ -247,7 +298,7 @@ export type AgendaState = {
 	readonly pausedForResource: string | null;
 	readonly graphErrors: readonly string[];
 	readonly heldBy?: ClaimWait | undefined;
-	readonly waitingOn: readonly string[];
+	readonly order: OrderRecord;
 	readonly items: Readonly<Record<string, ItemRecord>>;
 	readonly transit: TransitRecord;
 	readonly lead: LeadRecord;
@@ -312,6 +363,7 @@ export type SeatResult =
 			readonly kind: "handed_off";
 			readonly submittedPr: Ref | null;
 			readonly filedUpstream?: readonly string[];
+			readonly seenNotices?: readonly string[];
 	  }
 	| {
 			readonly kind: "waiting_external_deps";

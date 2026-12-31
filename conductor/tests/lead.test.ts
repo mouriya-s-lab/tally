@@ -1,17 +1,19 @@
 import { afterAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { join } from "node:path";
-import { type Claim, type IssueData, type Ref, refKey, sameHolder, type TallyGraph } from "../../skills/gh-contract/src/contract/index.ts";
+import { type Claim, parseRef, type Ref, refKey, sameHolder, type TallyGraph } from "../../skills/gh-contract/src/contract/index.ts";
 import { DEFAULT_POLICY } from "../src/domain/dsl.ts";
 import { applyDirection, applyResult, initAgenda, planEffects } from "../src/domain/machine.ts";
+import { parkedOn } from "../src/domain/order.ts";
 import type { ActiveSeat, AgendaState, ConductorPolicy } from "../src/domain/types.ts";
 import type { FolderReport } from "../src/ports/kept-seats.ts";
 import type { SeatHost, SeatLaunchRequest, SeatOutcome } from "../src/ports/seat-host.ts";
+import type { OrderInput } from "../src/ports/seat-tools.ts";
 import type { TallyContractPort } from "../src/ports/tally-contract.ts";
 import { runAgendaDaemon } from "../src/runtime/daemon.ts";
 import { enqueuePoolEntry, loadPoolState } from "../src/runtime/pool.ts";
-import type { AgendaEvent } from "../src/runtime/store.ts";
-import { child, contract, issueData, node, prSnap, ref, standaloneGraph, treeGraph } from "./fixtures.ts";
+import { type AgendaEvent, acquireAgendaLock, agendaDir, agendaIdForRef, saveAgendaState } from "../src/runtime/store.ts";
+import { check, child, contract, issueData, node, parked, prSnap, ref, standaloneGraph, treeGraph } from "./fixtures.ts";
 
 setDefaultTimeout(20_000);
 
@@ -86,7 +88,7 @@ const decideAll =
 	(instruction: string): Seat =>
 	async (req) => {
 		for (const { targetKey } of await problemsOf(req)) {
-			const directed = await req.onDirect!({ target: targetKey, instruction, waitFor: [], takeOverClaim: false });
+			const directed = await req.onDirect!({ target: targetKey, instruction, takeOverClaim: false });
 			if (!directed.ok) throw new Error(directed.error);
 		}
 		return handedOff;
@@ -322,246 +324,232 @@ describe("the lead solves what the seats cannot", () => {
 });
 
 describe("waiting for other trees", () => {
-	const waiting = node(7, { dependsOn: [ref(90)] });
-	const other = (r: Ref): IssueData => issueData(r);
-	const port = (): TallyContractPort =>
-		contract({ loadGraph: async () => standaloneGraph(waiting), assessItem: async () => merged, getIssue: async (r) => other(r) });
+	const upstream = ref(90);
+	const waiting = node(7, { dependsOn: [upstream] });
+	const noticesOf = async (req: SeatLaunchRequest): Promise<string> => JSON.parse(await req.seatContext()).notices;
+	const idsIn = (notices: string): readonly string[] => [...notices.matchAll(/^- \[(n\d+)\]/gm)].map((match) => match[1]!);
+	const order = async (req: SeatLaunchRequest, input: Partial<OrderInput>): Promise<void> => {
+		const ordered = await req.onOrder!({ sequence: null, waits: [], drop: [], ...input });
+		if (!ordered.ok) throw new Error(ordered.error);
+	};
 
-	test("an issue nobody works on is a problem; a wait the lead decides on parks the agenda in the pool", async () => {
+	test("the lead is told who it waits for, decides to wait later, and the earlier steps run before the tree parks in the pool", async () => {
+		const roles: string[] = [];
+		let delivered = false;
 		const seat: Seat = async (req) => {
-			const [problem] = await problemsOf(req);
-			expect(problem).toMatchObject({ targetKey: spec.key, reason: expect.stringContaining("acme/app#90") });
-			const directed = await req.onDirect!({
-				target: spec.key,
-				instruction: "another team lands #90 today",
-				waitFor: [ref(90)],
-				takeOverClaim: false,
-			});
-			expect(directed.ok).toBe(true);
+			roles.push(req.role);
+			if (req.role === "lead") {
+				const brief = await req.brief("/lead", {});
+				expect(brief).toContain(`\`${spec.key}\` 等 \`acme/app#90\``);
+				expect(brief).toContain("GitHub 上为 OPEN");
+				await order(req, {
+					waits: [{ issue: spec.ref, waitsFor: [upstream], fromStep: "evidence", note: "write the code against the draft API" }],
+				});
+				return handedOff;
+			}
+			expect(await req.brief("/deliver", {})).toContain("write the code against the draft API");
+			delivered = true;
 			return handedOff;
 		};
-		const result = await run("stranded", port(), host(seat));
-		expect(result.state.status).toBe("waiting_external_deps");
-		expect(result.state.lead.acceptedWaits).toEqual(["acme/app#90"]);
-		const pool = await loadPoolState(result.dataDir);
-		expect(pool.ok && pool.value.entries.map(({ rootKey, after }) => ({ rootKey, after }))).toEqual([
-			{ rootKey: spec.key, after: ["acme/app#90"] },
-		]);
+		let closed = false;
+		const port = contract({
+			loadGraph: async () => standaloneGraph(waiting),
+			issueState: async () => (closed ? "CLOSED" : "OPEN"),
+			getIssue: async (r) => issueData(r, { labels: [] }),
+			assessItem: async () => (delivered ? merged : { kind: "needs_implementation", pr: null, reason: "no PR" }),
+			assessTransit: async () =>
+				closed ? { kind: "closed" } : { kind: "needs_evidence", target: spec.ref, reasons: ["none"], nextActions: [], check: check(false) },
+		});
+		const first = await run("later-step", port, host(seat));
+		expect(first.state.status).toBe("waiting_external_deps");
+		expect(roles).toEqual(["lead", "deliver"]);
+		expect(first.state.transit.stage).toMatchObject({ kind: "waiting_external_deps", waitingOn: ["acme/app#90"], step: "evidence" });
+		const pool = await loadPoolState(first.dataDir);
+		expect(pool.ok && pool.value.entries.map(({ rootKey }) => rootKey)).toEqual([spec.key]);
+
+		closed = true;
+		const second = await run("later-step", port, host(seat));
+		expect(second.state.status).toBe("completed");
 	});
 
-	test("two trees that wait for each other reach the lead, which cannot answer with the same wait", async () => {
-		await enqueuePoolEntry({ dataDir: join(root, "cycle"), reference: "acme/app#90", after: [spec.key] });
+	test("a wait the lead inserts while a seat works holds the issue it names, and the running seat finishes", async () => {
+		const launched: string[] = [];
+		const delivered = new Set<string>();
+		const inserted = Promise.withResolvers<void>();
+		const tree = treeGraph([child(2), child(3), child(4)], null);
+		const seat: Seat = async (req) => {
+			launched.push(`${req.role}:${req.targetKey}`);
+			if (req.role === "lead") {
+				expect(idsIn(await noticesOf(req))).toHaveLength(1);
+				await order(req, {
+					sequence: [ref(4), ref(3), ref(2)],
+					waits: [{ issue: ref(3), waitsFor: [upstream], fromStep: "implement", note: "needs its schema" }],
+				});
+				inserted.resolve();
+				return handedOff;
+			}
+			await inserted.promise;
+			delivered.add(req.targetKey);
+			return handedOff;
+		};
+		const result = await run(
+			"inserted",
+			contract({
+				loadGraph: async () => tree,
+				getIssue: async (r) => issueData(r, { labels: [] }),
+				assessItem: async (item) =>
+					delivered.has(refKey(item.ref)) ? merged : { kind: "needs_implementation", pr: null, reason: "no PR" },
+			}),
+			host(seat),
+			tree.root,
+			{ ...policy, maxConcurrentSeats: 1 },
+		);
+		expect(result.state.status).toBe("waiting_external_deps");
+		expect(launched.filter((seat) => seat.startsWith("deliver"))).toEqual(["deliver:acme/app#2", "deliver:acme/app#4"]);
+		expect(result.state.items["acme/app#3"]?.stage).toMatchObject({
+			kind: "waiting_external_deps",
+			waitingOn: ["acme/app#90"],
+			reason: expect.stringContaining("needs its schema"),
+		});
+	});
+
+	test("two trees that wait for each other reach the lead, which cannot answer with a wait that closes the ring again", async () => {
+		const dataDir = join(root, "cycle");
+		await enqueuePoolEntry({ dataDir, reference: "acme/app#90", after: [spec.key] });
 		let refused = "";
 		let broken = false;
 		const seat: Seat = async (req) => {
-			expect((await problemsOf(req))[0]?.reason).toContain("acme/app#7 -> acme/app#90");
-			const again = await req.onDirect!({ target: spec.key, instruction: "wait", waitFor: [ref(90)], takeOverClaim: false });
-			refused = again.ok ? "" : again.error;
+			const [problem] = await problemsOf(req);
+			expect(problem?.targetKey).toBe("order:acme/app#7");
+			expect(problem?.reason).toContain("acme/app#7 -> acme/app#90 -> acme/app#7");
 			broken = true;
-			return decideAll("verify against the other tree's branch")(req);
+			const outcome = await decideAll("verify against the other tree's branch")(req);
+			return outcome;
 		};
-		const result = await run(
-			"cycle",
+		const port = contract({
+			loadGraph: async () => standaloneGraph(broken ? node(7) : waiting),
+			assessItem: async () => merged,
+			assessTransit: async () => ({ kind: "closed" }),
+		});
+		const result = await run("cycle", port, host(seat));
+		expect(result.state.status).toBe("completed");
+
+		const again = await run(
+			"cycle-refused",
 			contract({
-				loadGraph: async () => standaloneGraph(broken ? node(7) : waiting),
-				assessItem: async () => merged,
+				loadGraph: async () => treeGraph([child(2)], null),
+				getIssue: async (r) => issueData(r, { labels: [], body: "## 依赖关系\n- Depends on: acme/app#1\n" }),
+				assessItem: async () => (refused === "" ? { kind: "needs_implementation", pr: null, reason: "no PR" } : merged),
 				assessTransit: async () => ({ kind: "closed" }),
 			}),
-			host(seat),
+			host(async (req) => {
+				if (req.role !== "lead") return refused === "" ? escalated("needs #90") : handedOff;
+				const answer = await req.onOrder!({
+					sequence: null,
+					waits: [{ issue: ref(2), waitsFor: [upstream], fromStep: "implement", note: "wait" }],
+					drop: [],
+				});
+				refused = answer.ok ? "" : answer.error;
+				return decideAll("do it here")(req);
+			}),
+			ref(1),
 		);
-		expect(refused).toContain("Circular upstream dependency");
-		expect(result.state.status).toBe("completed");
+		expect(refused).toContain("acme/app#90 -> acme/app#1");
+		expect(again.state.status).toBe("completed");
+		expect(again.state.order.plan).toEqual([]);
 	});
 
-	test("a prerequisite that closed while the tree was busy does not cost a lead round", async () => {
-		let reads = 0;
-		const result = await run(
-			"closed-meanwhile",
-			contract({
-				loadGraph: async () => standaloneGraph(waiting),
-				issueState: async () => {
-					reads += 1;
-					return reads === 1 ? "OPEN" : "CLOSED";
-				},
-				assessItem: async () => merged,
-				assessTransit: async () => ({ kind: "closed" }),
-			}),
-			host(async () => {
-				throw new Error("no seat is needed");
-			}),
-		);
-		expect(result.state.status).toBe("completed");
+	test("a crash before the lead hands off repeats the same notice; after the handoff it is gone for good", async () => {
+		const told: (readonly string[])[] = [];
+		const seat: Seat = async (req) => {
+			told.push(idsIn(await noticesOf(req)));
+			return told.length === 1 ? escalated("process exited") : handedOff;
+		};
+		const port = contract({ loadGraph: async () => standaloneGraph(waiting), assessItem: async () => merged });
+		const first = await run("notice-once", port, host(seat));
+		expect(first.state.status).toBe("waiting_external_deps");
+		expect(told).toEqual([["n1"], ["n1"]]);
+		const second = await run("notice-once", port, host(seat));
+		expect(second.state.status).toBe("waiting_external_deps");
+		expect(told).toHaveLength(2);
 	});
 
-	test("waiting on a child issue whose root is in the pool parks in waiting_external_deps without problem_opened or lead, and resumes once closed", async () => {
+	test("the end of the first of two prerequisites is not announced; the end of the last one is, once, across a restart", async () => {
+		const both = node(7, { dependsOn: [upstream, ref(91)] });
+		const closed = new Set<string>();
+		const kinds: string[] = [];
+		const announced = Promise.withResolvers<void>();
+		let accepted = false;
+		const seat: Seat = async (req) => {
+			if (req.role !== "lead") {
+				await announced.promise;
+				accepted = true;
+				return handedOff;
+			}
+			const notices = await noticesOf(req);
+			expect(idsIn(notices)).toHaveLength(1);
+			kinds.push(notices.includes("前置已关闭") ? "unblocked" : "must_wait");
+			if (kinds.length === 2) announced.resolve();
+			return handedOff;
+		};
+		const port = contract({
+			loadGraph: async () => standaloneGraph(both),
+			issueState: async (r) => (closed.has(refKey(r)) ? "CLOSED" : "OPEN"),
+			assessItem: async () => merged,
+			assessTransit: async () =>
+				accepted
+					? { kind: "closed" }
+					: { kind: "needs_evidence", target: spec.ref, reasons: ["none"], nextActions: [], check: check(false) },
+		});
+		await run("two-prerequisites", port, host(seat));
+		expect(kinds).toEqual(["must_wait"]);
+		closed.add("acme/app#90");
+		const partial = await run("two-prerequisites", port, host(seat));
+		expect(partial.state.status).toBe("waiting_external_deps");
+		expect(kinds).toEqual(["must_wait"]);
+		closed.add("acme/app#91");
+		const done = await run("two-prerequisites", port, host(seat));
+		expect(done.state.status).toBe("completed");
+		expect(kinds).toEqual(["must_wait", "unblocked"]);
+	});
+
+	test("a wait on a child issue follows the tree that owns it: the lead reads how far that tree is", async () => {
 		const extChild: Ref = { repo: { owner: "acme", name: "other" }, number: 79 };
 		const extRoot: Ref = { repo: { owner: "acme", name: "upstream" }, number: 74 };
-		const childItem = child(120, { dependsOn: [extChild] });
-		const tree = treeGraph([childItem], null);
+		const tree = treeGraph([child(120, { dependsOn: [extChild] })], null);
 		await enqueuePoolEntry({ dataDir: join(root, "pooled-child-wait"), reference: refKey(extRoot) });
-
 		let childClosed = false;
-		let leadCalls = 0;
+		let brief = "";
 		const port = contract({
 			loadGraph: async () => tree,
 			issueState: async (r) => (refKey(r) === refKey(extChild) && childClosed ? "CLOSED" : "OPEN"),
-			getIssue: async (r) => {
-				if (refKey(r) === refKey(extChild)) {
-					return issueData(r, { state: childClosed ? "CLOSED" : "OPEN", parent: extRoot });
-				}
-				if (refKey(r) === refKey(extRoot)) {
-					return issueData(r, { state: "OPEN", parent: null });
-				}
-				return issueData(r);
-			},
+			getIssue: async (r) => issueData(r, { parent: refKey(r) === refKey(extChild) ? extRoot : null }),
 			assessItem: async () => merged,
 			assessTransit: async () => ({ kind: "closed" }),
 		});
 		const seatHost = host(async (req) => {
-			if (req.role === "lead") leadCalls += 1;
-			throw new Error(`unexpected seat ${req.role}`);
+			if (brief === "") brief = await req.brief("/lead", {});
+			return handedOff;
 		});
-
-		const parked = await run("pooled-child-wait", port, seatHost, tree.root);
-		expect(parked.state.status).toBe("waiting_external_deps");
-		expect(parked.state.waitingOn).toEqual([refKey(extChild)]);
-		expect(parked.kinds).not.toContain("problem_opened");
-		expect(leadCalls).toBe(0);
-
+		const waits = await run("pooled-child-wait", port, seatHost, tree.root);
+		expect(waits.state.status).toBe("waiting_external_deps");
+		expect(parkedOn(waits.state)).toEqual([refKey(extChild)]);
+		expect(waits.kinds).not.toContain("problem_opened");
+		expect(brief).toContain("acme/upstream#74 在池中");
 		childClosed = true;
-		const resumed = await run("pooled-child-wait", port, seatHost, tree.root);
-		expect(resumed.state.status).toBe("completed");
-		expect(leadCalls).toBe(0);
+		expect((await run("pooled-child-wait", port, seatHost, tree.root)).state.status).toBe("completed");
 	});
 
-	test("lead direction for an unpooled child issue covers the raw child across graph reloads and daemon restarts without reopening on child or transit", async () => {
+	test("a ring through the child of another tree is found by its root", async () => {
 		const extChild: Ref = { repo: { owner: "acme", name: "other" }, number: 79 };
 		const extRoot: Ref = { repo: { owner: "acme", name: "upstream" }, number: 74 };
-		const childItem = child(120, { dependsOn: [extChild] });
-		const tree = treeGraph([childItem], null);
-
-		let closed = false;
-		let leadRounds = 0;
-		const port = contract({
-			loadGraph: async () => tree,
-			issueState: async () => (closed ? "CLOSED" : "OPEN"),
-			getIssue: async (r) => {
-				if (refKey(r) === refKey(extChild)) {
-					return issueData(r, { state: closed ? "CLOSED" : "OPEN", parent: extRoot });
-				}
-				if (refKey(r) === refKey(extRoot)) {
-					return issueData(r, { state: closed ? "CLOSED" : "OPEN", parent: null, labels: [] });
-				}
-				return issueData(r);
-			},
-			assessItem: async () => merged,
-			assessTransit: async () => ({ kind: "closed" }),
-		});
-		const seatHost = host(async (req) => {
-			if (req.role !== "lead") throw new Error(`unexpected seat ${req.role}`);
-			leadRounds += 1;
-			const problems = await problemsOf(req);
-			expect(problems).toEqual([
-				{
-					targetKey: childItem.key,
-					reason: `等待外部 issue ${refKey(extChild)} 关闭，但调度池中没有任务在处理它`,
-				},
-			]);
-			const directed = await req.onDirect!({
-				target: childItem.key,
-				instruction: "wait for upstream tree",
-				waitFor: [extChild],
-				takeOverClaim: false,
-			});
-			expect(directed.ok).toBe(true);
-			return handedOff;
-		});
-
-		const first = await run("unpooled-child-lead", port, seatHost, tree.root);
-		expect(first.state.status).toBe("waiting_external_deps");
-		expect(first.state.waitingOn).toEqual([refKey(extRoot)]);
-		expect(first.state.lead.acceptedWaits).toEqual([refKey(extRoot), refKey(extChild)]);
-		expect(first.events.filter((e) => e.kind === "problem_opened")).toHaveLength(1);
-		expect(leadRounds).toBe(1);
-
-		const second = await run("unpooled-child-lead", port, seatHost, tree.root);
-		expect(second.state.status).toBe("waiting_external_deps");
-		expect(second.state.waitingOn).toEqual([refKey(extRoot)]);
-		expect(second.kinds).not.toContain("problem_opened");
-		expect(leadRounds).toBe(1);
-
-		closed = true;
-		const third = await run("unpooled-child-lead", port, seatHost, tree.root);
-		expect(third.state.status).toBe("completed");
-		expect(leadRounds).toBe(1);
-	});
-
-	test("lead direction passing root directly also covers the child issue in body across reloads", async () => {
-		const extChild: Ref = { repo: { owner: "acme", name: "other" }, number: 79 };
-		const extRoot: Ref = { repo: { owner: "acme", name: "upstream" }, number: 74 };
-		const childItem = child(120, { dependsOn: [extChild] });
-		const tree = treeGraph([childItem], null);
-
-		let closed = false;
-		let leadRounds = 0;
-		const port = contract({
-			loadGraph: async () => tree,
-			issueState: async () => (closed ? "CLOSED" : "OPEN"),
-			getIssue: async (r) => {
-				if (refKey(r) === refKey(extChild)) {
-					return issueData(r, { state: closed ? "CLOSED" : "OPEN", parent: extRoot });
-				}
-				if (refKey(r) === refKey(extRoot)) {
-					return issueData(r, { state: closed ? "CLOSED" : "OPEN", parent: null, labels: [] });
-				}
-				return issueData(r);
-			},
-			assessItem: async () => merged,
-			assessTransit: async () => ({ kind: "closed" }),
-		});
-		const seatHost = host(async (req) => {
-			if (req.role !== "lead") throw new Error(`unexpected seat ${req.role}`);
-			leadRounds += 1;
-			const directed = await req.onDirect!({
-				target: childItem.key,
-				instruction: "wait for upstream root",
-				waitFor: [extRoot],
-				takeOverClaim: false,
-			});
-			expect(directed.ok).toBe(true);
-			return handedOff;
-		});
-
-		const first = await run("unpooled-child-lead-root", port, seatHost, tree.root);
-		expect(first.state.status).toBe("waiting_external_deps");
-		expect(first.state.waitingOn).toEqual([refKey(extRoot)]);
-		expect(first.events.filter((e) => e.kind === "problem_opened")).toHaveLength(1);
-		expect(leadRounds).toBe(1);
-
-		const second = await run("unpooled-child-lead-root", port, seatHost, tree.root);
-		expect(second.state.status).toBe("waiting_external_deps");
-		expect(second.state.waitingOn).toEqual([refKey(extRoot)]);
-		expect(second.kinds).not.toContain("problem_opened");
-		expect(leadRounds).toBe(1);
-
-		closed = true;
-		const third = await run("unpooled-child-lead-root", port, seatHost, tree.root);
-		expect(third.state.status).toBe("completed");
-	});
-
-	test("waiting on a child issue whose root forms a pool dependency cycle still reports a cycle", async () => {
-		const extChild: Ref = { repo: { owner: "acme", name: "other" }, number: 79 };
-		const extRoot: Ref = { repo: { owner: "acme", name: "upstream" }, number: 74 };
-		const childItem = child(120, { dependsOn: [extChild] });
-		const tree = treeGraph([childItem], null);
+		const tree = treeGraph([child(120, { dependsOn: [extChild] })], null);
 		await enqueuePoolEntry({ dataDir: join(root, "child-cycle"), reference: refKey(extRoot), after: [tree.rootKey] });
-
 		let broken = false;
 		const seatHost = host(async (req) => {
 			const [problem] = await problemsOf(req);
-			expect(problem?.targetKey).toBe(childItem.key);
-			expect(problem?.reason).toContain("依赖成环");
-			expect(problem?.reason).toContain(`${tree.rootKey} -> ${refKey(extRoot)} -> ${tree.rootKey}`);
+			expect(problem?.targetKey).toBe(`order:${tree.rootKey}`);
+			expect(problem?.reason).toContain(refKey(extRoot));
 			broken = true;
 			return decideAll("drop cyclic dependency")(req);
 		});
@@ -569,11 +557,7 @@ describe("waiting for other trees", () => {
 			"child-cycle",
 			contract({
 				loadGraph: async () => (broken ? treeGraph([child(120)], null) : tree),
-				getIssue: async (r) => {
-					if (refKey(r) === refKey(extChild)) return issueData(r, { state: "OPEN", parent: extRoot });
-					if (refKey(r) === refKey(extRoot)) return issueData(r, { state: "OPEN", parent: null });
-					return issueData(r);
-				},
+				getIssue: async (r) => issueData(r, { parent: refKey(r) === refKey(extChild) ? extRoot : null }),
 				assessItem: async () => merged,
 				assessTransit: async () => ({ kind: "closed" }),
 			}),
@@ -581,6 +565,367 @@ describe("waiting for other trees", () => {
 			tree.root,
 		);
 		expect(result.state.status).toBe("completed");
+	});
+
+	const seatsWith = (
+		lead: Seat,
+		worked: (role: string) => SeatOutcome = () => handedOff,
+	): { readonly seat: Seat; readonly roles: string[] } => {
+		const roles: string[] = [];
+		return {
+			roles,
+			seat: async (req) => {
+				roles.push(req.role);
+				if (req.role !== "lead") return worked(req.role);
+				await req.brief("/lead", {});
+				return lead(req);
+			},
+		};
+	};
+	const pausedIfStuck = async <T>(work: Promise<T>): Promise<T> => {
+		const stuck = setTimeout(() => process.emit("SIGUSR1"), 3_000);
+		return work.finally(() => clearTimeout(stuck));
+	};
+	const untilStage = async (req: SeatLaunchRequest, kind: string): Promise<void> => {
+		while (JSON.parse(await req.seatContext()).transit.stage.kind !== kind) await Bun.sleep(5);
+	};
+
+	test("a wait before merge lets the issue be written and reviewed, stops its PR there, and lands it once the prerequisite closes", async () => {
+		let closed = false;
+		let delivered = false;
+		let reviewed = false;
+		let landed = 0;
+		const { seat, roles } = seatsWith(
+			async (req) => {
+				if (!closed) {
+					await order(req, { waits: [{ issue: spec.ref, waitsFor: [upstream], fromStep: "merge", note: "its schema ships first" }] });
+				}
+				return handedOff;
+			},
+			(role) => {
+				if (role === "deliver") delivered = true;
+				if (role === "review") reviewed = true;
+				return handedOff;
+			},
+		);
+		const port = contract({
+			loadGraph: async () => standaloneGraph(waiting),
+			issueState: async () => (closed ? "CLOSED" : "OPEN"),
+			assessItem: async () => {
+				if (landed > 0) return merged;
+				if (reviewed) return { kind: "ready_to_land", pr: prSnap(12) };
+				return delivered
+					? { kind: "needs_review", pr: prSnap(12), review: { kind: "missing", reason: "none" }, mode: "full" }
+					: { kind: "needs_implementation", pr: null, reason: "no PR" };
+			},
+			landPr: async () => {
+				landed += 1;
+				return { kind: "merged", head: "abc", rebased: false, patchId: "p" };
+			},
+			assessTransit: async () => ({ kind: "closed" }),
+		});
+		const first = await run("wait-before-merge", port, host(seat));
+		expect(first.state.status).toBe("waiting_external_deps");
+		expect(roles).toEqual(["lead", "deliver", "review"]);
+		expect(first.state.items[spec.key]?.stage).toMatchObject({
+			kind: "waiting_external_deps",
+			waitingOn: ["acme/app#90"],
+			step: "merge",
+			reason: expect.stringContaining("its schema ships first"),
+		});
+		expect(landed).toBe(0);
+
+		closed = true;
+		const second = await run("wait-before-merge", port, host(seat));
+		expect(second.state.status).toBe("completed");
+		expect(landed).toBe(1);
+		expect(roles.filter((role) => role !== "lead")).toEqual(["deliver", "review"]);
+	});
+
+	test("a wait before land lets the evidence be captured, stops the tree there, and lands it once the prerequisite closes", async () => {
+		let closed = false;
+		let accepted = false;
+		let landed = 0;
+		const { seat, roles } = seatsWith(
+			async (req) => {
+				if (!closed) {
+					await order(req, { waits: [{ issue: spec.ref, waitsFor: [upstream], fromStep: "land", note: "released together" }] });
+				}
+				return handedOff;
+			},
+			(role) => {
+				if (role === "acceptance") accepted = true;
+				return handedOff;
+			},
+		);
+		const port = contract({
+			loadGraph: async () => ({ ...standaloneGraph(waiting), rootState: landed > 0 ? "CLOSED" : "OPEN" }),
+			issueState: async () => (closed ? "CLOSED" : "OPEN"),
+			assessItem: async () => merged,
+			assessTransit: async () => {
+				if (landed > 0) return { kind: "closed" };
+				return accepted
+					? { kind: "ready_to_land", treePrs: [{ repo: spec.codeRepo, pr: ref(30) }], repos: [spec.codeRepo] }
+					: { kind: "needs_evidence", target: spec.ref, reasons: ["none"], nextActions: [], check: check(false) };
+			},
+			landTree: async () => {
+				landed += 1;
+				return { kind: "merged", landedPrs: [ref(30)] };
+			},
+		});
+		const first = await run("wait-before-land", port, host(seat));
+		expect(first.state.status).toBe("waiting_external_deps");
+		expect(roles).toEqual(["lead", "env_prep", "acceptance"]);
+		expect(first.state.transit.stage).toMatchObject({ kind: "waiting_external_deps", waitingOn: ["acme/app#90"], step: "land" });
+		expect(landed).toBe(0);
+
+		closed = true;
+		const second = await run("wait-before-land", port, host(seat));
+		expect(second.state.status).toBe("completed");
+		expect(landed).toBe(1);
+		expect(roles.filter((role) => role !== "lead")).toEqual(["env_prep", "acceptance"]);
+	});
+
+	test("once the transit PRs are in the merge queue, a new wait is refused, and one that arrives anyway is reported as too late", async () => {
+		const tree = treeGraph([child(2), child(3)], null);
+		const dataDir = join(root, "too-late");
+		let landed = false;
+		const answers: unknown[] = [];
+		const told: string[] = [];
+		const { seat } = seatsWith(async (req) => {
+			if (told.length === 0) await untilStage(req, "waiting_merge_queue");
+			told.push(await noticesOf(req));
+			if (told.length > 1) {
+				landed = true;
+				return handedOff;
+			}
+			answers.push(
+				await req.onOrder!({
+					sequence: null,
+					waits: [{ issue: tree.root, waitsFor: [upstream], fromStep: "land", note: "released together" }],
+					drop: [],
+				}),
+			);
+			await enqueuePoolEntry({ dataDir, reference: tree.rootKey, after: [refKey(upstream)] });
+			return handedOff;
+		});
+		const result = await pausedIfStuck(
+			run(
+				"too-late",
+				contract({
+					loadGraph: async () => tree,
+					assessItem: async () => merged,
+					assessTransit: async () =>
+						landed ? { kind: "closed" } : { kind: "waiting_merge_queue", prs: [{ pr: ref(30), mode: "native", state: "QUEUED" }] },
+				}),
+				host(seat),
+				tree.root,
+			),
+		);
+		expect(answers).toEqual([{ ok: false, error: expect.stringContaining("merge queue") }]);
+		expect(told).toHaveLength(2);
+		expect(told[1]).toContain("已提交合并队列");
+		expect(result.state.status).toBe("completed");
+	});
+
+	test("a wait before land that is inserted while the tree queues for the merge lock still stops it before it lands", async () => {
+		const tree = treeGraph([child(2), child(3)], null);
+		let ordered = false;
+		const { seat } = seatsWith(async (req) => {
+			if (ordered) return handedOff;
+			await untilStage(req, "waiting_merge_queue");
+			await order(req, { waits: [{ issue: tree.root, waitsFor: [upstream], fromStep: "land", note: "released together" }] });
+			ordered = true;
+			return handedOff;
+		});
+		const result = await run(
+			"in-time",
+			contract({
+				loadGraph: async () => tree,
+				assessItem: async () => merged,
+				assessTransit: async () =>
+					ordered
+						? { kind: "ready_to_land", treePrs: [{ repo: spec.codeRepo, pr: ref(30) }], repos: [spec.codeRepo] }
+						: { kind: "waiting_merge_queue", prs: [{ pr: ref(30), mode: "label", state: "queued_for_turn" }] },
+			}),
+			host(seat),
+			tree.root,
+		);
+		expect(result.state.status).toBe("waiting_external_deps");
+		expect(result.state.transit.stage).toMatchObject({ kind: "waiting_external_deps", step: "land" });
+	});
+
+	test("a prerequisite that an acceptance seat found is named by keys the lead can move and drop", async () => {
+		const named: string[] = [];
+		const steps: (string | undefined)[] = [];
+		let acceptances = 0;
+		const { seat } = seatsWith(
+			async (req) => {
+				const [, issue = "", on = ""] = /`([^`]+)` 等 `([^`]+)`/.exec(await noticesOf(req)) ?? [];
+				named.push(issue, on);
+				const [waits, waitsFor] = [parseRef(issue), parseRef(on)];
+				if (waits === null || waitsFor === null) return handedOff;
+				const pair = { issue: waits, waitsFor: [waitsFor] };
+				await order(req, { waits: [{ ...pair, fromStep: "land", note: "capture against the old image" }] });
+				steps.push(JSON.parse(await req.seatContext()).order.waits[0]?.fromStep);
+				await order(req, { drop: [pair] });
+				steps.push(JSON.parse(await req.seatContext()).order.waits[0]?.fromStep);
+				return handedOff;
+			},
+			(role) => {
+				if (role !== "acceptance") return handedOff;
+				acceptances += 1;
+				return acceptances > 1
+					? handedOff
+					: { kind: "handed_off", handoff: { kind: "wait_upstream", issues: [upstream], reason: "the image is broken" }, sessionId: null };
+			},
+		);
+		const result = await run(
+			"seat-wait",
+			contract({
+				loadGraph: async () => graph,
+				assessItem: async () => merged,
+				assessTransit: async () =>
+					acceptances > 1
+						? { kind: "closed" }
+						: { kind: "needs_evidence", target: spec.ref, reasons: ["none"], nextActions: [], check: check(false) },
+			}),
+			host(seat),
+		);
+		expect(named).toEqual([spec.key, "acme/app#90"]);
+		expect(steps).toEqual(["land", undefined]);
+		expect(result.state.status).toBe("completed");
+	});
+
+	test("a prerequisite queued for the whole tree holds every issue, also when one of them already waits for the same one", async () => {
+		const tree = treeGraph([child(2, { dependsOn: [upstream] }), child(3)], null);
+		await enqueuePoolEntry({ dataDir: join(root, "queued-for-tree"), reference: tree.rootKey, after: [refKey(upstream)] });
+		let delivered = false;
+		const { seat, roles } = seatsWith(
+			async () => handedOff,
+			() => {
+				delivered = true;
+				return handedOff;
+			},
+		);
+		const result = await run(
+			"queued-for-tree",
+			contract({
+				loadGraph: async () => tree,
+				assessItem: async () => (delivered ? merged : { kind: "needs_implementation", pr: null, reason: "no PR" }),
+			}),
+			host(seat),
+			tree.root,
+		);
+		expect(roles).toEqual(["lead"]);
+		expect(result.state.status).toBe("waiting_external_deps");
+		expect(result.state.items["acme/app#3"]?.stage).toMatchObject({ kind: "waiting_external_deps", waitingOn: ["acme/app#90"] });
+	});
+
+	test("prerequisites that an older pool entry collected from single issues do not hold the other issues after the upgrade", async () => {
+		const dataDir = join(root, "older-entry");
+		const other = ref(91);
+		const tree = treeGraph([child(2, { dependsOn: [upstream] }), child(3, { dependsOn: [other] })], null);
+		await enqueuePoolEntry({ dataDir, reference: tree.rootKey, after: [refKey(upstream), refKey(other)] });
+		const agendaId = agendaIdForRef(tree.root);
+		const waits = parked(parked(initAgenda(agendaId, tree, 1), [refKey(upstream)], 2, "acme/app#2"), [refKey(other)], 3, "acme/app#3");
+		const { order: _, ...older } = waits;
+		await Bun.write(join(agendaDir(dataDir, agendaId), "state.json"), JSON.stringify(older));
+		const { seat, roles } = seatsWith(async () => handedOff);
+		const result = await run(
+			"older-entry",
+			contract({
+				loadGraph: async () => tree,
+				issueState: async (r) => (refKey(r) === refKey(upstream) ? "CLOSED" : "OPEN"),
+				assessItem: async () => (roles.includes("deliver") ? merged : { kind: "needs_implementation", pr: null, reason: "no PR" }),
+			}),
+			host(seat),
+			tree.root,
+		);
+		expect(roles).toContain("deliver");
+		expect(result.state.items["acme/app#2"]?.stage.kind).toBe("merged_to_transit");
+		expect(result.state.items["acme/app#3"]?.stage).toMatchObject({ kind: "waiting_external_deps", waitingOn: ["acme/app#91"] });
+		expect(result.state.order.waits.map(({ issue }) => issue)).toEqual(["acme/app#2", "acme/app#3"]);
+	});
+
+	test("a parked tree whose lead keeps failing gives its slot back until the next round is due and keeps the notice", async () => {
+		const { seat, roles } = seatsWith(async () => escalated("gateway down"));
+		const result = await pausedIfStuck(
+			run("lead-backoff", contract({ loadGraph: async () => standaloneGraph(waiting), assessItem: async () => merged }), host(seat)),
+		);
+		expect(roles).toEqual(["lead", "lead"]);
+		expect(result.state.status).toBe("waiting_external_deps");
+		expect(result.state.lead.retryAt).toBeGreaterThan(Date.now());
+		expect(result.state.order.notices.map(({ id }) => id)).toEqual(["n1"]);
+	});
+
+	test.each(["lab:transit", "lab"])("the lead of a parked tree is told although another tree uses its resource %s", async (resource) => {
+		const name = `told-while-used-${resource.replace(":", "-")}`;
+		const dataDir = join(root, name);
+		const user = ref(50);
+		for (const reference of [spec.key, refKey(user)]) await enqueuePoolEntry({ dataDir, reference, resources: [resource] });
+		const lock = await acquireAgendaLock(dataDir, agendaIdForRef(user), refKey(user));
+		if (!lock.ok) throw new Error("lock held");
+		const using = initAgenda(agendaIdForRef(user), standaloneGraph(node(50)), 1);
+		await saveAgendaState(dataDir, {
+			...using,
+			transit: { ...using.transit, stage: { kind: "waiting_ci", reasons: ["test"] }, heldResources: ["lab"] },
+		});
+		const own = initAgenda(agendaIdForRef(spec.ref), standaloneGraph(waiting), 1);
+		const delivered = { ...own.items[spec.key]!, stage: { kind: "merged_to_transit", mergeCommit: "abc", prNumber: 12 } } as const;
+		const waits = parked({ ...own, resources: [resource], items: { [spec.key]: delivered } }, [refKey(upstream)], 2);
+		await saveAgendaState(dataDir, { ...waits, order: { ...waits.order, told: {} } });
+		const { seat, roles } = seatsWith(async () => handedOff);
+		const result = await run(
+			name,
+			contract({ loadGraph: async () => standaloneGraph(waiting), assessItem: async () => merged }),
+			host(seat),
+		);
+		await lock.value.release();
+		expect(roles).toEqual(["lead"]);
+		expect(result.state.status).toBe("waiting_external_deps");
+		expect(result.state.order.notices).toEqual([]);
+	});
+
+	test("another tree's wait on an issue of this tree that has closed makes no ring and refuses no order", async () => {
+		const tree = treeGraph([child(2, { state: "CLOSED" }), child(3, { dependsOn: [upstream] })], null);
+		const dataDir = join(root, "closed-child");
+		await enqueuePoolEntry({ dataDir, reference: refKey(upstream) });
+		const other = initAgenda(agendaIdForRef(upstream), standaloneGraph(node(90)), 1);
+		await saveAgendaState(dataDir, parked(other, ["acme/app#2", "acme/ext#5"], 2));
+		const reads: string[] = [];
+		let delivered = false;
+		const { seat, roles } = seatsWith(
+			async (req) => {
+				await order(req, { waits: [{ issue: ref(3), waitsFor: [upstream], fromStep: "merge", note: "write it now" }] });
+				return handedOff;
+			},
+			() => {
+				delivered = true;
+				return handedOff;
+			},
+		);
+		const result = await run(
+			"closed-child",
+			contract({
+				loadGraph: async () => tree,
+				issueState: async (r) => {
+					reads.push(refKey(r));
+					return refKey(r) === "acme/app#2" ? "CLOSED" : "OPEN";
+				},
+				assessItem: async ({ key }) => {
+					if (key === "acme/app#2") return { kind: "closed" };
+					return delivered ? { kind: "ready_to_land", pr: prSnap(12) } : { kind: "needs_implementation", pr: null, reason: "no PR" };
+				},
+			}),
+			host(seat),
+			tree.root,
+		);
+		expect(result.kinds).not.toContain("problem_opened");
+		expect(roles).toEqual(["lead", "deliver"]);
+		expect(result.state.status).toBe("waiting_external_deps");
+		expect(reads.filter((key) => key === "acme/app#2")).toHaveLength(1);
+		expect(reads).not.toContain("acme/ext#5");
 	});
 });
 
@@ -636,7 +981,6 @@ describe("a root that somebody else holds", () => {
 			const directed = await req.onDirect!({
 				target: "graph:acme/app#7",
 				instruction: "its process is gone",
-				waitFor: [],
 				takeOverClaim: true,
 			});
 			expect(directed.ok).toBe(true);
@@ -662,7 +1006,7 @@ describe("a root that somebody else holds", () => {
 		let leadRounds = 0;
 		const seat: Seat = async (req) => {
 			leadRounds += 1;
-			const refused = await req.onDirect!({ target: spec.key, instruction: "x", waitFor: [], takeOverClaim: true });
+			const refused = await req.onDirect!({ target: spec.key, instruction: "x", takeOverClaim: true });
 			expect(refused.ok).toBe(false);
 			const outcome = await decideAll("the holder pushed two minutes ago")(req);
 			if (leadRounds === 2) current = null;
@@ -729,7 +1073,7 @@ describe("lead rounds", () => {
 			items: { ...state.items, [spec.key]: { ...state.items[spec.key]!, reviewCycles: 4, runs: { mark: "m", count: 3 } } },
 			transit: { ...state.transit, ciFixCycles: 2 },
 		};
-		const directed = applyDirection(state, { targetKey: spec.key, instruction: "go", waitingOn: null }, 5);
+		const directed = applyDirection(state, { targetKey: spec.key, instruction: "go" }, 5);
 		expect(directed.items[spec.key]).toMatchObject({ stage: { kind: "pending_deps" }, reviewCycles: 0, runs: null, guidance: "go" });
 		expect(directed.transit.ciFixCycles).toBe(2);
 	});

@@ -19,6 +19,7 @@ import {
 } from "../../../skills/gh-contract/src/contract/index.ts";
 import { applyMetaToLaunch, launchToCliArgs, mergeAgendaLaunch, parseIssueConductorMeta } from "../domain/issue-meta.ts";
 import { forgetConversations, lastProgressAt, openProblems, pauseAgenda, retryAgenda, stopAgenda } from "../domain/machine.ts";
+import { externalWaits, parkedOn } from "../domain/order.ts";
 import { normalizeResources, validateResourceScopesAcrossPool } from "../domain/resources.ts";
 import { type AgendaLaunch, type AgendaState, type ConductorPolicy, EMPTY_LAUNCH, type HarnessSpec, type Result } from "../domain/types.ts";
 import { HARNESS_FORMS, parseHarnessSpec } from "../harness/index.ts";
@@ -564,22 +565,6 @@ export type QueueAddPreflightOutput = {
 	readonly warnings: readonly string[];
 };
 
-async function hasStartableItem(graph: TallyGraph, getIssueState: (ref: Ref) => Promise<"OPEN" | "CLOSED">): Promise<boolean> {
-	if (!graph.isTree || (graph.rootDependsOn ?? []).length > 0) return false;
-	const nodeByKey = new Map(graph.nodes.map((node) => [node.key.toLowerCase(), node]));
-	for (const node of graph.nodes) {
-		if (node.key === graph.rootKey || node.kind === "integration" || node.state === "CLOSED") continue;
-		const met = await Promise.all(
-			node.dependsOn.map(async (dep) => {
-				const inTree = nodeByKey.get(refKey(dep).toLowerCase());
-				return (inTree !== undefined ? inTree.state : await getIssueState(dep).catch(() => "OPEN" as const)) === "CLOSED";
-			}),
-		);
-		if (met.every(Boolean)) return true;
-	}
-	return false;
-}
-
 export async function preflightQueueAdd(input: QueueAddPreflightInput): Promise<Result<QueueAddPreflightOutput, string>> {
 	const ref = parseRef(input.reference);
 	if (ref === null) return { ok: false, error: `Invalid issue reference: ${input.reference}` };
@@ -660,7 +645,9 @@ export async function preflightQueueAdd(input: QueueAddPreflightInput): Promise<
 	}
 
 	const getIssueState = input.deps?.getIssueState ?? issueState;
-	const graphExternalAfter = (await hasStartableItem(graph, getIssueState)) ? [] : collectExternalDependencies(graph).map(refKey);
+	const external = collectExternalDependencies(graph).map(refKey);
+	const ofRoot = new Set((graph.nodes.find((n) => n.key === graph.rootKey)?.dependsOn ?? graph.rootDependsOn ?? []).map(refKey));
+	const graphExternalAfter = external.filter((key) => ofRoot.has(key));
 	const hasAfter = graphExternalAfter.length > 0 || input.cliAfter !== undefined;
 	let after: readonly string[] | undefined;
 	if (hasAfter) {
@@ -680,20 +667,18 @@ export async function preflightQueueAdd(input: QueueAddPreflightInput): Promise<
 	}
 
 	const warnings: string[] = [];
-	if (after !== undefined && after.length > 0) {
-		const queuedKeys = new Set(poolLoaded.ok ? poolLoaded.value.entries.map((e) => e.rootKey) : []);
-		for (const depKey of after) {
-			if (queuedKeys.has(depKey)) continue;
-			const depRef = parseRef(depKey);
-			if (depRef === null) continue;
-			try {
-				const st = await getIssueState(depRef);
-				if (st === "OPEN") {
-					warnings.push(`WARN: external prerequisite ${depKey} is OPEN and not queued in pool`);
-				}
-			} catch (error) {
-				warnings.push(`WARN: failed to check external prerequisite ${depKey}: ${error instanceof Error ? error.message : String(error)}`);
+	const queuedKeys = new Set(poolLoaded.ok ? poolLoaded.value.entries.map((e) => e.rootKey) : []);
+	for (const depKey of new Set([...external, ...(after ?? [])])) {
+		if (queuedKeys.has(depKey)) continue;
+		const depRef = parseRef(depKey);
+		if (depRef === null) continue;
+		try {
+			const st = await getIssueState(depRef);
+			if (st === "OPEN") {
+				warnings.push(`WARN: external prerequisite ${depKey} is OPEN and not queued in pool`);
 			}
+		} catch (error) {
+			warnings.push(`WARN: failed to check external prerequisite ${depKey}: ${error instanceof Error ? error.message : String(error)}`);
 		}
 	}
 
@@ -775,8 +760,8 @@ async function main(): Promise<number> {
 				let waitingOnText = "";
 				if (a.status === "waiting_external_deps") {
 					const loadedState = await loadAgendaState(config.dataDir, a.agendaId);
-					if (loadedState.ok && loadedState.value !== null && loadedState.value.waitingOn.length > 0) {
-						waitingOnText = `\twaitingOn=${loadedState.value.waitingOn.join(",")}`;
+					if (loadedState.ok && loadedState.value !== null) {
+						waitingOnText = `\twaitingOn=${parkedOn(loadedState.value).join(",")}`;
 					}
 				}
 				const metricsText = [
@@ -838,8 +823,8 @@ async function main(): Promise<number> {
 			process.stdout.write(
 				`${state.rootKey} (${state.status}) daemon=${holder !== null ? `pid:${holder.pid}` : "stopped"}${driftTag ? ` ${driftTag}` : ""} lastProgress=${new Date(progressAt).toISOString()}${state.launch.workspace ? ` workspace=${state.launch.workspace}` : ""}\n`,
 			);
-			if (state.waitingOn.length > 0) {
-				process.stdout.write(`  waitingOn: ${state.waitingOn.join(", ")}\n`);
+			for (const { issue, on, step } of externalWaits(state)) {
+				process.stdout.write(`  order: ${issue} waits for ${on} from ${step}\n`);
 			}
 			if (state.heldBy !== undefined) {
 				process.stdout.write(`  held by: ${state.heldBy.holder} (waiting since ${new Date(state.heldBy.since).toISOString()})\n`);
@@ -1233,6 +1218,7 @@ async function main(): Promise<number> {
 							...(summary !== undefined && summary.resourceHeldSince !== null
 								? [`resourceHeldSince=${new Date(summary.resourceHeldSince).toISOString()}`]
 								: []),
+							...(e.overtaken > 0 ? [`overtaken=${e.overtaken}`] : []),
 							...(e.lastReason !== null ? [`reason=${e.lastReason}`] : []),
 						];
 						process.stdout.write(`${parts.join("\t")}\n`);

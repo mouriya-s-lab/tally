@@ -21,7 +21,7 @@ import {
 } from "../src/runtime/history.ts";
 import { enqueuePoolEntry } from "../src/runtime/pool.ts";
 import { type AgendaEvent, agendaDir, agendaIdForRef, saveAgendaState, sessionAgendaDir, worktreeAgendaDir } from "../src/runtime/store.ts";
-import { contract, node, prSnap, ref, standaloneGraph } from "./fixtures.ts";
+import { answersNotices, contract, node, prSnap, ref, standaloneGraph } from "./fixtures.ts";
 
 setDefaultTimeout(60_000);
 
@@ -279,7 +279,7 @@ describe("conductor history ledger & stats", () => {
 				loadGraph: async () => extGraph,
 				issueState: async () => "OPEN",
 			}),
-			seatHost: makeFakeSeatHost(dataDir, () => ({ kind: "aborted", reason: "unused", sessionId: null })),
+			seatHost: answersNotices(makeFakeSeatHost(dataDir, () => ({ kind: "aborted", reason: "unused", sessionId: null }))),
 		});
 		expect(extRes.ok).toBe(true);
 		if (extRes.ok) expect(extRes.value.state.status).toBe("waiting_external_deps");

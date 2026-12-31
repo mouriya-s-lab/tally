@@ -8,11 +8,12 @@ import {
 	type Verdict,
 } from "../../../skills/gh-contract/src/contract/index.ts";
 import { parseResourceSpec } from "../domain/resources.ts";
-import type { Result, SeatRole } from "../domain/types.ts";
+import { type Result, type SeatRole, WAIT_STEPS, type WaitStep } from "../domain/types.ts";
 
 export type SeatToolName =
 	| "tally_seat"
 	| "tally_direct"
+	| "tally_order"
 	| "tally_open_pr"
 	| "tally_file_issue"
 	| "tally_file_upstream_issue"
@@ -42,13 +43,24 @@ export type SeatHandoff =
 export type DirectInput = {
 	readonly target: string;
 	readonly instruction: string;
-	readonly waitFor: readonly Ref[];
 	readonly takeOverClaim: boolean;
+};
+
+export type OrderInput = {
+	readonly sequence: readonly Ref[] | null;
+	readonly waits: readonly {
+		readonly issue: Ref;
+		readonly waitsFor: readonly Ref[];
+		readonly fromStep: WaitStep;
+		readonly note: string;
+	}[];
+	readonly drop: readonly { readonly issue: Ref; readonly waitsFor: readonly Ref[] }[];
 };
 
 export type SeatToolHandlers = {
 	seat(): Promise<Result<string, string>>;
 	readonly direct?: (input: DirectInput) => Promise<Result<string, string>>;
+	readonly order?: (input: OrderInput) => Promise<Result<string, string>>;
 	openPr(input: { readonly title: string; readonly body: string }): Promise<Result<string, string>>;
 	fileIssue(input: { readonly repo: Repo | null; readonly title: string; readonly body: string }): Promise<Result<string, string>>;
 	readonly fileUpstreamIssue?: (input: {
@@ -91,7 +103,7 @@ const ALL_DEFINITIONS: Readonly<Record<SeatToolName, SeatToolDefinition>> = {
 	tally_direct: {
 		name: "tally_direct",
 		description:
-			"Decide one open problem as the lead of this tree. Clears the block and every exhausted retry limit of the target; tally-conductor then sends out the next seat for it with your instruction. Pass wait_for only when the target must wait for open issues outside this tree: it parks until they close, managed issues among them are scheduled, and a wait that would form a dependency cycle is refused.",
+			"Decide one open problem as the lead of this tree. Clears the block and every exhausted retry limit of the target; tally-conductor then sends out the next seat for it with your instruction. When the target has to wait for another issue, submit that with tally_order first.",
 		parameters: {
 			type: "object",
 			properties: {
@@ -101,11 +113,6 @@ const ALL_DEFINITIONS: Readonly<Record<SeatToolName, SeatToolDefinition>> = {
 					description:
 						"What the next seat must do differently: the cause you found, the decision you made, and the concrete steps. The seat sees none of your conversation.",
 				},
-				wait_for: {
-					type: "array",
-					items: { type: "string" },
-					description: "Optional open external issues in owner/repo#N format that must close first.",
-				},
 				take_over_claim: {
 					type: "boolean",
 					description:
@@ -113,6 +120,63 @@ const ALL_DEFINITIONS: Readonly<Record<SeatToolName, SeatToolDefinition>> = {
 				},
 			},
 			required: ["target", "instruction"],
+			additionalProperties: false,
+		},
+	},
+	tally_order: {
+		name: "tally_order",
+		description:
+			"Submit or change the order of this tree's issues: which come first, what each has to wait for, and from which step. Prerequisites may be issues of this tree or open issues of any other tree or repository; managed ones among them are scheduled. Only the entries you pass change, and they apply at once: a running seat finishes its step first. tally-conductor merges the orders of all trees into one graph, gives a shared resource or free slot to the tree with the longest chain behind it, and tells the lead of every waiting tree when its prerequisites have closed. A wait that would close a dependency cycle is refused with the cycle.",
+		parameters: {
+			type: "object",
+			properties: {
+				sequence: {
+					type: "array",
+					items: { type: "string" },
+					description:
+						"Issues of this tree in owner/repo#N format, first to last: seats go to them in this order when not all can run at once. Replaces the earlier sequence. It does not make an issue wait; use waits for that.",
+				},
+				waits: {
+					type: "array",
+					items: {
+						type: "object",
+						properties: {
+							issue: {
+								type: "string",
+								description: "The issue of this tree that waits, in owner/repo#N format; the root issue stands for the whole tree.",
+							},
+							waits_for: { type: "array", items: { type: "string" }, description: "Its prerequisites in owner/repo#N format." },
+							from_step: {
+								type: "string",
+								enum: [...WAIT_STEPS],
+								description:
+									"The first step that must not start before the prerequisites are done: implement (any work on the issue), merge (its delivery PR into the transit branch), evidence (merge queue locks and evidence), land (the transit branch into the default branch). Every earlier step goes on. An issue of this tree counts as done once it is merged into the transit branch, any other issue once it is closed.",
+							},
+							note: {
+								type: "string",
+								description:
+									"Why it waits, and what its seats have to do or avoid while the prerequisite is still open. They read it in their first prompt.",
+							},
+						},
+						required: ["issue", "waits_for", "from_step", "note"],
+						additionalProperties: false,
+					},
+					description: "Waits to add, or to change when the same issue already waits for the same prerequisite.",
+				},
+				drop_waits: {
+					type: "array",
+					items: {
+						type: "object",
+						properties: {
+							issue: { type: "string", description: "The waiting issue in owner/repo#N format." },
+							waits_for: { type: "array", items: { type: "string" }, description: "The prerequisites it no longer waits for." },
+						},
+						required: ["issue", "waits_for"],
+						additionalProperties: false,
+					},
+					description: "Waits to remove. One that comes from a `Depends on` line in an issue is removed by editing that issue.",
+				},
+			},
 			additionalProperties: false,
 		},
 	},
@@ -337,6 +401,7 @@ const ROLE_TOOLS: Readonly<Record<SeatRole, readonly SeatToolName[]>> = {
 	lead: [
 		"tally_seat",
 		"tally_direct",
+		"tally_order",
 		"tally_file_issue",
 		"tally_file_upstream_issue",
 		"tally_acquire_resource",
@@ -452,6 +517,47 @@ function parseIssueRefs(value: unknown, field: string): Result<readonly Ref[], s
 	return { ok: true, value: [...refs.values()] };
 }
 
+function parseWaits(
+	value: unknown,
+	field: string,
+): Result<readonly { readonly issue: Ref; readonly waitsFor: readonly Ref[]; readonly raw: Readonly<Record<string, unknown>> }[], string> {
+	if (value === undefined) return { ok: true, value: [] };
+	if (!Array.isArray(value)) return { ok: false, error: `${field} must be an array` };
+	const out: { readonly issue: Ref; readonly waitsFor: readonly Ref[]; readonly raw: Readonly<Record<string, unknown>> }[] = [];
+	for (const [i, entry] of value.entries()) {
+		if (typeof entry !== "object" || entry === null) return { ok: false, error: `${field}[${i}] must be an object` };
+		const raw = entry as Readonly<Record<string, unknown>>;
+		const issue = parseIssueRefs([raw.issue], `${field}[${i}].issue`);
+		if (!issue.ok) return issue;
+		const waitsFor = parseIssueRefs(raw.waits_for, `${field}[${i}].waits_for`);
+		if (!waitsFor.ok) return waitsFor;
+		if (waitsFor.value.length === 0) return { ok: false, error: `${field}[${i}].waits_for must not be empty` };
+		out.push({ issue: issue.value[0]!, waitsFor: waitsFor.value, raw });
+	}
+	return { ok: true, value: out };
+}
+
+function parseOrder(args: Readonly<Record<string, unknown>>): Result<OrderInput, string> {
+	const sequence = args.sequence === undefined ? ({ ok: true, value: null } as const) : parseIssueRefs(args.sequence, "sequence");
+	if (!sequence.ok) return sequence;
+	const parsedWaits = parseWaits(args.waits, "waits");
+	if (!parsedWaits.ok) return parsedWaits;
+	const drop = parseWaits(args.drop_waits, "drop_waits");
+	if (!drop.ok) return drop;
+	const waits: OrderInput["waits"][number][] = [];
+	for (const [i, { issue, waitsFor, raw }] of parsedWaits.value.entries()) {
+		const fromStep = WAIT_STEPS.find((step) => step === raw.from_step);
+		if (fromStep === undefined) return { ok: false, error: `waits[${i}].from_step must be one of ${WAIT_STEPS.join(", ")}` };
+		const note = asString(raw.note, `waits[${i}].note`);
+		if (!note.ok) return note;
+		waits.push({ issue, waitsFor, fromStep, note: note.value });
+	}
+	if (sequence.value === null && waits.length === 0 && drop.value.length === 0) {
+		return { ok: false, error: "pass at least one of sequence, waits and drop_waits" };
+	}
+	return { ok: true, value: { sequence: sequence.value, waits, drop: drop.value.map(({ issue, waitsFor }) => ({ issue, waitsFor })) } };
+}
+
 export async function dispatchSeatTool(
 	name: string,
 	args: Readonly<Record<string, unknown>>,
@@ -469,12 +575,16 @@ export async function dispatchSeatTool(
 			if (!target.ok) return target;
 			const instruction = asString(args.instruction, "instruction");
 			if (!instruction.ok) return instruction;
-			const waitFor = parseIssueRefs(args.wait_for ?? [], "wait_for");
-			if (!waitFor.ok) return waitFor;
 			const takeOverClaim = args.take_over_claim ?? false;
 			if (typeof takeOverClaim !== "boolean") return { ok: false, error: "take_over_claim must be a boolean" };
 			if (handlers.direct === undefined) return { ok: false, error: "tally_direct is not available for this seat" };
-			return handlers.direct({ target: target.value, instruction: instruction.value, waitFor: waitFor.value, takeOverClaim });
+			return handlers.direct({ target: target.value, instruction: instruction.value, takeOverClaim });
+		}
+		case "tally_order": {
+			const order = parseOrder(args);
+			if (!order.ok) return order;
+			if (handlers.order === undefined) return { ok: false, error: "tally_order is not available for this seat" };
+			return handlers.order(order.value);
 		}
 		case "tally_open_pr": {
 			const title = asString(args.title, "title");

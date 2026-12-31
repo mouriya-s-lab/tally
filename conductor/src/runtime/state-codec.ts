@@ -1,6 +1,7 @@
 import { dirname } from "node:path";
 import type { Ref, Repo } from "../../../skills/gh-contract/src/contract/index.ts";
 import { newLead } from "../domain/machine.ts";
+import { EMPTY_ORDER } from "../domain/order.ts";
 import {
 	type ActiveSeat,
 	AGENDA_STATE_VERSION,
@@ -10,10 +11,16 @@ import {
 	type ClaimWait,
 	type EnvironmentRecord,
 	type HarnessSpec,
+	type Hold,
 	type ItemRecord,
 	type ItemStage,
+	type KnownWait,
 	type LeadDecision,
+	type LeadNotice,
 	type LeadRecord,
+	type OrderRecord,
+	type PlannedWait,
+	type ReleasedIssue,
 	type Result,
 	type RunMark,
 	SEAT_ROLES,
@@ -24,6 +31,10 @@ import {
 	type StuckSteps,
 	type TransitRecord,
 	type TransitStage,
+	WAIT_STEPS,
+	type WaitPair,
+	type WaitSource,
+	type WaitStep,
 } from "../domain/types.ts";
 import { decodeHarnessSpec } from "./harness-codec.ts";
 
@@ -93,6 +104,14 @@ function strings(v: unknown, path: string): readonly string[] {
 	return list(v, path, str);
 }
 
+function waitStep(v: unknown, path: string): WaitStep {
+	return oneOf(v, path, WAIT_STEPS);
+}
+
+function heldStep(v: unknown, path: string, before: WaitStep): WaitStep {
+	return v === undefined ? before : waitStep(v, path);
+}
+
 function itemStage(v: unknown, path: string): ItemStage {
 	const r = rec(v, path);
 	const kind = oneOf(r.kind, `${path}.kind`, [
@@ -109,7 +128,11 @@ function itemStage(v: unknown, path: string): ItemStage {
 	]);
 	switch (kind) {
 		case "pending_deps":
-			return { kind, waitingOn: strings(r.waitingOn, `${path}.waitingOn`) };
+			return {
+				kind,
+				waitingOn: strings(r.waitingOn, `${path}.waitingOn`),
+				...(r.step === undefined ? {} : { step: oneOf(r.step, `${path}.step`, ["merge"] as const) }),
+			};
 		case "implementing":
 			return { kind, prKey: strOrNull(r.prKey, `${path}.prKey`), reason: str(r.reason, `${path}.reason`) };
 		case "publishing":
@@ -125,7 +148,12 @@ function itemStage(v: unknown, path: string): ItemStage {
 		case "landing":
 			return { kind, prKey: str(r.prKey, `${path}.prKey`) };
 		case "waiting_external_deps":
-			return { kind, waitingOn: strings(r.waitingOn, `${path}.waitingOn`), reason: str(r.reason, `${path}.reason`) };
+			return {
+				kind,
+				waitingOn: strings(r.waitingOn, `${path}.waitingOn`),
+				reason: str(r.reason, `${path}.reason`),
+				step: heldStep(r.step, `${path}.step`, "implement"),
+			};
 		case "merged_to_transit":
 			return { kind, mergeCommit: str(r.mergeCommit, `${path}.mergeCommit`), prNumber: int(r.prNumber, `${path}.prNumber`) };
 		case "done":
@@ -213,9 +241,14 @@ function transitStage(v: unknown, path: string): TransitStage {
 		case "landing":
 			return { kind, treePrs: strings(r.treePrs, `${path}.treePrs`) };
 		case "waiting_merge_queue":
-			return { kind, prs: strings(r.prs, `${path}.prs`) };
+			return { kind, prs: strings(r.prs, `${path}.prs`), ...(r.submitted === true ? { submitted: true as const } : {}) };
 		case "waiting_external_deps":
-			return { kind, waitingOn: strings(r.waitingOn, `${path}.waitingOn`), reason: str(r.reason, `${path}.reason`) };
+			return {
+				kind,
+				waitingOn: strings(r.waitingOn, `${path}.waitingOn`),
+				reason: str(r.reason, `${path}.reason`),
+				step: heldStep(r.step, `${path}.step`, "evidence"),
+			};
 		case "done":
 			return { kind };
 		case "blocked":
@@ -349,8 +382,103 @@ function lead(v: unknown, path: string): LeadRecord {
 		retryAt: intOrNull(r.retryAt, `${path}.retryAt`),
 		lastError: strOrNull(r.lastError, `${path}.lastError`),
 		decisions: list(r.decisions, `${path}.decisions`, decision),
-		acceptedWaits: strings(r.acceptedWaits, `${path}.acceptedWaits`),
 	};
+}
+
+function waitPair(v: unknown, path: string): WaitPair {
+	const r = rec(v, path);
+	return { issue: str(r.issue, `${path}.issue`), on: str(r.on, `${path}.on`), step: waitStep(r.step, `${path}.step`) };
+}
+
+function waitSource(v: unknown, path: string): WaitSource {
+	const r = rec(v, path);
+	const kind = oneOf(r.kind, `${path}.kind`, ["issue", "queue", "seat"]);
+	switch (kind) {
+		case "issue":
+		case "queue":
+			return { kind };
+		case "seat":
+			return { kind, role: oneOf<SeatRole>(r.role, `${path}.role`, SEAT_ROLES), reason: str(r.reason, `${path}.reason`) };
+	}
+}
+
+function knownWait(v: unknown, path: string): KnownWait {
+	const r = rec(v, path);
+	return {
+		...waitPair(r, path),
+		root: str(r.root, `${path}.root`),
+		source: waitSource(r.source, `${path}.source`),
+		at: int(r.at, `${path}.at`),
+	};
+}
+
+function plannedWait(v: unknown, path: string): PlannedWait {
+	const r = rec(v, path);
+	return { ...waitPair(r, path), root: str(r.root, `${path}.root`), note: str(r.note, `${path}.note`), at: int(r.at, `${path}.at`) };
+}
+
+function hold(v: unknown, path: string): Hold {
+	const r = rec(v, path);
+	return {
+		step: waitStep(r.step, `${path}.step`),
+		on: strings(r.on, `${path}.on`),
+		done: strings(r.done, `${path}.done`),
+		since: int(r.since, `${path}.since`),
+	};
+}
+
+function releasedIssue(v: unknown, path: string): ReleasedIssue {
+	const r = rec(v, path);
+	return {
+		issue: str(r.issue, `${path}.issue`),
+		step: waitStep(r.step, `${path}.step`),
+		closed: strings(r.closed, `${path}.closed`),
+	};
+}
+
+function notice(v: unknown, path: string): LeadNotice {
+	const r = rec(v, path);
+	const base = { id: str(r.id, `${path}.id`), at: int(r.at, `${path}.at`) };
+	const kind = oneOf(r.kind, `${path}.kind`, ["arrange", "must_wait", "unblocked"]);
+	switch (kind) {
+		case "arrange":
+			return { ...base, kind };
+		case "must_wait":
+			return { ...base, kind, waits: list(r.waits, `${path}.waits`, waitPair) };
+		case "unblocked":
+			return { ...base, kind, released: list(r.released, `${path}.released`, releasedIssue) };
+	}
+}
+
+function order(v: unknown, path: string): OrderRecord {
+	const r = rec(v, path);
+	return {
+		sequence: strings(r.sequence, `${path}.sequence`),
+		waits: list(r.waits, `${path}.waits`, knownWait),
+		plan: list(r.plan, `${path}.plan`, plannedWait),
+		holds: keyed(r.holds, `${path}.holds`, hold),
+		told: keyed(r.told, `${path}.told`, (x, p) => oneOf(x, p, ["attended", "unattended"])),
+		cycles: list(r.cycles, `${path}.cycles`, strings),
+		notices: list(r.notices, `${path}.notices`, notice),
+		nextNotice: int(r.nextNotice, `${path}.nextNotice`),
+	};
+}
+
+function orderFromStages(state: Raw): OrderRecord {
+	const items = Object.values(keyed(state.items, "state.items", item));
+	const { stage: transitNow } = transit(state.transit, "state.transit");
+	const rootKey = str(state.rootKey, "state.rootKey");
+	const at = int(state.updatedAt, "state.updatedAt");
+	const waitOf = (issue: string, on: string, step: WaitStep): KnownWait => ({ issue, on, root: on, step, source: { kind: "queue" }, at });
+	const held = items.flatMap(({ key, stage }) =>
+		stage.kind === "waiting_external_deps" ? stage.waitingOn.map((on) => waitOf(key, on, "implement")) : [],
+	);
+	const seen = new Set(held.map(({ on }) => on));
+	const rest = [
+		...(transitNow.kind === "waiting_external_deps" ? transitNow.waitingOn : []),
+		...(state.waitingOn === undefined ? [] : strings(state.waitingOn, "state.waitingOn")),
+	].filter((on) => !seen.has(on));
+	return { ...EMPTY_ORDER, waits: [...held, ...[...new Set(rest)].map((on) => waitOf(rootKey, on, "evidence"))] };
 }
 
 function claimWait(v: unknown, path: string): ClaimWait {
@@ -422,7 +550,7 @@ export function parseAgendaState(raw: unknown): Result<AgendaState, string> {
 				pausedForResource: r.pausedForResource === undefined ? null : strOrNull(r.pausedForResource, "state.pausedForResource"),
 				graphErrors: strings(r.graphErrors, "state.graphErrors"),
 				...(r.heldBy === undefined ? {} : { heldBy: claimWait(r.heldBy, "state.heldBy") }),
-				waitingOn: r.waitingOn === undefined ? [] : strings(r.waitingOn, "state.waitingOn"),
+				order: r.order === undefined ? orderFromStages(r) : order(r.order, "state.order"),
 				items: keyed(r.items, "state.items", item),
 				transit: transit(r.transit, "state.transit"),
 				lead: r.lead === undefined ? newLead(str(r.rootKey, "state.rootKey")) : lead(r.lead, "state.lead"),

@@ -27,7 +27,7 @@ const ITEM_STAGES: Record<ItemStage["kind"], ItemStage> = {
 	publishing: { kind: "publishing", prKey: "acme/app#12", reasons: ["正文缺少 ## 实现说明"] },
 	reviewing: { kind: "reviewing", prKey: "acme/app#12", mode: "incremental", cycle: 2 },
 	waiting_mergeable: { kind: "waiting_mergeable", prKey: "acme/app#12" },
-	waiting_external_deps: { kind: "waiting_external_deps", waitingOn: ["acme/upstream#9"], reason: "waiting upstream", step: "merge" },
+	waiting_external_deps: { kind: "waiting_external_deps", waitingOn: ["acme/upstream#9"], reason: "waiting upstream" },
 	landing: { kind: "landing", prKey: "acme/app#12" },
 	merged_to_transit: { kind: "merged_to_transit", mergeCommit: "f".repeat(40), prNumber: 12 },
 	done: { kind: "done" },
@@ -78,7 +78,6 @@ const TRANSIT_STAGES: Record<TransitStage["kind"], TransitStage> = {
 		kind: "waiting_external_deps",
 		waitingOn: ["acme/upstream#9", "acme/lib#4"],
 		reason: "upstream open",
-		step: "land",
 	},
 	done: { kind: "done" },
 	blocked: { kind: "blocked", reason: "no progress" },
@@ -143,8 +142,6 @@ describe("state.json through the store", () => {
 				...b,
 				status: stage.kind === "done" ? "completed" : stage.kind === "waiting_external_deps" ? "waiting_external_deps" : "paused",
 				pausedAt: stage.kind === "done" || stage.kind === "waiting_external_deps" ? null : 42,
-				pausedForResource: stage.kind === "collecting_evidence" ? "testbed:acceptance" : null,
-				resources: ["testbed:acceptance"],
 				launch: {
 					configPath: "/tmp/conductor.yml",
 					harness: { kind: "omp", profile: "tally" },
@@ -169,7 +166,6 @@ describe("state.json through the store", () => {
 					dynamicFindings: 3,
 					dynamicFindingsByRepo: { "acme/app": 2, "acme/lib": 1 },
 					upstreamIssuesFiled: 1,
-					resourceHeldSince: stage.kind === "collecting_evidence" ? 1700000000000 : null,
 					...(stage.kind === "collecting_evidence" ? { environment: { head: "acme/app@abc", ready: true } } : {}),
 					stuck: { conflict_fix: { count: 1, reasons: ["still conflicts"] } },
 					attempt: { role: "conflict_fix", subject: "acme/app#30" },
@@ -192,25 +188,24 @@ describe("state.json through the store", () => {
 				order: {
 					sequence: ["acme/app#2"],
 					waits: [
-						{ issue: "acme/app#2", on: "acme/up#1", root: "acme/up#1", step: "implement", source: { kind: "issue" }, at: 1 },
-						{ issue: "acme/app#1", on: "acme/up#2", root: "acme/up#2", step: "implement", source: { kind: "queue" }, at: 2 },
+						{ issue: "acme/app#2", on: "acme/up#1", root: "acme/up#1", source: { kind: "issue" }, at: 1 },
+						{ issue: "acme/app#1", on: "acme/up#2", root: "acme/up#2", source: { kind: "queue" }, at: 2 },
 						{
 							issue: "acme/app#2",
 							on: "acme/up#3",
 							root: "acme/up#4",
-							step: "merge",
 							source: { kind: "seat", role: "deliver", reason: "needs the new API" },
 							at: 3,
 						},
 					],
-					plan: [{ issue: "acme/app#2", on: "acme/up#1", root: "acme/up#1", step: "evidence", note: "write the code first", at: 4 }],
-					holds: { "acme/app#2": { step: "merge", on: ["acme/up#3"], done: ["acme/up#9"], since: 5 } },
+					plan: [{ issue: "acme/app#2", on: "acme/up#1", root: "acme/up#1", note: "write the code first", at: 4 }],
+					holds: { "acme/app#2": { on: ["acme/up#3"], done: ["acme/up#9"], since: 5 } },
 					told: { "acme/app#2 acme/up#3": "attended" },
 					cycles: [["acme/app#1", "acme/up#4", "acme/app#1"]],
 					notices: [
 						{ kind: "arrange", id: "n1", at: 6 },
-						{ kind: "must_wait", id: "n2", at: 7, waits: [{ issue: "acme/app#2", on: "acme/up#3", step: "merge" }] },
-						{ kind: "unblocked", id: "n3", at: 8, released: [{ issue: "acme/app#2", step: "implement", closed: ["acme/up#9"] }] },
+						{ kind: "must_wait", id: "n2", at: 7, waits: [{ issue: "acme/app#2", on: "acme/up#3" }] },
+						{ kind: "unblocked", id: "n3", at: 8, released: [{ issue: "acme/app#2", closed: ["acme/up#9"] }] },
 					],
 					nextNotice: 4,
 				},
@@ -277,16 +272,11 @@ describe("state.json through the store", () => {
 		delete withoutConflictFields.transit.dynamicFindings;
 		delete withoutConflictFields.transit.dynamicFindingsByRepo;
 		delete withoutConflictFields.transit.upstreamIssuesFiled;
-		delete withoutConflictFields.transit.resourceHeldSince;
-		delete withoutConflictFields.resources;
 		delete withoutConflictFields.order;
-		delete withoutConflictFields.pausedForResource;
 		const parsedCompat = parseAgendaState(withoutConflictFields);
 		expect(parsedCompat.ok).toBe(true);
 		if (parsedCompat.ok) {
-			expect(parsedCompat.value.resources).toEqual([]);
 			expect(parsedCompat.value.order).toEqual(b.order);
-			expect(parsedCompat.value.pausedForResource).toBeNull();
 			expect(parsedCompat.value.transit.conflictFixCycles).toBe(0);
 			expect(parsedCompat.value.transit.conflictHeadsByPr).toEqual({});
 			expect(parsedCompat.value.lead).toEqual(b.lead);
@@ -295,14 +285,7 @@ describe("state.json through the store", () => {
 			expect(parsedCompat.value.transit.dynamicFindings).toBe(0);
 			expect(parsedCompat.value.transit.dynamicFindingsByRepo).toEqual({});
 			expect(parsedCompat.value.transit.upstreamIssuesFiled).toBe(0);
-			expect(parsedCompat.value.transit.resourceHeldSince).toBeNull();
 		}
-
-		const badResources = JSON.parse(JSON.stringify(b));
-		badResources.resources = [42];
-		const parsedBadResources = parseAgendaState(badResources);
-		expect(parsedBadResources.ok).toBe(false);
-		if (!parsedBadResources.ok) expect(parsedBadResources.error).toContain("state.resources[0]");
 
 		const badAcceptanceCycles = JSON.parse(JSON.stringify(b));
 		badAcceptanceCycles.transit.acceptanceCycles = -1;
@@ -316,29 +299,11 @@ describe("state.json through the store", () => {
 		expect(parsedBadFindingsByRepo.ok).toBe(false);
 		if (!parsedBadFindingsByRepo.ok) expect(parsedBadFindingsByRepo.error).toContain("state.transit.dynamicFindingsByRepo.acme/app");
 
-		const badResourceHeldSince = JSON.parse(JSON.stringify(b));
-		badResourceHeldSince.transit.resourceHeldSince = "now";
-		const parsedBadResourceHeldSince = parseAgendaState(badResourceHeldSince);
-		expect(parsedBadResourceHeldSince.ok).toBe(false);
-		if (!parsedBadResourceHeldSince.ok) expect(parsedBadResourceHeldSince.error).toContain("state.transit.resourceHeldSince");
-
-		const badOrder = JSON.parse(JSON.stringify(b));
-		badOrder.order.waits = [{ issue: "acme/app#2", on: "acme/up#1", root: "acme/up#1", step: "someday", source: { kind: "issue" }, at: 1 }];
-		const parsedBadOrder = parseAgendaState(badOrder);
-		expect(parsedBadOrder.ok).toBe(false);
-		if (!parsedBadOrder.ok) expect(parsedBadOrder.error).toContain("state.order.waits[0].step");
-
 		const badWaitStage = JSON.parse(JSON.stringify(b));
 		badWaitStage.transit.stage = { kind: "waiting_external_deps", waitingOn: ["acme/upstream#1"] };
 		const parsedBadWaitStage = parseAgendaState(badWaitStage);
 		expect(parsedBadWaitStage.ok).toBe(false);
 		if (!parsedBadWaitStage.ok) expect(parsedBadWaitStage.error).toContain("state.transit.stage.reason");
-
-		const badPausedForResource = JSON.parse(JSON.stringify(b));
-		badPausedForResource.pausedForResource = 42;
-		const parsedBadPausedForResource = parseAgendaState(badPausedForResource);
-		expect(parsedBadPausedForResource.ok).toBe(false);
-		if (!parsedBadPausedForResource.ok) expect(parsedBadPausedForResource.error).toContain("state.pausedForResource");
 
 		const badLaunchReplay = JSON.parse(JSON.stringify(b));
 		badLaunchReplay.launch.autoReplayEvidence = "false";
@@ -366,30 +331,6 @@ describe("state.json through the store", () => {
 		expect(parsedBadCliLaunch.ok).toBe(false);
 		if (!parsedBadCliLaunch.ok) expect(parsedBadCliLaunch.error).toContain("state.cliLaunch.autoReplayEvidence");
 
-		const seatWithHeld = JSON.parse(JSON.stringify(b));
-		seatWithHeld.activeSeats = {
-			s1: {
-				seatId: "s1",
-				targetKey: "acme/app#2",
-				role: "deliver",
-				harness: { kind: "omp", profile: "tally" },
-				worktree: "/w",
-				sessionId: null,
-				pid: null,
-				revision: 1,
-				startedAt: 1,
-				heldResources: ["testbed"],
-			},
-		};
-		const parsedSeatHeld = parseAgendaState(seatWithHeld);
-		expect(parsedSeatHeld.ok).toBe(true);
-		if (parsedSeatHeld.ok) expect(parsedSeatHeld.value.activeSeats.s1?.heldResources).toEqual(["testbed"]);
-
-		const badSeatHeld = JSON.parse(JSON.stringify(seatWithHeld));
-		badSeatHeld.activeSeats.s1.heldResources = [123];
-		const parsedBadSeatHeld = parseAgendaState(badSeatHeld);
-		expect(parsedBadSeatHeld.ok).toBe(false);
-		if (!parsedBadSeatHeld.ok) expect(parsedBadSeatHeld.error).toContain("state.activeSeats.s1.heldResources[0]");
 	});
 
 	test("a version-3 file written before per-role conversations loads without its role-blind session ids", () => {
@@ -455,29 +396,25 @@ describe("state.json through the store", () => {
 		if (acquired.ok) await acquired.value.release();
 	});
 
-	test("listAgendas surfaces resources and transit observability counters", async () => {
+	test("listAgendas surfaces transit observability counters", async () => {
 		const dataDir = join(root, "summary-observability");
 		const b = base();
 		const state: AgendaState = {
 			...b,
-			resources: ["testbed:acceptance"],
 			transit: {
 				...b.transit,
 				acceptanceCycles: 2,
 				dynamicFindings: 3,
 				dynamicFindingsByRepo: { "acme/app": 2, "acme/lib": 1 },
 				upstreamIssuesFiled: 1,
-				resourceHeldSince: 123456,
 			},
 		};
 		await saveAgendaState(dataDir, state);
 		const [summary] = await listAgendas(dataDir);
-		expect(summary?.resources).toEqual(["testbed:acceptance"]);
 		expect(summary?.acceptanceCycles).toBe(2);
 		expect(summary?.dynamicFindings).toBe(3);
 		expect(summary?.dynamicFindingsByRepo).toEqual({ "acme/app": 2, "acme/lib": 1 });
 		expect(summary?.upstreamIssuesFiled).toBe(1);
-		expect(summary?.resourceHeldSince).toBe(123456);
 	});
 });
 

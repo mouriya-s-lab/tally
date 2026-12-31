@@ -1029,6 +1029,95 @@ describe("agenda daemon with real git, store, seat host and an omp rpc peer", ()
 		expect(recorded).toEqual(["acme/app#7"]);
 	}, 60_000);
 
+	test("evidence work on a single issue stops as soon as its transit PR conflicts, while acceptance of an issue tree is left alone", async () => {
+		const observe = async (name: string, evidenceGraph: TallyGraph, target: Ref) => {
+			const r = rig(name, "submit");
+			const head = r.pushBranch(evidenceGraph.transitBranch, "transit.txt");
+			const roles: string[] = [];
+			const cancelled: (string | undefined)[] = [];
+			let conflictReads = 0;
+			let stop: (outcome: SeatOutcome) => void = () => {};
+			const aborted = (reason: string): SeatOutcome => ({ kind: "aborted", reason, sessionId: null });
+			const seatHost: SeatHost = {
+				launch: async (req, onDone) => {
+					const seat: ActiveSeat = {
+						seatId: `seat-${roles.length}`,
+						targetKey: req.targetKey,
+						role: req.role,
+						harness: req.harness,
+						repo: repoKey(req.worktreeSpec.repo),
+						folder: "/kept/seat",
+						worktree: "/kept/seat/app",
+						sessionId: null,
+						pid: null,
+						revision: req.revision,
+						startedAt: Date.now(),
+					};
+					roles.push(req.role);
+					stop = (outcome) => onDone(seat, outcome);
+					return { ok: true, value: seat };
+				},
+				reclaim: async () => ({ unpublished: [], failures: [] }),
+				discardAgenda: async () => ({ unpublished: [], failures: [] }),
+				cancelAll: async (reason = "", targetKey) => {
+					if (roles.length !== 1 || cancelled.length > 0) return;
+					cancelled.push(targetKey);
+					stop(aborted(reason));
+				},
+				dispose: async () => {},
+			};
+			let finished = false;
+			const port = contract({
+				loadGraph: async () => evidenceGraph,
+				assessItem: async () => merged(r),
+				prMergeable: async () => {
+					conflictReads += 1;
+					return conflictReads < 3 ? "MERGEABLE" : "CONFLICTING";
+				},
+				assessTransit: async (): Promise<TransitAssessment> => {
+					if (finished) return { kind: "closed" };
+					if (cancelled.length === 0) return { kind: "needs_evidence", target, reasons: ["need"], nextActions: [], check: check(false) };
+					return {
+						kind: "needs_conflict_resolution",
+						head: `acme/app@${head}`,
+						conflicts: [
+							{ pr: ref(30), repo, baseBranch: "main", headRefName: evidenceGraph.transitBranch, headRefOid: head, detail: "CONFLICTING" },
+						],
+					};
+				},
+			});
+			const result = await run(r, evidenceGraph.root, port, seatHost, (ev) => {
+				pauseAtProblem(ev);
+				if (ev.kind !== "seat_launched") return;
+				if (roles.at(-1) === "conflict_fix") {
+					finished = true;
+					stop(aborted(""));
+				} else if (evidenceGraph.isTree) {
+					setTimeout(() => {
+						finished = true;
+						stop(aborted(""));
+					}, 400);
+				}
+			});
+			expect(result.state.status).toBe("completed");
+			return { roles, cancelled, conflictReads, outdated: result.events.filter((e) => e.kind === "evidence_outdated").length };
+		};
+
+		expect(await observe("evidence-conflict-single", graph, ref(30))).toEqual({
+			roles: ["env_prep", "conflict_fix"],
+			cancelled: [`transit:${spec.key}`],
+			conflictReads: 3,
+			outdated: 1,
+		});
+		const acceptance = child(4, { kind: "integration", composed: [ref(2)] });
+		expect(await observe("evidence-conflict-tree", treeGraph([child(2)], acceptance), acceptance.ref)).toEqual({
+			roles: ["env_prep"],
+			cancelled: [],
+			conflictReads: 0,
+			outdated: 0,
+		});
+	}, 60_000);
+
 	test("a red transit launches a ci_fix seat on the transit branch whose brief names the failing head and checks", async () => {
 		const r = rig("ci-fix", "submit");
 		const transitSha = r.pushBranch(transitBranch, "transit.txt");

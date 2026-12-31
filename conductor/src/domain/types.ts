@@ -227,6 +227,7 @@ export type AgendaEventKind =
 	| "resource_hold_warning"
 	| "resource_acquired"
 	| "resource_deferred"
+	| "evidence_outdated"
 	| "acceptance_circuit_broken";
 
 export type AgendaStatus = "running" | "paused" | "completed" | "stopped" | "waiting_external_deps";

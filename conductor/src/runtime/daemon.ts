@@ -632,6 +632,11 @@ function usesReservedResources(role: SeatRole): boolean {
 	return role !== "review" && role !== "conflict_fix" && role !== "ci_fix";
 }
 
+function evidencePrOf(graph: TallyGraph, { stage }: AgendaState["transit"]): Ref | null {
+	if (graph.isTree || (stage.kind !== "preparing_environment" && stage.kind !== "collecting_evidence")) return null;
+	return parseRef(stage.target);
+}
+
 function holdingResourceSpecs(resources: readonly string[], currentState: AgendaState): readonly ResourceSpec[] {
 	return parseResourcesSilent(resources).filter((spec) => isHoldingResource(spec, currentState));
 }
@@ -3852,6 +3857,21 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 							dirtyTransit = true;
 						}
 					}
+
+					const evidencePr = evidencePrOf(graph, s.transit);
+					const evidenceSeatRunning = [...seats.values()].some((seat) => seat.targetKey === s.transit.key);
+					if (evidencePr !== null && evidenceSeatRunning && !rateLimitHitThisTick) {
+						try {
+							if ((await contract.prMergeable(evidencePr)) === "CONFLICTING") {
+								const reason = `中转 PR ${refKey(evidencePr)} 已与目标分支冲突，解决冲突会改变补丁，本轮证据将失效；先解决冲突再采证`;
+								await emit("evidence_outdated", reason, s.transit.key);
+								await options.seatHost.cancelAll(reason, s.transit.key);
+							}
+						} catch (error) {
+							unreadable += 1;
+							if (await recordGitHubError(error, "assess_error", s.transit.key)) rateLimitHitThisTick = true;
+						}
+					}
 				}
 
 				const inTreeKeys = inTreeKeySet(graph);
@@ -4504,6 +4524,12 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 					}
 					const sleepMs = Math.min(baseSleepMs, remainingWaitStallMs);
 					const winner = await Promise.race([wakeup.promise.then(() => "wake" as const), Bun.sleep(sleepMs).then(() => "timer" as const)]);
+					wokeFromExternalTimer = winner === "timer";
+				} else if (graph !== null && inflight.has(state.transit.key) && evidencePrOf(graph, state.transit) !== null) {
+					const winner = await Promise.race([
+						wakeup.promise.then(() => "wake" as const),
+						Bun.sleep(activePolicy.recomputeIntervalSeconds * 1000).then(() => "timer" as const),
+					]);
 					wokeFromExternalTimer = winner === "timer";
 				} else if (needsHoldWarnWatch && state.transit.resourceHeldSince !== null) {
 					const thresholdMs = activePolicy.warnResourceHoldSeconds * 1000;

@@ -94,7 +94,7 @@ export type SeatHost = {
 	): Promise<SeatLaunchResult>;
 	reclaim(agendaId: string): Promise<FolderReport>;
 	discardAgenda(agendaId: string): Promise<FolderReport>;
-	cancelAll(reason?: string): Promise<void>;
+	cancelAll(reason?: string, targetKey?: string): Promise<void>;
 	dispose(): Promise<void>;
 };
 
@@ -185,6 +185,7 @@ function submitCommitMessage(summary: string): string {
 type PublishActivity = { running: number; lastEndedAt: Millis };
 
 type LiveSeat = {
+	readonly targetKey: string;
 	readonly abort: AbortController;
 	readonly done: Promise<void>;
 	readonly branch: SeatBranch | null;
@@ -551,6 +552,7 @@ export function createSeatHost(options: SeatHostOptions): SeatHost {
 			const ended = Promise.withResolvers<void>();
 			const branch = branchOf(req.worktreeSpec);
 			live.set(seatId, {
+				targetKey: req.targetKey,
 				abort,
 				done: ended.promise,
 				branch,
@@ -711,8 +713,8 @@ export function createSeatHost(options: SeatHostOptions): SeatHost {
 			return discardAgendaFolders({ dataDir: options.dataDir, agendaId }, options.worktrees, harnesses);
 		},
 
-		async cancelAll(reason = "conductor shutting down") {
-			const entries = [...live.values()];
+		async cancelAll(reason = "conductor shutting down", targetKey) {
+			const entries = [...live.values()].filter((entry) => targetKey === undefined || entry.targetKey === targetKey);
 			for (const entry of entries) entry.abort.abort(reason);
 			await Promise.allSettled(entries.map((e) => e.done));
 		},

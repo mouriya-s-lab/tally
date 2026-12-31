@@ -323,6 +323,23 @@ describe("seats with kept folders", () => {
 		await host.dispose();
 	});
 
+	test("cancelling one target leaves the seats of other targets running", async () => {
+		const r = rig("cancel-target");
+		const opening = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const s = script(submit, async () => {
+			opening.resolve();
+			await release.promise;
+		});
+		const host = r.host({ agy: createAgyStrategy({ runtime: s.runtime }) });
+		const finished = runSeat(host, request(r));
+		await opening.promise;
+		await host.cancelAll("other target", "acme/app#999");
+		release.resolve();
+		expect((await finished).outcome.kind).toBe("handed_off");
+		await host.dispose();
+	});
+
 	test("a gateway that is down, rejects the token or lacks the model, and an unreadable token file, refuse the launch and leave no folder", async () => {
 		const r = rig("gateway-refusals");
 		const wrongToken = join(root, "wrong.token");

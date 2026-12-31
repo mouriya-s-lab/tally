@@ -1,3 +1,5 @@
+import { compareDiff } from "./github.ts";
+import { field, obj, str } from "./json.ts";
 import { EnvError, run, runOk } from "./proc.ts";
 import { type Ref, repoKey } from "./ref.ts";
 
@@ -122,11 +124,19 @@ export async function localPatchIds(path: string, baseRef: string, head = "HEAD"
   return patchIdsOfDiff(await localDiff(path, baseRef, head));
 }
 
-export async function prPatchId(pr: Ref): Promise<PatchId> {
-  return patchIdOfDiff(await runOk(["gh", "pr", "diff", String(pr.number), "--repo", repoKey(pr.repo), "--color", "never"]));
+const DIFF_TOO_LARGE = /HTTP 406|too_large/;
+
+export async function prDiff(pr: Ref, exec: typeof runOk = runOk): Promise<string> {
+  const target = [String(pr.number), "--repo", repoKey(pr.repo)];
+  try {
+    return await exec(["gh", "pr", "diff", ...target, "--color", "never"]);
+  } catch (error) {
+    if (!(error instanceof EnvError) || !DIFF_TOO_LARGE.test(error.message)) throw error;
+  }
+  const ends = obj(JSON.parse(await exec(["gh", "pr", "view", ...target, "--json", "baseRefOid,headRefOid"])), "pr");
+  return compareDiff(pr.repo, str(field(ends, "baseRefOid"), "baseRefOid"), str(field(ends, "headRefOid"), "headRefOid"), exec);
 }
 
 export async function prPatchIds(pr: Ref): Promise<PatchIds> {
-  const diff = await runOk(["gh", "pr", "diff", String(pr.number), "--repo", repoKey(pr.repo), "--color", "never"]);
-  return patchIdsOfDiff(diff);
+  return patchIdsOfDiff(await prDiff(pr));
 }

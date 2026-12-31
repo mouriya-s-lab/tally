@@ -20,9 +20,9 @@ import { checkTree, isDynamicFindingChild, lint, summarizeDraftDir, summarizeDra
 import { checkPrMergeReady, packCoverage, prMergeReadyDetail, transitPackProblems, type TreeDeps, treeStatus } from "./merge.ts";
 import { err, FACES, templateOf } from "./model.ts";
 import { splitJsonFlag } from "./output.ts";
-import { EMPTY_PATCH, localPatchId, localPatchIds, patchIdOfDiff, patchIdsOfDiff, stripDiffContext } from "./patch.ts";
+import { EMPTY_PATCH, localPatchId, localPatchIds, patchIdOfDiff, patchIdsOfDiff, prDiff, stripDiffContext } from "./patch.ts";
 import { checkPlacement, checkTreePr } from "./pr.ts";
-import { UsageError } from "./proc.ts";
+import { EnvError, UsageError } from "./proc.ts";
 import { type Ref, repoFromRemote } from "./ref.ts";
 import { defaultStep, requirementFor } from "./requirements.ts";
 import { PLAIN_PR_TEMPLATE } from "./template.ts";
@@ -3832,6 +3832,24 @@ describe("evidence equivalence, secret shift-left and replay", () => {
     const ids1 = await patchIdsOfDiff(d1);
     const ids2 = await patchIdsOfDiff(d2);
     expect(ids1.patchIdU0).not.toBe(ids2.patchIdU0);
+  });
+
+  test("prDiff compares base and head when GitHub refuses a PR diff for its size, and passes other failures on", async () => {
+    const calls: string[] = [];
+    const exec = (failure: string) => async (argv: readonly string[]): Promise<string> => {
+      const line = argv.join(" ");
+      calls.push(line);
+      if (line.startsWith("gh pr diff 77")) throw new EnvError(failure);
+      if (line.startsWith("gh pr view 77")) return JSON.stringify({ baseRefOid: "b".repeat(40), headRefOid: "c".repeat(40) });
+      return "whole diff";
+    };
+    const tooLarge = "HTTP 406: Sorry, the diff exceeded the maximum number of lines (20000)\nPullRequest.diff too_large";
+    expect(await prDiff({ repo, number: 77 }, exec(tooLarge))).toBe("whole diff");
+    expect(calls.at(-1)).toBe(`gh api repos/acme/app/compare/${"b".repeat(40)}...${"c".repeat(40)} -H Accept: application/vnd.github.diff`);
+
+    calls.length = 0;
+    await expect(prDiff({ repo, number: 77 }, exec("HTTP 502: Bad Gateway"))).rejects.toThrow("HTTP 502");
+    expect(calls).toHaveLength(1);
   });
 
   test("L0 treeOid keeps evidence valid after commit amend with identical tree", async () => {

@@ -512,8 +512,8 @@ export async function branchHead(repo: Repo, branch: string): Promise<string | n
   throw new EnvError(`branch ${branch}: ${detail}`);
 }
 
-export async function compareDiff(repo: Repo, base: string, head: string): Promise<string> {
-  return runOk(["gh", "api", `repos/${repoKey(repo)}/compare/${base}...${head}`, "-H", "Accept: application/vnd.github.diff"]);
+export async function compareDiff(repo: Repo, base: string, head: string, exec: typeof runOk = runOk): Promise<string> {
+  return exec(["gh", "api", `repos/${repoKey(repo)}/compare/${base}...${head}`, "-H", "Accept: application/vnd.github.diff"]);
 }
 
 export async function compareCommitSubjects(repo: Repo, head: string): Promise<readonly string[]> {

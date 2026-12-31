@@ -299,7 +299,7 @@ describe("ghc fetch --checkout", () => {
     const parsed = obj(JSON.parse(r.stdout), "fetch --json");
     const data = obj(field(parsed, "data"), "data");
     expect(field(data, "diffFile")).toBeNull();
-    expect(field(data, "notes")).toEqual(["无法抓取 PR diff：diff failed"]);
+    expect(field(data, "notes")).toEqual([expect.stringMatching(/^无法抓取 PR diff：.*diff failed$/)]);
 
     const issueRes = ghcFetch(issueBin, root, "acme/app#3", "--json");
     expect(issueRes.code).toBe(0);

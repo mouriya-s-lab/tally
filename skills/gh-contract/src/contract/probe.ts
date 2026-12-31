@@ -25,7 +25,6 @@ import {
 import {
   addLabels,
   attachSubIssueOnGitHub,
-  branchHead,
   BUG_LABEL,
   type Check,
   type Comment,
@@ -50,7 +49,6 @@ import {
   prLightProbeRest,
   prsFrom,
   removeLabel,
-  repoDefaultBranch,
 } from "../github.ts";
 import { codeRepo, isBugText, type IssueBody, isRootText, owedDigest, parseIssue, parseRoot, shapeOf } from "../issue.ts";
 import { type LandOutcome, landPrDetailed, type TreeLandOutcome, landTreeDetailed } from "../land.ts";
@@ -66,9 +64,9 @@ import {
   type LeftPlace,
   leaveQueue,
   moveInQueue,
+  openPlaces,
   QUEUE_STORE,
   type QueuePlace,
-  readPlace,
   renewEntry,
   type StoredEntry,
 } from "../queue-entry.ts";
@@ -1113,27 +1111,12 @@ export async function releaseTransitTransaction(
 
 export type TransitTurn = { readonly pr: Ref; readonly waitingFor: readonly number[] };
 
-export type TransitTurnDeps = {
-  readonly prsFrom: HeldTransitPrsDeps["prsFrom"];
-  readonly branchHead: (repo: Repo, branch: string) => Promise<string | null>;
-  readonly defaultBranch: (repo: Repo) => Promise<string>;
-  readonly queuePlace: (root: Ref, pr: Ref, base: string) => Promise<QueuePlace>;
-};
-
-const TRANSIT_TURN_DEPS: TransitTurnDeps = { prsFrom, branchHead, defaultBranch: repoDefaultBranch, queuePlace: readPlace };
-
-export async function transitWaits(graph: TallyGraph, deps: TransitTurnDeps = TRANSIT_TURN_DEPS): Promise<readonly TransitTurn[]> {
-  const waits: TransitTurn[] = [];
-  for (const repo of graph.repos) {
-    for (const pr of await deps.prsFrom(repo, graph.transitBranch, "open")) {
-      const { entry, admission } = await deps.queuePlace(graph.root, pr, await deps.defaultBranch(repo));
-      if (entry?.phase !== "verifying") continue;
-      const compared = admission !== null && admission.head === (await deps.branchHead(repo, graph.transitBranch));
-      if (!compared) waits.push({ pr, waitingFor: [] });
-      else if (admission.state === "waiting") waits.push({ pr, waitingFor: admission.waitingFor });
-    }
-  }
-  return waits;
+export async function transitWaits(graph: TallyGraph, read: typeof openPlaces = openPlaces): Promise<readonly TransitTurn[]> {
+  return (await read(graph.root, graph.repos, graph.transitBranch)).flatMap(({ pr, head, entry, admission }): readonly TransitTurn[] => {
+    if (entry?.phase !== "verifying") return [];
+    if (admission === null || admission.head !== head) return [{ pr, waitingFor: [] }];
+    return admission.state === "waiting" ? [{ pr, waitingFor: admission.waitingFor }] : [];
+  });
 }
 
 export type FinishQueueDeps = {

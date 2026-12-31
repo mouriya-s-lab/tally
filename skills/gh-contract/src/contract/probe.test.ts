@@ -1704,15 +1704,10 @@ describe("assessTransit judges a transit from its items to the landing", () => {
     const { graph } = setup({ root: issueData(7, { body: STANDARD }) });
     const libPr: Ref = { repo: libRepo, number: 91 };
     const waits = (app: QueuePlace, lib: QueuePlace) =>
-      transitWaits(
-        { ...graph, repos: [repo, libRepo] },
-        {
-          prsFrom: async (r) => [sameRepo(r, repo) ? appPr : libPr],
-          branchHead: async () => H1,
-          defaultBranch: async () => "main",
-          queuePlace: async (_root, pr) => (sameRepo(pr.repo, repo) ? app : lib),
-        },
-      );
+      transitWaits({ ...graph, repos: [repo, libRepo] }, async () => [
+        { pr: appPr, head: H1, ...app },
+        { pr: libPr, head: H1, ...lib },
+      ]);
     expect(await waits(placeOf("verifying"), QUEUED)).toEqual([{ pr: libPr, waitingFor: [12] }]);
     expect(await waits(placeOf("verifying", { head: H2 }), placeOf("committed"))).toEqual([{ pr: appPr, waitingFor: [] }]);
     expect(await waits(placeOf("away"), OUTSIDE)).toEqual([]);

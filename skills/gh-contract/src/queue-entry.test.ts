@@ -4,6 +4,7 @@ import {
   enterQueue,
   leaveQueue,
   moveInQueue,
+  openPlaces,
   parseAdmissions,
   parseStoredEntry,
   type QueueEntry,
@@ -99,6 +100,43 @@ describe("queue entries", () => {
     const m = memory({ "acme/app": stored() });
     expect((await readPlace(root, appPr, "main", m.store)).admission?.state).toBe("admitted");
     expect(await readPlace(root, { repo: app, number: 89 }, "main", m.store)).toEqual({ entry: null, admission: null });
+  });
+
+  test("the open PRs of a whole tree are read with one request, and only an unusual base costs another", async () => {
+    let asked = 0;
+    const bases: string[] = [];
+    const commit = (message: string) => ({ oid: "old", committedDate: EARLY, message });
+    const admissions = (pr: number, state: "admitted" | "waiting", waitingFor: readonly number[]) =>
+      commit(`merge-queue admission\n\n${JSON.stringify({ prs: { [pr]: { head: HEAD, state, waitingFor, base: "clean" } } })}`);
+    const row = (number: number, baseRefName: string, admission: unknown) => ({
+      head: { target: { oid: HEAD } },
+      pullRequests: { nodes: [{ number, baseRefName }] },
+      entry: commit(renderEntry({ pr: number, enteredAt: EARLY, phase: "verifying", bug: false })),
+      admission,
+    });
+    const read = (libBase: string) =>
+      openPlaces(root, [app, lib, { owner: "acme", name: "docs" }], "tree/acme-app-7", {
+        ask: async () => {
+          asked += 1;
+          return {
+            r0: row(90, "main", admissions(90, "waiting", [12])),
+            r1: row(91, libBase, null),
+            r2: { head: null, pullRequests: { nodes: [] }, entry: null, admission: null },
+          };
+        },
+        readAdmissions: async (repo, base) => {
+          bases.push(`${repoKey(repo)} ${base}`);
+          return new Map([[91, { head: HEAD, state: "admitted", waitingFor: [], base: "clean" }]]);
+        },
+      });
+    const usual = await read("main");
+    expect(usual.map(({ pr, head, entry, admission }) => [pr.number, head, entry?.enteredAt, admission?.waitingFor])).toEqual([
+      [90, HEAD, EARLY, [12]],
+      [91, HEAD, EARLY, undefined],
+    ]);
+    expect([asked, bases]).toEqual([1, []]);
+    expect((await read("release"))[1]?.admission?.state).toBe("admitted");
+    expect([asked, bases]).toEqual([2, ["acme/lib release"]]);
   });
 
   test("only a verifying entry that has been quiet long enough is renewed", async () => {

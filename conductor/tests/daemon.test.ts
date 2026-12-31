@@ -1635,11 +1635,20 @@ describe("agenda daemon with real git, store, seat host and an omp rpc peer", ()
 			transitWaits: async () => {
 				turnChecks += 1;
 				clock += 25_000;
-				return [{ pr: ref(30), waitingFor: [] }];
+				return [
+					{ pr: ref(30), waitingFor: [] },
+					{ pr: ref(31), waitingFor: [] },
+				];
 			},
 			assessTransit: async (): Promise<TransitAssessment> => {
 				assessTransitCalls += 1;
-				return { kind: "waiting_merge_queue", prs: [{ pr: ref(30), mode: "label", state: "queued_for_turn" }] };
+				return {
+					kind: "waiting_merge_queue",
+					prs: [
+						{ pr: ref(30), mode: "label", state: "queued_for_turn" },
+						{ pr: ref(31), mode: "label", state: "queued_for_turn" },
+					],
+				};
 			},
 		});
 		const res = await runAgendaDaemon({

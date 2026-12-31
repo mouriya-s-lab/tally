@@ -211,10 +211,91 @@ export async function leaveQueue(root: Ref, repos: readonly Repo[], store: Queue
   return left;
 }
 
-export async function readPlace(root: Ref, pr: Ref, base: string, store: QueueStore = QUEUE_STORE): Promise<QueuePlace> {
-  const [entry, admissions] = await Promise.all([store.readEntry(pr.repo, root), store.readAdmissions(pr.repo, base)]);
+function placeOf(pr: Ref, entry: StoredEntry | null, admissions: ReadonlyMap<number, Admission>): QueuePlace {
   const own = entry !== null && entry.pr === pr.number ? entry : null;
   return { entry: own, admission: own === null ? null : (admissions.get(pr.number) ?? null) };
+}
+
+export async function readPlace(root: Ref, pr: Ref, base: string, store: QueueStore = QUEUE_STORE): Promise<QueuePlace> {
+  const [entry, admissions] = await Promise.all([store.readEntry(pr.repo, root), store.readAdmissions(pr.repo, base)]);
+  return placeOf(pr, entry, admissions);
+}
+
+export type OpenPlace = QueuePlace & { readonly pr: Ref; readonly head: string | null };
+
+export type OpenPlacesDeps = {
+  readonly ask: (query: string, variables: Record<string, string>) => Promise<unknown>;
+  readonly readAdmissions: QueueStore["readAdmissions"];
+};
+
+const USUAL_BASE = "main";
+
+const placesQuery = (repos: readonly Repo[]): string => `query($head: String!, $branch: String!, $entry: String!, $admission: String!, ${repos
+  .map((_, i) => `$o${i}: String!, $n${i}: String!`)
+  .join(", ")}) {
+${repos
+  .map(
+    (_, i) => `  r${i}: repository(owner: $o${i}, name: $n${i}) {
+    head: ref(qualifiedName: $head) { target { oid } }
+    pullRequests(headRefName: $branch, states: OPEN, first: 20) { nodes { number baseRefName } }
+    entry: object(expression: $entry) { ...stored }
+    admission: object(expression: $admission) { ...stored }
+  }`,
+  )
+  .join("\n")}
+}
+fragment stored on Commit { oid committedDate message }`;
+
+export async function openPlaces(
+  root: Ref,
+  repos: readonly Repo[],
+  branch: string,
+  deps: OpenPlacesDeps = { ask: graphql, readAdmissions: QUEUE_STORE.readAdmissions },
+): Promise<readonly OpenPlace[]> {
+  if (repos.length === 0) return [];
+  const data = obj(
+    await deps.ask(placesQuery(repos), {
+      head: `refs/heads/${branch}`,
+      branch,
+      entry: `refs/${entryPath(root)}`,
+      admission: `refs/merge-queue/admission/${USUAL_BASE}`,
+      ...Object.fromEntries(repos.flatMap(({ owner, name }, i) => [[`o${i}`, owner], [`n${i}`, name]])),
+    }),
+    "queue places",
+  );
+  const places = await Promise.all(
+    repos.map(async (repo, i) => {
+      const where = repoKey(repo);
+      const row = obj(field(data, `r${i}`), where);
+      const head = objOrNull(field(row, "head"), `${where}.head`);
+      const entry = objOrNull(field(row, "entry"), `${where}.entry`);
+      const admission = objOrNull(field(row, "admission"), `${where}.admission`);
+      const stored =
+        entry === null
+          ? null
+          : parseStoredEntry(
+              str(field(entry, "oid"), "entry.oid"),
+              str(field(entry, "committedDate"), "entry.committedDate"),
+              str(field(entry, "message"), "entry.message"),
+              `${where} 的排队记录 ${refKey(root)}`,
+            );
+      const usual =
+        admission === null ? new Map<number, Admission>() : parseAdmissions(str(field(admission, "message"), "admission.message"), `${where} 的放行记录`);
+      return Promise.all(
+        arr(field(obj(field(row, "pullRequests"), `${where}.pullRequests`), "nodes"), `${where}.pullRequests`).map(async (raw): Promise<OpenPlace> => {
+          const found = obj(raw, "pullRequest");
+          const pr: Ref = { repo, number: num(field(found, "number"), "pullRequest.number") };
+          const base = str(field(found, "baseRefName"), "pullRequest.baseRefName");
+          return {
+            pr,
+            head: head === null ? null : str(field(obj(field(head, "target"), "head.target"), "oid"), "head.oid"),
+            ...placeOf(pr, stored, base === USUAL_BASE ? usual : await deps.readAdmissions(repo, base)),
+          };
+        }),
+      );
+    }),
+  );
+  return places.flat();
 }
 
 export const RENEW_AFTER_MS = 45 * 60_000;

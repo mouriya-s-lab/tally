@@ -31,6 +31,7 @@ import {
 	type TallyNodeSpec,
 	type TickCache,
 	type TransitAssessment,
+	type TransitTurn,
 	type TreeLandOutcome,
 	treeBranch,
 } from "../../../skills/gh-contract/src/contract/index.ts";
@@ -3307,10 +3308,12 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 							waitingQueuePrs.length > 0 &&
 							waitingQueuePrs.every((p) => p.mode === "label" && (p.state === "queued_for_turn" || p.state === "ready"))
 						) {
+							let turns: readonly TransitTurn[] | null = null;
 							for (const waited of waitingQueuePrs) {
 								try {
 									if (waited.state === "queued_for_turn") {
-										const turn = (await contract.transitWaits(graph)).find((t) => refKey(t.pr) === refKey(waited.pr));
+										turns ??= await contract.transitWaits(graph);
+										const turn = turns.find((t) => refKey(t.pr) === refKey(waited.pr));
 										if (turn !== undefined && turn.waitingFor.join() === (waited.waitingFor ?? []).join()) continue;
 										dirtyTransit = true;
 										break;

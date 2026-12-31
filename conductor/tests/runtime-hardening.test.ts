@@ -14,15 +14,7 @@ import {
 } from "../../skills/gh-contract/src/contract/index.ts";
 import { DEFAULT_POLICY } from "../src/domain/dsl.ts";
 import { launchToCliArgs } from "../src/domain/issue-meta.ts";
-import {
-	applyResult,
-	initAgenda,
-	pauseAgenda,
-	planEffects,
-	reconcileTransit,
-	retryAgenda,
-	stageMark,
-} from "../src/domain/machine.ts";
+import { applyResult, initAgenda, pauseAgenda, planEffects, reconcileTransit, retryAgenda, stageMark } from "../src/domain/machine.ts";
 import { parkedOn } from "../src/domain/order.ts";
 import { type ConductorPolicy, EMPTY_LAUNCH, type ItemRecord } from "../src/domain/types.ts";
 import { openOmpRpcSession } from "../src/ports/omp-rpc-host.ts";
@@ -224,10 +216,7 @@ describe("P0-1b: explicit autoReplayEvidence opt-out skips replayEvidence and en
 			if (opts.workspaceAutoReplay !== undefined) {
 				workspaceDir = makeDir(`p0-1b-ws-${name}`);
 				mkdirSync(join(workspaceDir, ".tally"), { recursive: true });
-				writeFileSync(
-					join(workspaceDir, ".tally", "conductor.yml"),
-					`autoReplayEvidence: ${opts.workspaceAutoReplay}\nrepoResources:\n  acme/app:\n    - testbed:acceptance\n`,
-				);
+				writeFileSync(join(workspaceDir, ".tally", "conductor.yml"), `autoReplayEvidence: ${opts.workspaceAutoReplay}\n`);
 			}
 			const spec = makeNode(103);
 			const graph: TallyGraph = {
@@ -1536,13 +1525,7 @@ describe("workspace .tally/conductor.yml config, host-key rejection, and precede
 		mkdirSync(join(wsDir, ".tally"), { recursive: true });
 		writeFileSync(
 			join(wsDir, ".tally", "conductor.yml"),
-			[
-				"autoReplayEvidence: false",
-				"harness: omp:from-ws",
-				"env:",
-				"  FROM_WS: ws",
-				"  SHARED: ws",
-			].join("\n"),
+			["autoReplayEvidence: false", "harness: omp:from-ws", "env:", "  FROM_WS: ws", "  SHARED: ws"].join("\n"),
 		);
 
 		const runScenario = async (
@@ -1593,6 +1576,7 @@ describe("workspace .tally/conductor.yml config, host-key rejection, and precede
 				reclaim: async () => ({ unpublished: [], failures: [] }),
 				discardAgenda: async () => ({ unpublished: [], failures: [] }),
 				cancelAll: async () => {},
+				displace: () => {},
 				dispose: async () => {},
 			};
 			const port: TallyContractPort = makeContractPort({
@@ -1712,13 +1696,7 @@ describe("workspace .tally/conductor.yml config, host-key rejection, and precede
 		mkdirSync(join(wsDir, ".tally"), { recursive: true });
 		writeFileSync(
 			join(wsDir, ".tally", "conductor.yml"),
-			[
-				"autoReplayEvidence: false",
-				"harness: omp:from-ws",
-				"env:",
-				"  WS_VAR: v1",
-				"  SHARED: ws-v1",
-			].join("\n"),
+			["autoReplayEvidence: false", "harness: omp:from-ws", "env:", "  WS_VAR: v1", "  SHARED: ws-v1"].join("\n"),
 		);
 
 		const rootRef = ref(950);
@@ -1902,13 +1880,7 @@ describe("workspace .tally/conductor.yml config, host-key rejection, and precede
 
 		writeFileSync(
 			join(wsDir, ".tally", "conductor.yml"),
-			[
-				"autoReplayEvidence: true",
-				"harness: omp:from-ws-v2",
-				"env:",
-				"  WS_VAR: v2",
-				"  SHARED: ws-v2",
-			].join("\n"),
+			["autoReplayEvidence: true", "harness: omp:from-ws-v2", "env:", "  WS_VAR: v2", "  SHARED: ws-v2"].join("\n"),
 		);
 		await saveAgendaState(dataDir, retryAgenda(firstRun.value.state, 600));
 		const retrySeats: SeatLaunchRequest[] = [];
@@ -2169,23 +2141,11 @@ describe("workspace .tally/conductor.yml config, host-key rejection, and precede
 		mkdirSync(join(ws2, ".tally"), { recursive: true });
 		writeFileSync(
 			join(ws1, ".tally", "conductor.yml"),
-			[
-				"autoReplayEvidence: false",
-				"harness: omp:ws1-profile",
-				"env:",
-				"  WS1_ONLY: yes",
-				"  SHARED: ws1",
-			].join("\n"),
+			["autoReplayEvidence: false", "harness: omp:ws1-profile", "env:", "  WS1_ONLY: yes", "  SHARED: ws1"].join("\n"),
 		);
 		writeFileSync(
 			join(ws2, ".tally", "conductor.yml"),
-			[
-				"autoReplayEvidence: true",
-				"harness: omp:ws2-profile",
-				"env:",
-				"  WS2_ONLY: yes",
-				"  SHARED: ws2",
-			].join("\n"),
+			["autoReplayEvidence: true", "harness: omp:ws2-profile", "env:", "  WS2_ONLY: yes", "  SHARED: ws2"].join("\n"),
 		);
 
 		const existingQueued = await enqueuePoolEntry({

@@ -65,8 +65,6 @@ export const MERGE_QUEUE_LABELS = {
   actionRequired: "merge-queue: action-required",
 } as const;
 
-export const KEEPALIVE_MARKER = "<!-- merge-queue:keepalive -->";
-
 export type MergeQueueMode = "native" | "label" | "direct";
 
 export type PrQueueSnapshot = {
@@ -843,13 +841,6 @@ export async function prBehindBy(
     "compare",
   );
   return numOrNull(field(data, "behind_by"), "compare.behind_by");
-}
-
-export async function postQueueKeepalive(
-  ref: Ref,
-  deps?: { readonly postComment?: (ref: Ref, body: string) => Promise<string> },
-): Promise<void> {
-  await (deps?.postComment ?? postComment)(ref, KEEPALIVE_MARKER);
 }
 
 export async function createManagedIssueOnGitHub(

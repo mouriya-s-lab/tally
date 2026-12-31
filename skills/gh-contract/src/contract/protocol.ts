@@ -1,11 +1,9 @@
 import type { CheckResult } from "../evidence/check.ts";
 import type { Verdict } from "../gate.ts";
-import { type Check, type Comment, KEEPALIVE_MARKER, type PrData } from "../github.ts";
+import type { Check, Comment, PrData } from "../github.ts";
 import type { Diagnostic, Face } from "../model.ts";
 import type { PatchId } from "../patch.ts";
 import type { Ref, Repo } from "../ref.ts";
-
-export { KEEPALIVE_MARKER };
 
 export type TallyNodeKind = "standard" | "no_code" | "integration";
 
@@ -99,20 +97,17 @@ export type QueueEvictReason =
   | "checks_failed"
   | "checks_cancelled"
   | "stale"
-  | "stale-transaction"
   | "fork_pr"
   | "review_blocked"
   | "update_failed";
 
 export type PrMergeQueueState =
   | { readonly kind: "idle" }
-  | { readonly kind: "queued_for_turn"; readonly mode: "label" }
+  | { readonly kind: "queued_for_turn"; readonly mode: "label"; readonly waitingFor: readonly number[] }
   | {
       readonly kind: "transaction_active";
       readonly mode: "label";
       readonly conflict: string | null;
-      readonly rebasing: boolean;
-      readonly unsettledCache: boolean;
     }
   | { readonly kind: "in_queue"; readonly mode: "native" | "label"; readonly state: string }
   | {
@@ -142,9 +137,8 @@ export type TransitAssessment =
       readonly conflicts: readonly TransitConflict[];
       readonly openPrHeads?: string;
     }
-  | { readonly kind: "needs_queue_release"; readonly prs: readonly Ref[]; readonly reason: string; readonly openPrHeads?: string }
   | { readonly kind: "needs_queue_begin"; readonly prs: readonly Ref[]; readonly openPrHeads?: string }
-  | { readonly kind: "waiting_merge_queue"; readonly prs: readonly { readonly pr: Ref; readonly mode: "native" | "label"; readonly state: string }[]; readonly openPrHeads?: string }
+  | { readonly kind: "waiting_merge_queue"; readonly prs: readonly { readonly pr: Ref; readonly mode: "native" | "label"; readonly state: string; readonly waitingFor?: readonly number[] }[]; readonly openPrHeads?: string }
   | { readonly kind: "waiting_ci"; readonly reasons: readonly string[]; readonly openPrHeads?: string }
   | { readonly kind: "ci_failed"; readonly head: string; readonly failedChecks: readonly string[]; readonly prs: readonly Ref[]; readonly openPrHeads?: string }
   | { readonly kind: "evidence_replayable"; readonly target: Ref; readonly runnableCount: number; readonly manualCount: number; readonly check: CheckResult; readonly openPrHeads?: string }

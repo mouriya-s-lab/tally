@@ -14,6 +14,7 @@ import {
 	inSequence,
 	isParked,
 	isSettled,
+	owesAmendments,
 	recordWaits,
 	reopenWaits,
 	waitingIssue,
@@ -580,9 +581,6 @@ export function reconcileTransit(
 			}
 			break;
 		}
-		case "needs_queue_release":
-			next = { kind: "releasing_queue_transaction", prs: assessment.prs, reason: assessment.reason };
-			break;
 		case "needs_queue_begin":
 			next = { kind: "beginning_queue_transaction", prs: assessment.prs };
 			break;
@@ -592,7 +590,10 @@ export function reconcileTransit(
 		case "waiting_merge_queue":
 			next = {
 				kind: "waiting_merge_queue",
-				prs: assessment.prs.map((p) => `${refKey(p.pr)} (${p.mode}:${p.state})`),
+				prs: assessment.prs.map(({ pr, mode, state, waitingFor = [] }) => {
+					const ahead = waitingFor.length === 0 ? "" : `，等 ${waitingFor.map((n) => `#${n}`).join("、")} 先合入`;
+					return `${refKey(pr)} (${mode}:${state}${ahead})`;
+				}),
 				...(assessment.prs.some(isCommitted) ? { submitted: true as const } : {}),
 			};
 			break;
@@ -1367,7 +1368,8 @@ export function deriveAgendaStatus(
 	if (state.status === "stopped" || state.status === "paused") return state.status;
 	if (awaitsLeadRound(state, inflight)) return "waiting_external_deps";
 	if (openProblems(state).length > 0) return "running";
-	if (Object.values(state.items).every(isSettled) && state.transit.stage.kind === "done") return "completed";
+	const settled = Object.values(state.items).every(isSettled) && state.transit.stage.kind === "done";
+	if (settled) return owesAmendments(state) ? "running" : "completed";
 	if (state.order.notices.length > 0) return "running";
 	if (inflight.size > 0 || Object.keys(state.activeSeats).length > 0) return "running";
 	if (planEffects(state, graph, policy, inflight).length > 0) return "running";

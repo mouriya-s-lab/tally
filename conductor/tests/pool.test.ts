@@ -1618,7 +1618,7 @@ for (;;) {
 			readClaim: async () => null,
 			releaseClaim: async () => ({ kind: "none" as const }),
 			openHeldTransitPrs: async () => [makeRef(900)],
-			releaseTransitTransaction: async (prs: readonly Ref[]) => {
+			releaseTransitTransaction: async (_root: Ref, prs: readonly Ref[]) => {
 				released.push(...prs.map(refKey));
 			},
 		};

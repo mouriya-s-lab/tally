@@ -27,6 +27,7 @@ import { type CommandStatus, type JsonEnvelope, writeJson } from "./output.ts";
 import { type PatchId, type PatchIds, patchIdsOfDiff, prPatchIds } from "./patch.ts";
 import { checkBody, checkIdentity, checkNoCode, checkPlacement, checkTreePr } from "./pr.ts";
 import { UsageError } from "./proc.ts";
+import { type QueuePlace, readPlace } from "./queue-entry.ts";
 import { type Ref, type Repo, refKey, repoKey, sameRef, sameRepo, treeBranch } from "./ref.ts";
 
 export type MergeDeps = {
@@ -187,6 +188,7 @@ export type TreeDeps = {
   readonly runCheck: (t: Target) => Promise<{ readonly check: CheckResult; readonly problems: readonly Diagnostic[] }>;
   readonly queueMode?: (repo: Repo, pr: PrData) => Promise<MergeQueueMode>;
   readonly prBehindBy?: (ref: Ref, base: string, head: string) => Promise<number | null>;
+  readonly queuePlace?: (root: Ref, pr: Ref, base: string) => Promise<QueuePlace>;
 };
 
 export const TREE_DEPS: TreeDeps = {
@@ -200,6 +202,7 @@ export const TREE_DEPS: TreeDeps = {
   runCheck: (t) => runCheck(t),
   queueMode: repoMergeQueueMode,
   prBehindBy,
+  queuePlace: readPlace,
 };
 
 type StandardBody = Extract<IssueBody, { kind: "standard" }>;

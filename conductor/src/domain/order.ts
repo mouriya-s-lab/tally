@@ -319,6 +319,7 @@ export function refreshOrder(state: AgendaState, view: OrderView, now: Millis): 
 	const stillTrue = (notice: LeadNotice): LeadNotice | null => {
 		switch (notice.kind) {
 			case "arrange":
+			case "fix_landed":
 				return notice;
 			case "must_wait": {
 				const waits = notice.waits.filter((wait) => openPairs.has(pairKey(wait)));
@@ -353,6 +354,14 @@ function withNotices(order: OrderRecord, added: readonly NoticeBody[], now: Mill
 
 export function askForOrder(state: AgendaState, now: Millis): AgendaState {
 	return { ...state, order: withNotices(state.order, [{ kind: "arrange" }], now) };
+}
+
+export function announceLandedFix(state: AgendaState, now: Millis): AgendaState {
+	return { ...state, order: withNotices(state.order, [{ kind: "fix_landed" }], now) };
+}
+
+export function owesAmendments(state: AgendaState): boolean {
+	return state.order.notices.some((notice) => notice.kind === "fix_landed");
 }
 
 export function awaitsArrangement(state: AgendaState): boolean {

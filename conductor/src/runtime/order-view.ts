@@ -135,6 +135,8 @@ function describeNotice(rootKey: string, notice: LeadNotice, reports: readonly W
 			});
 			return `前置已关闭：${released.join("；")}`;
 		}
+		case "fix_landed":
+			return `\`${rootKey}\` 的修复已合入默认分支。请找出正文因这次改动而不再成立的开放 issue，每个只改受影响的句子，用 \`ghc amend <issue> --because ${rootKey} --body-file <文件>\` 写回，它会在该 issue 下回复 diff，其余由那棵树的主席位处理。没有受影响的 issue 时，在交接总结里写明查过什么。`;
 	}
 }
 

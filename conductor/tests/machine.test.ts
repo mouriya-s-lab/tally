@@ -1088,31 +1088,13 @@ describe("autonomous transit conflict resolution and delivery land conflicts", (
 		detail,
 	});
 
-	test("needs_queue_release releases high-rank locks, while needs_conflict_resolution launches conflict_fix directly inside held locks and bounds per-PR cycles", () => {
+	test("needs_conflict_resolution launches conflict_fix without leaving the queue and bounds per-PR cycles", () => {
 		const c1 = conflictFor(repo, 30, H1, "src/app.ts");
 		const c2Pr = conflictFor(libRepo, 31, H1, "src/lib.ts");
 		const c3Pr = conflictFor(webRepo, 32, H1, "src/web.ts");
 		const c4Pr = conflictFor(cliRepo, 33, H1, "src/cli.ts");
 
 		let state = settleItems(initAgenda("t", tree, 0));
-		state = step(
-			state,
-			{
-				kind: "needs_queue_release",
-				prs: [c2Pr.pr],
-				reason: "rank inversion release",
-			},
-			1,
-		);
-		expect(state.transit.stage).toEqual({
-			kind: "releasing_queue_transaction",
-			prs: [c2Pr.pr],
-			reason: "rank inversion release",
-		});
-		const [relEffect] = planEffects(state, tree, DEFAULT_POLICY, none);
-		expect(relEffect?.kind).toBe("release_queue_transaction");
-
-		state = applyResult(state, { kind: "action_finished", targetKey: treeKey, mark: relEffect!.mark, note: null }, 2);
 		for (const [idx, remaining] of [[c1, c2Pr, c3Pr, c4Pr], [c2Pr, c3Pr, c4Pr], [c3Pr, c4Pr], [c4Pr]].entries()) {
 			state = step(
 				state,

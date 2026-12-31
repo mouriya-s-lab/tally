@@ -9,10 +9,8 @@ import {
   getPr,
   hasGhcLabel,
   type IssueData,
-  KEEPALIVE_MARKER,
   MERGE_QUEUE_LABELS,
   type MergeQueueMode,
-  postQueueKeepalive,
   type PrChecks,
   type PrData,
   prChecks,
@@ -46,6 +44,7 @@ import { type Diagnostic, err } from "./model.ts";
 import { type CommandStatus, type JsonEnvelope, writeJson } from "./output.ts";
 import { localPatchId, localPatchIds, type PatchId } from "./patch.ts";
 import { checkTreePr } from "./pr.ts";
+import { leaveQueue, moveInQueue } from "./queue-entry.ts";
 import { run, runOk, UsageError } from "./proc.ts";
 import { type Ref, refKey, type Repo, repoKey, sameRepo, treeBranch } from "./ref.ts";
 
@@ -254,7 +253,8 @@ export type LandDeps = {
   readonly removeLabel?: (ref: Ref, label: string) => Promise<void>;
   readonly prQueueSnapshot?: (ref: Ref) => Promise<PrQueueSnapshot>;
   readonly prMergeable?: (ref: Ref) => Promise<PrData["mergeable"]>;
-  readonly postQueueKeepalive?: (ref: Ref) => Promise<void>;
+  readonly commitQueued?: (root: Ref, prs: readonly Ref[]) => Promise<void>;
+  readonly leaveQueue?: (root: Ref, repos: readonly Repo[]) => Promise<void>;
 };
 
 const LAND_DEPS: LandDeps = {
@@ -279,7 +279,8 @@ const LAND_DEPS: LandDeps = {
   removeLabel,
   prQueueSnapshot,
   prMergeable,
-  postQueueKeepalive,
+  commitQueued: (root, prs) => moveInQueue(root, prs, "committed"),
+  leaveQueue,
 };
 
 export async function waitMergeable(
@@ -677,37 +678,6 @@ async function verifyDirectTransitPr(
   return d;
 }
 
-const LEASE_RENEW_THRESHOLD_MS = 4500 * 1000;
-
-function latestQueueActivityMs(pr: PrData): number | null {
-  let latest: number | null = null;
-  if (pr.headCommittedAt !== undefined) {
-    const parsed = Date.parse(pr.headCommittedAt);
-    if (Number.isFinite(parsed)) latest = parsed;
-  }
-  for (const c of pr.comments) {
-    if (!c.body.includes(KEEPALIVE_MARKER)) continue;
-    const parsed = Date.parse(c.createdAt);
-    if (Number.isFinite(parsed) && (latest === null || parsed > latest)) {
-      latest = parsed;
-    }
-  }
-  return latest;
-}
-
-export async function renewQueueLease(
-  pr: PrData,
-  nowMs: number,
-  post: (ref: Ref) => Promise<void> = postQueueKeepalive,
-): Promise<boolean> {
-  const labels = pr.labels ?? [];
-  if (!labels.includes(MERGE_QUEUE_LABELS.preparing) || !labels.includes(MERGE_QUEUE_LABELS.processing)) return false;
-  const latestActivityMs = latestQueueActivityMs(pr);
-  if (latestActivityMs === null || nowMs - latestActivityMs < LEASE_RENEW_THRESHOLD_MS) return false;
-  await post(pr.ref);
-  return true;
-}
-
 export async function landTreeDetailed(root: Ref, o: TreeLandOptions, deps: LandDeps = LAND_DEPS, tree: TreeDeps = TREE_DEPS): Promise<TreeLandOutcome> {
   const rootIssue = await tree.getIssue(root);
   if (!hasGhcLabel(rootIssue.labels)) {
@@ -810,12 +780,6 @@ export async function landTreeDetailed(root: Ref, o: TreeLandOptions, deps: Land
     if (outcome.kind !== "merged") return { kind: "pr_blocked", pr: step.pr, outcome };
     landedPrs.push(step.pr);
   }
-  const nowMs = deps.now();
-  for (const { step, pr } of labelSteps) {
-    if (await renewQueueLease(pr, nowMs, deps.postQueueKeepalive)) {
-      deps.log(`merge-queue\t${refKey(step.pr)} 事务租约临近过期，已发送 keepalive 续期\n`);
-    }
-  }
   const queuedPrs: { readonly pr: Ref; readonly mode: "native" | "label" }[] = [];
   for (const { step, pr } of nativeSteps) {
     if (!pr.isInMergeQueue) {
@@ -847,6 +811,7 @@ export async function landTreeDetailed(root: Ref, o: TreeLandOptions, deps: Land
       return { kind: "pr_blocked", pr: step.pr, outcome: { kind: "merge_refused", detail } };
     }
   }
+  if (labelSteps.length > 0) await deps.commitQueued?.(rootIssue.ref, labelSteps.map(({ step }) => step.pr));
   for (const { step, pr } of labelSteps) {
     const labels = pr.labels ?? [];
     if (labels.includes(MERGE_QUEUE_LABELS.actionRequired)) {
@@ -857,7 +822,7 @@ export async function landTreeDetailed(root: Ref, o: TreeLandOptions, deps: Land
         await (deps.addLabel ?? addLabel)(step.pr, MERGE_QUEUE_LABELS.ready);
       }
       await (deps.removeLabel ?? removeLabel)(step.pr, MERGE_QUEUE_LABELS.preparing);
-      deps.log(`merge-queue\t${refKey(step.pr)} 已提交事务（移除 ${MERGE_QUEUE_LABELS.preparing}），交由标签 merge queue 落盘\n`);
+      deps.log(`merge-queue\t${refKey(step.pr)} 已提交落盘，交由标签 merge queue 合入\n`);
     } else if (!labels.includes(MERGE_QUEUE_LABELS.ready) && !labels.includes(MERGE_QUEUE_LABELS.processing)) {
       await (deps.addLabel ?? addLabel)(step.pr, MERGE_QUEUE_LABELS.ready);
       deps.log(`merge-queue\t${refKey(step.pr)} 已打标 ${MERGE_QUEUE_LABELS.ready} 进入标签 merge queue\n`);
@@ -881,6 +846,7 @@ export async function landTreeDetailed(root: Ref, o: TreeLandOptions, deps: Land
   const issues = [status.root.ref, ...status.root.subIssues.map((s) => s.ref)];
   const readback = await readbackTree(issues, o.pollSeconds, o.timeoutSeconds, deps);
   deps.log(`readback\t${readback.detail}\n`);
+  if (readback.ok) await deps.leaveQueue?.(rootIssue.ref, status.repos);
   return readback.ok ? { kind: "merged", landedPrs } : { kind: "readback_failed", detail: readback.detail };
 }
 

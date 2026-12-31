@@ -402,7 +402,7 @@ export async function haltAgenda(options: {
 						const heldElsewhere = claim !== null && !sameHolder(claim.holder, claimHolder);
 						const heldPrs = heldElsewhere ? [] : await contract.openHeldTransitPrs(await contract.loadGraph(options.ref));
 						if (heldPrs.length > 0) {
-							await contract.releaseTransitTransaction(heldPrs);
+							await contract.releaseTransitTransaction(options.ref, heldPrs);
 							await appendAgendaEvent(options.dataDir, agendaId, {
 								kind: "transit_locks_released",
 								target: loaded.value.transit.key,

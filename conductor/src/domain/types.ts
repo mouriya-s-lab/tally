@@ -87,7 +87,8 @@ export type ReleasedIssue = { readonly issue: string; readonly closed: readonly 
 export type NoticeBody =
 	| { readonly kind: "arrange" }
 	| { readonly kind: "must_wait"; readonly waits: readonly WaitPair[] }
-	| { readonly kind: "unblocked"; readonly released: readonly ReleasedIssue[] };
+	| { readonly kind: "unblocked"; readonly released: readonly ReleasedIssue[] }
+	| { readonly kind: "fix_landed" };
 
 export type LeadNotice = NoticeBody & { readonly id: string; readonly at: Millis };
 

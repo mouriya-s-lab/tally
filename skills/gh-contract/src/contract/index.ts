@@ -49,7 +49,6 @@ export {
   hasGhcLabel,
   type IssueData,
   issueState,
-  KEEPALIVE_MARKER,
   latestRateLimit,
   latestRateLimitState,
   MERGE_QUEUE_LABELS,
@@ -59,7 +58,6 @@ export {
   parseRestCheckRuns,
   parseRestCommitStatus,
   postComment,
-  postQueueKeepalive,
   prBehindBy,
   type PrData,
   prLabelsRest,
@@ -136,6 +134,7 @@ export {
   landIssueTree,
   landItemPr,
   landingStarted,
+  leaveTransitQueue,
   loadTallyGraph,
   openDeliveryPr,
   type OpenDeliveryPrInput,
@@ -158,6 +157,8 @@ export {
   samePrLightSnapshot,
   syncOpenTreePrCloses,
   type TickCache,
+  type TransitTurn,
+  transitWaits,
 } from "./probe.ts";
 export type {
   ChecksSummary,

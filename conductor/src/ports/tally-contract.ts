@@ -23,6 +23,7 @@ import {
 	landItemPr,
 	landingStarted,
 	latestRateLimit,
+	leaveTransitQueue,
 	loadTallyGraph,
 	type MaterializedIssueContext,
 	type MaterializeIssueInput,
@@ -63,8 +64,10 @@ import {
 	type TallyNodeSpec,
 	type TickCache,
 	type TransitAssessment,
+	type TransitTurn,
 	type TreeLandOutcome,
 	takeOverClaim,
+	transitWaits,
 	type Verdict,
 } from "../../../skills/gh-contract/src/contract/index.ts";
 
@@ -109,8 +112,10 @@ export type TallyContractPort = {
 	): Promise<TreeLandOutcome>;
 	openTreePrs(rootRef: Ref, repos: readonly Repo[]): Promise<readonly OpenedTreePr[]>;
 	syncTreePrCloses(rootRef: Ref, prs: readonly Ref[]): Promise<readonly SyncedTreePrCloses[]>;
-	beginTransitTransaction(prs: readonly Ref[]): Promise<void>;
-	releaseTransitTransaction(prs: readonly Ref[]): Promise<void>;
+	beginTransitTransaction(root: Ref, prs: readonly Ref[]): Promise<void>;
+	releaseTransitTransaction(root: Ref, prs: readonly Ref[]): Promise<void>;
+	transitWaits(graph: TallyGraph): Promise<readonly TransitTurn[]>;
+	leaveTransitQueue(graph: TallyGraph): Promise<void>;
 	openHeldTransitPrs(graph: TallyGraph): Promise<readonly Ref[]>;
 	landingStarted(graph: TallyGraph): Promise<boolean>;
 	renewTransitLeases(graph: TallyGraph): Promise<readonly Ref[]>;
@@ -152,6 +157,8 @@ export function createLiveTallyContractPort(): TallyContractPort {
 		syncTreePrCloses: syncOpenTreePrCloses,
 		beginTransitTransaction,
 		releaseTransitTransaction,
+		transitWaits,
+		leaveTransitQueue,
 		openHeldTransitPrs,
 		landingStarted: (graph) => landingStarted(graph),
 		renewTransitLeases: (graph) => renewTransitLeases(graph),

@@ -7,11 +7,11 @@ import {
   type CheckState,
   hasGhcLabel,
   issueState,
-  KEEPALIVE_MARKER,
   MERGE_QUEUE_LABELS,
 } from "./github.ts";
 import { arr, bool, field, num, numOrNull, type Obj, obj, objOrNull, str, strOrNull } from "./json.ts";
 import { EnvError, graphql, UsageError } from "./proc.ts";
+import { listEntries } from "./queue-entry.ts";
 import { parseRef, parseRepo, type Ref, type Repo, refKey, repoKey, sameRef, treeBranch } from "./ref.ts";
 
 export type RadarAnomalyKind =
@@ -89,7 +89,7 @@ export type RadarPrSnapshot = {
   readonly labels: readonly string[];
   readonly closingIssues: readonly Ref[];
   readonly checks: readonly RadarCheckSnapshot[];
-  readonly latestKeepaliveAt: string | null;
+  readonly queueRenewedAt: string | null;
 };
 
 export type RepoInFlightSnapshot = {
@@ -399,7 +399,6 @@ query($owner: String!, $name: String!, $cursor: String) {
         updatedAt
         labels(first: 30) { nodes { name } }
         closingIssuesReferences(first: 30) { nodes { number repository { name owner { login } } } }
-        comments(last: 50) { nodes { body createdAt } }
         commits(last: 1) {
           nodes {
             commit {
@@ -575,6 +574,9 @@ async function loadRepoInFlightLive(repo: Repo): Promise<RepoInFlightSnapshot> {
     if (issueCursor === null) break;
   }
 
+  const queueRenewals = new Map(
+    (await listEntries(repo)).filter((entry) => entry.phase === "verifying").map((entry) => [entry.pr, entry.renewedAt] as const),
+  );
   const prs: RadarPrSnapshot[] = [];
   let prCursor: string | null = null;
   for (;;) {
@@ -600,15 +602,6 @@ async function loadRepoInFlightLive(repo: Repo): Promise<RepoInFlightSnapshot> {
       const closingIssues = arr(field(closingConn, "nodes"), "pr.closingIssuesReferences.nodes").map((c) =>
         parseGraphRef(obj(c, "closingIssue"), "closingIssue"),
       );
-      const commentsConn = obj(field(n, "comments"), "pr.comments");
-      let latestKeepaliveAt: string | null = null;
-      for (const cRaw of arr(field(commentsConn, "nodes"), "pr.comments.nodes")) {
-        const co = obj(cRaw, "comment");
-        const cBody = str(field(co, "body"), "comment.body");
-        if (!cBody.includes(KEEPALIVE_MARKER)) continue;
-        const cAt = str(field(co, "createdAt"), "comment.createdAt");
-        if (latestKeepaliveAt === null || cAt > latestKeepaliveAt) latestKeepaliveAt = cAt;
-      }
       const commitsConn = obj(field(n, "commits"), "pr.commits");
       const lastCommitNode = arr(field(commitsConn, "nodes"), "pr.commits.nodes").at(-1);
       let headCommittedAt: string | null = null;
@@ -622,8 +615,9 @@ async function loadRepoInFlightLive(repo: Repo): Promise<RepoInFlightSnapshot> {
           checks = parseRadarRollupChecks(ctxNodes);
         }
       }
+      const number = num(field(n, "number"), "pr.number");
       prs.push({
-        ref: { repo, number: num(field(n, "number"), "pr.number") },
+        ref: { repo, number },
         title: str(field(n, "title"), "pr.title"),
         url: str(field(n, "url"), "pr.url"),
         state: "OPEN",
@@ -639,7 +633,7 @@ async function loadRepoInFlightLive(repo: Repo): Promise<RepoInFlightSnapshot> {
         labels,
         closingIssues,
         checks,
-        latestKeepaliveAt,
+        queueRenewedAt: queueRenewals.get(number) ?? null,
       });
     }
     const pageInfo = obj(field(conn, "pageInfo"), "pullRequests.pageInfo");
@@ -792,8 +786,8 @@ export async function scanInFlightRadar(
       });
     }
 
-    if (hasLabel(pr.labels, MERGE_QUEUE_LABELS.preparing) && hasLabel(pr.labels, MERGE_QUEUE_LABELS.processing)) {
-      const leaseActivityMs = maxTimestamp(pr.headCommittedAt, pr.latestKeepaliveAt) ?? parseTimestamp(pr.updatedAt);
+    if (pr.queueRenewedAt !== null) {
+      const leaseActivityMs = maxTimestamp(pr.headCommittedAt, pr.queueRenewedAt);
       const leaseAge = minutesSince(leaseActivityMs, nowMs);
       if (leaseAge !== null && leaseAge >= leaseMinutes) {
         anomalies.push({
@@ -802,7 +796,7 @@ export async function scanInFlightRadar(
           ref: prRefKey,
           url: pr.url,
           title: pr.title,
-          summary: `持锁中转 PR 距最近活跃/keepalive 已 ${leaseAge} 分钟（阈值 ${leaseMinutes} 分钟），临近租约上限`,
+          summary: `验收中的中转 PR 已 ${leaseAge} 分钟没有活动（阈值 ${leaseMinutes} 分钟），即将不再挡住后面冲突的 PR`,
           ageMinutes: leaseAge,
         });
       }

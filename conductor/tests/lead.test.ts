@@ -880,7 +880,7 @@ describe("waiting for other trees", () => {
 						return attempts > 0;
 					},
 					openHeldTransitPrs: async () => [ref(31)],
-					releaseTransitTransaction: async (prs) => {
+					releaseTransitTransaction: async (_root, prs) => {
 						released.push(...prs.map(refKey));
 					},
 					loadGraph: async () => tree,

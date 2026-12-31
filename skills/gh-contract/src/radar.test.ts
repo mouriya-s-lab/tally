@@ -3,7 +3,6 @@ import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:f
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  KEEPALIVE_MARKER,
   MERGE_QUEUE_LABELS,
   type RadarAnomaly,
   type RadarReport,
@@ -329,11 +328,18 @@ describe("ghc radar", () => {
         `      printf '%s\\n' '{"data":{"repository":{"defaultBranchRef":{"name":"main"},"issues":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[{"number":8,"title":"Stale root","url":"https://github.com/acme/app/issues/8","state":"OPEN","createdAt":"${oldIso}","updatedAt":"${oldIso}","labels":{"nodes":[{"name":"ghc"}]},"parent":null,"subIssues":{"nodes":[]}}]}}}}'`,
         '      exit 0 ;;',
         '    *pullRequests\\(states:*)',
-        `      printf '%s\\n' '{"data":{"repository":{"defaultBranchRef":{"name":"main"},"pullRequests":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[{"number":21,"title":"Conflicting PR","url":"https://github.com/acme/app/pull/21","state":"OPEN","isDraft":false,"body":"Closes acme/app#99","headRefName":"issue/99","baseRefName":"tree/acme-app-99","mergeable":"CONFLICTING","createdAt":"${oldIso}","updatedAt":"${oldIso}","labels":{"nodes":[{"name":"ghc"},{"name":"merge-queue: preparing"},{"name":"merge-queue: processing"}]},"closingIssuesReferences":{"nodes":[]},"comments":{"nodes":[{"body":"${KEEPALIVE_MARKER}","createdAt":"${oldIso}"}]},"commits":{"nodes":[{"commit":{"committedDate":"${oldIso}","statusCheckRollup":{"contexts":{"nodes":[]}}}}]}}]}}}}'`,
+        `      printf '%s\\n' '{"data":{"repository":{"defaultBranchRef":{"name":"main"},"pullRequests":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[{"number":21,"title":"Conflicting PR","url":"https://github.com/acme/app/pull/21","state":"OPEN","isDraft":false,"body":"Closes acme/app#99","headRefName":"issue/99","baseRefName":"tree/acme-app-99","mergeable":"CONFLICTING","createdAt":"${oldIso}","updatedAt":"${oldIso}","labels":{"nodes":[{"name":"ghc"},{"name":"merge-queue: preparing"},{"name":"merge-queue: processing"}]},"closingIssuesReferences":{"nodes":[]},"commits":{"nodes":[{"commit":{"committedDate":"${oldIso}","statusCheckRollup":{"contexts":{"nodes":[]}}}}]}}]}}}}'`,
         '      exit 0 ;;',
         '  esac',
         'fi',
-        'case "$2" in *git/matching-refs/tally/claim/*) echo "[]"; exit 0 ;; esac',
+        'case "$2" in',
+        '  *git/matching-refs/tally/claim/*) echo "[]"; exit 0 ;;',
+        `  *git/matching-refs/tally/queue/*) echo '[{"ref":"refs/tally/queue/acme/app/99","object":{"sha":"q1"}}]'; exit 0 ;;`,
+        `  *git/commits/q1) printf '%s\\n' '${JSON.stringify({
+          message: JSON.stringify({ pr: 21, enteredAt: oldIso, phase: "verifying", bug: false }),
+          committer: { date: oldIso },
+        })}'; exit 0 ;;`,
+        "esac",
         'echo "unexpected gh args: $*" >&2',
         'exit 1',
       ].join("\n");

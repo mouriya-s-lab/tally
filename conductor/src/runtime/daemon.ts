@@ -7,7 +7,7 @@ import {
 	conductorHolder,
 	createTickCache,
 	describeClaim,
-	hasBugLabel,
+	isBugText,
 	hasGhcLabel,
 	type IssueData,
 	isRootText,
@@ -69,6 +69,7 @@ import {
 	withActiveSeats,
 } from "../domain/machine.ts";
 import {
+	announceLandedFix,
 	applyHolds,
 	applyOrder,
 	askForOrder,
@@ -571,7 +572,15 @@ const LOCKED_WORK: ReadonlySet<AgendaState["transit"]["stage"]["kind"]> = new Se
 	"reviewing_evidence",
 ]);
 
+const VERIFICATION: ReadonlySet<AgendaState["transit"]["stage"]["kind"]> = new Set([
+	"preparing_environment",
+	"collecting_evidence",
+	"reviewing_evidence",
+]);
+
 const DISPLACED_REASON = "前面插入了未完成的前置，前置完成后在原会话继续";
+
+const isBugRoot = ({ isTree, rootBody }: TallyGraph): boolean => !isTree && rootBody !== undefined && isBugText(rootBody);
 
 function inTreeKeySet(g: TallyGraph): ReadonlySet<string> {
 	const keys = new Set<string>([g.rootKey]);
@@ -771,7 +780,6 @@ function labelsStillMatchQueueState(queueState: string, labels: readonly string[
 	const hasProcessing = labels.includes(MERGE_QUEUE_LABELS.processing);
 	const hasActionRequired = labels.includes(MERGE_QUEUE_LABELS.actionRequired);
 	if (hasActionRequired) return false;
-	if (queueState === "queued_for_turn") return hasPreparing && hasReady && !hasProcessing;
 	if (queueState === "ready") return hasReady && !hasProcessing && !hasPreparing;
 	return false;
 }
@@ -1201,7 +1209,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 			if (entry.node.kind === "integration") continue;
 			const recorded = recordDynamicFinding(nextState, entry.repo, entry.fromAcceptance, now());
 			nextState = recorded.state;
-			const isStandaloneBug = hasBugLabel(nextGraph.rootLabels) && !nextGraph.isTree;
+			const isStandaloneBug = isBugRoot(nextGraph);
 			const findingsThreshold = isStandaloneBug ? 2 : 3;
 			if (nextState.transit.dynamicFindings >= findingsThreshold) {
 				warnings.push({
@@ -2628,12 +2636,12 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 					return done(null);
 				}
 				case "begin_queue_transaction": {
-					await contract.beginTransitTransaction(effect.prs);
+					await contract.beginTransitTransaction(options.rootRef, effect.prs);
 					await emit("transit_transaction_begun", effect.prs.map(refKey).join(", "), effect.targetKey);
 					return done(null);
 				}
 				case "release_queue_transaction": {
-					await contract.releaseTransitTransaction(effect.prs);
+					await contract.releaseTransitTransaction(options.rootRef, effect.prs);
 					await emit("transit_locks_released", effect.prs.map(refKey).join(", "), effect.targetKey);
 					return done(null);
 				}
@@ -2810,73 +2818,11 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 			try {
 				const heldPrs = await contract.openHeldTransitPrs(g);
 				if (heldPrs.length === 0) return;
-				await contract.releaseTransitTransaction(heldPrs);
+				await contract.releaseTransitTransaction(g.root, heldPrs);
 				await emit("transit_locks_released", heldPrs.map(refKey).join(", "), s.transit.key);
 			} catch (error) {
 				await emit("transit_locks_release_failed", message(error), s.transit.key);
 			}
-		};
-
-		const findActiveLocalMergeQueueHolder = async (
-			waitedPrs: readonly Ref[],
-		): Promise<{ readonly rootKey: string; readonly prKey: string } | null> => {
-			const waitedRepos = new Set<string>(waitedPrs.map((pr) => repoKey(pr.repo).toLowerCase()));
-			if (waitedRepos.size === 0) return null;
-			const poolLoaded = await loadPoolState(options.dataDir, now).catch(() => null);
-			if (poolLoaded === null || !poolLoaded.ok) return null;
-			for (const entry of poolLoaded.value.entries) {
-				if (entry.status !== "running") continue;
-				if (entry.rootKey.toLowerCase() === rootKey.toLowerCase()) continue;
-				const otherRef = parseRef(entry.rootKey);
-				if (otherRef === null) continue;
-				const otherAgendaId = agendaIdForRef(otherRef);
-				const lockHolder = await agendaLockHolder(options.dataDir, otherAgendaId).catch(() => null);
-				if (lockHolder === null) continue;
-				const otherStateLoaded = await loadAgendaState(options.dataDir, otherAgendaId).catch(() => null);
-				const otherState = otherStateLoaded?.ok ? otherStateLoaded.value : null;
-				if (otherState !== null && otherState.status !== "running") continue;
-				const candidatePrs: Ref[] = [];
-				const seenPrs = new Set<string>();
-				const addCandidate = (pr: Ref): void => {
-					if (!waitedRepos.has(repoKey(pr.repo).toLowerCase())) return;
-					const key = refKey(pr).toLowerCase();
-					if (seenPrs.has(key)) return;
-					seenPrs.add(key);
-					candidatePrs.push(pr);
-				};
-				if (otherState !== null) {
-					if (otherState.transit.stage.kind === "waiting_merge_queue") {
-						for (const entryText of otherState.transit.stage.prs) {
-							const pr = parseLeadingPrRef(entryText);
-							if (pr !== null) addCandidate(pr);
-						}
-					} else if (otherState.transit.stage.kind === "landing") {
-						for (const prText of otherState.transit.stage.treePrs) {
-							const pr = parseRef(prText);
-							if (pr !== null) addCandidate(pr);
-						}
-					}
-				}
-				try {
-					const otherGraph = await contract.loadGraph(otherRef);
-					if (otherGraph.repos.some((r) => waitedRepos.has(repoKey(r).toLowerCase()))) {
-						const held = await contract.openHeldTransitPrs(otherGraph);
-						for (const pr of held) addCandidate(pr);
-					}
-				} catch {}
-				for (const candidate of candidatePrs) {
-					try {
-						const watch =
-							contract.prQueueWatch !== undefined
-								? await contract.prQueueWatch(candidate)
-								: { open: true, labels: await contract.prLabels(candidate) };
-						if (watch.open && watch.labels.includes(MERGE_QUEUE_LABELS.processing)) {
-							return { rootKey: entry.rootKey, prKey: refKey(candidate) };
-						}
-					} catch {}
-				}
-			}
-			return null;
 		};
 
 		const normalizeEffectResult = (result: EffectResult): EffectResult => {
@@ -3246,7 +3192,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 							if (result.landTransitMerged === true) needGraphReload = true;
 							dirtyTransit = true;
 						} else if (result.action === "release_queue_transaction") {
-							const isStandaloneBug = hasBugLabel(graph.rootLabels) && !graph.isTree;
+							const isStandaloneBug = isBugRoot(graph);
 							const breakReason =
 								result.note === null && s.transit.stage.kind !== "done"
 									? acceptanceCircuitBreakReason(s.transit, activePolicy, { isStandaloneBug })
@@ -3380,6 +3326,12 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 						) {
 							for (const waited of waitingQueuePrs) {
 								try {
+									if (waited.state === "queued_for_turn") {
+										const turn = (await contract.transitWaits(graph)).find((t) => refKey(t.pr) === refKey(waited.pr));
+										if (turn !== undefined && turn.waitingFor.join() === (waited.waitingFor ?? []).join()) continue;
+										dirtyTransit = true;
+										break;
+									}
 									if (contract.prLightProbe !== undefined) {
 										const delta = await contract.prLightProbe(waited.pr, { includeChecks: false });
 										const snap = delta.snapshot;
@@ -3426,6 +3378,19 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 
 					const evidencePr = evidencePrOf(graph, s.transit);
 					const evidenceSeatRunning = [...seats.values()].some((seat) => seat.targetKey === s.transit.key);
+					if (evidenceSeatRunning && VERIFICATION.has(s.transit.stage.kind) && !rateLimitHitThisTick) {
+						try {
+							const ahead = (await contract.transitWaits(graph)).flatMap((turn) => turn.waitingFor);
+							if (ahead.length > 0) {
+								const reason = `与 ${ahead.map((n) => `#${n}`).join("、")} 冲突，它合入后本轮验收必定要重做；等它先合入，再在原会话继续`;
+								await emit("verification_paused", reason, s.transit.key);
+								options.seatHost.displace(s.transit.key, reason);
+							}
+						} catch (error) {
+							unreadable += 1;
+							if (await recordGitHubError(error, "assess_error", s.transit.key)) rateLimitHitThisTick = true;
+						}
+					}
 					if (evidencePr !== null && evidenceSeatRunning && !rateLimitHitThisTick) {
 						try {
 							if ((await contract.prMergeable(evidencePr)) === "CONFLICTING") {
@@ -3540,7 +3505,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 								dirtyTransit = false;
 								landAssessed = results.length === 0 && !inflight.has(s.transit.key);
 								waitingQueuePrs = assessment.kind === "waiting_merge_queue" ? assessment.prs : [];
-								const isStandaloneBug = hasBugLabel(graph.rootLabels) && !graph.isTree;
+								const isStandaloneBug = isBugRoot(graph);
 								const mayBreak = assessment.kind === "needs_evidence" || assessment.kind === "evidence_replayable";
 								const breakReason =
 									mayBreak && s.transit.stage.kind !== "done"
@@ -3570,7 +3535,9 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 								if (nextTransit.stage.kind !== "waiting_merge_queue" && nextTransit.stage.kind !== "beginning_queue_transaction") {
 									queueAcquisitionStep = null;
 								}
+								const landedNow = nextTransit.stage.kind === "done" && s.transit.stage.kind !== "done";
 								s = { ...s, transit: nextTransit };
+								if (landedNow && isBugRoot(graph)) s = announceLandedFix(s, now());
 								if (
 									breakReason !== null &&
 									(nextTransit.stage.kind === "blocked" || nextTransit.stage.kind === "releasing_queue_transaction")
@@ -3640,36 +3607,18 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 				if (s.status === "running" && !unsettled && !options.once) {
 					const stall = detectWaitStall(s, graph, activePolicy, inflight, now());
 					if (stall !== null) {
-						let deferredByActiveHolder = false;
-						if (stall.stage === "waiting_merge_queue") {
-							const waitedRefs: Ref[] =
-								waitingQueuePrs.length > 0
-									? waitingQueuePrs.map((p) => p.pr)
-									: stall.prs.flatMap((text) => {
-											const parsed = parseLeadingPrRef(text);
-											return parsed !== null ? [parsed] : [];
-										});
-							const activeHolder = await findActiveLocalMergeQueueHolder(waitedRefs);
-							if (activeHolder !== null) {
-								deferredByActiveHolder = true;
-								s = resumeWaitTimestamps(s, now());
-								state = s;
-								await emit(
-									"wait_stall_deferred",
-									`deferred wait_stalled for waiting_merge_queue: ${activeHolder.prKey} holds ${MERGE_QUEUE_LABELS.processing} for active local agenda ${activeHolder.rootKey}`,
-									stall.targetKey,
-									{
-										stage: stall.stage,
-										holderAgenda: activeHolder.rootKey,
-										holderPr: activeHolder.prKey,
-										stalledSeconds: stall.stalledSeconds,
-										thresholdSeconds: stall.thresholdSeconds,
-									},
-								);
-								await persist(s);
-							}
-						}
-						if (!deferredByActiveHolder) {
+						const ahead = stall.stage === "waiting_merge_queue" ? waitingQueuePrs.flatMap((p) => p.waitingFor ?? []) : [];
+						if (ahead.length > 0) {
+							s = resumeWaitTimestamps(s, now());
+							state = s;
+							await emit("wait_stall_deferred", `仍在等 ${ahead.map((n) => `#${n}`).join("、")} 先合入`, stall.targetKey, {
+								stage: stall.stage,
+								waitingFor: ahead,
+								stalledSeconds: stall.stalledSeconds,
+								thresholdSeconds: stall.thresholdSeconds,
+							});
+							await persist(s);
+						} else {
 							s = escalateWaitStall(s, stall, now());
 							await emit("wait_stalled", stall.reason, stall.targetKey, {
 								stage: stall.stage,
@@ -3718,6 +3667,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 					});
 					if (notesFailure !== null) await emit("shared_notes_unpublished", notesFailure, rootKey);
 					try {
+						await contract.leaveTransitQueue(graph);
 						await contract.clearClosedClaim(options.rootRef);
 					} catch (error) {
 						await emit("claim_release_failed", message(error), rootKey);

@@ -418,9 +418,10 @@ function releasedIssue(v: unknown, path: string): ReleasedIssue {
 function notice(v: unknown, path: string): LeadNotice {
 	const r = rec(v, path);
 	const base = { id: str(r.id, `${path}.id`), at: int(r.at, `${path}.at`) };
-	const kind = oneOf(r.kind, `${path}.kind`, ["arrange", "must_wait", "unblocked"]);
+	const kind = oneOf(r.kind, `${path}.kind`, ["arrange", "must_wait", "unblocked", "fix_landed"]);
 	switch (kind) {
 		case "arrange":
+		case "fix_landed":
 			return { ...base, kind };
 		case "must_wait":
 			return { ...base, kind, waits: list(r.waits, `${path}.waits`, waitPair) };

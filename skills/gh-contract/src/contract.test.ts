@@ -12,7 +12,7 @@ import { packComplete, parsePack, renderPack, toPack } from "./evidence/render.t
 import { scanSecrets } from "./evidence/secrets.ts";
 import { clauseText } from "./fetch.ts";
 import { evidenceHeaderFor, type GateHeader, gateEntries, headerFor, latestValid, parseHeader, renderHeader } from "./gate.ts";
-import { type Comment, GHC_LABEL, hasGhcLabel, type IssueData, KEEPALIVE_MARKER, MERGE_QUEUE_LABELS, type MergedPr, parseRollupChecks, type PrData, type PrQueueSnapshot, type PrState, repoHasLabelMergeQueue, repoMergeQueueMode, resetMergeQueueModeCache } from "./github.ts";
+import { type Comment, GHC_LABEL, hasGhcLabel, type IssueData, MERGE_QUEUE_LABELS, type MergedPr, parseRollupChecks, type PrData, type PrQueueSnapshot, type PrState, repoHasLabelMergeQueue, repoMergeQueueMode, resetMergeQueueModeCache } from "./github.ts";
 import { treeOf } from "./git.ts";
 import { codeRepo, type IssueBody, owedDigest, parseIssue, parseRoot, type TypedOutcome } from "./issue.ts";
 import { checkWaitDecision, type LandDeps, landOrder, landPipeline, landPipelineDetailed, landPrDetailed, landTreeDetailed, type Pipeline, readbackTree, type ReadbackDeps, rebaseOnto, type RebaseOutcome, waitMergeable } from "./land.ts";
@@ -3003,7 +3003,7 @@ describe("transit status of a single issue root", () => {
       }
     });
 
-    test("landTreeDetailed executes pivot-first direct repos, renews near-expiry leases via keepalive, and burst-commits all label PRs in one enqueueOnly call", async () => {
+    test("landTreeDetailed lands direct repos first, then records the commit of every label PR before it touches a label", async () => {
       const appSub = subIssue(10, {
         body: standard({ role: "发现", form: "集成", context: ["- **Repo**: acme/app", "- **Anchors**: a.ts"] }),
       });
@@ -3041,9 +3041,6 @@ describe("transit status of a single issue root", () => {
       const s = setup({ text: rootText("发现成组"), subs: [appSub, libSub, integSub], merged: [8, 10], pr: GREEN });
       const appPrRef: Ref = { repo, number: 90 };
       const libPrRef: Ref = { repo: lib, number: 91 };
-      const nowMs = Date.parse("2026-12-16T12:00:00Z");
-      const staleCommitAt = "2026-12-16T10:30:00Z";
-      const freshKeepaliveAt = "2026-12-16T11:30:00Z";
 
       const makeMultiTree = (
         appOver: Partial<PrData>,
@@ -3084,10 +3081,12 @@ describe("transit status of a single issue root", () => {
         { ...options, enqueueOnly: true },
         {
           ...hBurst.deps,
-          now: () => nowMs,
           queueMode: async () => "label",
-          postQueueKeepalive: async (r) => {
-            burstOps.push(`keepalive:${r.repo.name}#${r.number}`);
+          commitQueued: async (r, prs) => {
+            burstOps.push(`commit ${refKey(r)}:${prs.map((p) => `${p.repo.name}#${p.number}`).join(",")}`);
+          },
+          leaveQueue: async () => {
+            burstOps.push("leave");
           },
           removeLabel: async (r, label) => {
             burstOps.push(`-${label}:${r.repo.name}#${r.number}`);
@@ -3097,23 +3096,8 @@ describe("transit status of a single issue root", () => {
           },
         },
         makeMultiTree(
-          {
-            labels: [GHC_LABEL, MERGE_QUEUE_LABELS.preparing, MERGE_QUEUE_LABELS.processing],
-            headCommittedAt: staleCommitAt,
-          },
-          {
-            labels: [GHC_LABEL, MERGE_QUEUE_LABELS.preparing, MERGE_QUEUE_LABELS.processing],
-            headCommittedAt: staleCommitAt,
-            comments: [
-              {
-                id: 1,
-                author: "bot",
-                body: KEEPALIVE_MARKER,
-                createdAt: freshKeepaliveAt,
-                url: "https://github.com/acme/lib/pull/91#issuecomment-1",
-              },
-            ],
-          },
+          { labels: [GHC_LABEL, MERGE_QUEUE_LABELS.preparing, MERGE_QUEUE_LABELS.processing] },
+          { labels: [GHC_LABEL, MERGE_QUEUE_LABELS.preparing, MERGE_QUEUE_LABELS.processing] },
         ),
       );
       expect(burstOutcome).toEqual({
@@ -3125,7 +3109,7 @@ describe("transit status of a single issue root", () => {
         landedPrs: [],
       });
       expect(burstOps).toEqual([
-        "keepalive:app#90",
+        "commit acme/app#7:lib#91,app#90",
         `-${MERGE_QUEUE_LABELS.preparing}:lib#91`,
         `-${MERGE_QUEUE_LABELS.preparing}:app#90`,
       ]);
@@ -3137,14 +3121,13 @@ describe("transit status of a single issue root", () => {
         { ...options, enqueueOnly: true },
         {
           ...hPivotFail.deps,
-          now: () => nowMs,
           queueMode: async (r) => (r.name === "app" ? "direct" : "label"),
           squashMerge: async (r) => {
             pivotOps.push(`direct-merge:${r.repo.name}#${r.number}`);
             return { ok: false, output: "branch protection refused" };
           },
-          postQueueKeepalive: async (r) => {
-            pivotOps.push(`keepalive:${r.repo.name}#${r.number}`);
+          commitQueued: async () => {
+            pivotOps.push("commit");
           },
           removeLabel: async (r, label) => {
             pivotOps.push(`-${label}:${r.repo.name}#${r.number}`);
@@ -3152,10 +3135,7 @@ describe("transit status of a single issue root", () => {
         },
         makeMultiTree(
           { labels: [GHC_LABEL] },
-          {
-            labels: [GHC_LABEL, MERGE_QUEUE_LABELS.preparing, MERGE_QUEUE_LABELS.processing],
-            headCommittedAt: staleCommitAt,
-          },
+          { labels: [GHC_LABEL, MERGE_QUEUE_LABELS.preparing, MERGE_QUEUE_LABELS.processing] },
         ),
       );
       expect(pivotBlocked.kind).toBe("pr_blocked");

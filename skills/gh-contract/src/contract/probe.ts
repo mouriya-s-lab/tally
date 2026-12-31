@@ -26,6 +26,7 @@ import {
   addLabel,
   addLabels,
   attachSubIssueOnGitHub,
+  branchHead,
   BUG_LABEL,
   type Check,
   type Comment,
@@ -45,17 +46,16 @@ import {
   type PrLightChecks,
   type PrLightSnapshot,
   type PrProbeEtags,
-  type PrQueueSnapshot,
   type RateLimitState,
   type RateLimitStatus,
   postComment,
   prLightProbeRest,
-  prQueueSnapshot,
   prsFrom,
   removeLabel,
+  repoDefaultBranch,
 } from "../github.ts";
-import { codeRepo, type IssueBody, isRootText, owedDigest, parseIssue, parseRoot, shapeOf } from "../issue.ts";
-import { type LandOutcome, landPrDetailed, renewQueueLease, type TreeLandOutcome, landTreeDetailed } from "../land.ts";
+import { codeRepo, isBugText, type IssueBody, isRootText, owedDigest, parseIssue, parseRoot, shapeOf } from "../issue.ts";
+import { type LandOutcome, landPrDetailed, type TreeLandOutcome, landTreeDetailed } from "../land.ts";
 import { checkTree, isDynamicFindingChild, plannedReposOfTree } from "../lint.ts";
 import { packCoverage, packCoverageProblem, TREE_DEPS, type TreeDeps, type TreeStatus, transitPackProblems, treeStatus } from "../merge.ts";
 import { missingTreePrCloses, type OpenedTreePr, openTreePrs, type SyncedTreePrCloses, syncTreePrCloses } from "../tree-pr.ts";
@@ -63,6 +63,7 @@ import { type Diagnostic, err, proofOf } from "../model.ts";
 import { type PatchId, type PatchIds, prPatchIds } from "../patch.ts";
 import { checkBody, checkIdentity, checkNoCode, checkPlacement, firstLine } from "../pr.ts";
 import { ghJson, UsageError } from "../proc.ts";
+import { enterQueue, leaveQueue, moveInQueue, QUEUE_STORE, type QueuePlace, readPlace, renewEntry, type StoredEntry } from "../queue-entry.ts";
 import { arr, field, num, obj, str } from "../json.ts";
 import { type Ref, type Repo, refKey, repoKey, sameRef, sameRepo, treeBranch } from "../ref.ts";
 import type {
@@ -599,7 +600,6 @@ async function treeEvidence(issue: IssueData, body: IntegrationBody, status: Tre
 }
 
 const EVICTED_MARKER = /<!--\s*merge-queue:evicted\s+head=([0-9a-f]{40})(?:\s+reason=([a-z0-9_-]+))?\b/i;
-const CONFLICT_MARKER = /<!--\s*merge-queue:conflict\s+head=([0-9a-f]{40})\b/i;
 
 const KNOWN_EVICT_REASONS: ReadonlySet<QueueEvictReason> = new Set([
   "conflict",
@@ -607,7 +607,6 @@ const KNOWN_EVICT_REASONS: ReadonlySet<QueueEvictReason> = new Set([
   "checks_failed",
   "checks_cancelled",
   "stale",
-  "stale-transaction",
   "fork_pr",
   "review_blocked",
   "update_failed",
@@ -615,7 +614,6 @@ const KNOWN_EVICT_REASONS: ReadonlySet<QueueEvictReason> = new Set([
 
 const RECOVERABLE_EVICT_REASONS: ReadonlySet<QueueEvictReason> = new Set([
   "conflict",
-  "stale-transaction",
   "stale",
   "checks_failed",
   "checks_cancelled",
@@ -631,48 +629,19 @@ function parseEvictReason(raw: string | undefined): QueueEvictReason | null {
   return KNOWN_EVICT_REASONS.has(lower as QueueEvictReason) ? (lower as QueueEvictReason) : null;
 }
 
-type QueueMarkerMatch =
-  | { readonly kind: "evicted"; readonly head: string; readonly reason: QueueEvictReason | null; readonly comment: Comment }
-  | { readonly kind: "conflict"; readonly head: string; readonly comment: Comment };
+type Eviction = { readonly head: string; readonly reason: QueueEvictReason | null; readonly comment: Comment };
 
-function latestQueueMarker(comments: readonly Comment[]): QueueMarkerMatch | null {
+function latestEviction(comments: readonly Comment[]): Eviction | null {
   for (let i = comments.length - 1; i >= 0; i -= 1) {
-    const c = comments[i]!;
-    const evMatch = EVICTED_MARKER.exec(c.body);
-    if (evMatch?.[1] !== undefined) {
-      return { kind: "evicted", head: evMatch[1].toLowerCase(), reason: parseEvictReason(evMatch[2]), comment: c };
-    }
-    const cfMatch = CONFLICT_MARKER.exec(c.body);
-    if (cfMatch?.[1] !== undefined) {
-      return { kind: "conflict", head: cfMatch[1].toLowerCase(), comment: c };
-    }
+    const comment = comments[i]!;
+    const match = EVICTED_MARKER.exec(comment.body);
+    if (match?.[1] !== undefined) return { head: match[1].toLowerCase(), reason: parseEvictReason(match[2]), comment };
   }
   return null;
 }
 
-function queueMarkerCountAtHead(comments: readonly Comment[], head: string): number {
-  let count = 0;
-  for (const c of comments) {
-    const evMatch = EVICTED_MARKER.exec(c.body);
-    if (evMatch?.[1]?.toLowerCase() === head) {
-      count += 1;
-      continue;
-    }
-    const cfMatch = CONFLICT_MARKER.exec(c.body);
-    if (cfMatch?.[1]?.toLowerCase() === head) {
-      count += 1;
-    }
-  }
-  return count;
-}
-
-function latestMarkerHead(comments: readonly Comment[], marker: RegExp): string | null {
-  for (let i = comments.length - 1; i >= 0; i -= 1) {
-    const match = marker.exec(comments[i]!.body);
-    if (match?.[1] !== undefined) return match[1].toLowerCase();
-  }
-  return null;
-}
+const evictionsAtHead = (comments: readonly Comment[], head: string): number =>
+  comments.filter((c) => EVICTED_MARKER.exec(c.body)?.[1]?.toLowerCase() === head).length;
 
 function commentExcerpt(comment: Comment): string {
   const stripped = comment.body.replace(/<!--[\s\S]*?-->/g, "").replace(/\s+/g, " ").trim();
@@ -686,28 +655,16 @@ function latestCommentExcerpt(comments: readonly Comment[]): string {
   return last === undefined ? "" : commentExcerpt(last);
 }
 
-function conflictCommentExcerpt(pr: PrData): string | null {
-  const currentHead = pr.headRefOid.toLowerCase();
-  for (let i = pr.comments.length - 1; i >= 0; i -= 1) {
-    const c = pr.comments[i]!;
-    const match = CONFLICT_MARKER.exec(c.body);
-    if (match?.[1] !== undefined) {
-      if (match[1].toLowerCase() !== currentHead) return null;
-      const excerpt = commentExcerpt(c);
-      return excerpt === "" ? null : excerpt;
-    }
-  }
-  return null;
-}
+const NOT_QUEUED: QueuePlace = { entry: null, admission: null };
 
-export function prMergeQueueState(pr: PrData, behindBy?: number | null): PrMergeQueueState {
+export function prMergeQueueState(pr: PrData, { entry, admission }: QueuePlace = NOT_QUEUED): PrMergeQueueState {
   if (pr.isInMergeQueue === true) {
     return { kind: "in_queue", mode: "native", state: pr.mergeQueueEntryState ?? "QUEUED" };
   }
   const labels = pr.labels ?? [];
   const currentHead = pr.headRefOid.toLowerCase();
   if (labels.includes(MERGE_QUEUE_LABELS.actionRequired)) {
-    const marker = latestQueueMarker(pr.comments);
+    const marker = latestEviction(pr.comments);
     if (marker === null) {
       const excerpt = latestCommentExcerpt(pr.comments);
       const detail = excerpt === "" ? `${refKey(pr.ref)} 带有 ${MERGE_QUEUE_LABELS.actionRequired} 标签` : excerpt;
@@ -720,11 +677,7 @@ export function prMergeQueueState(pr: PrData, behindBy?: number | null): PrMerge
     }
     if (marker.head === currentHead) {
       const excerpt = commentExcerpt(marker.comment);
-      const attemptsAtHead = Math.max(1, queueMarkerCountAtHead(pr.comments, currentHead));
-      if (marker.kind === "conflict") {
-        const detail = excerpt === "" ? `${refKey(pr.ref)} 在 merge queue 事务中与目标分支存在合并冲突` : excerpt;
-        return { kind: "evicted", detail, reason: "conflict", attemptsAtHead };
-      }
+      const attemptsAtHead = evictionsAtHead(pr.comments, currentHead);
       const detail = excerpt === "" ? `${refKey(pr.ref)} 带有 ${MERGE_QUEUE_LABELS.actionRequired} 标签` : excerpt;
       return {
         kind: "evicted",
@@ -734,42 +687,21 @@ export function prMergeQueueState(pr: PrData, behindBy?: number | null): PrMerge
       };
     }
   }
-  const hasProcessing = labels.includes(MERGE_QUEUE_LABELS.processing);
-  const hasReady = labels.includes(MERGE_QUEUE_LABELS.ready);
-  if (labels.includes(MERGE_QUEUE_LABELS.preparing)) {
-    if (hasProcessing) {
-      const behind =
-        behindBy !== undefined && behindBy !== null
-          ? behindBy > 0
-          : pr.mergeStateStatus === "BEHIND" || pr.mergeStateStatus === "DIRTY" || pr.mergeable === "CONFLICTING";
-      const cacheDirty = pr.mergeable === "CONFLICTING" || pr.mergeStateStatus === "DIRTY";
-      const cacheUnknown = pr.mergeable === "UNKNOWN" || pr.mergeStateStatus === "UNKNOWN";
-      if (!behind) {
-        return {
-          kind: "transaction_active",
-          mode: "label",
-          conflict: null,
-          rebasing: false,
-          unsettledCache: cacheDirty || cacheUnknown,
-        };
+  if (entry === null) return { kind: "idle" };
+  switch (entry.phase) {
+    case "away":
+      return { kind: "idle" };
+    case "committed":
+      return { kind: "in_queue", mode: "label", state: labels.includes(MERGE_QUEUE_LABELS.processing) ? "processing" : "ready" };
+    case "verifying": {
+      const compared = admission !== null && admission.head.toLowerCase() === currentHead;
+      if (!compared || admission.state === "waiting") {
+        return { kind: "queued_for_turn", mode: "label", waitingFor: compared ? admission.waitingFor : [] };
       }
-      const conflictHead = latestMarkerHead(pr.comments, CONFLICT_MARKER);
-      if (conflictHead === currentHead || cacheDirty) {
-        const excerpt = conflictCommentExcerpt(pr) ?? latestCommentExcerpt(pr.comments);
-        const conflict = excerpt === "" ? `${refKey(pr.ref)} 在 merge queue 事务中与目标分支存在合并冲突` : excerpt;
-        return { kind: "transaction_active", mode: "label", conflict, rebasing: false, unsettledCache: false };
-      }
-      return { kind: "transaction_active", mode: "label", conflict: null, rebasing: true, unsettledCache: false };
+      const conflict = admission.base === "conflict" ? `${refKey(pr.ref)} 与目标分支 ${pr.baseRefName} 存在合并冲突` : null;
+      return { kind: "transaction_active", mode: "label", conflict };
     }
-    if (hasReady) {
-      return { kind: "queued_for_turn", mode: "label" };
-    }
-    return { kind: "idle" };
   }
-  if (hasProcessing || hasReady) {
-    return { kind: "in_queue", mode: "label", state: hasProcessing ? "processing" : "ready" };
-  }
-  return { kind: "idle" };
 }
 
 async function rootEvidence(root: IssueData, treePrs: TreeStatus["treePrs"], deps: TreeDeps): Promise<TransitAssessment | null> {
@@ -796,13 +728,8 @@ type OpenPrEntry = {
   readonly mode: MergeQueueMode;
   readonly behindBy: number | null | undefined;
   readonly mq: PrMergeQueueState;
-  readonly rankKey: string;
+  readonly verifying: boolean;
 };
-
-function hasAnyLockLabel(pr: PrData): boolean {
-  const labels = pr.labels ?? [];
-  return QUEUE_LOCK_LABELS.some((l) => labels.includes(l));
-}
 
 function isUnrecoverableEvicted(entry: OpenPrEntry): boolean {
   if (entry.mq.kind !== "evicted") return false;
@@ -818,10 +745,6 @@ function evictedDiagnostic(entry: OpenPrEntry): Diagnostic {
   const ev = entry.mq as Extract<PrMergeQueueState, { readonly kind: "evicted" }>;
   const extra = ev.attemptsAtHead >= MAX_RECOVERABLE_EVICTIONS_PER_HEAD ? `（同 HEAD 已连续移出 ${ev.attemptsAtHead} 次）` : "";
   return err(refKey(entry.pr.ref), `merge queue 已移出：${ev.detail}${extra}`);
-}
-
-function isLabelReady(entry: OpenPrEntry): boolean {
-  return entry.mq.kind === "transaction_active" && entry.mq.conflict === null && !entry.mq.rebasing && !entry.mq.unsettledCache;
 }
 
 function activeConflictFor(entry: OpenPrEntry, detailText: string): TransitConflict {
@@ -889,38 +812,27 @@ export async function assessTransit(
         ? await d.queueMode(pr.ref.repo, pr)
         : pr.isMergeQueueEnabled === true || pr.isInMergeQueue === true
           ? "native"
-          : QUEUE_LOCK_LABELS.some((l) => labels.includes(l))
+          : QUEUE_LABELS.some((l) => labels.includes(l))
             ? "label"
             : "direct";
-    const hasPreparing = labels.includes(MERGE_QUEUE_LABELS.preparing);
-    const hasProcessing = labels.includes(MERGE_QUEUE_LABELS.processing);
     const baseBranch = pr.baseRefName || pr.defaultBranch || "main";
-    let behindBy: number | null | undefined;
-    if (d.prBehindBy !== undefined) {
-      if (mode === "label" && hasPreparing && hasProcessing) {
-        behindBy = await d.prBehindBy(pr.ref, baseBranch, pr.headRefOid);
-      } else if (
-        mode === "direct" &&
-        (pr.mergeStateStatus === "DIRTY" ||
-          pr.mergeStateStatus === "UNKNOWN" ||
-          pr.mergeable === "CONFLICTING" ||
-          pr.mergeable === "UNKNOWN")
-      ) {
-        behindBy = await d.prBehindBy(pr.ref, baseBranch, pr.headRefOid);
-      }
-    }
+    const unsettled =
+      pr.mergeStateStatus === "DIRTY" ||
+      pr.mergeStateStatus === "UNKNOWN" ||
+      pr.mergeable === "CONFLICTING" ||
+      pr.mergeable === "UNKNOWN";
+    const behindBy = mode === "direct" && unsettled ? await d.prBehindBy?.(pr.ref, baseBranch, pr.headRefOid) : undefined;
+    const place = mode === "label" ? await d.queuePlace?.(graph.root, pr.ref, baseBranch) : undefined;
     openEntries.push({
       pr,
       mode,
       behindBy,
-      mq: prMergeQueueState(pr, behindBy),
-      rankKey: repoKey(pr.ref.repo).toLowerCase(),
+      mq: prMergeQueueState(pr, place),
+      verifying: place?.entry?.phase === "verifying",
     });
   }
 
-  const openUncommittedPreparingPrs = openEntries
-    .filter((x) => (x.pr.labels ?? []).includes(MERGE_QUEUE_LABELS.preparing))
-    .map((x) => x.pr.ref);
+  const openUncommittedPreparingPrs = openEntries.filter((x) => x.verifying).map((x) => x.pr.ref);
   const openLabel = openEntries.filter((x) => x.mode === "label");
   const openDirect = openEntries.filter((x) => x.mode === "direct");
   const openNative = openEntries.filter((x) => x.mode === "native");
@@ -954,12 +866,7 @@ export async function assessTransit(
         continue;
       }
       if (cacheDirty) {
-        const excerpt = conflictCommentExcerpt(x.pr);
-        const detail =
-          excerpt === null
-            ? "mergeable = CONFLICTING（存在合并冲突，需在中转分支解决冲突）"
-            : `mergeable = CONFLICTING（存在合并冲突，需在中转分支解决冲突）：${excerpt}`;
-        conflicts.push(activeConflictFor(x, detail));
+        conflicts.push(activeConflictFor(x, "mergeable = CONFLICTING（存在合并冲突，需在中转分支解决冲突）"));
         continue;
       }
       if (cacheUnknown) {
@@ -981,6 +888,40 @@ export async function assessTransit(
       return { kind: "waiting_ci", reasons: unsettledReasons, ...headsField };
     }
     return null;
+  };
+
+  const assessTurns = (entries: readonly OpenPrEntry[]): TransitAssessment | null => {
+    const unrecoverable = entries.filter(isUnrecoverableEvicted);
+    if (unrecoverable.length > 0) {
+      return {
+        kind: "blocked",
+        problems: unrecoverable.map(evictedDiagnostic),
+        ...(openUncommittedPreparingPrs.length > 0 ? { releaseQueuePrs: openUncommittedPreparingPrs } : {}),
+        ...headsField,
+      };
+    }
+    const outside = entries.filter((x) => x.mq.kind === "idle" || x.mq.kind === "evicted");
+    if (outside.length > 0) return { kind: "needs_queue_begin", prs: outside.map((x) => x.pr.ref), ...headsField };
+    const conflicts = entries.flatMap((x) =>
+      x.mq.kind === "transaction_active" && x.mq.conflict !== null ? [activeConflictFor(x, x.mq.conflict)] : [],
+    );
+    if (conflicts.length > 0) {
+      return {
+        kind: "needs_conflict_resolution",
+        head: conflicts
+          .map((c) => `${repoKey(c.repo)}@${c.headRefOid}`)
+          .sort()
+          .join(","),
+        conflicts,
+        ...headsField,
+      };
+    }
+    const queued = entries.flatMap((x) =>
+      x.mq.kind === "queued_for_turn"
+        ? [{ pr: x.pr.ref, mode: "label" as const, state: "queued_for_turn", waitingFor: x.mq.waitingFor }]
+        : [],
+    );
+    return queued.length > 0 ? { kind: "waiting_merge_queue", prs: queued, ...headsField } : null;
   };
 
   const assessChecks = (prs: readonly PrData[]): TransitAssessment | null => {
@@ -1037,37 +978,11 @@ export async function assessTransit(
       return { kind: "ready_to_land", treePrs: status.treePrs, repos: status.repos, ...headsField };
     }
 
-    const stillPrepLabel = openLabel.filter((x) => x.mq.kind === "transaction_active");
-    if (stillPrepLabel.length > 0) {
-      const unreadyPrep = stillPrepLabel.find((x) => !isLabelReady(x));
-      if (unreadyPrep !== undefined && unreadyPrep.mq.kind === "transaction_active") {
-        if (unreadyPrep.mq.conflict !== null) {
-          return {
-            kind: "needs_conflict_resolution",
-            head: `${repoKey(unreadyPrep.pr.ref.repo)}@${unreadyPrep.pr.headRefOid}`,
-            conflicts: [
-              activeConflictFor(
-                unreadyPrep,
-                `merge queue 事务持有中存在合并冲突，需在锁内于中转分支解决冲突：${unreadyPrep.mq.conflict}`,
-              ),
-            ],
-            ...headsField,
-          };
-        }
-        if (unreadyPrep.mq.rebasing) {
-          return {
-            kind: "waiting_merge_queue",
-            prs: [{ pr: unreadyPrep.pr.ref, mode: "label", state: "rebasing" }],
-            ...headsField,
-          };
-        }
-        return {
-          kind: "waiting_merge_queue",
-          prs: [{ pr: unreadyPrep.pr.ref, mode: "label", state: "settling" }],
-          ...headsField,
-        };
-      }
-      const prepCi = assessChecks(stillPrepLabel.map((x) => x.pr));
+    const uncommitted = openLabel.filter((x) => x.mq.kind !== "in_queue");
+    if (uncommitted.length > 0) {
+      const turn = assessTurns(uncommitted);
+      if (turn !== null) return turn;
+      const prepCi = assessChecks(uncommitted.map((x) => x.pr));
       if (prepCi !== null) return prepCi;
       const evidence = await evaluateEvidence();
       if (evidence !== null) return evidence;
@@ -1085,39 +1000,6 @@ export async function assessTransit(
       return { kind: "ready_to_land", treePrs: status.treePrs, repos: status.repos, ...headsField };
     }
 
-    const unlockedOpenLabel = openLabel.filter((x) => x.mq.kind !== "in_queue");
-    if (unlockedOpenLabel.length > 0) {
-      const ru = unlockedOpenLabel[0]!;
-      const highHeld = openLabel.filter((rh) => rh.rankKey > ru.rankKey && hasAnyLockLabel(rh.pr));
-      if (highHeld.length > 0) {
-        return {
-          kind: "waiting_merge_queue",
-          prs: highHeld.map((rh) => ({
-            pr: rh.pr.ref,
-            mode: "label" as const,
-            state: rh.mq.kind === "in_queue" ? rh.mq.state : "processing",
-          })),
-          ...headsField,
-        };
-      }
-      if (isUnrecoverableEvicted(ru)) {
-        return {
-          kind: "blocked",
-          problems: [evictedDiagnostic(ru)],
-          ...(openUncommittedPreparingPrs.length > 0 ? { releaseQueuePrs: openUncommittedPreparingPrs } : {}),
-          ...headsField,
-        };
-      }
-      if (ru.mq.kind === "queued_for_turn") {
-        return {
-          kind: "waiting_merge_queue",
-          prs: [{ pr: ru.pr.ref, mode: "label", state: "queued_for_turn" }],
-          ...headsField,
-        };
-      }
-      return { kind: "needs_queue_begin", prs: [ru.pr.ref], ...headsField };
-    }
-
     return {
       kind: "waiting_merge_queue",
       prs: openLabel.map((x) => ({
@@ -1129,70 +1011,8 @@ export async function assessTransit(
     };
   }
 
-  const unrecoverable = openEntries.filter(isUnrecoverableEvicted);
-  if (unrecoverable.length > 0) {
-    return {
-      kind: "blocked",
-      problems: unrecoverable.map(evictedDiagnostic),
-      ...(openUncommittedPreparingPrs.length > 0 ? { releaseQueuePrs: openUncommittedPreparingPrs } : {}),
-      ...headsField,
-    };
-  }
-
-  const firstUnreadyLabel = openLabel.find((x) => !isLabelReady(x));
-  if (firstUnreadyLabel !== undefined) {
-    const labels = firstUnreadyLabel.pr.labels ?? [];
-    const holdsLock =
-      labels.includes(MERGE_QUEUE_LABELS.processing) && labels.includes(MERGE_QUEUE_LABELS.preparing);
-    if (!holdsLock && firstUnreadyLabel.mq.kind !== "queued_for_turn") {
-      const highWithLocks = openLabel.filter((rh) => rh.rankKey > firstUnreadyLabel.rankKey && hasAnyLockLabel(rh.pr));
-      if (highWithLocks.length > 0) {
-        return {
-          kind: "needs_queue_release",
-          prs: highWithLocks.map((rh) => rh.pr.ref),
-          reason: `释放高序仓库锁以按全序先获取 ${refKey(firstUnreadyLabel.pr.ref)} 的 merge queue 事务锁`,
-          ...headsField,
-        };
-      }
-    }
-    if (firstUnreadyLabel.mq.kind === "idle" || firstUnreadyLabel.mq.kind === "evicted") {
-      return { kind: "needs_queue_begin", prs: [firstUnreadyLabel.pr.ref], ...headsField };
-    }
-    if (firstUnreadyLabel.mq.kind === "queued_for_turn") {
-      return {
-        kind: "waiting_merge_queue",
-        prs: [{ pr: firstUnreadyLabel.pr.ref, mode: "label", state: "queued_for_turn" }],
-        ...headsField,
-      };
-    }
-    if (firstUnreadyLabel.mq.kind === "transaction_active") {
-      if (firstUnreadyLabel.mq.conflict !== null) {
-        return {
-          kind: "needs_conflict_resolution",
-          head: `${repoKey(firstUnreadyLabel.pr.ref.repo)}@${firstUnreadyLabel.pr.headRefOid}`,
-          conflicts: [
-            activeConflictFor(
-              firstUnreadyLabel,
-              `merge queue 事务持有中存在合并冲突，需在锁内于中转分支解决冲突：${firstUnreadyLabel.mq.conflict}`,
-            ),
-          ],
-          ...headsField,
-        };
-      }
-      if (firstUnreadyLabel.mq.rebasing) {
-        return {
-          kind: "waiting_merge_queue",
-          prs: [{ pr: firstUnreadyLabel.pr.ref, mode: "label", state: "rebasing" }],
-          ...headsField,
-        };
-      }
-      return {
-        kind: "waiting_merge_queue",
-        prs: [{ pr: firstUnreadyLabel.pr.ref, mode: "label", state: "settling" }],
-        ...headsField,
-      };
-    }
-  }
+  const turn = assessTurns(openLabel) ?? assessTurns(openNative.filter((x) => x.mq.kind === "evicted"));
+  if (turn !== null) return turn;
 
   const nativeInQueue = openNative.filter((x) => x.mq.kind === "in_queue");
   if (nativeInQueue.length > 0) {
@@ -1231,84 +1051,101 @@ export async function assessTransit(
   return { kind: "ready_to_land", treePrs: status.treePrs, repos: status.repos, ...headsField };
 }
 
+const QUEUE_LABELS = [MERGE_QUEUE_LABELS.ready, MERGE_QUEUE_LABELS.processing, MERGE_QUEUE_LABELS.preparing] as const;
+
 export type BeginTransactionDeps = {
+  readonly getIssue: (ref: Ref) => Promise<IssueData>;
+  readonly enterQueue: (root: Ref, prs: readonly Ref[], bug: boolean) => Promise<void>;
   readonly ensureLabel: (repo: Repo, name: string, color?: string, description?: string) => Promise<void>;
   readonly addLabels: (ref: Ref, labels: readonly string[]) => Promise<void>;
-  readonly removeLabel?: (ref: Ref, label: string) => Promise<void>;
+  readonly removeLabel: (ref: Ref, label: string) => Promise<void>;
 };
 
-const BEGIN_TRANSACTION_DEPS: BeginTransactionDeps = { ensureLabel, addLabels, removeLabel };
+const BEGIN_TRANSACTION_DEPS: BeginTransactionDeps = { getIssue, enterQueue, ensureLabel, addLabels, removeLabel };
 
 export async function beginTransitTransaction(
+  root: Ref,
   prs: readonly Ref[],
   deps: BeginTransactionDeps = BEGIN_TRANSACTION_DEPS,
 ): Promise<void> {
+  await deps.enterQueue(root, prs, isBugText((await deps.getIssue(root)).body));
   const ensured = new Set<string>();
   for (const pr of prs) {
     const key = repoKey(pr.repo);
     if (!ensured.has(key)) {
-      await deps.ensureLabel(
-        pr.repo,
-        MERGE_QUEUE_LABELS.preparing,
-        "fbca04",
-        "Transaction open: holding merge queue slot during CI fix and acceptance",
-      );
+      await deps.ensureLabel(pr.repo, MERGE_QUEUE_LABELS.preparing, "fbca04", "Queued, still being verified: does not land yet");
       ensured.add(key);
     }
-    if (deps.removeLabel !== undefined) {
-      await deps.removeLabel(pr, MERGE_QUEUE_LABELS.actionRequired);
-    }
+    await deps.removeLabel(pr, MERGE_QUEUE_LABELS.actionRequired);
     await deps.addLabels(pr, [MERGE_QUEUE_LABELS.preparing, MERGE_QUEUE_LABELS.ready]);
   }
 }
 
 export type ReleaseTransactionDeps = {
+  readonly stepAside: (root: Ref, prs: readonly Ref[]) => Promise<void>;
   readonly removeLabel: (ref: Ref, label: string) => Promise<void>;
 };
 
-const RELEASE_TRANSACTION_DEPS: ReleaseTransactionDeps = { removeLabel };
-
-const QUEUE_LOCK_LABELS = [
-  MERGE_QUEUE_LABELS.ready,
-  MERGE_QUEUE_LABELS.processing,
-  MERGE_QUEUE_LABELS.preparing,
-] as const;
+const RELEASE_TRANSACTION_DEPS: ReleaseTransactionDeps = {
+  stepAside: (root, prs) => moveInQueue(root, prs, "away"),
+  removeLabel,
+};
 
 export async function releaseTransitTransaction(
+  root: Ref,
   prs: readonly Ref[],
   deps: ReleaseTransactionDeps = RELEASE_TRANSACTION_DEPS,
 ): Promise<void> {
+  await deps.stepAside(root, prs);
   for (const pr of prs) {
-    for (const label of QUEUE_LOCK_LABELS) {
-      await deps.removeLabel(pr, label);
-    }
+    await deps.removeLabel(pr, MERGE_QUEUE_LABELS.preparing);
+    await deps.removeLabel(pr, MERGE_QUEUE_LABELS.ready);
   }
 }
 
-export type HeldTransitPrsDeps = {
-  readonly prsFrom: (repo: Repo, head: string, state: "open" | "merged") => Promise<Ref[]>;
-  readonly prQueueSnapshot: (ref: Ref) => Promise<PrQueueSnapshot>;
+export type TransitTurn = { readonly pr: Ref; readonly waitingFor: readonly number[] };
+
+export type TransitTurnDeps = {
+  readonly prsFrom: HeldTransitPrsDeps["prsFrom"];
+  readonly branchHead: (repo: Repo, branch: string) => Promise<string | null>;
+  readonly defaultBranch: (repo: Repo) => Promise<string>;
+  readonly queuePlace: (root: Ref, pr: Ref, base: string) => Promise<QueuePlace>;
 };
 
-const HELD_TRANSIT_PRS_DEPS: HeldTransitPrsDeps = { prsFrom, prQueueSnapshot };
+const TRANSIT_TURN_DEPS: TransitTurnDeps = { prsFrom, branchHead, defaultBranch: repoDefaultBranch, queuePlace: readPlace };
+
+export async function transitWaits(graph: TallyGraph, deps: TransitTurnDeps = TRANSIT_TURN_DEPS): Promise<readonly TransitTurn[]> {
+  const waits: TransitTurn[] = [];
+  for (const repo of graph.repos) {
+    for (const pr of await deps.prsFrom(repo, graph.transitBranch, "open")) {
+      const { entry, admission } = await deps.queuePlace(graph.root, pr, await deps.defaultBranch(repo));
+      if (entry?.phase !== "verifying") continue;
+      const compared = admission !== null && admission.head === (await deps.branchHead(repo, graph.transitBranch));
+      if (!compared) waits.push({ pr, waitingFor: [] });
+      else if (admission.state === "waiting") waits.push({ pr, waitingFor: admission.waitingFor });
+    }
+  }
+  return waits;
+}
+
+export const leaveTransitQueue = (graph: TallyGraph): Promise<void> => leaveQueue(graph.root, graph.repos);
+
+export type HeldTransitPrsDeps = {
+  readonly prsFrom: (repo: Repo, head: string, state: "open" | "merged") => Promise<Ref[]>;
+  readonly readEntry: (repo: Repo, root: Ref) => Promise<StoredEntry | null>;
+};
+
+const HELD_TRANSIT_PRS_DEPS: HeldTransitPrsDeps = { prsFrom, readEntry: QUEUE_STORE.readEntry };
 
 export async function openHeldTransitPrs(
   graph: TallyGraph,
   deps: HeldTransitPrsDeps = HELD_TRANSIT_PRS_DEPS,
 ): Promise<readonly Ref[]> {
-  const seen = new Set<string>();
   const held: Ref[] = [];
   for (const repo of graph.repos) {
-    const open = await deps.prsFrom(repo, graph.transitBranch, "open");
-    for (const prRef of open) {
-      const key = refKey(prRef);
-      if (seen.has(key)) continue;
-      seen.add(key);
-      const snap = await deps.prQueueSnapshot(prRef);
-      if (snap.state === "OPEN" && snap.labels.includes(MERGE_QUEUE_LABELS.preparing)) {
-        held.push(prRef);
-      }
-    }
+    const entry = await deps.readEntry(repo, graph.root);
+    if (entry?.phase !== "verifying") continue;
+    held.push(...(await deps.prsFrom(repo, graph.transitBranch, "open")).filter((pr) => pr.number === entry.pr));
   }
   return held;
 }
@@ -1326,19 +1163,18 @@ export async function landingStarted(
 
 export type RenewLeasesDeps = {
   readonly prsFrom: HeldTransitPrsDeps["prsFrom"];
-  readonly getPr: (ref: Ref) => Promise<PrData>;
+  readonly renewEntry: (root: Ref, pr: Ref, nowMs: number) => Promise<boolean>;
   readonly now: () => number;
-  readonly postQueueKeepalive?: (ref: Ref) => Promise<void>;
 };
 
 export async function renewTransitLeases(
   graph: TallyGraph,
-  deps: RenewLeasesDeps = { prsFrom, getPr, now: Date.now },
+  deps: RenewLeasesDeps = { prsFrom, renewEntry, now: Date.now },
 ): Promise<readonly Ref[]> {
   const renewed: Ref[] = [];
   for (const repo of graph.repos) {
     for (const prRef of await deps.prsFrom(repo, graph.transitBranch, "open")) {
-      if (await renewQueueLease(await deps.getPr(prRef), deps.now(), deps.postQueueKeepalive)) renewed.push(prRef);
+      if (await deps.renewEntry(graph.root, prRef, deps.now())) renewed.push(prRef);
     }
   }
   return renewed;

@@ -97,8 +97,9 @@ export function reportWaits(
 	sight: OrderSight,
 	closed: ReadonlySet<string>,
 	readings: ReadonlyMap<string, IssueReading>,
+	landing: boolean,
 ): readonly WaitReport[] {
-	const tooLate = isSubmitted(state);
+	const tooLate = landing || isSubmitted(state);
 	return openWaits(state, closed).map((wait) => ({
 		issue: wait.issue,
 		waitsFor: wait.on,
@@ -113,7 +114,7 @@ export function reportWaits(
 	}));
 }
 
-const TOO_LATE = "中转 PR 已提交合并队列，这条等待拦不住落盘";
+const TOO_LATE = "中转 PR 已提交合并队列或已部分合入，这条等待拦不住落盘";
 
 export function describeWaits(reports: readonly WaitReport[]): string {
 	if (reports.length === 0) return "none";

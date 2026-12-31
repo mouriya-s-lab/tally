@@ -21,6 +21,7 @@ import {
 	type LandOutcome,
 	landIssueTree,
 	landItemPr,
+	landingStarted,
 	latestRateLimit,
 	loadTallyGraph,
 	type MaterializedIssueContext,
@@ -110,6 +111,7 @@ export type TallyContractPort = {
 	beginTransitTransaction(prs: readonly Ref[]): Promise<void>;
 	releaseTransitTransaction(prs: readonly Ref[]): Promise<void>;
 	openHeldTransitPrs(graph: TallyGraph): Promise<readonly Ref[]>;
+	landingStarted(graph: TallyGraph): Promise<boolean>;
 	postComment(target: Ref, body: string): Promise<string>;
 	recordRunEvidence: typeof evRun;
 	recordAttachEvidence: typeof evAttach;
@@ -149,6 +151,7 @@ export function createLiveTallyContractPort(): TallyContractPort {
 		beginTransitTransaction,
 		releaseTransitTransaction,
 		openHeldTransitPrs,
+		landingStarted: (graph) => landingStarted(graph),
 		postComment,
 		recordRunEvidence: evRun,
 		recordAttachEvidence: evAttach,

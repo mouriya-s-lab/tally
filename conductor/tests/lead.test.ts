@@ -845,6 +845,54 @@ describe("waiting for other trees", () => {
 		expect(result.state.transit.stage).toMatchObject({ kind: "waiting_external_deps", step: "land" });
 	});
 
+	test.each([
+		{ name: "partly-landed", unreadable: 0 },
+		{ name: "partly-landed-unreadable", unreadable: 1 },
+	])(
+		"a prerequisite that appears after some transit PRs merged does not stop the rest from landing ($name)",
+		async ({ name, unreadable }) => {
+			const tree = treeGraph([child(2), child(3)], null);
+			const dataDir = join(root, name);
+			let attempts = 0;
+			let failures = unreadable;
+			const released: string[] = [];
+			const { seat } = seatsWith(async () => handedOff);
+			const result = await run(
+				name,
+				contract({
+					landingStarted: async () => {
+						if (failures > 0) {
+							failures -= 1;
+							throw new Error("gh: HTTP 502 Bad Gateway");
+						}
+						return attempts > 0;
+					},
+					openHeldTransitPrs: async () => [ref(31)],
+					releaseTransitTransaction: async (prs) => {
+						released.push(...prs.map(refKey));
+					},
+					loadGraph: async () => tree,
+					assessItem: async () => merged,
+					assessTransit: async () =>
+						attempts > 1
+							? { kind: "closed" }
+							: { kind: "ready_to_land", treePrs: [{ repo: spec.codeRepo, pr: ref(31) }], repos: [spec.codeRepo] },
+					landTree: async () => {
+						attempts += 1;
+						if (attempts > 1) return { kind: "merged", landedPrs: [ref(31)] };
+						await enqueuePoolEntry({ dataDir, reference: tree.rootKey, after: [refKey(upstream)] });
+						return { kind: "pr_blocked", pr: ref(31), outcome: { kind: "merge_refused", detail: "HEAD moved" } };
+					},
+				}),
+				host(seat),
+				tree.root,
+			);
+			expect(attempts).toBe(2);
+			expect(released).toEqual([]);
+			expect(result.state.status).toBe("completed");
+		},
+	);
+
 	test("a prerequisite that an acceptance seat found is named by keys the lead can move and drop", async () => {
 		const named: string[] = [];
 		const steps: (string | undefined)[] = [];

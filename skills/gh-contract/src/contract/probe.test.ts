@@ -24,6 +24,7 @@ import {
   type ItemDeps,
   loadTallyGraph,
   openDeliveryPr,
+  landingStarted,
   openHeldTransitPrs,
   prMergeQueueState,
   probePrLight,
@@ -2064,6 +2065,33 @@ describe("assessTransit judges a transit from its items to the landing", () => {
       { ref: { repo: libRepo, number: 91 }, label: MERGE_QUEUE_LABELS.processing },
       { ref: { repo: libRepo, number: 91 }, label: MERGE_QUEUE_LABELS.preparing },
     ]);
+  });
+
+  test("landingStarted is true only when a repo has a merged transit PR and no open one", async () => {
+    const g: TallyGraph = {
+      root: ref,
+      rootKey: refKey(ref),
+      rootTitle: "root",
+      rootState: "OPEN",
+      isTree: true,
+      transitBranch: TRANSIT,
+      repos: [repo, libRepo],
+      plannedRepos: [repo, libRepo],
+      nodes: [],
+      integrationNode: null,
+      lintErrors: [],
+    };
+    const started = (app: { open: number; merged: number }, lib: { open: number; merged: number }) =>
+      landingStarted(g, {
+        prsFrom: async (r, head, state) => {
+          expect(head).toBe(TRANSIT);
+          return Array.from({ length: (sameRepo(r, repo) ? app : lib)[state] }, (_, i): Ref => ({ repo: r, number: 90 + i }));
+        },
+      });
+    expect(await started({ open: 1, merged: 0 }, { open: 1, merged: 0 })).toBe(false);
+    expect(await started({ open: 1, merged: 0 }, { open: 0, merged: 1 })).toBe(true);
+    expect(await started({ open: 1, merged: 1 }, { open: 1, merged: 0 })).toBe(false);
+    expect(await started({ open: 0, merged: 0 }, { open: 0, merged: 0 })).toBe(false);
   });
 
   test("openHeldTransitPrs returns only open transit PRs carrying uncommitted preparing label across graph repos", async () => {

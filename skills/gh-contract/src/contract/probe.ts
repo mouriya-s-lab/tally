@@ -1381,6 +1381,17 @@ export async function openHeldTransitPrs(
   return held;
 }
 
+export async function landingStarted(
+  graph: TallyGraph,
+  deps: Pick<HeldTransitPrsDeps, "prsFrom"> = HELD_TRANSIT_PRS_DEPS,
+): Promise<boolean> {
+  for (const repo of graph.repos) {
+    if ((await deps.prsFrom(repo, graph.transitBranch, "merged")).length === 0) continue;
+    if ((await deps.prsFrom(repo, graph.transitBranch, "open")).length === 0) return true;
+  }
+  return false;
+}
+
 export async function openMissingTreePrs(rootRef: Ref, repos: readonly Repo[]): Promise<readonly OpenedTreePr[]> {
   return openTreePrs(rootRef, repos);
 }

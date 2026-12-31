@@ -1117,6 +1117,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 	const dynamicHeldByTarget = new Map<string, readonly string[]>();
 	const deferredResourceByTarget = new Map<string, { readonly resourceRaw: string; readonly holder: string }>();
 	let landUnderway = false;
+	let partlyLanded = false;
 	let pendingUpstreamFiledCount = 0;
 	let resourceHoldWarnedAt: Millis | null = null;
 	let circuitBreakEmittedForKey: string | null = null;
@@ -1270,7 +1271,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 		);
 		const added = next.order.notices.filter((notice) => !before.has(notice.id));
 		if (added.length > 0) {
-			const reports = reportWaits(next, seen, closedKeys(), readings);
+			const reports = reportWaits(next, seen, closedKeys(), readings, partlyLanded);
 			for (const notice of added) {
 				await emit("lead_notice", describeNotices(rootKey, [notice], reports), next.lead.key, { id: notice.id, notice: notice.kind });
 			}
@@ -1963,7 +1964,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 		const reportOrder = async (s: AgendaState): Promise<{ readonly seen: OrderSight; readonly waits: readonly WaitReport[] }> => {
 			const snapshot = await loadPoolSnapshot(options.dataDir);
 			const seen = await sightAcrossTrees(s, snapshot).catch(() => sight(s, snapshot));
-			return { seen, waits: reportWaits(s, seen, closedKeys(), readings) };
+			return { seen, waits: reportWaits(s, seen, closedKeys(), readings, partlyLanded) };
 		};
 
 		const orderFor =
@@ -2037,11 +2038,11 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 				if (cycle !== null) {
 					return { ok: false, error: `This order closes a dependency cycle: ${cycle.join(" -> ")}; nothing was changed` };
 				}
-				if (waits.length > 0 && (landUnderway || isSubmitted(state))) {
+				if (waits.length > 0 && (landUnderway || isSubmitted(state) || (await contract.landingStarted(g)))) {
 					return {
 						ok: false,
 						error:
-							"The transit PRs of this tree are already in the merge queue or being landed, so no wait can hold them any more; nothing was changed",
+							"The transit PRs of this tree are already in the merge queue, being landed or partly merged, so no wait can hold them any more; nothing was changed",
 					};
 				}
 				pendingOrders.push({ sequence: input.sequence === null ? null : sequence, waits, drop });
@@ -3890,13 +3891,26 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 					}
 				}
 				let landAssessed = false;
-				const heldNow = (current: AgendaState): AgendaState => {
+				let landingUnread = false;
+				const heldNow = async (current: AgendaState): Promise<AgendaState> => {
 					if (!gated) return current;
 					const closedNodes = activeGraph.nodes.filter((node) => node.state === "CLOSED").map((node) => node.key);
 					const landing = landUnderway && !landAssessed ? [current.transit.key] : [];
-					return applyHolds(current, closedKeys(), new Set([...inflight.keys(), ...closedNodes, ...landing]), now());
+					const busy = new Set([...inflight.keys(), ...closedNodes, ...landing]);
+					const held = applyHolds(current, closedKeys(), busy, now());
+					if (held.transit.stage.kind !== "waiting_external_deps" || busy.has(current.transit.key)) return held;
+					if (!partlyLanded && !landingUnread) {
+						try {
+							partlyLanded = await contract.landingStarted(activeGraph);
+						} catch (error) {
+							landingUnread = true;
+							unreadable += 1;
+							if (await recordGitHubError(error, "assess_error", current.transit.key)) rateLimitHitThisTick = true;
+						}
+					}
+					return partlyLanded ? applyHolds(current, closedKeys(), busy, now(), true) : held;
 				};
-				s = heldNow(s);
+				s = await heldNow(s);
 				for (const { key, stage } of Object.values(s.items)) {
 					if (stage.kind === "waiting_external_deps" || (stage.kind === "pending_deps" && stage.waitingOn.length > 0))
 						dirtyItems.delete(key);
@@ -3927,7 +3941,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 					}
 				}
 
-				s = dropNeedlessArrangement(heldNow({ ...s, items }));
+				s = dropNeedlessArrangement(await heldNow({ ...s, items }));
 
 				const unmerged = unsettledItems(s);
 				if (unmerged.length > 0) {
@@ -3939,7 +3953,10 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 					dirtyTransit = false;
 				} else if (s.graphErrors.length === 0) {
 					if (s.transit.stage.kind === "waiting_items") {
-						s = heldNow({ ...s, transit: reconcileTransit(s.transit, { kind: "waiting_items", unmerged: [] }, activePolicy, now()) });
+						s = await heldNow({
+							...s,
+							transit: reconcileTransit(s.transit, { kind: "waiting_items", unmerged: [] }, activePolicy, now()),
+						});
 					}
 					if (s.transit.stage.kind === "waiting_external_deps") {
 						waitingQueuePrs = [];
@@ -4004,11 +4021,11 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 								if (await recordGitHubError(error, "assess_error", s.transit.key)) rateLimitHitThisTick = true;
 							}
 							const assessed = s;
-							s = heldNow(assessed);
+							s = await heldNow(assessed);
 							if (s.transit !== assessed.transit) {
 								waitingQueuePrs = [];
 								queueAcquisitionStep = null;
-								if (!options.once) await releaseHeldTransitLocks(s, graph);
+								if (!options.once && !landingUnread) await releaseHeldTransitLocks(s, graph);
 							}
 						}
 					}

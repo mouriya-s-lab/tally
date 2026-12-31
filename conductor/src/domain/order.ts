@@ -247,7 +247,13 @@ function holdTransit(state: AgendaState, open: readonly Wait[], now: Millis): Tr
 	return { ...restaged(transit, { kind: "waiting_items", unmerged: [] }, now), runs: null, lastError: null };
 }
 
-export function applyHolds(state: AgendaState, closed: ReadonlySet<string>, busy: ReadonlySet<string>, now: Millis): AgendaState {
+export function applyHolds(
+	state: AgendaState,
+	closed: ReadonlySet<string>,
+	busy: ReadonlySet<string>,
+	now: Millis,
+	landing = false,
+): AgendaState {
 	const open = openWaits(state, closed);
 	let changed = false;
 	const items: Record<string, ItemRecord> = {};
@@ -257,7 +263,7 @@ export function applyHolds(state: AgendaState, closed: ReadonlySet<string>, busy
 		if (held !== item) changed = true;
 	}
 	const withItems = changed ? { ...state, items } : state;
-	const transit = busy.has(state.transit.key) ? state.transit : holdTransit(withItems, open, now);
+	const transit = busy.has(state.transit.key) ? state.transit : holdTransit(withItems, landing ? [] : open, now);
 	return transit === state.transit ? withItems : { ...withItems, transit };
 }
 

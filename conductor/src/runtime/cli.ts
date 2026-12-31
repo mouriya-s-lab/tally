@@ -78,7 +78,7 @@ Usage:
   tally-conductor queue parallel <N> [--config PATH] [--json]
   tally-conductor queue tick [--config PATH] [--json]
 
-  pause          gracefully pause running agenda(s) and force-kill all processes after grace timeout (or immediately with --force)
+  pause          gracefully pause running agenda(s) and force-kill all processes after the grace timeout of 60000 ms or --grace-ms (or immediately with --force)
   resume         restart paused or interrupted agenda(s) from persisted per-tree state and launch config
   run --once     reconcile against GitHub once and save state (--json prints it); no seats or actions
   retry          clear open problems and retry budgets of a stopped/paused agenda, then start its daemon
@@ -861,7 +861,7 @@ async function main(): Promise<number> {
 			const refArg = args.positional[1];
 			const allFlag = args.bools.has("--all") || refArg === undefined;
 			const force = args.bools.has("--force");
-			const graceMs = parsePositiveInt(args.values.get("--grace-ms"), "--grace-ms", 5_000);
+			const graceMs = parsePositiveInt(args.values.get("--grace-ms"), "--grace-ms", 60_000);
 			const targets: Ref[] = [];
 			if (!allFlag && refArg !== undefined) {
 				const ref = parseRef(refArg);

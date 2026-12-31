@@ -630,6 +630,10 @@ function parseResourcesSilent(resources: readonly string[]): readonly ResourceSp
 	return out;
 }
 
+function usesReservedResources(role: SeatRole): boolean {
+	return role !== "review" && role !== "conflict_fix" && role !== "ci_fix";
+}
+
 function holdingResourceSpecs(resources: readonly string[], currentState: AgendaState): readonly ResourceSpec[] {
 	return parseResourcesSilent(resources).filter((spec) => isHoldingResource(spec, currentState));
 }
@@ -4326,27 +4330,27 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 						}
 					}
 				}
-				const nonReviewSeatEffects = plannedEffects.filter((e) => e.kind === "launch_seat" && e.role !== "review");
-				const reservedNamesForNonReview: string[] = [];
+				const reservingSeatEffects = plannedEffects.filter((e) => e.kind === "launch_seat" && usesReservedResources(e.role));
+				const reservedNamesForSeats: string[] = [];
 				let claimFailed = peekFailed;
-				if (nonReviewSeatEffects.length > 0) {
+				if (reservingSeatEffects.length > 0) {
 					const reservedRes = await activeReservedResourceSpecsForRoot(options.dataDir, rootKey, s.resources, now());
 					if (!reservedRes.ok) {
 						claimFailed = true;
-						for (const eff of nonReviewSeatEffects) resourceGatedEffects.add(eff);
+						for (const eff of reservingSeatEffects) resourceGatedEffects.add(eff);
 						await emit("resource_claim_error", reservedRes.error, s.transit.key, {
 							resources: s.resources,
 						});
 						lastTickUnreadable += 1;
 					} else if (reservedRes.value.length > 0) {
-						for (const eff of nonReviewSeatEffects) resourceGatedEffects.add(eff);
+						for (const eff of reservingSeatEffects) resourceGatedEffects.add(eff);
 						for (const spec of reservedRes.value) {
 							if (!seenNeeded.has(spec.raw)) {
 								seenNeeded.add(spec.raw);
 								neededSpecs.push(spec);
 							}
-							if (!reservedNamesForNonReview.includes(spec.name)) {
-								reservedNamesForNonReview.push(spec.name);
+							if (!reservedNamesForSeats.includes(spec.name)) {
+								reservedNamesForSeats.push(spec.name);
 							}
 						}
 					}
@@ -4417,7 +4421,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 				}
 				for (const effect of plannedEffects) {
 					if (claimFailed && resourceGatedEffects.has(effect)) continue;
-					const extraHeld = effect.kind === "launch_seat" && effect.role !== "review" ? reservedNamesForNonReview : [];
+					const extraHeld = effect.kind === "launch_seat" && usesReservedResources(effect.role) ? reservedNamesForSeats : [];
 					void dispatch(graph, effect, activePolicy, extraHeld);
 				}
 			} else {

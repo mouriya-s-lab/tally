@@ -2628,7 +2628,7 @@ describe("seat supervision", () => {
 		expect(result.events.some((ev) => ev.kind === "materialize_error" && ev.detail.includes("silo unreachable"))).toBe(true);
 	}, 60_000);
 
-	test("transit conflict launches conflict_fix seat inside held lock without releasing locks, rebases and force-pushes, and completes", async () => {
+	test("transit conflict launches conflict_fix seat inside held lock without releasing locks or taking the reserved acceptance resource, rebases and force-pushes, and completes", async () => {
 		const r = rig("transit-conflict-resolve", "resolve_conflict");
 		const transit = "tree/acme-app-1";
 		const tree = treeGraph([child(2)], null);
@@ -2677,10 +2677,27 @@ describe("seat supervision", () => {
 			},
 		});
 
-		const result = await run(r, tree.root, port);
+		await enqueuePoolEntry({ dataDir: r.dataDir, reference: refKey(tree.root), resources: ["testbed:acceptance"] });
+		const pool = await loadPoolState(r.dataDir);
+		if (!pool.ok) throw new Error(pool.error);
+		await savePoolState(r.dataDir, {
+			...pool.value,
+			entries: pool.value.entries.map((e) => ({ ...e, status: "running", startedAt: 100 })),
+			reservations: { testbed: { rootKey: refKey(tree.root), reservedAt: Date.now() } },
+		});
+		const host = r.seatHost();
+		const heldAtLaunch: (readonly string[])[] = [];
+		const result = await run(r, tree.root, port, {
+			...host,
+			launch: (request, onDone) => {
+				heldAtLaunch.push(request.heldResources ?? []);
+				return host.launch(request, onDone);
+			},
+		});
 		expect(result.exitCode).toBe(0);
 		expect(result.state.status).toBe("completed");
 		expect(released).toEqual([]);
+		expect(heldAtLaunch).toEqual([[]]);
 		const entries = r.entries();
 		expect(entries).toHaveLength(1);
 		expect(entries[0]?.role).toBe("conflict_fix");

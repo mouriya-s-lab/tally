@@ -2873,6 +2873,118 @@ describe("pool dependency cycle detection and read-only resource peek", () => {
 		expect(newcomer.ok && newcomer.value).toMatchObject({ kind: "deferred", holder: "acme/app#2" });
 	});
 
+	test("a freed resource goes to the waiting tree that blocks the most other trees, within its priority tier", async () => {
+		const dataDir = dir("resource-queue-blocked-count");
+		const rig = createFakeDaemonRig(dataDir);
+		const testbed = ["testbed:acceptance"];
+		try {
+			await setPoolMaxParallel({ dataDir, maxParallel: 4 });
+			for (const num of [1, 2, 3, 9]) await enqueuePoolEntry({ dataDir, reference: `acme/app#${num}`, resources: testbed });
+			await enqueuePoolEntry({ dataDir, reference: "acme/app#4", after: ["acme/app#2"] });
+			await enqueuePoolEntry({ dataDir, reference: "acme/app#5", after: ["acme/app#4"] });
+			await enqueuePoolEntry({ dataDir, reference: "acme/app#6", after: ["acme/app#3"] });
+			const loaded = await loadPoolState(dataDir);
+			if (!loaded.ok) throw new Error(loaded.error);
+			const waitingSince: Record<string, number> = { "acme/app#1": 100, "acme/app#3": 200, "acme/app#2": 300 };
+			await savePoolState(dataDir, {
+				...loaded.value,
+				entries: loaded.value.entries.map((e): PoolEntry => {
+					const at = waitingSince[e.rootKey];
+					return at === undefined
+						? e
+						: { ...e, status: "paused_for_resource", pausedForResource: "testbed:acceptance", pausedForResourceAt: at };
+				}),
+			});
+			for (const num of [1, 2, 3]) {
+				await saveAgendaState(dataDir, {
+					...pauseAgenda(makeState(num, { resources: testbed }), waitingSince[`acme/app#${num}`]!),
+					pausedForResource: "testbed:acceptance",
+				});
+			}
+
+			const claim = await tryClaimOrDeferResources(dataDir, "acme/app#9", testbed, 400);
+			expect(claim.ok && claim.value).toMatchObject({ kind: "deferred", holder: "acme/app#2" });
+
+			const tick = await reconcilePool({
+				dataDir,
+				isIssueClosed: async () => false,
+				spawn: rig.spawn,
+				pause: rig.pause,
+				checkClosedRoots: false,
+			});
+			if (!tick.ok) throw new Error(tick.error);
+			expect(tick.value.actions.filter((a) => a.kind === "resumed_from_resource").map((a) => a.rootKey)).toEqual(["acme/app#2"]);
+		} finally {
+			await rig.cleanup();
+		}
+	});
+
+	test("a woken tree that must repair its transit branch first gives its reservation to the next waiting tree and keeps running", async () => {
+		const dataDir = dir("reservation-released-for-repair");
+		const rig = createFakeDaemonRig(dataDir);
+		const testbed = ["testbed:acceptance"];
+		const tick = async () => {
+			const result = await reconcilePool({
+				dataDir,
+				isIssueClosed: async () => false,
+				spawn: rig.spawn,
+				pause: rig.pause,
+				checkClosedRoots: false,
+			});
+			if (!result.ok) throw new Error(result.error);
+			return result.value.state;
+		};
+		const merged = {
+			...newItem("acme/app#1", 100),
+			stage: { kind: "merged_to_transit" as const, mergeCommit: "abc1234", prNumber: 55 },
+		};
+		const running = makeState(1, { status: "running", resources: testbed, items: { "acme/app#1": merged } });
+		const reserve = async () => {
+			const pool = await loadPoolState(dataDir);
+			if (!pool.ok) throw new Error(pool.error);
+			await savePoolState(dataDir, { ...pool.value, reservations: { testbed: { rootKey: "acme/app#1", reservedAt: Date.now() } } });
+		};
+		try {
+			await setPoolMaxParallel({ dataDir, maxParallel: 4 });
+			await enqueuePoolEntry({ dataDir, reference: "acme/app#1", resources: testbed });
+			await tick();
+			await enqueuePoolEntry({ dataDir, reference: "acme/app#2", resources: testbed });
+			await saveAgendaState(dataDir, {
+				...pauseAgenda(makeState(2, { resources: testbed }), 200),
+				pausedForResource: "testbed:acceptance",
+			});
+
+			await saveAgendaState(dataDir, withTransit(running, { kind: "waiting_ci", reasons: ["mergeable = UNKNOWN"] }, 300));
+			await reserve();
+			expect((await tick()).reservations?.testbed?.rootKey).toBe("acme/app#1");
+			expect(rig.spawned).toEqual(["acme/app#1"]);
+
+			await saveAgendaState(
+				dataDir,
+				withTransit(
+					running,
+					{
+						kind: "resolving_conflicts",
+						pr: makeRef(20),
+						repo: { owner: "acme", name: "app" },
+						baseBranch: "main",
+						headRefName: "tree/acme-app-1",
+						head: "abc1234",
+						detail: "Conflicting files: README.md",
+						remainingCount: 1,
+						cycle: 1,
+					},
+					400,
+				),
+			);
+			expect((await tick()).reservations?.testbed?.rootKey).toBe("acme/app#2");
+			expect(rig.spawned).toEqual(["acme/app#1", "acme/app#2"]);
+			expect(rig.paused).toEqual([]);
+		} finally {
+			await rig.cleanup();
+		}
+	});
+
 	test("a running tree that still has steps before acceptance does not keep a waiting tree from the free resource", async () => {
 		const dataDir = dir("no-early-resource-gate");
 		const rig = createFakeDaemonRig(dataDir);

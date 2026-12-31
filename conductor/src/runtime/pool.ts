@@ -749,6 +749,11 @@ function isPostAcceptanceStage(state: AgendaState | null): boolean {
 	);
 }
 
+function isRepairingTransit(state: AgendaState | null): boolean {
+	const kind = state?.transit.stage.kind;
+	return kind === "resolving_conflicts" || kind === "fixing_ci";
+}
+
 function hasStepsBeforeAcceptance(state: AgendaState): boolean {
 	const kind = state.transit.stage.kind;
 	return (
@@ -810,7 +815,11 @@ async function pruneReservations(
 		if (agendaState !== null && agendaState.status !== "running" && agendaState.status !== "paused") continue;
 		if (agendaState !== null && agendaState.pausedForResource !== null && agendaState.updatedAt > res.reservedAt) continue;
 		const specsForName = parseEntryResources(entry).filter((s) => s.name === name);
-		if (specsForName.length > 0 && specsForName.every(isAcceptanceScoped) && isPostAcceptanceStage(agendaState)) {
+		if (
+			specsForName.length > 0 &&
+			specsForName.every(isAcceptanceScoped) &&
+			(isPostAcceptanceStage(agendaState) || isRepairingTransit(agendaState))
+		) {
 			continue;
 		}
 		out[name] = res;
@@ -1142,7 +1151,36 @@ export type ResourceClaimOutcome =
 	| { readonly kind: "claimed"; readonly heldResourceNames: readonly string[] }
 	| { readonly kind: "deferred"; readonly resourceName: string; readonly resourceRaw: string; readonly holder: string };
 
-function earliestWaiter(pool: PoolState, resourceName: string, claimantKey: string, claimantPriority: boolean): PoolEntry | undefined {
+function blockedTreeCounts(entries: readonly PoolEntry[]): ReadonlyMap<string, number> {
+	const dependents = new Map<string, string[]>();
+	for (const entry of entries) {
+		for (const dep of entry.after) {
+			const key = dep.toLowerCase();
+			const list = dependents.get(key);
+			if (list === undefined) dependents.set(key, [entry.rootKey.toLowerCase()]);
+			else list.push(entry.rootKey.toLowerCase());
+		}
+	}
+	const counts = new Map<string, number>();
+	for (const entry of entries) {
+		const root = entry.rootKey.toLowerCase();
+		const seen = new Set([root]);
+		for (const key of seen) {
+			for (const next of dependents.get(key) ?? []) seen.add(next);
+		}
+		counts.set(entry.rootKey, seen.size - 1);
+	}
+	return counts;
+}
+
+function compareResourceWaiters(blocked: ReadonlyMap<string, number>): (a: PoolEntry, b: PoolEntry) => number {
+	return (a, b) =>
+		(blocked.get(b.rootKey) ?? 0) - (blocked.get(a.rootKey) ?? 0) ||
+		(a.pausedForResourceAt ?? a.enqueuedAt) - (b.pausedForResourceAt ?? b.enqueuedAt) ||
+		a.enqueuedAt - b.enqueuedAt;
+}
+
+function nextWaiter(pool: PoolState, resourceName: string, claimantKey: string, claimantPriority: boolean): PoolEntry | undefined {
 	return pool.entries
 		.filter((e) => {
 			if (e.status !== "paused_for_resource" || e.pausedForResource === null || e.rootKey.toLowerCase() === claimantKey.toLowerCase()) {
@@ -1151,7 +1189,7 @@ function earliestWaiter(pool: PoolState, resourceName: string, claimantKey: stri
 			const waited = parseResourceSpec(e.pausedForResource);
 			return waited.ok && waited.value.name === resourceName && (e.priority || !claimantPriority);
 		})
-		.sort((a, b) => (a.pausedForResourceAt ?? a.enqueuedAt) - (b.pausedForResourceAt ?? b.enqueuedAt))[0];
+		.sort(compareResourceWaiters(blockedTreeCounts(pool.entries)))[0];
 }
 
 export async function tryClaimOrDeferResources(
@@ -1211,7 +1249,7 @@ export async function tryClaimOrDeferResources(
 				break;
 			}
 			if (reserved !== undefined || opts?.alreadyHeld === true) continue;
-			const waiter = earliestWaiter(prevPool, spec.name, normalizedRootKey, claimantPriority);
+			const waiter = nextWaiter(prevPool, spec.name, normalizedRootKey, claimantPriority);
 			if (waiter !== undefined) {
 				blocker = { spec, holder: waiter.rootKey };
 				break;
@@ -2040,16 +2078,12 @@ export async function reconcilePool(options: PoolReconcileOptions): Promise<Resu
 		const attendedItemKeys = new Set(
 			[...agendaStates.values()].flatMap((s) => (s === null ? [] : Object.keys(s.items).map((key) => key.toLowerCase()))),
 		);
+		const compareWaiters = compareResourceWaiters(blockedTreeCounts(entries));
 		for (const tierPriority of [true, false]) {
 			const pausedCandidates = entries
 				.map((entry, idx) => ({ entry, idx }))
 				.filter((item) => item.entry.status === "paused_for_resource" && item.entry.priority === tierPriority)
-				.sort((a, b) => {
-					const at = a.entry.pausedForResourceAt ?? a.entry.enqueuedAt;
-					const bt = b.entry.pausedForResourceAt ?? b.entry.enqueuedAt;
-					if (at !== bt) return at - bt;
-					return a.entry.enqueuedAt - b.entry.enqueuedAt;
-				});
+				.sort((a, b) => compareWaiters(a.entry, b.entry));
 
 			for (const { idx } of pausedCandidates) {
 				const entry = entries[idx]!;

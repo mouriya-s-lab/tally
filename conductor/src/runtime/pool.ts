@@ -3,7 +3,26 @@ import { mkdir, open, readFile, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { issueState, parseRef, parseRepo, postComment, type Ref, refKey, repoKey } from "../../../skills/gh-contract/src/contract/index.ts";
 import { launchToCliArgs, mergeAgendaLaunch } from "../domain/issue-meta.ts";
-import { clearAgendaExternalWait, parkAgendaForExternalDeps } from "../domain/machine.ts";
+import { openProblems } from "../domain/machine.ts";
+import {
+	applyHolds,
+	buildOrderGraph,
+	cyclesThrough,
+	isAttended,
+	isParked,
+	MAX_OVERTAKES,
+	type OrderTree,
+	openPrerequisites,
+	parkedOn,
+	queuedTree,
+	type ResourceEdge,
+	rankTrees,
+	refreshOrder,
+	sameKey,
+	type TreeRank,
+	takeQueuedWaits,
+	treeOf,
+} from "../domain/order.ts";
 import {
 	isAcceptanceScoped,
 	isAcceptanceStage,
@@ -30,15 +49,7 @@ import { createWorktreeManager } from "../ports/worktrees.ts";
 import { applyWorkspaceConfigToLaunch, defaultResourcesForRepo, loadWorkspaceConductorConfig, mergeRepoResources } from "./config.ts";
 import { decodeHarnessSpec } from "./harness-codec.ts";
 import { publishSharedNotes } from "./shared-notes.ts";
-import {
-	acquireAgendaLock,
-	agendaIdForRef,
-	agendaLockHolder,
-	listAgendas,
-	loadAgendaState,
-	purgeAgenda,
-	saveAgendaState,
-} from "./store.ts";
+import { agendaIdForRef, agendaLockHolder, listAgendas, loadAgendaState, purgeAgenda, saveAgendaState } from "./store.ts";
 
 export { parseResourceSpec, type ResourceSpec, TRANSIT_STAGE_KINDS };
 
@@ -65,6 +76,7 @@ export type PoolEntry = {
 	readonly startedAt: Millis | null;
 	readonly pausedForResource: string | null;
 	readonly pausedForResourceAt: Millis | null;
+	readonly overtaken: number;
 	readonly lastReason: string | null;
 	readonly updatedAt: Millis;
 };
@@ -292,6 +304,7 @@ function parseEntry(v: unknown, path: string): PoolEntry {
 		startedAt: intOrNull(r.startedAt, `${path}.startedAt`),
 		pausedForResource,
 		pausedForResourceAt: intOrNull(r.pausedForResourceAt, `${path}.pausedForResourceAt`),
+		overtaken: r.overtaken === undefined ? 0 : nonNegInt(r.overtaken, `${path}.overtaken`),
 		lastReason: strOrNull(r.lastReason, `${path}.lastReason`),
 		updatedAt: int(r.updatedAt, `${path}.updatedAt`),
 	};
@@ -444,40 +457,6 @@ function normalizeAfter(rootKey: string, after: readonly string[]): Result<reado
 	return { ok: true, value: out };
 }
 
-function mergeAfterKeys(rootKey: string, existing: readonly string[], extra: readonly string[]): readonly string[] {
-	const out: string[] = [];
-	const seen = new Set<string>();
-	for (const raw of [...existing, ...extra]) {
-		const ref = parseRef(raw);
-		if (ref === null) continue;
-		const key = refKey(ref);
-		if (key === rootKey || seen.has(key)) continue;
-		seen.add(key);
-		out.push(key);
-	}
-	return out;
-}
-
-async function mutateStoppedAgendaState(
-	dataDir: string,
-	ref: Ref,
-	transform: (state: AgendaState) => AgendaState | null,
-): Promise<AgendaState | null> {
-	const agendaId = agendaIdForRef(ref);
-	const lock = await acquireAgendaLock(dataDir, agendaId, refKey(ref));
-	if (!lock.ok) return null;
-	try {
-		const loaded = await loadAgendaState(dataDir, agendaId);
-		if (!loaded.ok || loaded.value === null) return null;
-		const next = transform(loaded.value);
-		if (next === null) return loaded.value;
-		await saveAgendaState(dataDir, next);
-		return next;
-	} finally {
-		await lock.value.release();
-	}
-}
-
 export async function enqueuePoolEntry(options: {
 	readonly dataDir: string;
 	readonly reference: string;
@@ -515,24 +494,6 @@ export async function enqueuePoolEntry(options: {
 		const holder = await agendaLockHolder(options.dataDir, agendaId);
 		const alive = holder !== null;
 		const existingIdx = loaded.value.entries.findIndex((e) => e.rootKey === rootKey);
-		let parkedExternalWait = false;
-		if (!alive && options.after !== undefined && after.value.length > 0) {
-			const persisted = await loadAgendaState(options.dataDir, agendaId);
-			if (
-				persisted.ok &&
-				persisted.value !== null &&
-				(persisted.value.status === "stopped" || persisted.value.status === "waiting_external_deps")
-			) {
-				const parked = await mutateStoppedAgendaState(options.dataDir, ref, (latest) =>
-					latest.status === "stopped" || latest.status === "waiting_external_deps"
-						? parkAgendaForExternalDeps(latest, after.value, "queued via --after", ts)
-						: null,
-				);
-				if (parked !== null && parked.status === "waiting_external_deps") {
-					parkedExternalWait = true;
-				}
-			}
-		}
 
 		if (existingIdx >= 0) {
 			const prev = loaded.value.entries[existingIdx]!;
@@ -543,13 +504,9 @@ export async function enqueuePoolEntry(options: {
 				incomingCliLaunch !== undefined ? mergeAgendaLaunch(prev.cliLaunch ?? prev.launch, incomingCliLaunch) : prev.cliLaunch;
 			const nextStatus: PoolEntryStatus = alive
 				? "running"
-				: parkedExternalWait
-					? "waiting_external_deps"
-					: prev.status === "paused_for_resource"
-						? "paused_for_resource"
-						: prev.status === "waiting_external_deps" && options.after === undefined
-							? "waiting_external_deps"
-							: "queued";
+				: prev.status === "paused_for_resource" || prev.status === "waiting_external_deps"
+					? prev.status
+					: "queued";
 			const updated: PoolEntry = {
 				...prev,
 				priority: prev.priority || Boolean(options.priority),
@@ -561,7 +518,7 @@ export async function enqueuePoolEntry(options: {
 				startedAt: alive ? (prev.startedAt ?? ts) : prev.startedAt,
 				pausedForResource: nextStatus === "paused_for_resource" ? prev.pausedForResource : null,
 				pausedForResourceAt: nextStatus === "paused_for_resource" ? prev.pausedForResourceAt : null,
-				lastReason: alive ? null : parkedExternalWait ? "queued via --after" : prev.status === nextStatus ? prev.lastReason : null,
+				lastReason: !alive && prev.status === nextStatus ? prev.lastReason : null,
 				updatedAt: ts,
 			};
 			const entries = [...loaded.value.entries];
@@ -581,11 +538,12 @@ export async function enqueuePoolEntry(options: {
 			launch,
 			cliLaunch: incomingCliLaunch ?? EMPTY_LAUNCH,
 			enqueuedAt: ts,
-			status: alive ? "running" : parkedExternalWait ? "waiting_external_deps" : "queued",
+			status: alive ? "running" : "queued",
 			startedAt: alive ? ts : null,
 			pausedForResource: null,
 			pausedForResourceAt: null,
-			lastReason: parkedExternalWait ? "queued via --after" : null,
+			overtaken: 0,
+			lastReason: null,
 			updatedAt: ts,
 		};
 		const entries = [...loaded.value.entries, entry];
@@ -753,6 +711,7 @@ function entryDiffers(a: PoolEntry, b: PoolEntry): boolean {
 		a.startedAt !== b.startedAt ||
 		a.pausedForResource !== b.pausedForResource ||
 		a.pausedForResourceAt !== b.pausedForResourceAt ||
+		a.overtaken !== b.overtaken ||
 		a.lastReason !== b.lastReason ||
 		a.enqueuedAt !== b.enqueuedAt ||
 		JSON.stringify(a.after) !== JSON.stringify(b.after) ||
@@ -812,7 +771,7 @@ function hasStepsBeforeAcceptance(state: AgendaState): boolean {
 function isReadyForAcceptanceTransit(state: AgendaState | null): boolean {
 	if (state === null) return false;
 	const items = Object.values(state.items);
-	if (items.length === 0) return false;
+	if (items.length === 0 || state.transit.stage.kind === "waiting_external_deps") return false;
 	if (!items.every((item) => item.stage.kind === "merged_to_transit" || item.stage.kind === "done")) return false;
 	return !isPostAcceptanceStage(state);
 }
@@ -962,86 +921,22 @@ export async function peekActiveResourceHolder(
 		const pool = loaded.value;
 		const activeHolders = await collectActiveHolders(dataDir, pool, normalizedRootKey);
 		const reservations = await pruneReservations(dataDir, pool.reservations, pool.entries, null, now, reservationTtlMs);
+		const holderOf: HolderLookup = (spec, key) =>
+			conflictingHolder(spec, activeHolders.get(spec.name), key) ??
+			conflictingHolder(spec, reservationHolders(pool.entries, reservations, spec.name), key);
+		const snapshot = await readSnapshot(dataDir, pool.entries);
+		const claimant = pool.entries.find((entry) => sameKey(entry.rootKey, normalizedRootKey));
+		const reserved = (name: string): boolean => (reservations[name] ?? []).some((res) => sameKey(res.rootKey, normalizedRootKey));
 		for (const spec of specs) {
 			const holder =
-				conflictingHolder(spec, activeHolders.get(spec.name), normalizedRootKey) ??
-				conflictingHolder(spec, reservationHolders(pool.entries, reservations, spec.name), normalizedRootKey);
+				holderOf(spec, normalizedRootKey) ??
+				(claimant === undefined || reserved(spec.name) ? undefined : waiterAhead(snapshot, claimant, spec, holderOf)?.rootKey);
 			if (holder !== undefined) {
 				return { ok: true, value: { resourceRaw: spec.raw, resourceName: spec.name, holder } };
 			}
 		}
 		return { ok: true, value: null };
 	});
-}
-
-export function detectPoolDependencyCycles(entries: readonly PoolEntry[]): ReadonlyMap<string, readonly string[]> {
-	const canonicalByLower = new Map<string, string>();
-	for (const entry of entries) {
-		canonicalByLower.set(entry.rootKey.toLowerCase(), entry.rootKey);
-	}
-	const edges = new Map<string, readonly string[]>();
-	for (const entry of entries) {
-		const fromLower = entry.rootKey.toLowerCase();
-		const nextSet = new Set<string>();
-		for (const dep of entry.after) {
-			const depLower = dep.toLowerCase();
-			if (canonicalByLower.has(depLower)) nextSet.add(depLower);
-		}
-		edges.set(
-			fromLower,
-			[...nextSet].sort((a, b) => a.localeCompare(b)),
-		);
-	}
-	const cycles = new Map<string, readonly string[]>();
-	for (const entry of entries) {
-		const startLower = entry.rootKey.toLowerCase();
-		const direct = edges.get(startLower);
-		if (direct === undefined || direct.length === 0) continue;
-		const parentOf = new Map<string, string>();
-		const visited = new Set<string>();
-		const queue: string[] = [];
-		let found = false;
-		for (const next of direct) {
-			if (next === startLower) {
-				cycles.set(entry.rootKey, [entry.rootKey, entry.rootKey]);
-				found = true;
-				break;
-			}
-			if (!visited.has(next)) {
-				visited.add(next);
-				parentOf.set(next, startLower);
-				queue.push(next);
-			}
-		}
-		if (found) continue;
-		let head = 0;
-		while (head < queue.length && !found) {
-			const cur = queue[head]!;
-			head += 1;
-			const neighbors = edges.get(cur);
-			if (neighbors === undefined) continue;
-			for (const next of neighbors) {
-				if (next === startLower) {
-					const path: string[] = [entry.rootKey];
-					let back: string | undefined = cur;
-					while (back !== undefined && back !== startLower) {
-						path.push(canonicalByLower.get(back) ?? back);
-						back = parentOf.get(back);
-					}
-					path.push(entry.rootKey);
-					cycles.set(entry.rootKey, path.reverse());
-					found = true;
-					break;
-				}
-				if (!visited.has(next)) {
-					visited.add(next);
-					parentOf.set(next, cur);
-					queue.push(next);
-				}
-			}
-		}
-	}
-	return cycles;
 }
 
 export async function activeReservedResourceSpecsForRoot(
@@ -1148,6 +1043,7 @@ export async function markPoolEntryPausedForResource(
 				startedAt: now,
 				pausedForResource: parsedSpec.value.raw,
 				pausedForResourceAt: now,
+				overtaken: 0,
 				lastReason: reason,
 				updatedAt: now,
 			});
@@ -1166,55 +1062,135 @@ export async function markPoolEntryPausedForResource(
 	});
 }
 
+export async function clearQueuedPrerequisites(dataDir: string, rootKey: string, taken: readonly string[]): Promise<void> {
+	await withPoolLock(dataDir, async () => {
+		const loaded = await loadPoolState(dataDir);
+		if (!loaded.ok) return;
+		const entries = loaded.value.entries.map((entry) =>
+			sameKey(entry.rootKey, rootKey) ? { ...entry, after: entry.after.filter((key) => !taken.includes(key)) } : entry,
+		);
+		await savePoolState(dataDir, { ...loaded.value, entries });
+	});
+}
+
+export type PoolSnapshot = {
+	readonly entries: readonly PoolEntry[];
+	readonly stateFor: (rootKey: string) => AgendaState | null;
+};
+
+async function readSnapshot(dataDir: string, entries: readonly PoolEntry[]): Promise<PoolSnapshot> {
+	const states = new Map<string, AgendaState>();
+	for (const { rootKey } of entries) {
+		const ref = parseRef(rootKey);
+		const loaded = ref === null ? null : await loadAgendaState(dataDir, agendaIdForRef(ref));
+		if (loaded?.ok && loaded.value !== null) states.set(rootKey.toLowerCase(), loaded.value);
+	}
+	return { entries, stateFor: (rootKey) => states.get(rootKey.toLowerCase()) ?? null };
+}
+
+export async function loadPoolSnapshot(dataDir: string): Promise<PoolSnapshot> {
+	const loaded = await loadPoolState(dataDir);
+	return loaded.ok ? readSnapshot(dataDir, loaded.value.entries) : { entries: [], stateFor: () => null };
+}
+
+export function orderTrees({ entries, stateFor }: PoolSnapshot): readonly OrderTree[] {
+	return entries.map(({ rootKey, priority, after }) => {
+		const state = stateFor(rootKey);
+		return state === null ? queuedTree(rootKey, priority, after) : treeOf(state, priority, after);
+	});
+}
+
+function clashes(a: ResourceSpec, b: ResourceSpec): boolean {
+	return a.name === b.name && !(isSharedUse(a) && isSharedUse(b));
+}
+
+function neededSpecs(entry: PoolEntry, state: AgendaState | null): readonly ResourceSpec[] {
+	return parseEntryResources(entry).filter((spec) => entryNeedsResourceNow(spec, entry, state));
+}
+
+function newEntry(rootKey: string, resources: readonly string[], now: Millis): PoolEntry {
+	return {
+		rootKey,
+		priority: false,
+		after: [],
+		resources,
+		launch: EMPTY_LAUNCH,
+		enqueuedAt: now,
+		status: "running",
+		startedAt: now,
+		pausedForResource: null,
+		pausedForResourceAt: null,
+		overtaken: 0,
+		lastReason: null,
+		updatedAt: now,
+	};
+}
+
+type HolderLookup = (spec: ResourceSpec, rootKey: string) => string | undefined;
+
+function resourceEdges({ entries, stateFor }: PoolSnapshot, holderOf: HolderLookup): readonly ResourceEdge[] {
+	return entries
+		.filter((entry) => entry.status === "paused_for_resource")
+		.flatMap((entry) =>
+			neededSpecs(entry, stateFor(entry.rootKey)).flatMap((spec) => {
+				const holder = holderOf(spec, entry.rootKey);
+				return holder === undefined ? [] : [{ waiter: entry.rootKey, holder }];
+			}),
+		);
+}
+
+export type QueueRanks = ReadonlyMap<string, TreeRank>;
+
+export function compareInQueue(ranks: QueueRanks): (a: PoolEntry, b: PoolEntry) => number {
+	const rankOf = (entry: PoolEntry): TreeRank => ranks.get(entry.rootKey.toLowerCase()) ?? { urgent: entry.priority, path: 0, blocks: [] };
+	return (a, b) => {
+		const byAge =
+			(a.pausedForResourceAt ?? a.enqueuedAt) - (b.pausedForResourceAt ?? b.enqueuedAt) ||
+			a.enqueuedAt - b.enqueuedAt ||
+			a.rootKey.localeCompare(b.rootKey);
+		const passedOver = Number(b.overtaken >= MAX_OVERTAKES) - Number(a.overtaken >= MAX_OVERTAKES);
+		if (passedOver !== 0) return passedOver;
+		if (a.overtaken >= MAX_OVERTAKES) return byAge;
+		const [rankA, rankB] = [rankOf(a), rankOf(b)];
+		return (
+			Number(rankB.urgent) - Number(rankA.urgent) ||
+			rankB.path - rankA.path ||
+			rankB.blocks.length - rankA.blocks.length ||
+			Number(b.status === "paused_for_resource") - Number(a.status === "paused_for_resource") ||
+			byAge
+		);
+	};
+}
+
+function waiterAhead(snapshot: PoolSnapshot, claimant: PoolEntry, spec: ResourceSpec, holderOf: HolderLookup): PoolEntry | undefined {
+	const others = snapshot.entries.filter((entry) => !sameKey(entry.rootKey, claimant.rootKey));
+	const queue: PoolSnapshot = { ...snapshot, entries: [...others, claimant] };
+	const compare = compareInQueue(rankTrees(buildOrderGraph(orderTrees(queue)), resourceEdges(queue, holderOf)));
+	return others
+		.filter((entry) => entry.status === "paused_for_resource" && compare(entry, claimant) < 0)
+		.sort(compare)
+		.find((entry) => {
+			const needs = neededSpecs(entry, snapshot.stateFor(entry.rootKey));
+			if (!needs.some((need) => clashes(need, spec))) return false;
+			return entry.overtaken >= MAX_OVERTAKES || needs.every((need) => holderOf(need, entry.rootKey) === undefined);
+		});
+}
+
+function countOvertaken(
+	{ entries, stateFor }: PoolSnapshot,
+	admitted: { readonly rootKey: string; readonly since: Millis; readonly specs: readonly ResourceSpec[] },
+): readonly PoolEntry[] {
+	return entries.map((entry) => {
+		if (entry.status !== "paused_for_resource" || sameKey(entry.rootKey, admitted.rootKey)) return entry;
+		if ((entry.pausedForResourceAt ?? entry.enqueuedAt) > admitted.since) return entry;
+		const passed = neededSpecs(entry, stateFor(entry.rootKey)).some((need) => admitted.specs.some((spec) => clashes(need, spec)));
+		return passed ? { ...entry, overtaken: entry.overtaken + 1 } : entry;
+	});
+}
+
 export type ResourceClaimOutcome =
 	| { readonly kind: "claimed"; readonly heldResourceNames: readonly string[] }
 	| { readonly kind: "deferred"; readonly resourceName: string; readonly resourceRaw: string; readonly holder: string };
-
-function blockedTreeCounts(entries: readonly PoolEntry[]): ReadonlyMap<string, number> {
-	const dependents = new Map<string, string[]>();
-	for (const entry of entries) {
-		for (const dep of entry.after) {
-			const key = dep.toLowerCase();
-			const list = dependents.get(key);
-			if (list === undefined) dependents.set(key, [entry.rootKey.toLowerCase()]);
-			else list.push(entry.rootKey.toLowerCase());
-		}
-	}
-	const counts = new Map<string, number>();
-	for (const entry of entries) {
-		const root = entry.rootKey.toLowerCase();
-		const seen = new Set([root]);
-		for (const key of seen) {
-			for (const next of dependents.get(key) ?? []) seen.add(next);
-		}
-		counts.set(entry.rootKey, seen.size - 1);
-	}
-	return counts;
-}
-
-function compareResourceWaiters(blocked: ReadonlyMap<string, number>): (a: PoolEntry, b: PoolEntry) => number {
-	return (a, b) =>
-		(blocked.get(b.rootKey) ?? 0) - (blocked.get(a.rootKey) ?? 0) ||
-		(a.pausedForResourceAt ?? a.enqueuedAt) - (b.pausedForResourceAt ?? b.enqueuedAt) ||
-		a.enqueuedAt - b.enqueuedAt;
-}
-
-function nextWaiter(pool: PoolState, spec: ResourceSpec, claimantKey: string, claimantPriority: boolean): PoolEntry | undefined {
-	return pool.entries
-		.filter((e) => {
-			if (e.status !== "paused_for_resource" || e.pausedForResource === null || e.rootKey.toLowerCase() === claimantKey.toLowerCase()) {
-				return false;
-			}
-			const waited = parseResourceSpec(e.pausedForResource);
-			return (
-				waited.ok &&
-				waited.value.name === spec.name &&
-				!(isSharedUse(spec) && isSharedUse(waited.value)) &&
-				(e.priority || !claimantPriority)
-			);
-		})
-		.sort(compareResourceWaiters(blockedTreeCounts(pool.entries)))[0];
-}
 
 export async function tryClaimOrDeferResources(
 	dataDir: string,
@@ -1258,22 +1234,30 @@ export async function tryClaimOrDeferResources(
 		const activeHolders = await collectActiveHolders(dataDir, prevPool, normalizedRootKey);
 		const reservations = await pruneReservations(dataDir, prevPool.reservations, prevPool.entries, null, now, ttlMs);
 		const existingIdx = prevPool.entries.findIndex((e) => e.rootKey.toLowerCase() === normalizedRootKey.toLowerCase());
-		const claimantPriority = Boolean(opts?.priority) || prevPool.entries[existingIdx]?.priority === true;
+		const snapshot = await readSnapshot(dataDir, prevPool.entries);
+		const known = prevPool.entries[existingIdx];
+		const claimant: PoolEntry = {
+			...(known ?? newEntry(normalizedRootKey, normalizedRes.value, now)),
+			priority: Boolean(opts?.priority) || known?.priority === true,
+		};
+		const holderOf: HolderLookup = (spec, key) =>
+			!sameKey(key, normalizedRootKey) && opts?.heldNames?.includes(spec.name) === true
+				? normalizedRootKey
+				: (conflictingHolder(spec, activeHolders.get(spec.name), key) ??
+					conflictingHolder(spec, reservationHolders(prevPool.entries, reservations, spec.name), key));
+		const admitted = specs.filter(
+			(spec) =>
+				opts?.heldNames?.includes(spec.name) !== true &&
+				!(reservations[spec.name] ?? []).some((res) => sameKey(res.rootKey, normalizedRootKey)),
+		);
 
 		let blocker: { readonly spec: ResourceSpec; readonly holder: string } | null = null;
 		for (const spec of specs) {
-			const reserved = reservationHolders(prevPool.entries, reservations, spec.name);
 			const holder =
-				conflictingHolder(spec, activeHolders.get(spec.name), normalizedRootKey) ?? conflictingHolder(spec, reserved, normalizedRootKey);
+				holderOf(spec, normalizedRootKey) ??
+				(admitted.includes(spec) ? waiterAhead(snapshot, claimant, spec, holderOf)?.rootKey : undefined);
 			if (holder !== undefined) {
 				blocker = { spec, holder };
-				break;
-			}
-			if (opts?.heldNames?.includes(spec.name) || reserved.some((h) => h.rootKey.toLowerCase() === normalizedRootKey.toLowerCase()))
-				continue;
-			const waiter = nextWaiter(prevPool, spec, normalizedRootKey, claimantPriority);
-			if (waiter !== undefined) {
-				blocker = { spec, holder: waiter.rootKey };
 				break;
 			}
 		}
@@ -1311,6 +1295,7 @@ export async function tryClaimOrDeferResources(
 					startedAt: now,
 					pausedForResource: blocker.spec.raw,
 					pausedForResourceAt: now,
+					overtaken: 0,
 					lastReason: reason,
 					updatedAt: now,
 				});
@@ -1339,7 +1324,7 @@ export async function tryClaimOrDeferResources(
 			normalizedRootKey,
 			specs.map((spec) => spec.name),
 		);
-		const entries = [...prevPool.entries];
+		const entries = [...countOvertaken(snapshot, { rootKey: normalizedRootKey, since: now, specs: admitted })];
 		if (existingIdx >= 0) {
 			const prev = entries[existingIdx]!;
 			const mergedRes = normalizeResources([...prev.resources, ...normalizedRes.value]);
@@ -1351,6 +1336,7 @@ export async function tryClaimOrDeferResources(
 					startedAt: prev.startedAt ?? now,
 					pausedForResource: null,
 					pausedForResourceAt: null,
+					overtaken: 0,
 					lastReason: null,
 				},
 				now,
@@ -1451,6 +1437,7 @@ export async function tryAcquireDynamicResources(
 				startedAt: now,
 				pausedForResource: null,
 				pausedForResourceAt: null,
+				overtaken: 0,
 				lastReason: null,
 				updatedAt: now,
 			});
@@ -1461,18 +1448,36 @@ export async function tryAcquireDynamicResources(
 		const activeHolders = await collectActiveHolders(dataDir, prevPool, normalizedRootKey);
 		const reservations = await pruneReservations(dataDir, prevPool.reservations, prevPool.entries, null, now, ttlMs);
 
+		const snapshot = await readSnapshot(dataDir, prevPool.entries);
+		const ownState = snapshot.stateFor(normalizedRootKey);
+		const claimant: PoolEntry = {
+			...(prevEntry ?? newEntry(normalizedRootKey, effectiveResources, now)),
+			priority: Boolean(opts?.priority) || prevEntry?.priority === true,
+		};
+		const holderOf: HolderLookup = (spec, key) =>
+			conflictingHolder(spec, activeHolders.get(spec.name), key) ??
+			conflictingHolder(spec, reservationHolders(prevPool.entries, reservations, spec.name), key);
+		const usedAlready = new Set(
+			(prevEntry === null ? [] : parseEntryResources(prevEntry))
+				.filter((spec) => occupiesResource(spec, ownState))
+				.map((spec) => spec.name),
+		);
+		const admitted = addSpecs.filter((spec) => !usedAlready.has(spec.name));
+
 		let blocker: { readonly spec: ResourceSpec; readonly holder: string } | null = null;
 		for (const spec of addSpecs) {
 			const holder =
-				conflictingHolder(spec, activeHolders.get(spec.name), normalizedRootKey) ??
-				conflictingHolder(spec, reservationHolders(prevPool.entries, reservations, spec.name), normalizedRootKey);
+				holderOf(spec, normalizedRootKey) ??
+				(admitted.includes(spec) ? waiterAhead(snapshot, claimant, spec, holderOf)?.rootKey : undefined);
 			if (holder !== undefined) {
 				blocker = { spec, holder };
 				break;
 			}
 		}
 
-		const entries = [...prevPool.entries];
+		const entries = [
+			...(blocker === null ? countOvertaken(snapshot, { rootKey: normalizedRootKey, since: now, specs: admitted }) : prevPool.entries),
+		];
 		if (blocker !== null) {
 			if (opts?.mayDefer === false) return { ok: true, value: { kind: "would_defer" } };
 			const reason = `paused for resource ${blocker.spec.raw} (held by ${blocker.holder})`;
@@ -1505,6 +1510,7 @@ export async function tryAcquireDynamicResources(
 					startedAt: now,
 					pausedForResource: blocker.spec.raw,
 					pausedForResourceAt: now,
+					overtaken: 0,
 					lastReason: reason,
 					updatedAt: now,
 				});
@@ -1541,6 +1547,7 @@ export async function tryAcquireDynamicResources(
 					startedAt: prev.startedAt ?? now,
 					pausedForResource: null,
 					pausedForResourceAt: null,
+					overtaken: 0,
 					lastReason: null,
 				},
 				now,
@@ -1558,6 +1565,7 @@ export async function tryAcquireDynamicResources(
 				startedAt: now,
 				pausedForResource: null,
 				pausedForResourceAt: null,
+				overtaken: 0,
 				lastReason: null,
 				updatedAt: now,
 			});
@@ -1614,21 +1622,16 @@ export async function hasResourceWaiters(dataDir: string, resourceNames: readonl
 	return (await resourceWaiters(dataDir, resourceNames, holderRootKey)).length > 0;
 }
 
-function slotLimitFor(entry: PoolEntry, maxParallel: number): number {
-	return entry.priority ? maxParallel + Math.max(1, maxParallel) : maxParallel;
-}
-
 function errMsg(error: unknown): string {
 	return error instanceof Error ? error.message : String(error);
 }
 
-function itemWaitsWithoutLocalWork(state: AgendaState | null, activeRootKeys: ReadonlySet<string>): readonly (readonly string[])[] {
-	if (state?.status !== "waiting_external_deps") return [];
-	return Object.values(state.items).flatMap(({ stage }) =>
-		stage.kind === "waiting_external_deps" && stage.waitingOn.length > 0 && !stage.waitingOn.some((key) => activeRootKeys.has(key))
-			? [stage.waitingOn]
-			: [],
-	);
+function waitReason(state: AgendaState): string {
+	return `waiting on: ${parkedOn(state).join(", ")}`;
+}
+
+function mostSlots(maxParallel: number): number {
+	return maxParallel + Math.max(1, maxParallel);
 }
 
 export async function reconcilePool(options: PoolReconcileOptions): Promise<Result<PoolReconcileResult, string>> {
@@ -1673,20 +1676,13 @@ export async function reconcilePool(options: PoolReconcileOptions): Promise<Resu
 			if (!alive && (checkClosedRoots || entry.status === "running" || options.knownClosedKeys?.has(entry.rootKey))) {
 				refsToCheck.set(entry.rootKey, ref);
 			}
-			const hasLocalBlocker = entry.after.some((depKey) => localActiveRootKeysSnap.has(depKey));
-			const isStoppedNonWait = summary !== null && (summary.status === "paused" || summary.status === "stopped");
-			const isWaitCandidate =
-				!isStoppedNonWait &&
-				(entry.status === "queued" || entry.status === "waiting_external_deps" || summary?.status === "waiting_external_deps");
-			const hasFreeSlotForEntry = aliveSnap.size < slotLimitFor(entry, snap.value.maxParallel);
-			if (!alive && isWaitCandidate && hasFreeSlotForEntry) {
-				const stateSnap = hasLocalBlocker && summary !== null ? await loadAgendaState(options.dataDir, agendaId) : null;
-				const keys = hasLocalBlocker
-					? itemWaitsWithoutLocalWork(stateSnap?.ok ? stateSnap.value : null, localActiveRootKeysSnap).flat()
-					: entry.after;
-				for (const depKey of keys) {
-					const depRef = parseRef(depKey);
-					if (depRef !== null) refsToCheck.set(depKey, depRef);
+			if (!alive && summary?.status === "waiting_external_deps" && aliveSnap.size < mostSlots(snap.value.maxParallel)) {
+				const loaded = await loadAgendaState(options.dataDir, agendaId);
+				if (loaded.ok && loaded.value !== null) {
+					for (const { on } of openPrerequisites(takeQueuedWaits(loaded.value, entry.after, 0), new Set())) {
+						const waited = parseRef(on);
+						if (waited !== null && !localActiveRootKeysSnap.has(on)) refsToCheck.set(on, waited);
+					}
 				}
 			}
 		}
@@ -1837,17 +1833,10 @@ export async function reconcilePool(options: PoolReconcileOptions): Promise<Resu
 
 			if (entry.status === "paused_for_resource") {
 				if (agendaState !== null && agendaState.status === "waiting_external_deps") {
-					const mergedAfter = mergeAfterKeys(entry.rootKey, entry.after, agendaState.waitingOn);
 					surviving.push(
 						updateEntry(
 							entry,
-							{
-								after: mergedAfter,
-								status: "waiting_external_deps",
-								pausedForResource: null,
-								pausedForResourceAt: null,
-								lastReason: mergedAfter.length > 0 ? `waiting on external deps: ${mergedAfter.join(", ")}` : "waiting on external deps",
-							},
+							{ status: "waiting_external_deps", pausedForResource: null, pausedForResourceAt: null, lastReason: waitReason(agendaState) },
 							ts,
 						),
 					);
@@ -1872,17 +1861,10 @@ export async function reconcilePool(options: PoolReconcileOptions): Promise<Resu
 
 			if (agendaState !== null) {
 				if (agendaState.status === "waiting_external_deps") {
-					const mergedAfter = mergeAfterKeys(entry.rootKey, entry.after, agendaState.waitingOn);
 					surviving.push(
 						updateEntry(
 							entry,
-							{
-								after: mergedAfter,
-								status: "waiting_external_deps",
-								pausedForResource: null,
-								pausedForResourceAt: null,
-								lastReason: mergedAfter.length > 0 ? `waiting on external deps: ${mergedAfter.join(", ")}` : "waiting on external deps",
-							},
+							{ status: "waiting_external_deps", pausedForResource: null, pausedForResourceAt: null, lastReason: waitReason(agendaState) },
 							ts,
 						),
 					);
@@ -2094,272 +2076,136 @@ export async function reconcilePool(options: PoolReconcileOptions): Promise<Resu
 			return committedHolder(spec, rootKey) ?? conflictingHolder(spec, nearing, rootKey);
 		};
 
-		const dependencyCycles = detectPoolDependencyCycles(entries);
+		const stateOf = (rootKey: string): AgendaState | null => {
+			const ref = parseRef(rootKey);
+			return ref === null ? null : (agendaStates.get(agendaIdForRef(ref)) ?? null);
+		};
+		const queued: PoolSnapshot = { entries, stateFor: stateOf };
+		const graph = buildOrderGraph(orderTrees(queued));
+		const ranks = rankTrees(graph, resourceEdges(queued, committedHolder));
+		const cyclesOf = new Map(entries.map(({ rootKey }) => [rootKey, cyclesThrough(graph, rootKey)] as const));
 		for (let i = 0; i < entries.length; i += 1) {
 			const entry = entries[i]!;
-			if (entry.status === "running") continue;
-			const cycle = dependencyCycles.get(entry.rootKey);
-			if (cycle === undefined) continue;
-			const cycleReason = `dependency cycle: ${cycle.join(" -> ")}`;
-			const prevEntry = prevEntryByRoot.get(entry.rootKey);
-			if ((prevEntry?.lastReason ?? null) !== cycleReason) {
-				emit({ kind: "dependency_cycle", rootKey: entry.rootKey, cycle });
-			}
-			const updated = updateEntry(entry, { lastReason: cycleReason }, ts);
-			entries[i] = prevEntry !== undefined && !entryDiffers(prevEntry, updated) ? prevEntry : updated;
+			const cycle = cyclesOf.get(entry.rootKey)?.[0];
+			if (entry.status === "running" || cycle === undefined) continue;
+			const lastReason = `dependency cycle: ${cycle.join(" -> ")}`;
+			const before = prevEntryByRoot.get(entry.rootKey);
+			if (before?.lastReason !== lastReason) emit({ kind: "dependency_cycle", rootKey: entry.rootKey, cycle });
+			const updated = updateEntry(entry, { lastReason }, ts);
+			entries[i] = before !== undefined && !entryDiffers(before, updated) ? before : updated;
 		}
 
-		const cycleBreakers = new Set<string>();
-		const cyclesSeen = new Set<string>();
-		for (const { rootKey } of entries) {
-			const cycle = dependencyCycles.get(rootKey);
-			if (cycle === undefined || cyclesSeen.has(rootKey)) continue;
-			for (const member of cycle) cyclesSeen.add(member);
-			const members = entries.filter((e) => cycle.includes(e.rootKey));
-			if (members.some((e) => e.status === "running")) continue;
-			const breaker = members.find((e) => e.status === "queued" || e.status === "waiting_external_deps");
-			if (breaker !== undefined) cycleBreakers.add(breaker.rootKey);
-		}
-
+		const slotsFor = (entry: PoolEntry): number =>
+			ranks.get(entry.rootKey.toLowerCase())?.urgent === true ? mostSlots(prevPool.maxParallel) : prevPool.maxParallel;
 		const localActiveRootKeys = new Set(entries.map((e) => e.rootKey));
-		const attendedItemKeys = new Set(
-			[...agendaStates.values()].flatMap((s) => (s === null ? [] : Object.keys(s.items).map((key) => key.toLowerCase()))),
-		);
-		const compareWaiters = compareResourceWaiters(blockedTreeCounts(entries));
-		const exclusiveWaiters = new Map<string, string>();
-		const usedBefore = new Set([...heldResources.keys(), ...Object.keys(nextReservations)]);
-		for (const tierPriority of [true, false]) {
-			const pausedCandidates = entries
-				.map((entry, idx) => ({ entry, idx }))
-				.filter((item) => item.entry.status === "paused_for_resource" && item.entry.priority === tierPriority)
-				.sort((a, b) => compareWaiters(a.entry, b.entry));
-
-			for (const { idx } of pausedCandidates) {
-				const entry = entries[idx]!;
-				const ref = parseRef(entry.rootKey);
-				if (ref === null) continue;
-				const agendaId = agendaIdForRef(ref);
-				if (liveAgendaIds.has(agendaId)) continue;
-				const agendaState = agendaStates.get(agendaId) ?? null;
-				const specs = parseEntryResources(entry);
-				let blocker: { readonly spec: ResourceSpec; readonly holder: string } | null = null;
-				for (const spec of specs) {
-					if (!entryNeedsResourceNow(spec, entry, agendaState)) continue;
-					const joinsLate = isSharedUse(spec) && usedBefore.has(spec.name);
-					const holder = resumeBlocker(spec, entry.rootKey) ?? (joinsLate ? exclusiveWaiters.get(spec.name) : undefined);
-					if (holder !== undefined) {
-						blocker = { spec, holder };
-						break;
-					}
-				}
-				if (blocker !== null) {
-					if (!isSharedUse(blocker.spec) && !exclusiveWaiters.has(blocker.spec.name)) {
-						exclusiveWaiters.set(blocker.spec.name, entry.rootKey);
-					}
-					entries[idx] = updateEntry(entry, { lastReason: `paused for resource ${blocker.spec.raw} (held by ${blocker.holder})` }, ts);
-					continue;
-				}
-				const slotLimit = slotLimitFor(entry, prevPool.maxParallel);
-				if (liveAgendaIds.size >= slotLimit) {
-					entries[idx] = updateEntry(entry, { lastReason: `waiting for slot (max-parallel=${slotLimit})` }, ts);
-					continue;
-				}
-				const entryCliLaunch = entry.cliLaunch ?? entry.launch;
-				const stateCliLaunch = agendaState !== null ? (agendaState.cliLaunch ?? agendaState.launch) : null;
-				const spawnCliLaunch = stateCliLaunch !== null ? mergeAgendaLaunch(stateCliLaunch, entryCliLaunch) : entryCliLaunch;
-				const spawnConfigPath =
-					spawnCliLaunch.configPath ?? options.configPath ?? entry.launch.configPath ?? agendaState?.launch.configPath ?? undefined;
-				const prevResource = entry.pausedForResource ?? specs[0]?.raw ?? "resource";
-				try {
-					const launched = await options.spawn({
-						reference: entry.rootKey,
-						dataDir: options.dataDir,
-						configPath: spawnConfigPath,
-						extraArgs: launchToCliArgs(spawnCliLaunch),
-					});
-					liveAgendaIds.add(agendaId);
-					for (const spec of specs) {
-						if (entryNeedsResourceNow(spec, entry, agendaState)) {
-							const holder = { rootKey: entry.rootKey, shared: isSharedUse(spec) };
-							addHolder(inFlightResourceGates, spec.name, holder);
-							const shouldReserve = entry.pausedForResource === spec.raw || isHoldingResource(spec, agendaState);
-							if (spec.mode === "whole" || shouldReserve) {
-								addHolder(heldResources, spec.name, holder);
-							}
-							if (spec.mode !== "whole" && shouldReserve) {
-								nextReservations = dropReservationsForRoot(nextReservations, entry.rootKey, [spec.name]);
-								nextReservations[spec.name] = [...(nextReservations[spec.name] ?? []), { rootKey: entry.rootKey, reservedAt: ts }];
-							}
-						}
-					}
-					entries[idx] = updateEntry(
-						entry,
-						{
-							status: "running",
-							startedAt: entry.startedAt ?? ts,
-							pausedForResource: null,
-							pausedForResourceAt: null,
-							lastReason: null,
-						},
-						ts,
-					);
-					emit({
-						kind: "resumed_from_resource",
-						rootKey: entry.rootKey,
-						resource: prevResource,
-						pid: launched.pid,
-						logPath: launched.logPath,
-					});
-				} catch (error) {
-					const detail = `resume failed: ${errMsg(error)}`;
-					entries[idx] = updateEntry(entry, { lastReason: detail }, ts);
-					emit({ kind: "error", rootKey: entry.rootKey, detail });
+		const wokenState = async (entry: PoolEntry, state: AgendaState): Promise<AgendaState | null> => {
+			const known = takeQueuedWaits(state, entry.after, ts);
+			const closed = new Set<string>();
+			if (liveAgendaIds.size < slotsFor(entry)) {
+				for (const { on } of openPrerequisites(known, closed)) {
+					const waited = localActiveRootKeys.has(on) ? null : parseRef(on);
+					if (waited !== null && (await checkClosed(waited)) === true) closed.add(on.toLowerCase());
 				}
 			}
+			const attended = ({ on, root }: { readonly on: string; readonly root: string }): boolean => isAttended(graph, on, root);
+			const cycles = cyclesOf.get(entry.rootKey) ?? [];
+			const next = applyHolds(refreshOrder(known, { closed, attended, cycles }, ts), closed, new Set(), ts);
+			return next.order.notices.length > 0 || openProblems(next).length > 0 || !isParked(next) ? next : null;
+		};
 
-			const launchCandidates = entries
-				.map((entry, idx) => ({ entry, idx }))
-				.filter(
-					(item) =>
-						(item.entry.status === "queued" || item.entry.status === "waiting_external_deps") && item.entry.priority === tierPriority,
+		const passedOver: { readonly rootKey: string; readonly needs: readonly ResourceSpec[] }[] = [];
+		const candidates = entries
+			.filter(({ status }) => status === "paused_for_resource" || status === "queued" || status === "waiting_external_deps")
+			.sort(compareInQueue(ranks));
+		for (const { rootKey } of candidates) {
+			const idx = entries.findIndex((e) => e.rootKey === rootKey);
+			const entry = entries[idx]!;
+			const ref = parseRef(rootKey);
+			if (ref === null) continue;
+			const agendaId = agendaIdForRef(ref);
+			if (liveAgendaIds.has(agendaId)) continue;
+			const agendaState = agendaStates.get(agendaId) ?? null;
+			const resumed = entry.status === "paused_for_resource";
+			const woken = entry.status === "waiting_external_deps" && agendaState !== null ? await wokenState(entry, agendaState) : agendaState;
+			if (agendaState !== null && woken === null) {
+				entries[idx] = updateEntry(entry, { lastReason: waitReason(agendaState) }, ts);
+				continue;
+			}
+
+			const needs = neededSpecs(entry, woken);
+			const holderOf = resumed || agendaState?.transit.stage.kind === "waiting_external_deps" ? resumeBlocker : effectiveHolder;
+			let blocker: { readonly spec: ResourceSpec; readonly holder: string } | null = null;
+			for (const spec of needs) {
+				const holder = holderOf(spec, rootKey) ?? passedOver.find((waiter) => waiter.needs.some((need) => clashes(need, spec)))?.rootKey;
+				if (holder !== undefined) {
+					blocker = { spec, holder };
+					break;
+				}
+			}
+			if (blocker !== null) {
+				if (entry.overtaken >= MAX_OVERTAKES) passedOver.push({ rootKey, needs });
+				const verb = resumed ? "paused for" : "waiting on";
+				entries[idx] = updateEntry(entry, { lastReason: `${verb} resource ${blocker.spec.raw} (held by ${blocker.holder})` }, ts);
+				continue;
+			}
+			const slotLimit = slotsFor(entry);
+			if (liveAgendaIds.size >= slotLimit) {
+				if (entry.overtaken >= MAX_OVERTAKES) passedOver.push({ rootKey, needs });
+				entries[idx] = updateEntry(entry, { lastReason: `waiting for slot (max-parallel=${slotLimit})` }, ts);
+				continue;
+			}
+
+			const entryCliLaunch = entry.cliLaunch ?? entry.launch;
+			const stateCliLaunch = agendaState !== null ? (agendaState.cliLaunch ?? agendaState.launch) : null;
+			const spawnCliLaunch = stateCliLaunch !== null ? mergeAgendaLaunch(stateCliLaunch, entryCliLaunch) : entryCliLaunch;
+			const spawnConfigPath =
+				spawnCliLaunch.configPath ?? options.configPath ?? entry.launch.configPath ?? agendaState?.launch.configPath ?? undefined;
+			try {
+				const launched = await options.spawn({
+					reference: rootKey,
+					dataDir: options.dataDir,
+					configPath: spawnConfigPath,
+					extraArgs: launchToCliArgs(spawnCliLaunch),
+				});
+				liveAgendaIds.add(agendaId);
+				const taken = needs.filter(
+					(spec) => spec.mode === "whole" || isHoldingResource(spec, agendaState) || (resumed && entry.pausedForResource === spec.raw),
 				);
-
-			for (const { idx } of launchCandidates) {
-				const entry = entries[idx]!;
-				const breaksCycle = cycleBreakers.has(entry.rootKey);
-				if (dependencyCycles.has(entry.rootKey) && !breaksCycle) continue;
-				const after = breaksCycle ? [] : entry.after;
-				const ref = parseRef(entry.rootKey);
-				if (ref === null) continue;
-				const agendaId = agendaIdForRef(ref);
-				let agendaState = agendaStates.get(agendaId) ?? null;
-
-				const localWaitingAfter = after.filter((depKey) => localActiveRootKeys.has(depKey));
-				const itemWaits = itemWaitsWithoutLocalWork(agendaState, localActiveRootKeys);
-				if (localWaitingAfter.length > 0 && itemWaits.length === 0) {
-					entries[idx] = updateEntry(entry, { lastReason: `waiting on after: ${localWaitingAfter.join(", ")}` }, ts);
-					continue;
-				}
-
-				const slotLimit = slotLimitFor(entry, prevPool.maxParallel);
-				if (liveAgendaIds.size >= slotLimit) {
-					entries[idx] = updateEntry(entry, { lastReason: `waiting for slot (max-parallel=${slotLimit})` }, ts);
-					continue;
-				}
-
-				let itemReady = false;
-				for (const waits of itemWaits) {
-					const closed = await Promise.all(
-						waits.map(async (key) => {
-							const waited = parseRef(key);
-							return waited !== null && (await checkClosed(waited)) === true;
-						}),
-					);
-					if (closed.every(Boolean)) {
-						itemReady = true;
-						break;
+				for (const spec of needs) {
+					const holder = { rootKey, shared: isSharedUse(spec) };
+					addHolder(inFlightResourceGates, spec.name, holder);
+					if (!taken.includes(spec)) continue;
+					addHolder(heldResources, spec.name, holder);
+					if (resumed && spec.mode !== "whole") {
+						nextReservations = dropReservationsForRoot(nextReservations, rootKey, [spec.name]);
+						nextReservations[spec.name] = [...(nextReservations[spec.name] ?? []), { rootKey, reservedAt: ts }];
 					}
 				}
-				if (!itemReady && localWaitingAfter.length > 0) {
-					entries[idx] = updateEntry(entry, { lastReason: `waiting on after: ${localWaitingAfter.join(", ")}` }, ts);
-					continue;
-				}
-
-				const waitingAfter: string[] = [];
-				let afterError = false;
-				for (const depKey of localWaitingAfter.length > 0 ? [] : after) {
-					const depRef = parseRef(depKey);
-					if (depRef === null) continue;
-					const closed = await checkClosed(depRef);
-					if (closed !== true) {
-						if (closed === null) afterError = true;
-						waitingAfter.push(depKey);
-					}
-				}
-				const needsLead =
-					entry.status === "queued" && !afterError && waitingAfter.some((depKey) => !attendedItemKeys.has(depKey.toLowerCase()));
-				const keepsOtherWaits = itemReady && (localWaitingAfter.length > 0 || waitingAfter.length > 0);
-				if (waitingAfter.length > 0 && !needsLead && !itemReady) {
-					const prefix = afterError ? "waiting on after (check pending)" : "waiting on after";
-					entries[idx] = updateEntry(entry, { lastReason: `${prefix}: ${waitingAfter.join(", ")}` }, ts);
-					continue;
-				}
-
-				const specs = parseEntryResources(entry);
-				const blockerOf = agendaState?.transit.stage.kind === "waiting_external_deps" ? resumeBlocker : effectiveHolder;
-				let resourceBlocker: { readonly spec: ResourceSpec; readonly holder: string } | null = null;
-				for (const spec of specs) {
-					if (!entryNeedsResourceNow(spec, entry, agendaState)) continue;
-					const holder = blockerOf(spec, entry.rootKey);
-					if (holder !== undefined) {
-						resourceBlocker = { spec, holder };
-						break;
-					}
-				}
-				if (resourceBlocker !== null) {
-					entries[idx] = updateEntry(
-						entry,
-						{ lastReason: `waiting on resource ${resourceBlocker.spec.raw} (held by ${resourceBlocker.holder})` },
-						ts,
-					);
-					continue;
-				}
-
-				if (!breaksCycle && agendaState !== null && agendaState.status === "waiting_external_deps") {
-					const cleared = await mutateStoppedAgendaState(options.dataDir, ref, (latest) =>
-						latest.status !== "waiting_external_deps"
-							? null
-							: keepsOtherWaits
-								? { ...latest, status: "running", pausedAt: null, pausedForResource: null, updatedAt: ts }
-								: clearAgendaExternalWait(latest, ts),
-					);
-					if (cleared === null) {
-						entries[idx] = updateEntry(entry, { lastReason: "failed to acquire agenda lock to clear external wait" }, ts);
-						continue;
-					}
-					agendaState = cleared;
-					agendaStates.set(agendaId, cleared);
-				}
-
-				const entryCliLaunch = entry.cliLaunch ?? entry.launch;
-				const stateCliLaunch = agendaState !== null ? (agendaState.cliLaunch ?? agendaState.launch) : null;
-				const spawnCliLaunch = stateCliLaunch !== null ? mergeAgendaLaunch(stateCliLaunch, entryCliLaunch) : entryCliLaunch;
-				const spawnConfigPath =
-					spawnCliLaunch.configPath ?? options.configPath ?? entry.launch.configPath ?? agendaState?.launch.configPath ?? undefined;
-				try {
-					const launched = await options.spawn({
-						reference: entry.rootKey,
-						dataDir: options.dataDir,
-						configPath: spawnConfigPath,
-						extraArgs: launchToCliArgs(spawnCliLaunch),
-					});
-					liveAgendaIds.add(agendaId);
-					for (const spec of specs) {
-						if (entryNeedsResourceNow(spec, entry, agendaState)) {
-							const holder = { rootKey: entry.rootKey, shared: isSharedUse(spec) };
-							addHolder(inFlightResourceGates, spec.name, holder);
-							if (spec.mode === "whole" || isHoldingResource(spec, agendaState)) {
-								addHolder(heldResources, spec.name, holder);
-							}
-						}
-					}
-					entries[idx] = updateEntry(
-						entry,
-						{
-							status: "running",
-							startedAt: ts,
-							pausedForResource: null,
-							pausedForResourceAt: null,
-							lastReason: null,
-						},
-						ts,
-					);
-					emit({ kind: "started", rootKey: entry.rootKey, pid: launched.pid, logPath: launched.logPath });
-				} catch (error) {
-					const detail = `spawn failed: ${errMsg(error)}`;
-					entries[idx] = updateEntry(entry, { lastReason: detail }, ts);
-					emit({ kind: "error", rootKey: entry.rootKey, detail });
-				}
+				const since = entry.pausedForResourceAt ?? ts;
+				countOvertaken(queued, { rootKey, since, specs: taken }).forEach((counted, i) => {
+					entries[i] = counted;
+				});
+				entries[idx] = updateEntry(
+					entry,
+					{
+						status: "running",
+						startedAt: resumed ? (entry.startedAt ?? ts) : ts,
+						pausedForResource: null,
+						pausedForResourceAt: null,
+						lastReason: null,
+					},
+					ts,
+				);
+				const { pid, logPath } = launched;
+				emit(
+					resumed
+						? { kind: "resumed_from_resource", rootKey, resource: entry.pausedForResource ?? needs[0]?.raw ?? "resource", pid, logPath }
+						: { kind: "started", rootKey, pid, logPath },
+				);
+			} catch (error) {
+				const detail = `${resumed ? "resume" : "spawn"} failed: ${errMsg(error)}`;
+				entries[idx] = updateEntry(entry, { lastReason: detail }, ts);
+				emit({ kind: "error", rootKey, detail });
 			}
 		}
 

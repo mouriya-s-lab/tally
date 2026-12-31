@@ -10,10 +10,12 @@ import {
 	type TallyNodeSpec,
 	treeBranch,
 } from "../../skills/gh-contract/src/contract/index.ts";
-import type { GatewayConfig, SeatConversation } from "../src/domain/types.ts";
+import { applyHolds, dropNotices, recordWaits, refreshOrder } from "../src/domain/order.ts";
+import type { ActiveSeat, AgendaState, GatewayConfig, SeatConversation } from "../src/domain/types.ts";
 import { HARNESSES } from "../src/harness/index.ts";
 import { createOmpStrategy } from "../src/harness/omp.ts";
 import type { HarnessTable } from "../src/harness/strategy.ts";
+import type { SeatHost } from "../src/ports/seat-host.ts";
 import type { TallyContractPort } from "../src/ports/tally-contract.ts";
 import type { AgendaEvent } from "../src/runtime/store.ts";
 import { configDirEnv, dropProviderKeys, removeAtExit, startFakeGateway, writeOmpProfile } from "./fake-gateway.ts";
@@ -225,5 +227,44 @@ export function contract(over: Partial<TallyContractPort>): TallyContractPort {
 		recordRunEvidence: unexpected("recordRunEvidence"),
 		recordAttachEvidence: unexpected("recordAttachEvidence"),
 		...over,
+	};
+}
+
+export function parked(state: AgendaState, keys: readonly string[], now: number, issue: string = state.rootKey): AgendaState {
+	const known = recordWaits(
+		state,
+		keys.map((on) => ({ issue, on, root: on, step: "implement", source: { kind: "queue" }, at: now })),
+	);
+	const told = refreshOrder(known, { closed: new Set(), attended: () => false, cycles: [] }, now);
+	const quiet = dropNotices(
+		told,
+		told.order.notices.map((notice) => notice.id),
+	);
+	return { ...applyHolds(quiet, new Set(), new Set(), now), status: "waiting_external_deps", updatedAt: now };
+}
+
+export function answersNotices(inner: SeatHost): SeatHost {
+	return {
+		...inner,
+		async launch(req, onDone) {
+			if (req.role !== "lead" || JSON.parse(await req.seatContext()).problems.length > 0) return inner.launch(req, onDone);
+			const seat: ActiveSeat = {
+				seatId: `notice-lead-${req.revision}`,
+				targetKey: req.targetKey,
+				role: req.role,
+				harness: req.harness,
+				repo: "acme/app",
+				folder: "/lead",
+				worktree: "/lead/app",
+				sessionId: null,
+				pid: null,
+				revision: req.revision,
+				startedAt: Date.now(),
+			};
+			setImmediate(() =>
+				onDone(seat, { kind: "handed_off", handoff: { kind: "submit", prRef: null, summary: "read the notices" }, sessionId: null }),
+			);
+			return { ok: true, value: seat };
+		},
 	};
 }

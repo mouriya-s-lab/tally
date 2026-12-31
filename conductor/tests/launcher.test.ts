@@ -1,15 +1,15 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { createHmac } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
-import { initPendingAgenda, parkAgendaForExternalDeps, pauseAgenda } from "../src/domain/machine.ts";
+import { initPendingAgenda, pauseAgenda } from "../src/domain/machine.ts";
 import { buildLauncherStatusReport, fetchLauncherCodeRev } from "../src/launcher/cli.ts";
 import { LAUNCHER_ORIGIN, resolveTarget } from "../src/launcher/link.ts";
 import { createDaemonLauncher, serveLauncher } from "../src/launcher/server.ts";
 import { decideIssuesEvent } from "../src/launcher/trigger.ts";
 import { serveWebhook } from "../src/launcher/webhook.ts";
 import { enqueuePoolEntry, setPoolMaxParallel } from "../src/runtime/pool.ts";
-import { acquireAgendaLock, agendaIdForRef, currentConductorCodeRev, loadAgendaState, saveAgendaState } from "../src/runtime/store.ts";
-import { repo } from "./fixtures.ts";
+import { acquireAgendaLock, agendaIdForRef, currentConductorCodeRev, saveAgendaState } from "../src/runtime/store.ts";
+import { parked, repo } from "./fixtures.ts";
 
 const tempRoot = mkdtempSync("/tmp/tally-conductor-launcher-");
 afterAll(() => rmSync(tempRoot, { recursive: true, force: true }));
@@ -115,10 +115,7 @@ describe("launcher", () => {
 
 		await setPoolMaxParallel({ dataDir, maxParallel: 2 });
 		await enqueuePoolEntry({ dataDir, reference: "acme/app#15", after: ["ext/dep#42"] });
-		await saveAgendaState(
-			dataDir,
-			parkAgendaForExternalDeps(initPendingAgenda(rootId, "acme/app#15", 10), ["ext/dep#42"], "waiting on dep", 20),
-		);
+		await saveAgendaState(dataDir, parked(initPendingAgenda(rootId, "acme/app#15", 10), ["ext/dep#42"], 20));
 
 		const decision = decideIssuesEvent(
 			{
@@ -204,10 +201,6 @@ describe("launcher", () => {
 			}
 			expect(spawned).toEqual(["acme/app#15"]);
 			expect(checked).toEqual([]);
-
-			const stateAfter = await loadAgendaState(dataDir, rootId);
-			expect(stateAfter.ok && stateAfter.value?.status).toBe("running");
-			expect(stateAfter.ok && stateAfter.value?.waitingOn).toEqual([]);
 		} finally {
 			await webhook.close();
 			await linkServer.close();

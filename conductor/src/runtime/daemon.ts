@@ -3,7 +3,6 @@ import { join } from "node:path";
 import {
 	type Claim,
 	codeRepo,
-	collectExternalDependencies,
 	conductorHolder,
 	createTickCache,
 	describeClaim,
@@ -46,7 +45,6 @@ import {
 	detectWaitStall,
 	escalateWaitStall,
 	graphKey,
-	healResolvedExternalWaits,
 	initPendingAgenda,
 	itemNodes,
 	type LeadDirection,
@@ -55,7 +53,7 @@ import {
 	markUnpublished,
 	newItem,
 	openProblems,
-	partitionDependencies,
+	orderKey,
 	pauseAgenda,
 	planEffects,
 	reconcileItem,
@@ -69,6 +67,24 @@ import {
 	unsettledItems,
 	withActiveSeats,
 } from "../domain/machine.ts";
+import {
+	applyHolds,
+	applyOrder,
+	askForOrder,
+	declareWaits,
+	externalWaits,
+	isAttended,
+	isSettled,
+	type OrderChange,
+	openPrerequisites,
+	parkedOn,
+	recordWaits,
+	refreshOrder,
+	resolveRoots,
+	takeQueuedWaits,
+	waitsOf,
+	withoutPairs,
+} from "../domain/order.ts";
 import { loadPromptTemplate, renderTemplate } from "../domain/prompts.ts";
 import {
 	isAcceptanceScoped,
@@ -89,8 +105,9 @@ import {
 	type EffectResult,
 	EMPTY_LAUNCH,
 	type ItemRecord,
-	type ItemStage,
+	type KnownWait,
 	type Millis,
+	type PlannedWait,
 	type Result,
 	type SeatRole,
 } from "../domain/types.ts";
@@ -105,7 +122,7 @@ import type {
 	SeatOutcome,
 	WaitUpstreamCallbackResult,
 } from "../ports/seat-host.ts";
-import { type DirectInput, seatToolDefinitions } from "../ports/seat-tools.ts";
+import { type DirectInput, type OrderInput, seatToolDefinitions } from "../ports/seat-tools.ts";
 import type { TallyContractPort } from "../ports/tally-contract.ts";
 import { type BranchCheckout, type PreparedWorktree, repoLower, type WorktreeManager, type WorktreeSpec } from "../ports/worktrees.ts";
 import {
@@ -118,13 +135,26 @@ import {
 } from "./config.ts";
 import { type AgendaHistoryOutcome, recordAgendaHistory } from "./history.ts";
 import {
+	describeNotices,
+	describeSeatWaits,
+	describeWaits,
+	type IssueReading,
+	type OrderSight,
+	rankOf,
+	reportWaits,
+	sightOrder,
+	type WaitReport,
+} from "./order-view.ts";
+import {
 	activeReservedResourceSpecsForRoot,
+	clearQueuedPrerequisites,
 	enqueuePoolEntry,
 	isHoldingResource,
+	loadPoolSnapshot,
 	loadPoolState,
 	markPoolEntryPausedForResource,
 	notifyLauncherPoolTick,
-	type PoolEntry,
+	type PoolSnapshot,
 	peekActiveResourceHolder,
 	resourceWaiters,
 	tryAcquireDynamicResources,
@@ -316,60 +346,9 @@ function extractIssueDependsOnKeys(issue: IssueData): readonly string[] {
 	return out;
 }
 
-export function findUpstreamDependencyCycle(
-	currentRootKey: string,
-	inTreeLower: ReadonlySet<string>,
-	candidateKey: string,
-	candidateDirectDeps: readonly string[],
-	poolEntries: readonly PoolEntry[],
-): readonly string[] | null {
-	const displayByLower = new Map<string, string>();
-	displayByLower.set(currentRootKey.toLowerCase(), currentRootKey);
-	displayByLower.set(candidateKey.toLowerCase(), candidateKey);
-	const edges = new Map<string, Set<string>>();
-	const addEdge = (fromKey: string, toKey: string): void => {
-		const fromLower = fromKey.toLowerCase();
-		const toLower = toKey.toLowerCase();
-		if (!displayByLower.has(fromLower)) displayByLower.set(fromLower, fromKey);
-		if (!displayByLower.has(toLower)) displayByLower.set(toLower, toKey);
-		const set = edges.get(fromLower) ?? new Set<string>();
-		set.add(toLower);
-		edges.set(fromLower, set);
-	};
-	for (const entry of poolEntries) {
-		for (const dep of entry.after) {
-			addEdge(entry.rootKey, dep);
-		}
-	}
-	for (const dep of candidateDirectDeps) {
-		addEdge(candidateKey, dep);
-	}
-	const start = candidateKey.toLowerCase();
-	const visited = new Set<string>([start]);
-	const parentOf = new Map<string, string>();
-	const queue: string[] = [start];
-	while (queue.length > 0) {
-		const cur = queue.shift()!;
-		const neighbors = edges.get(cur);
-		if (neighbors === undefined) continue;
-		for (const next of neighbors) {
-			if (inTreeLower.has(next)) {
-				const chain: string[] = [displayByLower.get(next) ?? next];
-				let back: string | undefined = cur;
-				while (back !== undefined) {
-					chain.push(displayByLower.get(back) ?? back);
-					back = parentOf.get(back);
-				}
-				chain.push(currentRootKey);
-				return chain.reverse();
-			}
-			if (visited.has(next)) continue;
-			visited.add(next);
-			parentOf.set(next, cur);
-			queue.push(next);
-		}
-	}
-	return null;
+function upstreamDependencies({ issue, requestedIssue }: ResolvedUpstreamIssue): readonly string[] {
+	const own = requestedIssue === undefined || requestedIssue === issue ? [] : extractIssueDependsOnKeys(requestedIssue);
+	return mergeWaitingKeys(extractIssueDependsOnKeys(issue), own);
 }
 
 export type ResolvedUpstreamIssue = {
@@ -799,22 +778,6 @@ function mergeWaitingKeys(a: readonly string[], b: readonly string[]): readonly 
 	return out;
 }
 
-function externalOpenDepsForRefs(
-	refs: readonly Ref[],
-	inTreeKeys: ReadonlySet<string>,
-	closedExternalKeys: ReadonlySet<string>,
-): readonly string[] {
-	const out: string[] = [];
-	const seen = new Set<string>();
-	for (const r of refs) {
-		const key = refKey(r);
-		if (inTreeKeys.has(key) || closedExternalKeys.has(key) || seen.has(key)) continue;
-		seen.add(key);
-		out.push(key);
-	}
-	return out;
-}
-
 function deliveredLabel(item: ItemRecord): string | null {
 	switch (item.stage.kind) {
 		case "merged_to_transit":
@@ -1123,6 +1086,8 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 	const pendingPrOpens: PendingPrOpen[] = [];
 	const pendingFiledNodes: PendingFiledNode[] = [];
 	const pendingDirections: LeadDirection[] = [];
+	const pendingOrders: OrderChange[] = [];
+	const seenNotices = new Set<string>();
 	const announcedProblems = new Map<string, string>();
 	const readFailures = new Map<string, number>();
 	const unreadableTargets: { readonly targetKey: string; readonly reason: string }[] = [];
@@ -1136,7 +1101,6 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 	const landConflictDispatchedHead = new Map<string, string>();
 	const seatFiledIssue = new Set<string>();
 	const pendingUpstreamByTarget = new Map<string, readonly string[]>();
-	const resolvedUpstreamByRawKey = new Map<string, string>();
 	const filedUpstreamByKey = new Map<string, { readonly issueKey: string; readonly url: string; readonly title: string }>();
 	const inflight = new Map<string, ConductorEffect["kind"]>();
 	const seats = new Map<string, ActiveSeat>();
@@ -1185,9 +1149,8 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 	let needGraphReload = false;
 	const dirtyItems = new Set<string>();
 	let dirtyTransit = false;
-	const externalDepState = new Map<string, "OPEN" | "CLOSED">();
-	const closedExternalKeys = new Set<string>();
-	const openExternalKeys = new Set<string>();
+	const readings = new Map<string, IssueReading>();
+	const upstreams = new Map<string, { readonly root: string; readonly dependsOn: readonly string[] }>();
 	let waitingQueuePrs: readonly WaitingQueuePr[] = [];
 	let rateLimitStreak = 0;
 	let rateLimitedSince: Millis | null = null;
@@ -1211,103 +1174,96 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 		}
 	};
 
-	const isExternalClosed = (key: string): boolean => externalDepState.get(key.toLowerCase()) === "CLOSED";
+	const closedKeys = (): ReadonlySet<string> =>
+		new Set([...readings].filter(([, reading]) => reading.state === "CLOSED").map(([key]) => key));
 
-	const normalizeExternalKeys = (keys: readonly string[]): readonly string[] => {
-		if (resolvedUpstreamByRawKey.size === 0 || keys.length === 0) return keys;
-		const mapped = keys.map((k) => {
-			const resolved = resolvedUpstreamByRawKey.get(k.toLowerCase());
-			return resolved !== undefined && !isExternalClosed(resolved) ? resolved : k;
-		});
-		return mergeWaitingKeys([], mapped);
+	const outsideDependencies = (): ReadonlyMap<string, readonly string[]> =>
+		new Map([...upstreams.values()].map(({ root, dependsOn }) => [root, dependsOn]));
+
+	const sight = (s: AgendaState, snapshot: PoolSnapshot): OrderSight => sightOrder(s, snapshot, closedKeys(), outsideDependencies());
+
+	const withPendingOrders = (): AgendaState => pendingOrders.reduce(applyOrder, state);
+
+	const readPrerequisites = async (s: AgendaState, snapshot: PoolSnapshot, mode: "due" | "all", cache?: TickCache): Promise<void> => {
+		for (const { on } of externalWaits(s)) {
+			const key = on.toLowerCase();
+			const reading = readings.get(key);
+			const waited = parseRef(on);
+			if (waited === null || reading?.state === "CLOSED") continue;
+			const pooled = snapshot.entries.some((entry) => entry.rootKey.toLowerCase() === key);
+			const recent = reading !== undefined && now() - reading.at < basePolicy.recomputeIntervalSeconds * 1000;
+			if (mode === "due" && reading !== undefined && (recent || pooled)) continue;
+			const read = cache?.issues.get(refKey(waited))?.state ?? (await contract.issueState(waited));
+			readings.set(key, { state: read, at: now() });
+		}
 	};
 
-	const resolveExternalDeps = async (g: TallyGraph, currentState: AgendaState, cache?: TickCache): Promise<void> => {
-		const inTreeLower = new Set<string>([
-			g.rootKey.toLowerCase(),
-			...g.nodes.map((n) => n.key.toLowerCase()),
-			...(g.integrationNode !== null ? [g.integrationNode.key.toLowerCase()] : []),
-		]);
-		const extRefs: Ref[] = [];
-		const seenRefLower = new Set<string>();
-		const addExtRef = (depRef: Ref): void => {
-			const lower = refKey(depRef).toLowerCase();
-			if (inTreeLower.has(lower) || seenRefLower.has(lower)) return;
-			seenRefLower.add(lower);
-			extRefs.push(depRef);
-		};
-		for (const depRef of collectExternalDependencies(g)) addExtRef(depRef);
-		const stateWaitingKeys = [
-			...currentState.waitingOn,
-			...Object.values(currentState.items).flatMap((i) => (i.stage.kind === "waiting_external_deps" ? i.stage.waitingOn : [])),
-			...(currentState.transit.stage.kind === "waiting_external_deps" ? currentState.transit.stage.waitingOn : []),
+	const learnUpstreams = async (s: AgendaState, g: TallyGraph, snapshot: PoolSnapshot): Promise<AgendaState> => {
+		const { graph: known } = sight(s, snapshot);
+		const inTreeLower = new Set([...inTreeKeySet(g)].map((key) => key.toLowerCase()));
+		for (const wait of openPrerequisites(s, closedKeys())) {
+			const key = wait.on.toLowerCase();
+			const waited = parseRef(wait.on);
+			if (waited === null || upstreams.has(key) || isAttended(known, wait.on, wait.on)) continue;
+			const resolved = await resolveUpstreamIssueToRoot(waited, g, inTreeLower, contract.getIssue);
+			if (resolved.ok) upstreams.set(key, { root: resolved.value.resolvedKey, dependsOn: upstreamDependencies(resolved.value) });
+		}
+		return resolveRoots(s, (on) => upstreams.get(on.toLowerCase())?.root);
+	};
+
+	const reviewOrder = async (s: AgendaState, g: TallyGraph, cache?: TickCache): Promise<AgendaState> => {
+		const pool = await loadPoolState(options.dataDir, now);
+		const own = pool.ok ? pool.value.entries.find((entry) => entry.rootKey.toLowerCase() === rootKey.toLowerCase()) : undefined;
+		const after = own?.after ?? [];
+		let next = takeQueuedWaits(s, after, now());
+		const snapshot: PoolSnapshot =
+			externalWaits(next).length > 0 ? await loadPoolSnapshot(options.dataDir) : { entries: [], stateFor: () => null };
+		await readPrerequisites(next, snapshot, "due", cache);
+		next = await learnUpstreams(next, g, snapshot);
+		const seen = sight(next, snapshot);
+		const before = new Set(next.order.notices.map((notice) => notice.id));
+		next = refreshOrder(
+			next,
+			{ closed: closedKeys(), attended: (wait) => isAttended(seen.graph, wait.on, wait.root), cycles: seen.cycles },
+			now(),
+		);
+		if (after.length > 0) {
+			state = next;
+			await persist(next);
+			await clearQueuedPrerequisites(options.dataDir, rootKey, after);
+		}
+		const added = next.order.notices.filter((notice) => !before.has(notice.id));
+		if (added.length > 0) {
+			const reports = reportWaits(next, seen, closedKeys(), readings);
+			for (const notice of added) {
+				await emit("lead_notice", describeNotices(rootKey, [notice], reports), next.lead.key, { id: notice.id, notice: notice.kind });
+			}
+		}
+		return next;
+	};
+
+	const declaredWaits = (g: TallyGraph, nodes: readonly TallyNodeSpec[], rootDependsOn: readonly Ref[]): readonly KnownWait[] => {
+		const inTree = inTreeKeySet(g);
+		const itemKeys = new Set(itemNodes(g).map((node) => node.key));
+		const at = now();
+		const from = (issue: string, dependsOn: readonly Ref[], step: KnownWait["step"]): readonly KnownWait[] =>
+			dependsOn
+				.map(refKey)
+				.filter((on) => on !== issue && (itemKeys.has(on) || !inTree.has(on)))
+				.map((on) => ({
+					issue,
+					on,
+					root: itemKeys.has(on) ? g.rootKey : (upstreams.get(on.toLowerCase())?.root ?? on),
+					step,
+					source: { kind: "issue" },
+					at,
+				}));
+		return [
+			...(nodes.some((node) => node.key === g.rootKey) ? [] : from(g.rootKey, rootDependsOn, "implement")),
+			...nodes
+				.filter((node) => node.state === "OPEN")
+				.flatMap((node) => from(node.key, node.dependsOn, node.kind === "integration" ? "evidence" : "implement")),
 		];
-		for (const rawKey of stateWaitingKeys) {
-			const depRef = parseRef(rawKey);
-			if (depRef !== null) addExtRef(depRef);
-		}
-		for (const depRef of extRefs) {
-			const lower = refKey(depRef).toLowerCase();
-			if (externalDepState.has(lower)) continue;
-			const cached = cache?.issues.get(refKey(depRef));
-			if (cached !== undefined) {
-				externalDepState.set(lower, cached.state);
-				continue;
-			}
-			const st = await contract.issueState(depRef);
-			externalDepState.set(lower, st);
-		}
-		const allKeys = [
-			...(g.rootDependsOn ?? []).map(refKey),
-			...g.nodes.flatMap((n) => n.dependsOn.map(refKey)),
-			...(g.integrationNode !== null ? g.integrationNode.dependsOn.map(refKey) : []),
-			...stateWaitingKeys,
-		];
-		for (const key of allKeys) {
-			const lower = key.toLowerCase();
-			if (inTreeLower.has(lower)) continue;
-			const st = externalDepState.get(lower);
-			if (st === "CLOSED") {
-				closedExternalKeys.add(key);
-				openExternalKeys.delete(key);
-			} else if (st === "OPEN") {
-				openExternalKeys.add(key);
-				closedExternalKeys.delete(key);
-			}
-		}
-		for (const [rawLower, rootVal] of resolvedUpstreamByRawKey) {
-			if (isExternalClosed(rootVal)) resolvedUpstreamByRawKey.delete(rawLower);
-		}
-		const acceptedLower = new Set(currentState.lead.acceptedWaits.map((k) => k.toLowerCase()));
-		const targetWaitsLowerFor = (nodeKey: string): ReadonlySet<string> => {
-			const st = currentState.items[nodeKey]?.stage;
-			if (st?.kind === "waiting_external_deps") return new Set(st.waitingOn.map((k) => k.toLowerCase()));
-			return new Set();
-		};
-		const transitWaitsLower =
-			currentState.transit.stage.kind === "waiting_external_deps"
-				? new Set(currentState.transit.stage.waitingOn.map((k) => k.toLowerCase()))
-				: new Set<string>();
-		const resolveIfKnownRoot = async (depRef: Ref, targetWaits: ReadonlySet<string>): Promise<void> => {
-			const rawLower = refKey(depRef).toLowerCase();
-			if (inTreeLower.has(rawLower) || externalDepState.get(rawLower) !== "OPEN" || resolvedUpstreamByRawKey.has(rawLower)) return;
-			if (acceptedLower.size === 0 && targetWaits.size === 0) return;
-			const resolved = await resolveUpstreamIssueToRoot(depRef, g, inTreeLower, contract.getIssue).catch(() => null);
-			if (resolved === null || !resolved.ok || resolved.value.resolvedToRoot === null) return;
-			const rootVal = resolved.value.resolvedToRoot;
-			const rootLower = rootVal.toLowerCase();
-			if ((acceptedLower.has(rootLower) || targetWaits.has(rootLower)) && !isExternalClosed(rootVal)) {
-				resolvedUpstreamByRawKey.set(rawLower, rootVal);
-			}
-		};
-		for (const depRef of g.rootDependsOn ?? []) await resolveIfKnownRoot(depRef, transitWaitsLower);
-		for (const node of g.nodes) {
-			const targetWaits = node.kind === "integration" ? transitWaitsLower : targetWaitsLowerFor(node.key);
-			for (const depRef of node.dependsOn) await resolveIfKnownRoot(depRef, targetWaits);
-		}
-		if (g.integrationNode !== null) {
-			for (const depRef of g.integrationNode.dependsOn) await resolveIfKnownRoot(depRef, transitWaitsLower);
-		}
 	};
 
 	const triggerLauncherPoolTick = async (): Promise<void> => {
@@ -1322,42 +1278,31 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 		leadTimer = retryAt === null ? null : { at: retryAt, timer: setTimeout(triggerWake, Math.max(0, retryAt - now())) };
 	};
 
-	const syncPoolEntry = async (waitingKeys: readonly string[], mode: "add" | "replace"): Promise<void> => {
-		const filtered = waitingKeys.filter((k) => k !== "" && k.toLowerCase() !== rootKey.toLowerCase());
+	const registerInPool = async (): Promise<void> => {
 		const poolLoaded = await loadPoolState(options.dataDir, now).catch(() => null);
 		if (poolLoaded === null || !poolLoaded.ok) return;
 		const existing = poolLoaded.value.entries.find((e) => e.rootKey.toLowerCase() === rootKey.toLowerCase());
-		if (existing === undefined) {
-			const rootMetaParsed = graph?.rootBody !== undefined ? parseIssueConductorMeta(graph.rootBody) : null;
-			const rootResources = mergeNormalizedResources(
-				state.resources,
-				rootMetaParsed?.ok && rootMetaParsed.value !== null ? rootMetaParsed.value.resources : undefined,
-			);
-			const registered = await enqueuePoolEntry({
-				dataDir: options.dataDir,
-				reference: rootKey,
-				...(filtered.length > 0 ? { after: filtered } : {}),
-				...(rootResources.length > 0 ? { resources: rootResources } : {}),
-				...(effectiveRepoResources !== undefined ? { repoResources: effectiveRepoResources } : {}),
-				launch: rootEffectiveLaunch,
-				cliLaunch: effectiveCliLaunch,
-				now,
-			}).catch((error): Result<never, string> => ({ ok: false, error: message(error) }));
-			if (!registered.ok) await emit("pool_register_failed", registered.error);
-			return;
-		}
-		const missingResources = state.resources.filter((spec) => !existing.resources.includes(spec));
-		const after = mode === "add" || filtered.length === 0 ? mergeWaitingKeys(existing.after, filtered) : filtered;
-		const sameAfter = after.length === existing.after.length && after.every((key) => existing.after.includes(key));
-		if (sameAfter && missingResources.length === 0) return;
-		const updated = await enqueuePoolEntry({
+		const missingResources = state.resources.filter((spec) => existing?.resources.includes(spec) !== true);
+		if (existing !== undefined && missingResources.length === 0) return;
+		const rootMetaParsed = graph?.rootBody !== undefined ? parseIssueConductorMeta(graph.rootBody) : null;
+		const rootResources = mergeNormalizedResources(
+			state.resources,
+			rootMetaParsed?.ok && rootMetaParsed.value !== null ? rootMetaParsed.value.resources : undefined,
+		);
+		const registered = await enqueuePoolEntry({
 			dataDir: options.dataDir,
 			reference: rootKey,
-			...(sameAfter ? {} : { after }),
-			resources: missingResources,
+			...(existing !== undefined
+				? { resources: missingResources }
+				: {
+						...(rootResources.length > 0 ? { resources: rootResources } : {}),
+						...(effectiveRepoResources !== undefined ? { repoResources: effectiveRepoResources } : {}),
+						launch: rootEffectiveLaunch,
+						cliLaunch: effectiveCliLaunch,
+					}),
 			now,
 		}).catch((error): Result<never, string> => ({ ok: false, error: message(error) }));
-		if (!updated.ok) await emit("pool_register_failed", updated.error);
+		if (!registered.ok) await emit("pool_register_failed", registered.error);
 	};
 
 	const recordGitHubError = async (error: unknown, kind: "graph_error" | "assess_error", target?: string): Promise<boolean> => {
@@ -1399,83 +1344,6 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 		return next;
 	};
 
-	const strandedWait = async (
-		s: AgendaState,
-		g: TallyGraph,
-	): Promise<{ readonly targetKey: string; readonly waitKey: string; readonly reason: string } | "closed_meanwhile" | null> => {
-		const inTreeLower = new Set([...inTreeKeySet(g)].map((k) => k.toLowerCase()));
-		const accepted = new Set(s.lead.acceptedWaits.map((k) => k.toLowerCase()));
-		const targets = [...Object.values(s.items), s.transit].flatMap((t) =>
-			t.stage.kind === "waiting_external_deps" ? t.stage.waitingOn.map((waitKey) => ({ targetKey: t.key, waitKey })) : [],
-		);
-		const waits = [...targets, ...s.waitingOn.map((key) => ({ targetKey: s.transit.key, waitKey: key }))];
-		let closedMeanwhile = false;
-		for (const waitKey of new Set(waits.map((w) => w.waitKey))) {
-			const waited = parseRef(waitKey);
-			if (waited === null || (await contract.issueState(waited).catch(() => "OPEN")) !== "CLOSED") continue;
-			externalDepState.set(waitKey.toLowerCase(), "CLOSED");
-			closedMeanwhile = true;
-		}
-		if (closedMeanwhile) return "closed_meanwhile";
-		const pool = await loadPoolState(options.dataDir, now).catch(() => null);
-		const entries = pool?.ok ? pool.value.entries : [];
-		const resolvedByWaitLower = new Map<
-			string,
-			{ readonly resolvedKey: string; readonly directDeps: readonly string[] } | "closed" | null
-		>();
-		for (const waitKey of new Set(waits.map((w) => w.waitKey))) {
-			const lower = waitKey.toLowerCase();
-			if (resolvedByWaitLower.has(lower)) continue;
-			const waited = parseRef(waitKey);
-			if (waited === null) {
-				resolvedByWaitLower.set(lower, null);
-				continue;
-			}
-			const resolved = await resolveUpstreamIssueToRoot(waited, g, inTreeLower, contract.getIssue).catch(() => null);
-			if (resolved === null || !resolved.ok) {
-				if (resolved !== null && !resolved.ok && resolved.error.includes("is already CLOSED on GitHub")) {
-					externalDepState.set(lower, "CLOSED");
-					resolvedByWaitLower.set(lower, "closed");
-					continue;
-				}
-				resolvedByWaitLower.set(lower, null);
-				continue;
-			}
-			const rootDeps = extractIssueDependsOnKeys(resolved.value.issue);
-			const requestedDeps =
-				resolved.value.requestedIssue !== undefined && resolved.value.requestedIssue !== resolved.value.issue
-					? extractIssueDependsOnKeys(resolved.value.requestedIssue)
-					: [];
-			resolvedByWaitLower.set(lower, {
-				resolvedKey: resolved.value.resolvedKey,
-				directDeps: mergeWaitingKeys(rootDeps, requestedDeps),
-			});
-		}
-		for (const val of resolvedByWaitLower.values()) {
-			if (val === "closed") return "closed_meanwhile";
-		}
-		for (const { targetKey, waitKey } of waits) {
-			const lower = waitKey.toLowerCase();
-			const info = resolvedByWaitLower.get(lower);
-			const resolvedKey = info !== undefined && info !== null && info !== "closed" ? info.resolvedKey : waitKey;
-			const directDeps = info !== undefined && info !== null && info !== "closed" ? info.directDeps : [];
-			const resolvedLower = resolvedKey.toLowerCase();
-			const cycle =
-				findUpstreamDependencyCycle(rootKey, inTreeLower, resolvedKey, directDeps, entries) ??
-				(resolvedLower !== lower ? findUpstreamDependencyCycle(rootKey, inTreeLower, waitKey, [], entries) : null);
-			if (cycle !== null) return { targetKey, waitKey, reason: `依赖成环，谁都无法先完成：${cycle.join(" -> ")}` };
-			if (
-				accepted.has(lower) ||
-				accepted.has(resolvedLower) ||
-				entries.some((e) => e.rootKey.toLowerCase() === lower || e.rootKey.toLowerCase() === resolvedLower)
-			) {
-				continue;
-			}
-			return { targetKey, waitKey, reason: `等待外部 issue ${waitKey} 关闭，但调度池中没有任务在处理它` };
-		}
-		return null;
-	};
-
 	const applyPendingPrOpens = (s: AgendaState): AgendaState => {
 		if (pendingPrOpens.length === 0) return s;
 		const items = { ...s.items };
@@ -1502,7 +1370,6 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 		let nextGraph = g;
 		let nextState = s;
 		const items = { ...s.items };
-		let nextWaitingOn = s.waitingOn;
 		const warnings: DynamicFindingWarning[] = [];
 		for (const entry of pendingFiledNodes.splice(0)) {
 			nextGraph = insertNodeIntoGraph(nextGraph, entry.node);
@@ -1538,30 +1405,15 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 			}
 			if (items[entry.node.key] !== undefined) continue;
 			const created = newItem(entry.node.key, now());
-			const inTreeKeys = inTreeKeySet(nextGraph);
-			const split = partitionDependencies(entry.node, items, inTreeKeys, closedExternalKeys);
-			const external = normalizeExternalKeys(split.external);
-			if (external.length > 0) {
-				const stage: ItemStage = {
-					kind: "waiting_external_deps",
-					waitingOn: external,
-					reason: `等待外部前置 issue 关闭：${external.join(", ")}`,
-				};
-				items[entry.node.key] = { ...created, stage, revision: created.revision + 1, updatedAt: now() };
-				nextWaitingOn = mergeWaitingKeys(nextWaitingOn, external);
-				if (external.some((k) => !externalDepState.has(k.toLowerCase()))) needGraphReload = true;
-			} else {
-				items[entry.node.key] = reconcileItem(
-					created,
-					split.inTree.length > 0
-						? { kind: "waiting", waitingOn: split.inTree }
-						: { kind: "assessed", assessment: { kind: "needs_implementation", pr: null, reason: "尚未创建对应 PR" } },
-					activePolicy,
-					now(),
-				);
-			}
+			items[entry.node.key] = created;
+			nextState = recordWaits(nextState, declaredWaits(nextGraph, [entry.node], []));
+			const held = applyHolds({ ...nextState, items }, closedKeys(), new Set(inflight.keys()), now()).items[entry.node.key] ?? created;
+			items[entry.node.key] =
+				held.stage.kind === "pending_deps" && held.stage.waitingOn.length === 0
+					? reconcileItem(created, { kind: "needs_implementation", pr: null, reason: "尚未创建对应 PR" }, activePolicy, now())
+					: held;
 		}
-		nextState = { ...nextState, items, waitingOn: nextWaitingOn };
+		nextState = { ...nextState, items };
 		const unmerged = unsettledItems(nextState);
 		if (unmerged.length > 0) {
 			nextState = {
@@ -1644,7 +1496,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 		state = unpublished.state;
 		await persist(state);
 		await emit("daemon_started", `root=${rootKey} pid=${process.pid}`);
-		if (!options.once) await syncPoolEntry([], "add");
+		if (!options.once) await registerInPool();
 		for (const { targetKey, reason } of unpublished.blocked) await emit("seat_unpublished", reason, targetKey);
 		let lastRecordedTransitStage = state.transit.stage.kind;
 
@@ -1881,7 +1733,6 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 				});
 				const enqueued = enqueuedRes.ok;
 				pendingUpstreamFiledCount += 1;
-				if (role !== "lead") await syncPoolEntry([newKey], "add");
 				await triggerLauncherPoolTick();
 				filedUpstreamByKey.set(dedupKey, {
 					issueKey: newKey,
@@ -1890,9 +1741,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 				});
 				const prevPending = pendingUpstreamByTarget.get(seatTargetKey) ?? [];
 				pendingUpstreamByTarget.set(seatTargetKey, mergeWaitingKeys(prevPending, [newKey]));
-				externalDepState.set(newKey.toLowerCase(), "OPEN");
-				openExternalKeys.add(newKey);
-				closedExternalKeys.delete(newKey);
+				readings.set(newKey.toLowerCase(), { state: "OPEN", at: now() });
 				await emit("upstream_issue_filed", newKey, seatTargetKey, {
 					url: created.issue.url,
 					title: created.issue.title,
@@ -1913,81 +1762,62 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 				};
 			};
 
-		const waitUpstreamFor =
+		const closesCycle = async (added: readonly PlannedWait[]): Promise<readonly string[] | null> => {
+			const current = withPendingOrders();
+			const snapshot = await loadPoolSnapshot(options.dataDir);
+			const without = withoutPairs(current, added);
+			const known = new Set(sight(without, snapshot).cycles.map((cycle) => cycle.join(" ")));
+			const { cycles } = sight(applyOrder(without, { sequence: null, waits: added, drop: [] }), snapshot);
+			return cycles.find((cycle) => !known.has(cycle.join(" "))) ?? null;
+		};
+
+		const admitUpstream =
 			(g: TallyGraph) =>
 			async (input: {
+				readonly waiter: string;
 				readonly issues: readonly Ref[];
-				readonly reason: string;
-				readonly resources?: readonly string[];
-			}): Promise<Result<WaitUpstreamCallbackResult, string>> => {
-				const normalizedExtraRes = normalizeResources(input.resources ?? []);
-				if (!normalizedExtraRes.ok) return normalizedExtraRes;
+				readonly resources: readonly string[];
+			}): Promise<Result<readonly ResolvedUpstreamIssue[], string>> => {
 				const currentGraph = graph ?? g;
-				const inTreeLower = new Set<string>([
-					currentGraph.rootKey.toLowerCase(),
-					...currentGraph.nodes.map((n) => n.key.toLowerCase()),
-					...(currentGraph.integrationNode !== null ? [currentGraph.integrationNode.key.toLowerCase()] : []),
-				]);
-				for (const depRef of input.issues) {
-					const key = refKey(depRef);
-					if (inTreeLower.has(key.toLowerCase())) {
-						return {
-							ok: false,
-							error: `Issue ${key} belongs to the current tree; use tally_file_issue or wait for in-tree items instead`,
-						};
-					}
+				const inTreeLower = new Set([...inTreeKeySet(currentGraph)].map((key) => key.toLowerCase()));
+				const inTree = input.issues.map(refKey).find((key) => inTreeLower.has(key.toLowerCase()));
+				if (inTree !== undefined) {
+					return {
+						ok: false,
+						error: `Issue ${inTree} belongs to the current tree; use tally_file_issue or wait for in-tree items instead`,
+					};
 				}
 				const resolvedList: ResolvedUpstreamIssue[] = [];
-				const validated: {
-					readonly depRef: Ref;
-					readonly key: string;
-					readonly issue: IssueData;
-					readonly directDeps: readonly string[];
-				}[] = [];
-				const seenResolved = new Set<string>();
 				for (const depRef of input.issues) {
 					const resolved = await resolveUpstreamIssueToRoot(depRef, currentGraph, inTreeLower, contract.getIssue);
 					if (!resolved.ok) return resolved;
+					const { requestedKey, resolvedKey } = resolved.value;
+					const dependsOn = upstreamDependencies(resolved.value);
+					for (const key of [requestedKey, resolvedKey]) upstreams.set(key.toLowerCase(), { root: resolvedKey, dependsOn });
 					resolvedList.push(resolved.value);
-					const lower = resolved.value.resolvedKey.toLowerCase();
-					const rootDeps = extractIssueDependsOnKeys(resolved.value.issue);
-					const requestedDeps =
-						resolved.value.requestedIssue !== undefined && resolved.value.requestedIssue !== resolved.value.issue
-							? extractIssueDependsOnKeys(resolved.value.requestedIssue)
-							: [];
-					const combinedDeps = mergeWaitingKeys(rootDeps, requestedDeps);
-					if (!seenResolved.has(lower)) {
-						seenResolved.add(lower);
-						validated.push({
-							depRef: resolved.value.resolvedRef,
-							key: resolved.value.resolvedKey,
-							issue: resolved.value.issue,
-							directDeps: combinedDeps,
-						});
-					}
 				}
-				const poolForCycle = await loadPoolState(options.dataDir, now).catch(() => null);
-				const poolEntries = poolForCycle?.ok ? poolForCycle.value.entries : [];
-				for (const { key, directDeps } of validated) {
-					const cycle = findUpstreamDependencyCycle(currentGraph.rootKey, inTreeLower, key, directDeps, poolEntries);
-					if (cycle !== null) {
-						return {
-							ok: false,
-							error: `Circular upstream dependency detected: ${cycle.join(" -> ")}; refusing to wait on ${key}`,
-						};
-					}
-				}
+				const cycle = await closesCycle(
+					resolvedList.map(({ resolvedKey }) => ({
+						issue: input.waiter,
+						on: resolvedKey,
+						root: resolvedKey,
+						step: "implement",
+						note: "",
+						at: now(),
+					})),
+				);
+				if (cycle !== null) return { ok: false, error: `Circular upstream dependency detected: ${cycle.join(" -> ")}; refusing to wait` };
 				for (const item of resolvedList) {
 					if (item.resolvedToRoot !== null) {
-						resolvedUpstreamByRawKey.set(item.requestedKey.toLowerCase(), item.resolvedToRoot);
 						await emit("upstream_resolved_to_root", `${item.requestedKey} -> ${item.resolvedToRoot}`, undefined, {
 							requested: item.requestedKey,
 							resolvedToRoot: item.resolvedToRoot,
 						});
 					}
 				}
+				const roots = new Map(resolvedList.map((item) => [item.resolvedKey.toLowerCase(), item]));
 				let promotedAny = false;
-				for (const { depRef, key, issue } of validated) {
+				for (const { resolvedRef: depRef, resolvedKey: key, issue } of roots.values()) {
 					if (!hasGhcLabel(issue.labels) || issue.parent !== null) continue;
 					const isTreeRoot = isRootText(issue.body);
 					let promoted = false;
@@ -2033,7 +1863,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 						...(existingEntry?.resources ?? []),
 						...(depMeta?.resources ?? []),
 						...depRepoDefaults,
-						...normalizedExtraRes.value,
+						...input.resources,
 					]);
 					if (!combinedResources.ok) return combinedResources;
 					const mergedResources = combinedResources.value.length > 0 ? combinedResources.value : undefined;
@@ -2055,7 +1885,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 						...(existingEntry === undefined ? { launch: depLaunch, cliLaunch: EMPTY_LAUNCH } : {}),
 						now,
 					});
-					if (!enqueuedRes.ok && normalizedExtraRes.value.length > 0) {
+					if (!enqueuedRes.ok && input.resources.length > 0) {
 						return { ok: false, error: enqueuedRes.error };
 					}
 					promotedAny = true;
@@ -2068,67 +1898,146 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 				if (promotedAny) {
 					await triggerLauncherPoolTick();
 				}
+				return { ok: true, value: resolvedList };
+			};
+
+		const waitUpstreamFor =
+			(targetKey: string, g: TallyGraph) =>
+			async (input: {
+				readonly issues: readonly Ref[];
+				readonly reason: string;
+				readonly resources?: readonly string[];
+			}): Promise<Result<WaitUpstreamCallbackResult, string>> => {
+				const resources = normalizeResources(input.resources ?? []);
+				if (!resources.ok) return resources;
+				const admitted = await admitUpstream(g)({ waiter: targetKey, issues: input.issues, resources: resources.value });
+				if (!admitted.ok) return admitted;
+				const roots = new Map(admitted.value.map((item) => [item.resolvedKey.toLowerCase(), item.resolvedRef]));
 				return {
 					ok: true,
 					value: {
-						responseJson: formatWaitUpstreamResponse(
-							resolvedList,
-							normalizedExtraRes.value.length > 0 ? normalizedExtraRes.value : undefined,
-						),
-						resolvedIssues: validated.map((v) => v.depRef),
+						responseJson: formatWaitUpstreamResponse(admitted.value, resources.value.length > 0 ? resources.value : undefined),
+						resolvedIssues: [...roots.values()],
 					},
 				};
 			};
 
-		const directFor =
+		const reportOrder = async (s: AgendaState): Promise<{ readonly seen: OrderSight; readonly waits: readonly WaitReport[] }> => {
+			const seen = sight(s, await loadPoolSnapshot(options.dataDir));
+			return { seen, waits: reportWaits(s, seen, closedKeys(), readings) };
+		};
+
+		const orderFor =
 			(g: TallyGraph) =>
-			async ({ target, instruction, waitFor, takeOverClaim }: DirectInput): Promise<Result<string, string>> => {
-				const problems = openProblems(state);
-				const problem = problems.find((p) => p.targetKey.toLowerCase() === target.toLowerCase());
-				if (problem === undefined) {
-					return {
-						ok: false,
-						error: `${target} is not an open problem. Open problems: ${problems.map((p) => p.targetKey).join(", ") || "none"}`,
-					};
-				}
-				const { targetKey } = problem;
-				if (takeOverClaim) {
-					if (targetKey !== graphKey(rootKey) || state.heldBy === undefined) {
-						return { ok: false, error: `take_over_claim applies only to ${graphKey(rootKey)} while somebody else holds the claim` };
+			async (input: OrderInput): Promise<Result<string, string>> => {
+				const currentGraph = graph ?? g;
+				const current = withPendingOrders();
+				const treeKeys = new Map([...inTreeKeySet(currentGraph)].map((key) => [key.toLowerCase(), key]));
+				const at = now();
+				const sequence: string[] = [];
+				for (const issue of input.sequence ?? []) {
+					const key = treeKeys.get(refKey(issue).toLowerCase());
+					if (key === undefined || current.items[key] === undefined) {
+						return { ok: false, error: `sequence: ${refKey(issue)} is not a deliverable issue of this tree` };
 					}
-					try {
-						const outcome = await contract.takeOverClaim(options.rootRef, claimHolder, state.heldBy.id);
-						if (outcome.kind !== "acquired") {
+					sequence.push(key);
+				}
+				const waits: PlannedWait[] = [];
+				for (const entry of input.waits) {
+					const issue = treeKeys.get(refKey(entry.issue).toLowerCase());
+					if (issue === undefined) return { ok: false, error: `${refKey(entry.issue)} is not an issue of this tree` };
+					const step = entry.fromStep;
+					const early = step === "implement" || step === "merge";
+					const waiting = current.items[issue];
+					if (early && issue !== rootKey && (waiting === undefined || isSettled(waiting))) {
+						return {
+							ok: false,
+							error: `${issue} ${waiting === undefined ? "is the integration issue and starts at evidence" : "is already merged into the transit branch"}; use from_step evidence or land`,
+						};
+					}
+					for (const waited of entry.waitsFor) {
+						const on = refKey(waited);
+						const inTree = treeKeys.get(on.toLowerCase());
+						if (inTree !== undefined) {
+							const prerequisite = current.items[inTree];
+							if (prerequisite === undefined || inTree === issue) {
+								return { ok: false, error: `${issue} cannot wait for ${on}: name another deliverable issue of this tree` };
+							}
+							if (isSettled(prerequisite)) return { ok: false, error: `${on} is already merged into the transit branch` };
+							if (!early)
+								return { ok: false, error: `Every issue of this tree is merged before ${step}; ${issue} need not wait for ${on} there` };
+							waits.push({ issue, on: inTree, root: rootKey, step, note: entry.note, at });
+							continue;
+						}
+						const known = waitsOf(current).find((wait) => wait.issue === issue && wait.on.toLowerCase() === on.toLowerCase());
+						if (known === undefined) {
+							const admitted = await admitUpstream(g)({ waiter: issue, issues: [waited], resources: [] });
+							if (!admitted.ok) return admitted;
+						}
+						const root = known?.root ?? upstreams.get(on.toLowerCase())?.root ?? on;
+						waits.push({ issue, on: known?.on ?? on, root, step, note: entry.note, at });
+					}
+				}
+				const drop: { readonly issue: string; readonly on: string }[] = [];
+				for (const entry of input.drop) {
+					for (const on of entry.waitsFor.map(refKey)) {
+						const known = waitsOf(current).find(
+							(wait) => wait.issue.toLowerCase() === refKey(entry.issue).toLowerCase() && wait.on.toLowerCase() === on.toLowerCase(),
+						);
+						if (known === undefined) return { ok: false, error: `${refKey(entry.issue)} does not wait for ${on}` };
+						if (known.sources.some((source) => source.kind === "issue")) {
 							return {
 								ok: false,
-								error: `The claim changed and was not taken over: ${outcome.claim === null ? "it was released; decide the target without take_over_claim" : describeClaim(outcome.claim)}`,
+								error: `${known.issue} waits for ${known.on} because its issue body says so; remove the Depends on line there if it is not a real prerequisite, or move the wait to a later step`,
 							};
 						}
-						await emit("claim_taken_over", `${describeClaim(outcome.claim)}；原持有者：${state.heldBy.holder}`, rootKey);
-					} catch (error) {
-						return { ok: false, error: message(error) };
+						drop.push({ issue: known.issue, on: known.on });
 					}
 				}
-				let waitingOn: readonly string[] | null = null;
-				let acceptedWaits: readonly string[] | null = null;
-				let supersededWaits: readonly string[] | null = null;
-				if (waitFor.length > 0) {
-					if (state.items[targetKey] === undefined && (targetKey !== state.transit.key || state.transit.stage.kind === "done")) {
-						return { ok: false, error: `${targetKey} cannot wait for other issues; decide it without wait_for` };
-					}
-					const accepted = await waitUpstreamFor(g)({ issues: waitFor, reason: instruction });
-					if (!accepted.ok) return accepted;
-					waitingOn = accepted.value.resolvedIssues.map(refKey);
-					const rawWaitKeys = waitFor.map(refKey);
-					acceptedWaits = mergeWaitingKeys(waitingOn, rawWaitKeys);
-					const resolvedLower = new Set(waitingOn.map((k) => k.toLowerCase()));
-					supersededWaits = rawWaitKeys.filter((k) => !resolvedLower.has(k.toLowerCase()));
+				const cycle = await closesCycle(waits);
+				if (cycle !== null) {
+					return { ok: false, error: `This order closes a dependency cycle: ${cycle.join(" -> ")}; nothing was changed` };
 				}
-				pendingDirections.push({ targetKey, instruction, waitingOn, acceptedWaits, supersededWaits });
+				pendingOrders.push({ sequence: input.sequence === null ? null : sequence, waits, drop });
 				triggerWake();
-				await emit("lead_directed", instruction, targetKey, { problem: problem.reason, waitingOn: waitingOn ?? [] });
-				return { ok: true, value: JSON.stringify({ ok: true, target: targetKey, waitingOn: waitingOn ?? [] }) };
+				const next = withPendingOrders();
+				const order = await reportOrder(next);
+				await emit("lead_ordered", describeWaits(order.waits), next.lead.key, { sequence: next.order.sequence });
+				return { ok: true, value: JSON.stringify({ ok: true, sequence: next.order.sequence, waits: order.waits }) };
 			};
+
+		const decideProblem = async ({ target, instruction, takeOverClaim }: DirectInput): Promise<Result<string, string>> => {
+			const problems = openProblems(state);
+			const problem = problems.find((p) => p.targetKey.toLowerCase() === target.toLowerCase());
+			if (problem === undefined) {
+				return {
+					ok: false,
+					error: `${target} is not an open problem. Open problems: ${problems.map((p) => p.targetKey).join(", ") || "none"}`,
+				};
+			}
+			const { targetKey } = problem;
+			if (takeOverClaim) {
+				if (targetKey !== graphKey(rootKey) || state.heldBy === undefined) {
+					return { ok: false, error: `take_over_claim applies only to ${graphKey(rootKey)} while somebody else holds the claim` };
+				}
+				try {
+					const outcome = await contract.takeOverClaim(options.rootRef, claimHolder, state.heldBy.id);
+					if (outcome.kind !== "acquired") {
+						return {
+							ok: false,
+							error: `The claim changed and was not taken over: ${outcome.claim === null ? "it was released; decide the target without take_over_claim" : describeClaim(outcome.claim)}`,
+						};
+					}
+					await emit("claim_taken_over", `${describeClaim(outcome.claim)}；原持有者：${state.heldBy.holder}`, rootKey);
+				} catch (error) {
+					return { ok: false, error: message(error) };
+				}
+			}
+			pendingDirections.push({ targetKey, instruction });
+			triggerWake();
+			await emit("lead_directed", instruction, targetKey, { problem: problem.reason });
+			return { ok: true, value: JSON.stringify({ ok: true, target: targetKey }) };
+		};
 
 		const acquireResourceFor =
 			(seatTargetKey: string, g: TallyGraph) =>
@@ -2338,6 +2247,12 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 				const template = await loadPromptTemplate(role, seatPolicy.routing.promptsDir);
 				const primaryRepo = rootCodeRepoOf(g);
 				const eventsPath = eventsFilePath(options.dataDir, agendaId);
+				seenNotices.clear();
+				const handled = new Set<string>();
+				const showNotices = (current: AgendaState): AgendaState["order"]["notices"] => {
+					for (const { id } of current.order.notices) seenNotices.add(id);
+					return current.order.notices;
+				};
 				return {
 					ok: true,
 					value: {
@@ -2353,8 +2268,12 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 						repos: rootEffectiveLaunch.repos,
 						env: rootEffectiveLaunch.env,
 						heldResources: seatHeldResources,
-						brief: (worktree) =>
-							renderTemplate(template, {
+						brief: async (worktree) => {
+							const current = withPendingOrders();
+							const { waits } = await reportOrder(current);
+							return renderTemplate(template, {
+								notices: describeNotices(rootKey, showNotices(current), waits),
+								order: describeWaits(waits),
 								rootKey: g.rootKey,
 								rootUrl: `https://github.com/${repoKey(g.root.repo)}/issues/${g.root.number}`,
 								transitBranch: g.transitBranch,
@@ -2365,13 +2284,34 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 								items: describeTree(state),
 								decisions: describeDecisions(state),
 								rootBody: g.rootBody ?? "",
-							}),
-						seatContext: async () =>
-							JSON.stringify({
+							});
+						},
+						seatContext: async () => {
+							const current = withPendingOrders();
+							const { seen, waits } = await reportOrder(current);
+							const rank = rankOf(seen, rootKey);
+							return JSON.stringify({
 								role,
 								rootKey: g.rootKey,
 								transitBranch: g.transitBranch,
 								problems: openProblems(state),
+								notices: describeNotices(rootKey, showNotices(current), waits),
+								order: {
+									sequence: current.order.sequence,
+									waits,
+									treesWaitingForThisTree: rank.blocks,
+									longestChainBehindThisTree: rank.path,
+									urgent: rank.urgent,
+								},
+								otherTrees: seen.snapshot.entries
+									.filter((entry) => entry.rootKey.toLowerCase() !== rootKey.toLowerCase())
+									.map(({ rootKey: root, status, lastReason }) => ({
+										root,
+										status,
+										reason: lastReason,
+										transit: seen.snapshot.stateFor(root)?.transit.stage.kind ?? null,
+										issues: Object.keys(seen.snapshot.stateFor(root)?.items ?? {}),
+									})),
 								items: Object.values(state.items).map(({ key, stage, prUrl, lastError, guidance }) => ({
 									key,
 									stage,
@@ -2380,19 +2320,30 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 									guidance,
 								})),
 								transit: { key: state.transit.key, stage: state.transit.stage, lastError: state.transit.lastError },
-								waitingOn: state.waitingOn,
 								decisions: state.lead.decisions,
 								resources: state.resources,
 								heldResources: [...currentlyHeldResourceNames],
 								workspace: rootEffectiveLaunch.workspace,
 								eventsPath,
-							}),
-						onDirect: directFor(g),
+							});
+						},
+						onDirect: async (input) => {
+							const directed = await decideProblem(input);
+							if (directed.ok && input.target.toLowerCase() === orderKey(rootKey).toLowerCase()) handled.add(orderKey(rootKey));
+							return directed;
+						},
+						onOrder: orderFor(g),
 						submitRefusal: () => {
-							const undecided = openProblems(state).filter((p) => !pendingDirections.some((d) => d.targetKey === p.targetKey));
-							return undecided.length === 0
-								? null
-								: `These problems are still undecided; call tally_direct for each: ${undecided.map((p) => `${p.targetKey} (${p.reason})`).join("; ")}`;
+							const undecided = openProblems(state).filter(
+								(p) => !handled.has(p.targetKey) && !pendingDirections.some((d) => d.targetKey === p.targetKey),
+							);
+							if (undecided.length === 0) {
+								const unseen = state.order.notices.filter((notice) => !seenNotices.has(notice.id));
+								return unseen.length === 0
+									? null
+									: `${unseen.length} new notice(s) arrived; call tally_seat to read them, then submit again`;
+							}
+							return `These problems are still undecided; call tally_direct for each: ${undecided.map((p) => `${p.targetKey} (${p.reason})`).join("; ")}`;
 						},
 						onFileIssue: fileIssueFor(targetKey, role, primaryRepo, g.isTree ? g.plannedRepos : [primaryRepo], g.root, g),
 						onFileUpstreamIssue: fileUpstreamIssueFor(targetKey, role, primaryRepo, g),
@@ -2493,7 +2444,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 				const seatPolicy = policyWithLaunch(basePolicy, seatLaunch);
 				const harness = takeover ? leadHarness : harnessForRole(seatPolicy, role);
 				const template = await loadPromptTemplate(role, seatPolicy.routing.promptsDir);
-				const context = withGuidance(transit.lastError === null ? reason : `${reason}\n\n上一轮：${transit.lastError}`, transit.guidance);
+				const context = `${withGuidance(transit.lastError === null ? reason : `${reason}\n\n上一轮：${transit.lastError}`, transit.guidance)}${describeSeatWaits(s, targetKey, closedKeys())}`;
 				const rootUrl = `https://github.com/${repoKey(g.root.repo)}/issues/${g.root.number}`;
 
 				if (role === "conflict_fix") {
@@ -2567,7 +2518,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 							onFileUpstreamIssue: fileUpstreamIssueFor(targetKey, role, resolving.repo, g),
 							onVerdict: refuse("Conflict resolution seat cannot submit review verdicts"),
 							onRecordEvidence: refuse("Conflict resolution seat does not record evidence"),
-							onWaitUpstream: waitUpstreamFor(g),
+							onWaitUpstream: waitUpstreamFor(targetKey, g),
 							onAcquireResource: acquireResourceFor(targetKey, g),
 						},
 					};
@@ -2624,7 +2575,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 							onFileUpstreamIssue: fileUpstreamIssueFor(targetKey, role, failingRepo, g),
 							onVerdict: refuse("CI fix seat cannot submit review verdicts"),
 							onRecordEvidence: refuse("CI fix seat does not record evidence"),
-							onWaitUpstream: waitUpstreamFor(g),
+							onWaitUpstream: waitUpstreamFor(targetKey, g),
 							onAcquireResource: acquireResourceFor(targetKey, g),
 						},
 					};
@@ -2694,7 +2645,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 							role === "acceptance"
 								? recordEvidenceOn(recordIssue.ref, seatLaunch.env)
 								: refuse("Environment preparation seat does not record evidence; the acceptance seat does"),
-						onWaitUpstream: waitUpstreamFor(g),
+						onWaitUpstream: waitUpstreamFor(targetKey, g),
 						onAcquireResource: acquireResourceFor(targetKey, g),
 					},
 				};
@@ -2808,7 +2759,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 							stage: item.stage.kind,
 							prSummary: item.prRef !== null ? `${prKey} (${prUrl})` : "none yet",
 							issueBody: mat.body,
-							context: `${withGuidance(context, item.guidance)}${formatMaterialized(mat.materialized, mat.warning)}`,
+							context: `${withGuidance(context, item.guidance)}${describeSeatWaits(state, targetKey, closedKeys())}${formatMaterialized(mat.materialized, mat.warning)}`,
 							worktree,
 						});
 					},
@@ -2859,7 +2810,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 					onFileUpstreamIssue: fileUpstreamIssueFor(targetKey, role, spec.codeRepo, g),
 					onVerdict: refuse("Deliver seat cannot submit review verdicts"),
 					onRecordEvidence: refuse("Deliver seat does not record evidence; evidence is collected on the transit branch"),
-					onWaitUpstream: waitUpstreamFor(g),
+					onWaitUpstream: waitUpstreamFor(targetKey, g),
 					onAcquireResource: acquireResourceFor(targetKey, g),
 				},
 			};
@@ -3281,15 +3232,11 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 			if (result.kind !== "seat_finished") return result;
 			const filedUpstream = pendingUpstreamByTarget.get(result.targetKey) ?? [];
 			pendingUpstreamByTarget.delete(result.targetKey);
+			if (result.role === "lead" && result.result.kind === "handed_off") {
+				return { ...result, result: { ...result.result, seenNotices: [...seenNotices] } };
+			}
 			if (result.result.kind === "waiting_external_deps") {
-				const normalizedWaiting = result.result.waitingOn.map((k) => resolvedUpstreamByRawKey.get(k.toLowerCase()) ?? k);
-				return {
-					...result,
-					result: {
-						...result.result,
-						waitingOn: mergeWaitingKeys(normalizedWaiting, filedUpstream),
-					},
-				};
+				return { ...result, result: { ...result.result, waitingOn: mergeWaitingKeys(result.result.waitingOn, filedUpstream) } };
 			}
 			if (filedUpstream.length > 0 && result.result.kind === "handed_off") {
 				return {
@@ -3305,6 +3252,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 
 		const handleStopOrPause = async (): Promise<Result<DaemonResult, string>> => {
 			const isPause = stopMode === "pause";
+			state = pendingOrders.splice(0).reduce(applyOrder, state);
 			await options.seatHost.cancelAll(isPause ? "" : "daemon received stop signal");
 			state = applyPendingPrOpens(state);
 			for (const direction of pendingDirections.splice(0)) state = applyDirection(state, direction, now());
@@ -3338,14 +3286,22 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 			isBootSync: boolean,
 		): AgendaState => {
 			const prevItemKeys = new Set(Object.keys(prevState.items));
-			let next = healResolvedExternalWaits(syncGraph(prevState, loadedGraph, now()), closedExternalKeys, now());
+			const treeKeys = new Set([...inTreeKeySet(loadedGraph)].map((key) => key.toLowerCase()));
+			let next = declareWaits(
+				syncGraph(prevState, loadedGraph, now()),
+				declaredWaits(loadedGraph, loadedGraph.nodes, loadedGraph.rootDependsOn ?? []),
+				treeKeys,
+			);
+			if (prevItemKeys.size === 0 && itemNodes(loadedGraph).filter((node) => node.state === "OPEN").length > 1) {
+				next = askForOrder(next, now());
+			}
 			const syncedItems = { ...next.items };
 			for (const node of itemNodes(loadedGraph)) {
 				const item = syncedItems[node.key];
 				if (item === undefined) continue;
 				const isNew = !prevItemKeys.has(node.key);
 				if (node.state === "CLOSED" && (loadedGraph.rootState === "CLOSED" || item.stage.kind === "merged_to_transit")) {
-					syncedItems[node.key] = reconcileItem(item, { kind: "assessed", assessment: { kind: "closed" } }, activePolicy, now());
+					syncedItems[node.key] = reconcileItem(item, { kind: "closed" }, activePolicy, now());
 					dirtyItems.delete(node.key);
 					continue;
 				}
@@ -3404,6 +3360,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 		for (;;) {
 			wakeup = Promise.withResolvers<void>();
 			if (stopMode !== "none") return await handleStopOrPause();
+			state = pendingOrders.splice(0).reduce(applyOrder, state);
 			for (const direction of pendingDirections.splice(0)) {
 				state = applyDirection(state, direction, now());
 				readFailures.delete(direction.targetKey);
@@ -3450,9 +3407,6 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 							claimErrors.push(`中转根由他人持有，需要核实持有者是否仍在工作：${describeClaim(outcome.claim)}`);
 						}
 						if (outcome.kind === "changed") throw new Error(`claim on ${rootKey} changed while acquiring it`);
-					}
-					if (claimErrors.length === 0 && loadedGraph.lintErrors.length === 0 && loadedGraph.rootState !== "CLOSED") {
-						await resolveExternalDeps(loadedGraph, state, tickCache);
 					}
 					let rootMetaResources: readonly string[] = [];
 					let parsedRootMetaValue: IssueConductorMeta | null = null;
@@ -3560,7 +3514,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 						activePolicy,
 						isBootSync,
 					);
-					if (learnedResources && !options.once) await syncPoolEntry([], "add");
+					if (learnedResources && !options.once) await registerInPool();
 				} catch (error) {
 					unreadable += 1;
 					if (await recordGitHubError(error, "graph_error")) rateLimitHitThisTick = true;
@@ -3639,13 +3593,10 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 											[result.targetKey]: reconcileItem(
 												item,
 												{
-													kind: "assessed",
-													assessment: {
-														kind: "merged_to_transit",
-														mergeCommit: result.landed.mergeCommit,
-														prNumber: result.landed.prNumber,
-														mergedAt: new Date(now()).toISOString(),
-													},
+													kind: "merged_to_transit",
+													mergeCommit: result.landed.mergeCommit,
+													prNumber: result.landed.prNumber,
+													mergedAt: new Date(now()).toISOString(),
 												},
 												activePolicy,
 												now(),
@@ -3731,9 +3682,6 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 					tickCache = createTickCache();
 					try {
 						const loadedGraph = await contract.loadGraph(options.rootRef, tickCache);
-						if (loadedGraph.lintErrors.length === 0 && loadedGraph.rootState !== "CLOSED") {
-							await resolveExternalDeps(loadedGraph, s, tickCache);
-						}
 						graph = loadedGraph;
 						needGraphReload = false;
 						graphUnverified = false;
@@ -3880,57 +3828,31 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 					}
 				}
 
-				const inTreeKeys = inTreeKeySet(graph);
-				const rootExternalWaiting =
-					s.graphErrors.length === 0 && graph.rootState !== "CLOSED"
-						? normalizeExternalKeys(externalOpenDepsForRefs(graph.rootDependsOn ?? [], inTreeKeys, closedExternalKeys))
-						: [];
-				const items = { ...s.items };
-				let nextWaitingOn = normalizeExternalKeys(s.waitingOn);
-				for (const node of itemNodes(graph)) {
-					const item = items[node.key];
-					if (item === undefined) continue;
-					if (item.stage.kind === "done" || item.stage.kind === "merged_to_transit" || node.state === "CLOSED") continue;
-					if (rootExternalWaiting.length > 0) {
-						if (item.stage.kind !== "blocked" && item.stage.kind !== "waiting_external_deps") {
-							const stage: ItemStage = {
-								kind: "waiting_external_deps",
-								waitingOn: rootExternalWaiting,
-								reason: `等待外部前置 issue 关闭：${rootExternalWaiting.join(", ")}`,
-							};
-							items[node.key] = { ...item, stage, revision: item.revision + 1, updatedAt: now() };
-						}
-						if (item.stage.kind !== "blocked") {
-							nextWaitingOn = mergeWaitingKeys(nextWaitingOn, rootExternalWaiting);
-						}
-						dirtyItems.delete(node.key);
-						continue;
-					}
-					const split = partitionDependencies(node, items, inTreeKeys, closedExternalKeys);
-					const external = normalizeExternalKeys(split.external);
-					if (external.length > 0) {
-						if (item.stage.kind !== "blocked" && item.stage.kind !== "waiting_external_deps") {
-							const stage: ItemStage = {
-								kind: "waiting_external_deps",
-								waitingOn: external,
-								reason: `等待外部前置 issue 关闭：${external.join(", ")}`,
-							};
-							items[node.key] = { ...item, stage, revision: item.revision + 1, updatedAt: now() };
-						}
-						if (item.stage.kind !== "blocked") {
-							nextWaitingOn = mergeWaitingKeys(nextWaitingOn, external);
-						}
-						dirtyItems.delete(node.key);
-					} else if (split.inTree.length > 0) {
-						items[node.key] = reconcileItem(item, { kind: "waiting", waitingOn: split.inTree }, activePolicy, now());
-						dirtyItems.delete(node.key);
-					} else if (item.stage.kind === "pending_deps") {
-						dirtyItems.add(node.key);
+				const activeGraph = graph;
+				const gated = activeGraph.rootState !== "CLOSED" && s.graphErrors.length === 0;
+				if (gated && !rateLimitHitThisTick) {
+					try {
+						s = await reviewOrder(s, activeGraph, tickCache);
+					} catch (error) {
+						unreadable += 1;
+						if (await recordGitHubError(error, "assess_error")) rateLimitHitThisTick = true;
 					}
 				}
+				const heldNow = (current: AgendaState): AgendaState => {
+					if (!gated) return current;
+					const closedNodes = activeGraph.nodes.filter((node) => node.state === "CLOSED").map((node) => node.key);
+					return applyHolds(current, closedKeys(), new Set([...inflight.keys(), ...closedNodes]), now());
+				};
+				s = heldNow(s);
+				for (const { key, stage } of Object.values(s.items)) {
+					if (stage.kind === "waiting_external_deps" || (stage.kind === "pending_deps" && stage.waitingOn.length > 0))
+						dirtyItems.delete(key);
+					else if (stage.kind === "pending_deps") dirtyItems.add(key);
+				}
+				const items = { ...s.items };
 
 				if (s.graphErrors.length === 0 && !rateLimitHitThisTick) {
-					const toAssess = itemNodes(graph).filter((n) => dirtyItems.has(n.key) && items[n.key]?.stage.kind !== "waiting_external_deps");
+					const toAssess = itemNodes(graph).filter((n) => dirtyItems.has(n.key));
 					if (toAssess.length > 0) {
 						tickCache ??= createTickCache();
 						for (const node of toAssess) {
@@ -3942,7 +3864,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 							}
 							try {
 								const assessment = await contract.assessItem(node, item.prRef, tickCache);
-								items[node.key] = reconcileItem(item, { kind: "assessed", assessment }, activePolicy, now());
+								items[node.key] = reconcileItem(item, assessment, activePolicy, now());
 								dirtyItems.delete(node.key);
 							} catch (error) {
 								unreadable += 1;
@@ -3952,30 +3874,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 					}
 				}
 
-				s = { ...s, items, waitingOn: nextWaitingOn };
-
-				if (rootExternalWaiting.length > 0 && s.transit.stage.kind !== "done") {
-					if (s.transit.stage.kind !== "blocked" && s.transit.stage.kind !== "waiting_external_deps") {
-						s = {
-							...s,
-							waitingOn: mergeWaitingKeys(s.waitingOn, rootExternalWaiting),
-							transit: {
-								...s.transit,
-								stage: {
-									kind: "waiting_external_deps",
-									waitingOn: rootExternalWaiting,
-									reason: `等待外部前置 issue 关闭：${rootExternalWaiting.join(", ")}`,
-								},
-								revision: s.transit.revision + 1,
-								updatedAt: now(),
-							},
-						};
-					} else if (s.transit.stage.kind !== "blocked") {
-						s = { ...s, waitingOn: mergeWaitingKeys(s.waitingOn, rootExternalWaiting) };
-					}
-					waitingQueuePrs = [];
-					dirtyTransit = false;
-				}
+				s = heldNow({ ...s, items });
 
 				const unmerged = unsettledItems(s);
 				if (unmerged.length > 0) {
@@ -3986,48 +3885,10 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 					unchangedWaitingCiPolls = 0;
 					dirtyTransit = false;
 				} else if (s.graphErrors.length === 0) {
-					const integrationExternal =
-						graph.integrationNode !== null && graph.integrationNode.state !== "CLOSED"
-							? normalizeExternalKeys(partitionDependencies(graph.integrationNode, s.items, inTreeKeys, closedExternalKeys).external)
-							: [];
-					const inTreeLower = new Set<string>([...inTreeKeys].map((k) => k.toLowerCase()));
-					const stateExternal = normalizeExternalKeys(s.waitingOn).filter((k) => !inTreeLower.has(k.toLowerCase()) && !isExternalClosed(k));
-					const transitExternal = mergeWaitingKeys(integrationExternal, stateExternal);
-					if (transitExternal.length > 0 && graph.rootState !== "CLOSED" && s.transit.stage.kind !== "done") {
-						if (s.transit.stage.kind !== "blocked" && s.transit.stage.kind !== "waiting_external_deps") {
-							s = {
-								...s,
-								waitingOn: mergeWaitingKeys(s.waitingOn, transitExternal),
-								transit: {
-									...s.transit,
-									stage: {
-										kind: "waiting_external_deps",
-										waitingOn: transitExternal,
-										reason: `等待外部前置 issue 关闭：${transitExternal.join(", ")}`,
-									},
-									revision: s.transit.revision + 1,
-									updatedAt: now(),
-								},
-							};
-						} else if (s.transit.stage.kind === "waiting_external_deps") {
-							const mergedStageWaiting = mergeWaitingKeys(s.transit.stage.waitingOn, transitExternal);
-							s = {
-								...s,
-								waitingOn: mergeWaitingKeys(s.waitingOn, transitExternal),
-								transit:
-									mergedStageWaiting.length === s.transit.stage.waitingOn.length
-										? s.transit
-										: {
-												...s.transit,
-												stage: { ...s.transit.stage, waitingOn: mergedStageWaiting },
-												revision: s.transit.revision + 1,
-												updatedAt: now(),
-											},
-							};
-						}
-						waitingQueuePrs = [];
-						dirtyTransit = false;
-					} else if (s.transit.stage.kind === "waiting_external_deps") {
+					if (s.transit.stage.kind === "waiting_items") {
+						s = heldNow({ ...s, transit: reconcileTransit(s.transit, { kind: "waiting_items", unmerged: [] }, activePolicy, now()) });
+					}
+					if (s.transit.stage.kind === "waiting_external_deps") {
 						waitingQueuePrs = [];
 						dirtyTransit = false;
 					} else {
@@ -4087,6 +3948,13 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 							} catch (error) {
 								unreadable += 1;
 								if (await recordGitHubError(error, "assess_error", s.transit.key)) rateLimitHitThisTick = true;
+							}
+							const assessed = s;
+							s = heldNow(assessed);
+							if (s.transit !== assessed.transit) {
+								waitingQueuePrs = [];
+								queueAcquisitionStep = null;
+								if (!options.once) await releaseHeldTransitLocks(s, graph);
 							}
 						}
 					}
@@ -4155,15 +4023,11 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 					unreadable > 0 || results.length > 0 || pendingFiledNodes.length > 0 || pendingPrOpens.length > 0 || pendingDirections.length > 0;
 				if (!unsettled && !options.once) {
 					if (status === "waiting_external_deps") {
-						const stranded = await strandedWait(s, graph);
-						if (stranded === "closed_meanwhile") {
+						const closedBefore = closedKeys().size;
+						await readPrerequisites(s, await loadPoolSnapshot(options.dataDir), "all").catch(() => {});
+						if (closedKeys().size > closedBefore) {
 							status = "running";
-							reloadGraphNextTick = true;
 							triggerWake();
-						} else if (stranded !== null) {
-							const waitingOn = s.waitingOn.filter((key) => key !== stranded.waitKey);
-							s = { ...blockTarget(s, stranded.targetKey, stranded.reason, now()), waitingOn };
-							status = "running";
 						}
 					} else if (status === "idle") {
 						s = blockTarget(s, s.transit.key, "没有任何可执行的步骤，也没有正在等待的对象", now());
@@ -4274,17 +4138,13 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 					state = s;
 					if (!options.once) {
 						await releaseHeldTransitLocks(s, graph);
-						const waits = [...Object.values(s.items), s.transit].flatMap((t) =>
-							t.stage.kind === "waiting_external_deps" ? t.stage.waitingOn : [],
-						);
-						await syncPoolEntry(mergeWaitingKeys(s.waitingOn, waits), "replace");
 					}
 					await persist(s);
 					await emit(
 						"daemon_waiting_external_deps",
-						`agenda ${rootKey} waiting on external dependencies: ${s.waitingOn.join(", ")}`,
+						`agenda ${rootKey} waiting on external dependencies: ${parkedOn(s).join(", ")}`,
 						undefined,
-						{ waitingOn: s.waitingOn },
+						{ waitingOn: parkedOn(s) },
 					);
 					exitedWaitingExternalDeps = !options.once;
 					return { ok: true, value: { state: s, exitCode: 0 } };
@@ -4538,7 +4398,12 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 					const sleepMs = Math.min(baseSleepMs, remainingWaitStallMs);
 					const winner = await Promise.race([wakeup.promise.then(() => "wake" as const), Bun.sleep(sleepMs).then(() => "timer" as const)]);
 					wokeFromExternalTimer = winner === "timer";
-				} else if (graph !== null && inflight.has(state.transit.key) && evidencePrOf(graph, state.transit) !== null) {
+				} else if (
+					graph !== null &&
+					(openPrerequisites(state, closedKeys()).length > 0 ||
+						state.order.cycles.length > 0 ||
+						(inflight.has(state.transit.key) && evidencePrOf(graph, state.transit) !== null))
+				) {
 					const winner = await Promise.race([
 						wakeup.promise.then(() => "wake" as const),
 						Bun.sleep(activePolicy.recomputeIntervalSeconds * 1000).then(() => "timer" as const),

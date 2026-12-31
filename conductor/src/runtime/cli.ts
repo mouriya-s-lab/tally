@@ -19,6 +19,7 @@ import {
 } from "../../../skills/gh-contract/src/contract/index.ts";
 import { applyMetaToLaunch, launchToCliArgs, mergeAgendaLaunch, parseIssueConductorMeta } from "../domain/issue-meta.ts";
 import { forgetConversations, lastProgressAt, openProblems, pauseAgenda, retryAgenda, stopAgenda } from "../domain/machine.ts";
+import { externalWaits, parkedOn } from "../domain/order.ts";
 import { normalizeResources, validateResourceScopesAcrossPool } from "../domain/resources.ts";
 import { type AgendaLaunch, type AgendaState, type ConductorPolicy, EMPTY_LAUNCH, type HarnessSpec, type Result } from "../domain/types.ts";
 import { HARNESS_FORMS, parseHarnessSpec } from "../harness/index.ts";
@@ -775,8 +776,8 @@ async function main(): Promise<number> {
 				let waitingOnText = "";
 				if (a.status === "waiting_external_deps") {
 					const loadedState = await loadAgendaState(config.dataDir, a.agendaId);
-					if (loadedState.ok && loadedState.value !== null && loadedState.value.waitingOn.length > 0) {
-						waitingOnText = `\twaitingOn=${loadedState.value.waitingOn.join(",")}`;
+					if (loadedState.ok && loadedState.value !== null) {
+						waitingOnText = `\twaitingOn=${parkedOn(loadedState.value).join(",")}`;
 					}
 				}
 				const metricsText = [
@@ -838,8 +839,8 @@ async function main(): Promise<number> {
 			process.stdout.write(
 				`${state.rootKey} (${state.status}) daemon=${holder !== null ? `pid:${holder.pid}` : "stopped"}${driftTag ? ` ${driftTag}` : ""} lastProgress=${new Date(progressAt).toISOString()}${state.launch.workspace ? ` workspace=${state.launch.workspace}` : ""}\n`,
 			);
-			if (state.waitingOn.length > 0) {
-				process.stdout.write(`  waitingOn: ${state.waitingOn.join(", ")}\n`);
+			for (const { issue, on, step } of externalWaits(state)) {
+				process.stdout.write(`  order: ${issue} waits for ${on} from ${step}\n`);
 			}
 			if (state.heldBy !== undefined) {
 				process.stdout.write(`  held by: ${state.heldBy.holder} (waiting since ${new Date(state.heldBy.since).toISOString()})\n`);
@@ -1233,6 +1234,7 @@ async function main(): Promise<number> {
 							...(summary !== undefined && summary.resourceHeldSince !== null
 								? [`resourceHeldSince=${new Date(summary.resourceHeldSince).toISOString()}`]
 								: []),
+							...(e.overtaken > 0 ? [`overtaken=${e.overtaken}`] : []),
 							...(e.lastReason !== null ? [`reason=${e.lastReason}`] : []),
 						];
 						process.stdout.write(`${parts.join("\t")}\n`);

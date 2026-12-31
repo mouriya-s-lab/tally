@@ -8,6 +8,7 @@ import {
 	type TransitAssessment,
 } from "../../../skills/gh-contract/src/contract/index.ts";
 import { harnessOf } from "../harness/index.ts";
+import { currentStep, dropNotices, EMPTY_ORDER, inSequence, isSettled, recordWaits, reopenWaits } from "./order.ts";
 import { parseResourceSpec } from "./resources.ts";
 import { addStuck, clearStuck, leadTakesOver, STUCK_BEFORE_TAKEOVER, stepOf, stuckCount, takeoverFailed } from "./takeover.ts";
 import {
@@ -113,6 +114,10 @@ export function graphKey(rootKey: string): string {
 	return `graph:${rootKey}`;
 }
 
+export function orderKey(rootKey: string): string {
+	return `order:${rootKey}`;
+}
+
 export function newLead(rootKey: string): LeadRecord {
 	return {
 		key: leadKey(rootKey),
@@ -123,7 +128,6 @@ export function newLead(rootKey: string): LeadRecord {
 		retryAt: null,
 		lastError: null,
 		decisions: [],
-		acceptedWaits: [],
 	};
 }
 
@@ -150,7 +154,7 @@ export function initPendingAgenda(
 		pausedAt: null,
 		pausedForResource: null,
 		graphErrors: [],
-		waitingOn: [],
+		order: EMPTY_ORDER,
 		items: {},
 		transit: newTransit(rootKey, now),
 		lead: newLead(rootKey),
@@ -282,52 +286,10 @@ export function syncGraph(state: AgendaState, graph: TallyGraph, now: Millis): A
 	return { ...state, rootKey: graph.rootKey, graphErrors: graph.lintErrors, items };
 }
 
-function isSettled(item: ItemRecord): boolean {
-	return item.stage.kind === "done" || item.stage.kind === "merged_to_transit";
-}
-
 export function unsettledItems(state: AgendaState): readonly string[] {
 	return Object.values(state.items)
 		.filter((i) => !isSettled(i))
 		.map((i) => i.key);
-}
-
-export type DependencySplit = {
-	readonly inTree: readonly string[];
-	readonly external: readonly string[];
-};
-
-export function partitionDependencies(
-	spec: TallyNodeSpec,
-	items: Readonly<Record<string, ItemRecord>>,
-	inTreeKeys: ReadonlySet<string>,
-	closedExternalKeys: ReadonlySet<string> = new Set(),
-): DependencySplit {
-	const inTree: string[] = [];
-	const external: string[] = [];
-	const seen = new Set<string>();
-	for (const dep of spec.dependsOn) {
-		const key = refKey(dep);
-		if (seen.has(key)) continue;
-		seen.add(key);
-		if (inTreeKeys.has(key)) {
-			const target = items[key];
-			if (target !== undefined && !isSettled(target)) inTree.push(key);
-		} else if (!closedExternalKeys.has(key)) {
-			external.push(key);
-		}
-	}
-	return { inTree, external };
-}
-
-export function unsatisfiedDependencies(
-	spec: TallyNodeSpec,
-	items: Readonly<Record<string, ItemRecord>>,
-	closedExternalKeys: ReadonlySet<string> = new Set(),
-	inTreeKeys?: ReadonlySet<string>,
-): readonly string[] {
-	const split = partitionDependencies(spec, items, inTreeKeys ?? new Set(Object.keys(items)), closedExternalKeys);
-	return [...split.inTree, ...split.external];
 }
 
 function isItemAction(stage: ItemStage): boolean {
@@ -412,21 +374,12 @@ function withItemStage(item: ItemRecord, stage: ItemStage, now: Millis): ItemRec
 	return sameJson(item.stage, stage) ? item : { ...item, stage, revision: item.revision + 1, updatedAt: now };
 }
 
-export type ItemInput =
-	{ readonly kind: "waiting"; readonly waitingOn: readonly string[] } | { readonly kind: "assessed"; readonly assessment: ItemAssessment };
-
-export function reconcileItem(item: ItemRecord, input: ItemInput, policy: ConductorPolicy, now: Millis): ItemRecord {
-	if (input.kind === "waiting") {
-		return item.stage.kind === "blocked" || item.stage.kind === "waiting_external_deps"
-			? item
-			: withItemStage(item, { kind: "pending_deps", waitingOn: input.waitingOn }, now);
-	}
-	const assessment = input.assessment;
+export function reconcileItem(item: ItemRecord, assessment: ItemAssessment, policy: ConductorPolicy, now: Millis): ItemRecord {
 	if (assessment.kind === "closed") return withItemStage(item, { kind: "done" }, now);
 	if (assessment.kind === "merged_to_transit") {
 		return withItemStage(item, { kind: "merged_to_transit", mergeCommit: assessment.mergeCommit, prNumber: assessment.prNumber }, now);
 	}
-	if (item.stage.kind === "blocked" || item.stage.kind === "waiting_external_deps") return item;
+	if (item.stage.kind === "blocked") return item;
 
 	const pr = assessment.pr;
 	const head = pr?.headRefOid ?? null;
@@ -610,7 +563,7 @@ export function reconcileTransit(
 	options?: ReconcileTransitOptions,
 ): TransitRecord {
 	if (assessment.kind === "closed") return withTransitStage(rec, { kind: "done" }, now);
-	if (rec.stage.kind === "blocked" || rec.stage.kind === "waiting_external_deps") return rec;
+	if (rec.stage.kind === "blocked") return rec;
 
 	let { ciFixCycles, lastFailedHead, evidenceReviewCycles, lastEvidenceFailVerdict } = rec;
 	let conflictHeadsByPr = rec.conflictHeadsByPr ?? {};
@@ -875,6 +828,10 @@ export function openProblems(state: AgendaState): readonly Problem[] {
 	if (state.graphErrors.length > 0 && stage.kind !== "done") {
 		out.push({ targetKey: graphKey(state.rootKey), reason: state.graphErrors.join("；") });
 	}
+	if (state.order.cycles.length > 0 && stage.kind !== "done") {
+		const cycles = state.order.cycles.map((cycle) => cycle.join(" -> ")).join("；");
+		out.push({ targetKey: orderKey(state.rootKey), reason: `依赖成环，谁都无法先完成：${cycles}` });
+	}
 	for (const item of Object.values(state.items)) {
 		if (item.stage.kind === "blocked") out.push({ targetKey: item.key, reason: item.stage.reason });
 	}
@@ -889,7 +846,8 @@ const LEAD_DECISIONS_KEPT = 40;
 
 function leadRoundMark(state: AgendaState, problems: readonly Problem[]): string {
 	const heads = Object.values(state.items).map((item) => `${item.key}@${isSettled(item) ? "settled" : (item.prHead ?? "-")}`);
-	return [heads.join(","), state.transit.openPrHeads ?? "-", problems.map((p) => p.targetKey).join(",")].join("|");
+	const open = [...problems.map((p) => p.targetKey), ...state.order.notices.map((notice) => notice.id)];
+	return [heads.join(","), state.transit.openPrHeads ?? "-", open.join(",")].join("|");
 }
 
 function endLeadRound(state: AgendaState, mark: string, error: string | null, now: Millis): AgendaState {
@@ -911,32 +869,18 @@ function endLeadRound(state: AgendaState, mark: string, error: string | null, no
 export type LeadDirection = {
 	readonly targetKey: string;
 	readonly instruction: string;
-	readonly waitingOn: readonly string[] | null;
-	readonly acceptedWaits?: readonly string[] | null;
-	readonly supersededWaits?: readonly string[] | null;
 };
 
 export function applyDirection(state: AgendaState, direction: LeadDirection, now: Millis): AgendaState {
-	const { targetKey, instruction, waitingOn } = direction;
-	const acceptedKeys = direction.acceptedWaits ?? waitingOn;
+	const { targetKey, instruction } = direction;
 	const problem = openProblems(state).find((p) => p.targetKey === targetKey)?.reason ?? "";
 	const lead: LeadRecord = {
 		...state.lead,
 		decisions: [...state.lead.decisions, { at: now, targetKey, problem, instruction }].slice(-LEAD_DECISIONS_KEPT),
-		acceptedWaits: acceptedKeys === null ? state.lead.acceptedWaits : mergeWaitingOn(state.lead.acceptedWaits, acceptedKeys),
 	};
 	const decided: AgendaState = { ...state, lead, updatedAt: now };
 	if (targetKey === graphKey(state.rootKey)) return { ...decided, graphErrors: [] };
-	if (waitingOn !== null) {
-		const supersededLower = new Set((direction.supersededWaits ?? []).map((k) => k.toLowerCase()));
-		const baseWaitingOn =
-			supersededLower.size === 0 ? state.waitingOn : state.waitingOn.filter((k) => !supersededLower.has(k.toLowerCase()));
-		const stage = { kind: "waiting_external_deps" as const, waitingOn, reason: instruction };
-		return updateTarget({ ...decided, waitingOn: mergeWaitingOn(baseWaitingOn, waitingOn) }, targetKey, {
-			item: (i) => ({ ...resetItem(i, now), stage, guidance: instruction, revision: i.revision + 1 }),
-			transit: (t) => ({ ...resetTransit(t, now), stage, guidance: instruction, revision: t.revision + 1 }),
-		});
-	}
+	if (targetKey === orderKey(state.rootKey)) return { ...decided, order: { ...state.order, cycles: [] } };
 	return updateTarget(decided, targetKey, {
 		item: (i) => ({ ...resetItem(i, now), guidance: instruction, revision: i.revision + 1 }),
 		transit: ({ unpublished: _, ...t }) =>
@@ -986,17 +930,6 @@ export function applyUnpublishedFolders(
 	return { state: next, blocked };
 }
 
-function mergeWaitingOn(a: readonly string[], b: readonly string[]): readonly string[] {
-	const out: string[] = [];
-	const seen = new Set<string>();
-	for (const key of [...a, ...b]) {
-		if (key === "" || seen.has(key)) continue;
-		seen.add(key);
-		out.push(key);
-	}
-	return out;
-}
-
 function withoutActiveSeat(activeSeats: Readonly<Record<string, ActiveSeat>>, seatId: string): Readonly<Record<string, ActiveSeat>> {
 	if (!(seatId in activeSeats)) return activeSeats;
 	const next: Record<string, ActiveSeat> = {};
@@ -1011,6 +944,7 @@ function applySeatResult(state: AgendaState, result: Extract<EffectResult, { rea
 	if (result.targetKey === state.lead.key) {
 		const spoken = recordConversation(state, result.targetKey, result.role, result.conversation);
 		if (seat.kind === "aborted") return { ...spoken, updatedAt: now };
+		if (seat.kind === "handed_off") return endLeadRound(dropNotices(spoken, seat.seenNotices ?? []), result.mark, null, now);
 		return endLeadRound(spoken, result.mark, "reason" in seat ? seat.reason : null, now);
 	}
 	const recorded = recordConversation({ ...state, updatedAt: now }, result.targetKey, result.role, result.conversation);
@@ -1018,10 +952,17 @@ function applySeatResult(state: AgendaState, result: Extract<EffectResult, { rea
 	const base = publishes ? markUnpublished(recorded, result.targetKey, null) : recorded;
 	switch (seat.kind) {
 		case "handed_off": {
-			const nextBase: AgendaState =
-				seat.filedUpstream !== undefined && seat.filedUpstream.length > 0
-					? { ...base, waitingOn: mergeWaitingOn(base.waitingOn, seat.filedUpstream) }
-					: base;
+			const nextBase = recordWaits(
+				base,
+				(seat.filedUpstream ?? []).map((on) => ({
+					issue: state.transit.key,
+					on,
+					root: on,
+					step: "evidence",
+					source: { kind: "seat", role: result.role, reason: `${result.targetKey} 的席位发现的上游缺陷` },
+					at: now,
+				})),
+			);
 			return updateTarget(recordRun(nextBase, result.targetKey, result.mark, null, now), result.targetKey, {
 				item: (i) => ({ ...i, prRef: seat.submittedPr ?? i.prRef, attempt: stepOf(i.stage) }),
 				transit: (t) => (result.role === "env_prep" ? environmentPrepared(t, result.mark) : { ...t, attempt: stepOf(t.stage) }),
@@ -1036,12 +977,19 @@ function applySeatResult(state: AgendaState, result: Extract<EffectResult, { rea
 			return blockFailedTakeover(recordStuck(rejected, result.targetKey, "env_prep", reason), result.targetKey, "env_prep", reason, now);
 		}
 		case "waiting_external_deps": {
-			const waitingOn = mergeWaitingOn([], seat.waitingOn);
-			const stage = { kind: "waiting_external_deps" as const, waitingOn, reason: seat.reason };
+			const waitingOn = [...new Set(seat.waitingOn)];
+			const step = currentStep(base, result.targetKey);
+			const stage = { kind: "waiting_external_deps" as const, waitingOn, reason: seat.reason, step };
+			const source = { kind: "seat", role: result.role, reason: seat.reason } as const;
 			return updateTarget(
 				{
-					...base,
-					waitingOn: mergeWaitingOn(base.waitingOn, waitingOn),
+					...recordWaits(
+						reopenWaits(
+							base,
+							waitingOn.map((on) => ({ issue: result.targetKey, on })),
+						),
+						waitingOn.map((on) => ({ issue: result.targetKey, on, root: on, step, source, at: now })),
+					),
 					activeSeats: withoutActiveSeat(base.activeSeats, result.seatId),
 				},
 				result.targetKey,
@@ -1108,151 +1056,6 @@ export function applyResult(state: AgendaState, result: EffectResult, now: Milli
 	}
 }
 
-export function parkAgendaForExternalDeps(state: AgendaState, waitingOn: readonly string[], reason: string, now: Millis): AgendaState {
-	const merged = mergeWaitingOn(state.waitingOn, waitingOn);
-	const waitStage = { kind: "waiting_external_deps" as const, waitingOn: merged, reason };
-	const items: Record<string, ItemRecord> = {};
-	for (const item of Object.values(state.items)) {
-		if (isSettled(item)) {
-			items[item.key] = item;
-			continue;
-		}
-		items[item.key] = withItemStage(item, waitStage, now);
-	}
-	const transit = state.transit.stage.kind === "done" ? state.transit : withTransitStage(state.transit, waitStage, now);
-	return {
-		...state,
-		status: "waiting_external_deps",
-		pausedAt: null,
-		pausedForResource: null,
-		waitingOn: merged,
-		items,
-		transit,
-		activeSeats: {},
-		updatedAt: now,
-	};
-}
-
-export function healResolvedExternalWaits(state: AgendaState, closedExternalKeys: ReadonlySet<string>, now: Millis): AgendaState {
-	if (closedExternalKeys.size === 0) return state;
-	const closedLower = new Set<string>([...closedExternalKeys].map((k) => k.toLowerCase()));
-	const isOpen = (key: string): boolean => !closedLower.has(key.toLowerCase());
-	let changed = false;
-
-	const nextWaitingOn = state.waitingOn.filter(isOpen);
-	if (nextWaitingOn.length !== state.waitingOn.length) changed = true;
-
-	const items: Record<string, ItemRecord> = {};
-	for (const item of Object.values(state.items)) {
-		if (item.stage.kind !== "waiting_external_deps") {
-			items[item.key] = item;
-			continue;
-		}
-		const remaining = item.stage.waitingOn.filter(isOpen);
-		if (remaining.length === 0) {
-			changed = true;
-			items[item.key] = {
-				...item,
-				stage: { kind: "pending_deps", waitingOn: [] },
-				runs: null,
-				lastError: null,
-				revision: item.revision + 1,
-				updatedAt: now,
-			};
-		} else if (remaining.length !== item.stage.waitingOn.length) {
-			changed = true;
-			items[item.key] = {
-				...item,
-				stage: { ...item.stage, waitingOn: remaining },
-				revision: item.revision + 1,
-				updatedAt: now,
-			};
-		} else {
-			items[item.key] = item;
-		}
-	}
-
-	let transit = state.transit;
-	if (transit.stage.kind === "waiting_external_deps") {
-		const remaining = transit.stage.waitingOn.filter(isOpen);
-		if (remaining.length === 0) {
-			changed = true;
-			const unmerged = Object.values(items)
-				.filter((i) => !isSettled(i))
-				.map((i) => i.key);
-			transit = {
-				...transit,
-				stage: { kind: "waiting_items", unmerged },
-				runs: null,
-				lastError: null,
-				revision: transit.revision + 1,
-				updatedAt: now,
-			};
-		} else if (remaining.length !== transit.stage.waitingOn.length) {
-			changed = true;
-			transit = {
-				...transit,
-				stage: { ...transit.stage, waitingOn: remaining },
-				revision: transit.revision + 1,
-				updatedAt: now,
-			};
-		}
-	}
-
-	if (!changed) return state;
-	return {
-		...state,
-		waitingOn: nextWaitingOn,
-		items,
-		transit,
-		updatedAt: now,
-	};
-}
-
-export function clearAgendaExternalWait(state: AgendaState, now: Millis): AgendaState {
-	const items: Record<string, ItemRecord> = {};
-	for (const item of Object.values(state.items)) {
-		if (item.stage.kind !== "waiting_external_deps") {
-			items[item.key] = item;
-			continue;
-		}
-		const nextStage: ItemStage = { kind: "pending_deps", waitingOn: [] };
-		items[item.key] = {
-			...item,
-			stage: nextStage,
-			runs: null,
-			lastError: null,
-			revision: sameJson(item.stage, nextStage) ? item.revision : item.revision + 1,
-			updatedAt: now,
-		};
-	}
-	const unmerged = Object.values(items)
-		.filter((i) => !isSettled(i))
-		.map((i) => i.key);
-	const waiting = state.transit.stage.kind === "waiting_external_deps";
-	const nextTransitStage: TransitStage = waiting ? { kind: "waiting_items", unmerged } : state.transit.stage;
-	const transit: TransitRecord = waiting
-		? {
-				...state.transit,
-				stage: nextTransitStage,
-				runs: null,
-				lastError: null,
-				revision: sameJson(state.transit.stage, nextTransitStage) ? state.transit.revision : state.transit.revision + 1,
-				updatedAt: now,
-			}
-		: state.transit;
-	return {
-		...state,
-		status: "running",
-		pausedAt: null,
-		pausedForResource: null,
-		waitingOn: [],
-		items,
-		transit,
-		updatedAt: now,
-	};
-}
-
 function resetItem(item: ItemRecord, now: Millis): ItemRecord {
 	const stuck = item.stage.kind === "blocked" || item.stage.kind === "waiting_external_deps";
 	return {
@@ -1298,10 +1101,10 @@ export function retryAgenda(state: AgendaState, now: Millis): AgendaState {
 		status: "running",
 		pausedAt: null,
 		pausedForResource: null,
-		waitingOn: [],
+		order: { ...state.order, told: {} },
 		items: Object.fromEntries(Object.entries(state.items).map(([key, item]) => [key, { ...resetItem(item, now), stuck: {} }])),
 		transit: { ...resetTransit(state.transit, now), stuck: {} },
-		lead: { ...state.lead, rounds: 0, roundMark: null, retryAt: null, lastError: null, acceptedWaits: [] },
+		lead: { ...state.lead, rounds: 0, roundMark: null, retryAt: null, lastError: null },
 		updatedAt: now,
 	};
 }
@@ -1316,13 +1119,16 @@ export function planEffects(
 	const executor = (record: ItemRecord | TransitRecord, role: SeatRole): { readonly takeover?: true } =>
 		leadTakesOver(record, role) ? { takeover: true } : {};
 	const problems = openProblems(state);
-	if (problems.length > 0 && state.lead.retryAt === null && !inflight.has(state.lead.key)) {
+	const { notices } = state.order;
+	if (problems.length + notices.length > 0 && state.lead.retryAt === null && !inflight.has(state.lead.key)) {
 		effects.push({
 			kind: "launch_seat",
 			targetKey: state.lead.key,
 			role: "lead",
 			revision: state.lead.revision,
-			reason: problems.map((p) => `${p.targetKey}：${p.reason}`).join("\n"),
+			reason: [...problems.map((p) => `${p.targetKey}：${p.reason}`), ...notices.map((notice) => `${notice.id}：${notice.kind}`)].join(
+				"\n",
+			),
 			mark: leadRoundMark(state, problems),
 		});
 	}
@@ -1333,8 +1139,9 @@ export function planEffects(
 	const seatsInUse = kinds.filter((k) => k === "launch_seat").length - (inflight.has(state.lead.key) ? 1 : 0);
 	let landBusy = kinds.some((k) => k === "land_pr" || k === "land_transit");
 	let seatSlots = Math.max(0, policy.maxConcurrentSeats - seatsInUse);
+	const ordered = inSequence(state);
 
-	for (const item of Object.values(state.items)) {
+	for (const item of ordered) {
 		const spec = nodes.get(item.key);
 		if (spec === undefined || busy.has(item.key) || item.prRef === null || item.stage.kind !== "landing" || landBusy) continue;
 		landBusy = true;
@@ -1418,7 +1225,7 @@ export function planEffects(
 		}
 	}
 
-	for (const item of Object.values(state.items)) {
+	for (const item of ordered) {
 		if (seatSlots <= 0) break;
 		if (busy.has(item.key) || !nodes.has(item.key)) continue;
 		const mark = stageMark(item.stage, item.prHead);
@@ -1557,6 +1364,7 @@ export function deriveAgendaStatus(
 	if (state.status === "stopped" || state.status === "paused") return state.status;
 	if (openProblems(state).length > 0) return "running";
 	if (Object.values(state.items).every(isSettled) && state.transit.stage.kind === "done") return "completed";
+	if (state.order.notices.length > 0) return "running";
 	if (inflight.size > 0 || Object.keys(state.activeSeats).length > 0) return "running";
 	if (planEffects(state, graph, policy, inflight).length > 0) return "running";
 	const waiting =
@@ -1565,7 +1373,6 @@ export function deriveAgendaStatus(
 		state.transit.stage.kind === "waiting_merge_queue";
 	if (waiting) return "running";
 	const waitingExternal =
-		state.waitingOn.length > 0 ||
 		Object.values(state.items).some((i) => i.stage.kind === "waiting_external_deps") ||
 		state.transit.stage.kind === "waiting_external_deps";
 	return waitingExternal ? "waiting_external_deps" : "idle";

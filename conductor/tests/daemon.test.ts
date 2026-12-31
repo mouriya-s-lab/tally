@@ -19,7 +19,8 @@ import {
 } from "../../skills/gh-contract/src/contract/index.ts";
 import { DEFAULT_POLICY } from "../src/domain/dsl.ts";
 import { parseIssueConductorMeta } from "../src/domain/issue-meta.ts";
-import { initAgenda, initPendingAgenda, parkAgendaForExternalDeps, pauseAgenda, retryAgenda } from "../src/domain/machine.ts";
+import { initAgenda, initPendingAgenda, pauseAgenda, retryAgenda } from "../src/domain/machine.ts";
+import { parkedOn } from "../src/domain/order.ts";
 import { validateResourceScopesAcrossPool } from "../src/domain/resources.ts";
 import { type ActiveSeat, type AgendaState, type ConductorPolicy, EMPTY_LAUNCH, type HarnessSpec } from "../src/domain/types.ts";
 import { createAgyStrategy } from "../src/harness/agy.ts";
@@ -46,6 +47,7 @@ import {
 } from "../src/runtime/store.ts";
 import type { FakeLogEntry, FakeScenario } from "./fake-omp.ts";
 import {
+	answersNotices,
 	check,
 	child,
 	contract,
@@ -54,6 +56,7 @@ import {
 	node,
 	ompConfigDir,
 	P1,
+	parked,
 	pauseAtProblem,
 	prSnap,
 	ref,
@@ -166,14 +169,16 @@ function rig(name: string, scenario: FakeScenario): Rig {
 				.map((line) => JSON.parse(line) as Readonly<Record<string, unknown>>);
 		},
 		seatHost(bin = ompBin, idleTimeoutMs = 30_000, agyRuntime?: Runtime) {
-			return createSeatHost({
-				dataDir,
-				worktrees,
-				gateway,
-				idleTimeoutMs,
-				harnesses: { ...withOmp(bin), ...(agyRuntime !== undefined ? { agy: createAgyStrategy({ runtime: agyRuntime }) } : {}) },
-				abortGraceMs: 500,
-			});
+			return answersNotices(
+				createSeatHost({
+					dataDir,
+					worktrees,
+					gateway,
+					idleTimeoutMs,
+					harnesses: { ...withOmp(bin), ...(agyRuntime !== undefined ? { agy: createAgyStrategy({ runtime: agyRuntime }) } : {}) },
+					abortGraceMs: 500,
+				}),
+			);
 		},
 	};
 }
@@ -1455,7 +1460,7 @@ describe("agenda daemon with real git, store, seat host and an omp rpc peer", ()
 		});
 		const result = await run(r, tree.root, port);
 		expect(result.state.status).toBe("completed");
-		expect(loadGraphCalls).toBe(1);
+		expect(loadGraphCalls).toBe(2);
 		expect(openedPrInputs).toEqual([{ issue: "acme/app#3", head: branch3, base: "tree/acme-app-1", title: "Deliver issue via ghc" }]);
 		expect(assessedKeys).toEqual(["acme/app#2", "acme/app#3", "acme/app#3", "acme/app#3"]);
 		const [deliver, review] = r.entries();
@@ -3365,8 +3370,8 @@ describe("seat supervision", () => {
 		);
 		expect(rootRes.exitCode).toBe(0);
 		expect(rootRes.state.status).toBe("waiting_external_deps");
-		expect(rootRes.state.waitingOn).toEqual(["acme/upstream#101"]);
-		expect(rootRes.state.transit.stage.kind).toBe("waiting_external_deps");
+		expect(parkedOn(rootRes.state)).toEqual(["acme/upstream#101"]);
+		expect(rootRes.state.transit.stage.kind).toBe("waiting_items");
 		expect(rootRes.state.items["acme/app#2"]?.stage.kind).toBe("waiting_external_deps");
 		expect(new Set(rootStateCalls)).toEqual(new Set(["acme/upstream#101"]));
 		expect(rootAssessItemCalls).toBe(0);
@@ -3376,7 +3381,7 @@ describe("seat supervision", () => {
 		expect(rootWaitEv?.data).toEqual({ waitingOn: ["acme/upstream#101"] });
 		const rootPersisted = await loadAgendaState(rRoot.dataDir, agendaIdForRef(rootTree.root));
 		expect(rootPersisted.ok && rootPersisted.value?.status).toBe("waiting_external_deps");
-		expect(rootPersisted.ok && rootPersisted.value?.waitingOn).toEqual(["acme/upstream#101"]);
+		expect(rootPersisted.ok && rootPersisted.value !== null && parkedOn(rootPersisted.value)).toEqual(["acme/upstream#101"]);
 
 		const rItem = rig("ext-dep-item-open", "submit");
 		const cBlocked = child(2, { dependsOn: [extItem] });
@@ -3407,7 +3412,7 @@ describe("seat supervision", () => {
 		);
 		expect(itemRes.exitCode).toBe(0);
 		expect(itemRes.state.status).toBe("waiting_external_deps");
-		expect(itemRes.state.waitingOn).toEqual(["acme/upstream#102"]);
+		expect(parkedOn(itemRes.state)).toEqual(["acme/upstream#102"]);
 		expect(itemRes.state.items[cBlocked.key]?.stage.kind).toBe("waiting_external_deps");
 		expect(itemRes.state.items[cFree.key]?.stage.kind).toBe("merged_to_transit");
 		expect(assessedItems).toEqual([cFree.key]);
@@ -3444,11 +3449,11 @@ describe("seat supervision", () => {
 		);
 		expect(intRes.exitCode).toBe(0);
 		expect(intRes.state.status).toBe("waiting_external_deps");
-		expect(intRes.state.waitingOn).toEqual(["acme/upstream#103"]);
+		expect(parkedOn(intRes.state)).toEqual(["acme/upstream#103"]);
 		expect(intRes.state.items[cDone.key]?.stage.kind).toBe("merged_to_transit");
 		expect(intRes.state.transit.stage.kind).toBe("waiting_external_deps");
 		expect(new Set(intStateCalls)).toEqual(new Set(["acme/upstream#103"]));
-		expect(intAssessTransitCalls).toBe(0);
+		expect(intAssessTransitCalls).toBe(1);
 		expect(beginLockCalls).toBe(0);
 		const intWaitEv = intRes.events.find((e) => e.kind === "daemon_waiting_external_deps");
 		expect(intWaitEv?.data).toEqual({ waitingOn: ["acme/upstream#103"] });
@@ -3591,11 +3596,12 @@ for await (const chunk of Bun.stdin.stream()) {
 		const result = await run(r, tree.root, port, r.seatHost(customOmp));
 		expect(result.exitCode).toBe(0);
 		expect(result.state.status).toBe("waiting_external_deps");
-		expect(result.state.waitingOn).toEqual(["acme/upstream#77"]);
+		expect(parkedOn(result.state)).toEqual(["acme/upstream#77"]);
 		expect(result.state.transit.stage).toEqual({
 			kind: "waiting_external_deps",
 			waitingOn: ["acme/upstream#77"],
-			reason: "open upstream bug",
+			reason: "从 evidence 开始等待前置 issue 关闭：acme/upstream#77；open upstream bug",
+			step: "evidence",
 		});
 		expect(released).toEqual(["acme/app#30"]);
 		const trace = JSON.parse(readFileSync(tracePath, "utf8")) as Array<{ id: string; isError: boolean; text: string }>;
@@ -3619,7 +3625,7 @@ for await (const chunk of Bun.stdin.stream()) {
 		expect(waitingIdx).toBeGreaterThan(releasedIdx);
 		const persisted = await loadAgendaState(r.dataDir, agendaIdForRef(tree.root));
 		expect(persisted.ok && persisted.value?.status).toBe("waiting_external_deps");
-		expect(persisted.ok && persisted.value?.waitingOn).toEqual(["acme/upstream#77"]);
+		expect(persisted.ok && persisted.value !== null && parkedOn(persisted.value)).toEqual(["acme/upstream#77"]);
 
 		const rDeliver = rig("wait-upstream-deliver", "submit");
 		const deliverTree = standaloneGraph(spec);
@@ -3639,11 +3645,12 @@ for await (const chunk of Bun.stdin.stream()) {
 		const deliverRes = await run(rDeliver, deliverTree.root, deliverPort, rDeliver.seatHost(customOmp));
 		expect(deliverRes.exitCode).toBe(0);
 		expect(deliverRes.state.status).toBe("waiting_external_deps");
-		expect(deliverRes.state.waitingOn).toEqual(["acme/upstream#77"]);
+		expect(parkedOn(deliverRes.state)).toEqual(["acme/upstream#77"]);
 		expect(deliverRes.state.items[spec.key]?.stage).toEqual({
 			kind: "waiting_external_deps",
 			waitingOn: ["acme/upstream#77"],
-			reason: "open upstream bug",
+			reason: "从 implement 开始等待前置 issue 关闭：acme/upstream#77；open upstream bug",
+			step: "implement",
 		});
 		expect(deliverRes.events.some((e) => e.kind === "daemon_waiting_external_deps")).toBe(true);
 	}, 60_000);
@@ -3973,11 +3980,12 @@ for await (const chunk of Bun.stdin.stream()) {
 		if (!deliverRun.ok) throw new Error(deliverRun.error);
 		expect(deliverRun.value.exitCode).toBe(0);
 		expect(deliverRun.value.state.status).toBe("waiting_external_deps");
-		expect(deliverRun.value.state.waitingOn).toEqual(["acme/other#22"]);
+		expect(parkedOn(deliverRun.value.state)).toEqual(["acme/other#22"]);
 		expect(deliverRun.value.state.items["acme/app#7"]?.stage).toEqual({
 			kind: "waiting_external_deps",
 			waitingOn: ["acme/other#22"],
-			reason: "waiting on upstream fix",
+			reason: "从 implement 开始等待前置 issue 关闭：acme/other#22；waiting on upstream fix",
+			step: "implement",
 		});
 		expect(childCalls).toBe(0);
 		expect(deliverGraph.repos).toEqual([repo]);
@@ -4020,7 +4028,6 @@ for await (const chunk of Bun.stdin.stream()) {
 		expect(upEntry?.launch.env).toEqual({ UPSTREAM_ONLY: "1" });
 		expect(upEntry?.cliLaunch).toEqual(EMPTY_LAUNCH);
 		expect(discEntry).toBeDefined();
-		expect(discEntry?.after).toEqual(["acme/other#22"]);
 		expect(discEntry?.resources).toEqual(["testbed:acceptance"]);
 
 		const rAcc = rig("e2e6-acceptance-submit-fallback", "submit");
@@ -4079,7 +4086,7 @@ for await (const chunk of Bun.stdin.stream()) {
 		const accRes = await run(rAcc, accGraph.root, accPort, rAcc.seatHost(accScript.bin));
 		expect(accRes.exitCode).toBe(0);
 		expect(accRes.state.status).toBe("waiting_external_deps");
-		expect(accRes.state.waitingOn).toEqual(["acme/other#99"]);
+		expect(parkedOn(accRes.state)).toEqual(["acme/other#99"]);
 		expect(accRes.state.transit.stage.kind).toBe("waiting_external_deps");
 		expect(accChildCalls).toBe(0);
 		expect(accAssessTransitCalls).toBe(1);
@@ -4095,7 +4102,6 @@ for await (const chunk of Bun.stdin.stream()) {
 		expect(accPool.ok).toBe(true);
 		if (!accPool.ok) throw new Error(accPool.error);
 		expect(accPool.value.entries.find((e) => e.rootKey === "acme/other#99")?.priority).toBe(true);
-		expect(accPool.value.entries.find((e) => e.rootKey === "acme/app#7")?.after).toEqual(["acme/other#99"]);
 	}, 60_000);
 
 	test("multi-repo planned tree enforces seat/planned repo boundaries across ci_fix, acceptance, and deliver seats", async () => {
@@ -4264,7 +4270,7 @@ for await (const chunk of Bun.stdin.stream()) {
 		const ciRes = await run(rCi, multiTree.root, ciPort, rCi.seatHost(ciScript.bin));
 		expect(ciRes.exitCode).toBe(0);
 		expect(ciRes.state.status).toBe("waiting_external_deps");
-		expect(ciRes.state.waitingOn).toEqual(["acme/third#55"]);
+		expect(parkedOn(ciRes.state)).toEqual(["acme/third#55"]);
 		expect(ciChildRepos).toEqual(["acme/lib"]);
 		const ciTrace = JSON.parse(readFileSync(ciScript.tracePath, "utf8")) as Array<{ id: string; isError: boolean; text: string }>;
 		expect(ciTrace.map((t) => ({ id: t.id, isError: t.isError }))).toEqual([
@@ -4377,7 +4383,7 @@ for await (const chunk of Bun.stdin.stream()) {
 		const delRes = await run(rDel, multiTree.root, delPort, rDel.seatHost(delScript.bin));
 		expect(delRes.exitCode).toBe(0);
 		expect(delRes.state.status).toBe("waiting_external_deps");
-		expect(delRes.state.waitingOn).toEqual(["acme/third#57"]);
+		expect(parkedOn(delRes.state)).toEqual(["acme/third#57"]);
 		expect(delChildCalls).toBe(0);
 		const delTrace = JSON.parse(readFileSync(delScript.tracePath, "utf8")) as Array<{ id: string; isError: boolean; text: string }>;
 		expect(delTrace.map((t) => ({ id: t.id, isError: t.isError }))).toEqual([
@@ -4391,7 +4397,7 @@ for await (const chunk of Bun.stdin.stream()) {
 		expect(delTrace[2]?.text).toContain("planned repositories");
 	}, 60_000);
 
-	test("standalone daemon restart self-heals persisted state.waitingOn when upstream issues close and resumes to completion", async () => {
+	test("standalone daemon restart releases a persisted wait once its upstream issues closed and resumes to completion", async () => {
 		const rTransit = rig("restart-heal-transit", "submit");
 		const gTransit = standaloneGraph(spec);
 		const agendaId = agendaIdForRef(spec.ref);
@@ -4406,7 +4412,7 @@ for await (const chunk of Bun.stdin.stream()) {
 				},
 			},
 		};
-		seeded = parkAgendaForExternalDeps(seeded, ["acme/other#22", "acme/other#23"], "waiting on two upstreams", 200);
+		seeded = parked(seeded, ["acme/other#22", "acme/other#23"], 200);
 		await saveAgendaState(rTransit.dataDir, seeded);
 
 		const closedUpstreams = new Set<string>(["acme/other#22"]);
@@ -4433,11 +4439,12 @@ for await (const chunk of Bun.stdin.stream()) {
 		expect(restart1.exitCode).toBe(0);
 		expect(restart1.state.status).toBe("waiting_external_deps");
 		expect(new Set(queried1)).toEqual(new Set(["acme/other#22", "acme/other#23"]));
-		expect(restart1.state.waitingOn).toEqual(["acme/other#23"]);
+		expect(parkedOn(restart1.state)).toEqual(["acme/other#23"]);
 		expect(restart1.state.transit.stage).toEqual({
 			kind: "waiting_external_deps",
 			waitingOn: ["acme/other#23"],
-			reason: "waiting on two upstreams",
+			reason: "从 implement 开始等待前置 issue 关闭：acme/other#23",
+			step: "implement",
 		});
 		expect(transitAssessed1).toBe(0);
 
@@ -4463,18 +4470,13 @@ for await (const chunk of Bun.stdin.stream()) {
 		);
 		expect(restart2.exitCode).toBe(0);
 		expect(restart2.state.status).toBe("completed");
-		expect(queried2).toEqual(["acme/other#23"]);
-		expect(restart2.state.waitingOn).toEqual([]);
+		expect(new Set(queried2)).toEqual(new Set(["acme/other#22", "acme/other#23"]));
+		expect(parkedOn(restart2.state)).toEqual([]);
 		expect(transitAssessed2).toBe(1);
 
 		const rItem = rig("restart-heal-item", "submit");
 		const gItem = standaloneGraph(spec);
-		const itemParked = parkAgendaForExternalDeps(
-			initAgenda(agendaIdForRef(spec.ref), gItem, 100),
-			["acme/other#30"],
-			"waiting on item dep",
-			200,
-		);
+		const itemParked = parked(initAgenda(agendaIdForRef(spec.ref), gItem, 100), ["acme/other#30"], 200);
 		await saveAgendaState(rItem.dataDir, itemParked);
 		const itemQueried: string[] = [];
 		const itemRes = await run(
@@ -4493,7 +4495,7 @@ for await (const chunk of Bun.stdin.stream()) {
 		expect(itemRes.exitCode).toBe(0);
 		expect(itemRes.state.status).toBe("completed");
 		expect(itemQueried).toEqual(["acme/other#30"]);
-		expect(itemRes.state.waitingOn).toEqual([]);
+		expect(parkedOn(itemRes.state)).toEqual([]);
 	}, 60_000);
 
 	test("tally_wait_upstream auto-promotes eligible open standalone managed issues to bug and enqueues with priority without inheriting discoverer resources", async () => {
@@ -4667,7 +4669,7 @@ for await (const chunk of Bun.stdin.stream()) {
 		expect(res.ok).toBe(true);
 		if (!res.ok) throw new Error(res.error);
 		expect(res.value.exitCode).toBe(0);
-		expect(events.filter((e) => e.kind === "problem_opened").map((e) => e.detail)).toEqual([expect.stringContaining("acme/unmanaged#91")]);
+		expect(events.filter((e) => e.kind === "lead_notice").map((e) => e.detail)).toEqual([expect.stringContaining("acme/unmanaged#91")]);
 		expect(promotedRefs).toEqual(["acme/other#88", "acme/other#89"]);
 		expect(
 			events
@@ -5519,7 +5521,7 @@ for await (const chunk of Bun.stdin.stream()) {
 		let reviewed = false;
 		const launched = new Map<string, () => void>();
 		const bothLaunched = Promise.withResolvers<void>();
-		const seatHost: SeatHost = {
+		const seatHost = answersNotices({
 			launch: async (req, onDone) => {
 				if (req.role === "deliver") holdersDuringPreparation.push(await holder());
 				const seat: ActiveSeat = {
@@ -5543,7 +5545,7 @@ for await (const chunk of Bun.stdin.stream()) {
 			discardAgenda: async () => ({ unpublished: [], failures: [] }),
 			cancelAll: async () => {},
 			dispose: async () => {},
-		};
+		});
 		const running = runAgendaDaemon({
 			rootRef: tree.root,
 			dataDir: r.dataDir,

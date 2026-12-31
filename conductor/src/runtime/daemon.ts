@@ -1059,10 +1059,11 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 
 	let saveChain = Promise.resolve();
 	const persist = (next: AgendaState): Promise<void> => {
-		saveChain = saveChain.then(async () => {
+		const save = saveChain.then(async () => {
 			if (!purging) await saveAgendaState(options.dataDir, next);
 		});
-		return saveChain;
+		saveChain = save.catch(() => {});
+		return save;
 	};
 
 	const emit = async (kind: string, detail: string, target?: string, data?: Readonly<Record<string, unknown>>): Promise<void> => {
@@ -1075,13 +1076,16 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 		};
 		options.onEvent?.(entry);
 		log(`[${entry.at}] ${kind}${target ? ` (${target})` : ""}: ${detail}`);
-		const write = saveChain.then(async () => {
-			if (!purging) {
-				await appendAgendaEvent(options.dataDir, agendaId, { kind, detail, ...(target ? { target } : {}), ...(data ? { data } : {}) });
-			}
+		saveChain = saveChain.then(async () => {
+			if (purging) return;
+			await appendAgendaEvent(options.dataDir, agendaId, {
+				kind,
+				detail,
+				...(target ? { target } : {}),
+				...(data ? { data } : {}),
+			}).catch((error) => log(`[${entry.at}] ${kind} was not written to events.jsonl: ${message(error)}`));
 		});
-		saveChain = write.catch(() => {});
-		await write;
+		await saveChain;
 	};
 	const reportStopFailures = async (failures: readonly string[], target?: string): Promise<void> => {
 		for (const failure of failures) await emit("harness_stop_failed", failure, target);

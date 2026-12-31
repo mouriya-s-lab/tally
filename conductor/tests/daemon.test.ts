@@ -440,6 +440,30 @@ describe("agenda daemon with real git, store, seat host and an omp rpc peer", ()
 		expect(trace).toEqual(["open 1 acme/app", "land transit pending=0"]);
 	}, 60_000);
 
+	test("an action whose finish event cannot be written still reports its result", async () => {
+		const r = rig("event-write-failure", "submit");
+		const tree = treeGraph([child(2)], null);
+		const events = join(agendaDir(r.dataDir, agendaIdForRef(tree.root)), "events.jsonl");
+		let landed = 0;
+		const port = contract({
+			loadGraph: async () => tree,
+			assessItem: async () => merged(r),
+			assessTransit: async (): Promise<TransitAssessment> =>
+				landed > 0 ? { kind: "closed" } : { kind: "ready_to_land", treePrs: [{ repo, pr: ref(30) }], repos: [repo] },
+			landTree: async () => {
+				landed += 1;
+				return { kind: "merged", landedPrs: [ref(30)] };
+			},
+		});
+		const result = await run(r, tree.root, port, r.seatHost(), (event) => {
+			if (event.kind !== "land_transit_done") return;
+			rmSync(events, { force: true });
+			mkdirSync(events);
+		});
+		expect(result.state.status).toBe("completed");
+		expect(landed).toBe(1);
+	}, 20_000);
+
 	test("land_transit passes enqueueOnly, emits transit_queued on queued outcome, waits in waiting_merge_queue, and completes", async () => {
 		const r = rig("transit-merge-queue", "submit");
 		const tree = treeGraph([child(2)], null);

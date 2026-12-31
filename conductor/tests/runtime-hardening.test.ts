@@ -39,6 +39,7 @@ import {
 	gateway,
 	issueData,
 	contract as makeContractPort,
+	noClaim,
 	pauseAtProblem,
 	prSnap,
 	saveArranged,
@@ -1751,6 +1752,7 @@ describe("workspace .tally/conductor.yml config, host-key rejection, and precede
 
 		const poolSpawnArgs: (readonly string[] | undefined)[] = [];
 		const poolTick = await reconcilePool({
+			clearClosedClaim: noClaim,
 			dataDir,
 			now: () => 20,
 			spawn: async (opts) => {

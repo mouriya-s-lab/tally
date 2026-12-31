@@ -186,10 +186,11 @@ export function stopAgenda(state: AgendaState, now: Millis): AgendaState {
 }
 
 export function forgetConversations(state: AgendaState): AgendaState {
+	const forget = <R extends ItemRecord | TransitRecord>({ takeover: _, ...rest }: R) => ({ ...rest, conversations: {} });
 	return {
 		...state,
-		items: Object.fromEntries(Object.entries(state.items).map(([key, item]) => [key, { ...item, conversations: {} }])),
-		transit: { ...state.transit, conversations: {} },
+		items: Object.fromEntries(Object.entries(state.items).map(([key, item]) => [key, forget(item)])),
+		transit: forget(state.transit),
 		lead: { ...state.lead, conversations: {} },
 	};
 }
@@ -747,8 +748,25 @@ function updateTarget(state: AgendaState, targetKey: string, update: TargetUpdat
 }
 
 export function seatConversation(seat: ActiveSeat, sessionId: string | null = seat.sessionId): SeatConversation | null {
-	if (sessionId === null || seat.takeover === true) return null;
+	if (sessionId === null) return null;
 	return { harness: seat.harness, sessionId, repo: seat.repo, folder: seat.folder, worktree: seat.worktree };
+}
+
+function recordTakeover(state: AgendaState, targetKey: string, role: SeatRole, conversation: SeatConversation | null): AgendaState {
+	if (conversation === null) return state;
+	const takeover = { role, conversation };
+	return updateTarget(state, targetKey, { item: (i) => ({ ...i, takeover }), transit: (t) => ({ ...t, takeover }) });
+}
+
+function endTakeover(state: AgendaState, targetKey: string): AgendaState {
+	return updateTarget(state, targetKey, { item: ({ takeover: _, ...i }) => i, transit: ({ takeover: _, ...t }) => t });
+}
+
+function recordEndedSeat(state: AgendaState, result: Extract<EffectResult, { readonly kind: "seat_finished" }>): AgendaState {
+	const { targetKey, role, conversation, takeover } = result;
+	if (takeover !== true) return recordConversation(state, targetKey, role, conversation);
+	const interrupted = result.result.kind === "displaced" || result.result.kind === "aborted";
+	return interrupted ? recordTakeover(state, targetKey, role, conversation) : endTakeover(state, targetKey);
 }
 
 function recordConversation(state: AgendaState, targetKey: string, role: SeatRole, conversation: SeatConversation | null): AgendaState {
@@ -764,7 +782,10 @@ function recordConversation(state: AgendaState, targetKey: string, role: SeatRol
 
 export function withActiveSeats(state: AgendaState, seats: ReadonlyMap<string, ActiveSeat>, now: Millis): AgendaState {
 	let next: AgendaState = { ...state, activeSeats: Object.fromEntries(seats), updatedAt: now };
-	for (const seat of seats.values()) next = recordConversation(next, seat.targetKey, seat.role, seatConversation(seat));
+	for (const seat of seats.values()) {
+		const record = seat.takeover === true ? recordTakeover : recordConversation;
+		next = record(next, seat.targetKey, seat.role, seatConversation(seat));
+	}
 	return next;
 }
 
@@ -880,7 +901,9 @@ export type UnpublishedFolder = { readonly targetKey: string; readonly folder: s
 
 export function continuesIn(state: AgendaState, targetKey: string, folder: string): boolean {
 	const target = state.items[targetKey] ?? state.transit;
-	return [target.conversations.deliver, target.conversations.conflict_fix].some((conversation) => conversation?.folder === folder);
+	return [target.conversations.deliver, target.conversations.conflict_fix, target.takeover?.conversation].some(
+		(conversation) => conversation?.folder === folder,
+	);
 }
 
 export function applyUnpublishedFolders(
@@ -918,7 +941,7 @@ function applySeatResult(state: AgendaState, result: Extract<EffectResult, { rea
 		if (seat.kind === "handed_off") return endLeadRound(dropNotices(spoken, seat.seenNotices ?? []), result.mark, null, now);
 		return endLeadRound(spoken, result.mark, "reason" in seat ? seat.reason : null, now);
 	}
-	const recorded = recordConversation({ ...state, updatedAt: now }, result.targetKey, result.role, result.conversation);
+	const recorded = recordEndedSeat({ ...state, updatedAt: now }, result);
 	const publishes = result.role === "deliver" || result.role === "conflict_fix";
 	const base = publishes ? markUnpublished(recorded, result.targetKey, null) : recorded;
 	switch (seat.kind) {

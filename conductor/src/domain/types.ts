@@ -28,6 +28,8 @@ export type SeatConversation = {
 
 export type SeatConversations = Readonly<Partial<Record<SeatRole, SeatConversation>>>;
 
+export type InterruptedTakeover = { readonly role: SeatRole; readonly conversation: SeatConversation };
+
 export type RoutingConfig = {
 	readonly defaultHarness: HarnessSpec;
 	readonly roleOverrides: Readonly<Partial<Record<SeatRole, HarnessSpec>>>;
@@ -176,6 +178,7 @@ export type ItemRecord = {
 	readonly runs: RunMark | null;
 	readonly lastError: string | null;
 	readonly conversations: SeatConversations;
+	readonly takeover?: InterruptedTakeover;
 	readonly updatedAt: Millis;
 };
 
@@ -204,6 +207,7 @@ export type TransitRecord = {
 	readonly runs: RunMark | null;
 	readonly lastError: string | null;
 	readonly conversations: SeatConversations;
+	readonly takeover?: InterruptedTakeover;
 	readonly updatedAt: Millis;
 };
 
@@ -364,6 +368,7 @@ export type EffectResult =
 			readonly mark: string;
 			readonly role: SeatRole;
 			readonly conversation: SeatConversation | null;
+			readonly takeover?: true;
 			readonly result: SeatResult;
 	  }
 	| {

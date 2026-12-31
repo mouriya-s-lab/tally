@@ -4,7 +4,7 @@ import type { ItemRecord, ItemStage, SeatRole, StepAttempt, StuckSteps, TransitR
 export const STUCK_BEFORE_TAKEOVER = 3;
 const STUCK_REASONS_KEPT = 5;
 
-type StepRecord = Pick<ItemRecord | TransitRecord, "stuck" | "unpublished">;
+type StepRecord = Pick<ItemRecord | TransitRecord, "stuck" | "unpublished" | "takeover">;
 
 export function stepOf(stage: ItemStage | TransitStage): StepAttempt | null {
 	switch (stage.kind) {
@@ -57,7 +57,8 @@ export function clearStuck(stuck: StuckSteps, roles: readonly SeatRole[]): Stuck
 }
 
 export function leadTakesOver(record: StepRecord, role: SeatRole): boolean {
-	return record.unpublished === undefined && stuckCount(record.stuck, role) >= STUCK_BEFORE_TAKEOVER;
+	const canContinue = record.unpublished === undefined || record.takeover?.role === role;
+	return canContinue && stuckCount(record.stuck, role) >= STUCK_BEFORE_TAKEOVER;
 }
 
 export function takeoverFailed(stuck: StuckSteps, role: SeatRole, reason: string): string {

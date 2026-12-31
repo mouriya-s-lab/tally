@@ -1042,15 +1042,21 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 		return state;
 	};
 
-	const wakeForQueuedOrder = async (): Promise<void> => {
-		if ((await queuedOrder()) !== null) triggerWake();
+	const wakeForQueuedOrder = (): void => {
+		void queuedOrder().then(
+			(queued) => {
+				if (queued !== null) triggerWake();
+			},
+			(error) => log(`pool.json was not read: ${message(error)}`),
+		);
 	};
 	const poolWatcher =
 		options.once === true
 			? null
 			: watch(options.dataDir, (_event, name) => {
-					if (name === "pool.json") void wakeForQueuedOrder().catch((error) => log(`pool.json was not read: ${message(error)}`));
+					if (name === "pool.json") wakeForQueuedOrder();
 				});
+	const poolTimer = options.once === true ? undefined : setInterval(wakeForQueuedOrder, basePolicy.recomputeIntervalSeconds * 1000);
 	poolWatcher?.on("error", (error) => log(`watching ${options.dataDir} failed: ${message(error)}`));
 
 	const reviewOrder = async (s: AgendaState, g: TallyGraph, cache?: TickCache): Promise<AgendaState> => {
@@ -2654,9 +2660,10 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 				stuck: record.stuck,
 				executorOf: (next) => (leadTakesOver(record, next) ? "the lead agent, in a new session" : "a separate seat"),
 			});
+			const interrupted = record.takeover?.role === role ? { [role]: record.takeover.conversation } : {};
 			return {
 				...request,
-				priorConversation: null,
+				priorConversation: continuableConversation(interrupted, role, request.harness, repoKey(worktreeSpec.repo)),
 				brief: async (worktree, companions) => `${await request.brief(worktree, companions)}\n\n${describeTakeover(takeover)}\n`,
 				seatContext: async () => JSON.stringify({ ...(JSON.parse(await request.seatContext()) as Record<string, unknown>), takeover }),
 			};
@@ -2756,7 +2763,8 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 						seatId: seat.seatId,
 						mark: effect.mark,
 						role: seat.role,
-						conversation: takeover ? null : seatConversation(seat, outcome.sessionId),
+						conversation: seatConversation(seat, outcome.sessionId),
+						...(takeover ? { takeover: true as const } : {}),
 						result: seatResult(outcome),
 					});
 				})
@@ -3667,7 +3675,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 					}
 				}
 				state = s;
-				if (results.length === 0 && !dirtyTransit && !inflight.has(s.transit.key)) landUnderway = false;
+				if (landAssessed || (results.length === 0 && !dirtyTransit && !inflight.has(s.transit.key))) landUnderway = false;
 				armLeadTimer(s.lead.retryAt);
 				const problems = openProblems(s);
 				for (const key of [...announcedProblems.keys()]) {
@@ -3849,6 +3857,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 		process.off("SIGINT", onStopSignal);
 		process.off("SIGTERM", onStopSignal);
 		poolWatcher?.close();
+		clearInterval(poolTimer);
 		armLeadTimer(null);
 		await options.seatHost.dispose().catch(() => {});
 		await saveChain.catch(() => {});

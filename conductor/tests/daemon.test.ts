@@ -1,5 +1,17 @@
 import { afterAll, describe, expect, setDefaultTimeout, test } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import {
+	chmodSync,
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	realpathSync,
+	renameSync,
+	rmSync,
+	symlinkSync,
+	writeFileSync,
+} from "node:fs";
 import { dirname, join } from "node:path";
 import type { AvailableInstallation, Event, Runtime, Session, SessionOptions } from "@botiverse/oar";
 import {
@@ -19,7 +31,7 @@ import {
 } from "../../skills/gh-contract/src/contract/index.ts";
 import { DEFAULT_POLICY } from "../src/domain/dsl.ts";
 import { initAgenda, initPendingAgenda, pauseAgenda, retryAgenda } from "../src/domain/machine.ts";
-import { parkedOn } from "../src/domain/order.ts";
+import { askForOrder, parkedOn } from "../src/domain/order.ts";
 import {
 	type ActiveSeat,
 	type AgendaState,
@@ -36,7 +48,7 @@ import type { TallyContractPort } from "../src/ports/tally-contract.ts";
 import { createWorktreeManager, type WorktreeManager } from "../src/ports/worktrees.ts";
 import { haltAgenda, resumeAgendas, spawnDetachedConductor } from "../src/runtime/cli.ts";
 import { runAgendaDaemon } from "../src/runtime/daemon.ts";
-import { enqueuePoolEntry, loadPoolState } from "../src/runtime/pool.ts";
+import { enqueuePoolEntry, loadPoolState, poolFilePath } from "../src/runtime/pool.ts";
 import {
 	type AgendaEvent,
 	agendaDir,
@@ -2161,6 +2173,21 @@ process.exit(res.ok ? res.value.exitCode : 1);
 		}
 		throw new Error(`waitFor timed out: ${label()}`);
 	}
+
+	test("a daemon runs in the data directory, and a relative --config still means the caller's directory", async () => {
+		const r = rig("daemon-cwd", "submit");
+		const seen = join(r.dir, "seen.json");
+		const cliEntry = join(r.dir, "report.ts");
+		writeFileSync(
+			cliEntry,
+			`await Bun.write(${JSON.stringify(seen)}, JSON.stringify({ cwd: process.cwd(), argv: process.argv.slice(2) }));`,
+		);
+		await spawnDetachedConductor({ reference: "acme/app#7", dataDir: r.dataDir, configPath: "relative/conductor.yml", cliEntry });
+		expect(JSON.parse(readFileSync(seen, "utf8"))).toEqual({
+			cwd: realpathSync(r.dataDir),
+			argv: ["run", "acme/app#7", "--config", join(process.cwd(), "relative/conductor.yml")],
+		});
+	});
 
 	test("graceful pause saves state machine progress and kills daemon + omp seat, then resume completes and permanently deletes tree record", async () => {
 		const r = rig("pause-resume-graceful", "stall_forever");
@@ -5063,78 +5090,88 @@ describe("issue DAG displacement and cross-tree order", () => {
 		expect(done.value.state.items[c.key]?.stage.kind).toBe("implementing");
 	}, 60_000);
 
-	test("a displaced issue resumes its previous conversation in the same folder once its prerequisite is merged", async () => {
-		const r = rig("displace-resume", "submit");
-		const a = child(2);
-		const b = child(3);
-		const tree = treeGraph([a, b], null);
-		const aFirst = Promise.withResolvers<void>();
-		const bLaunched = Promise.withResolvers<void>();
-		const aAgain = Promise.withResolvers<void>();
-		let aLaunches = 0;
-		let bMerged = false;
-		const host = controlledHost({
-			afterReady: ({ req, seat, done }) => {
-				if (req.targetKey === a.key) {
-					aLaunches += 1;
-					if (aLaunches === 1) setImmediate(() => aFirst.resolve());
-					else setImmediate(() => aAgain.resolve());
-				}
-				if (req.targetKey === b.key) {
-					setImmediate(() => bLaunched.resolve());
-					setImmediate(() => {
-						bMerged = true;
-						done({
-							kind: "handed_off",
-							handoff: { kind: "submit", prRef: ref(20), summary: "merged" },
-							sessionId: seat.sessionId,
+	test.each(["seat", "lead"] as const)(
+		"a displaced issue worked on by a %s resumes its previous conversation in the same folder",
+		async (worker) => {
+			const r = rig(`displace-resume-${worker}`, "submit");
+			const a = child(2);
+			const b = child(3);
+			const tree = treeGraph([a, b], null);
+			if (worker === "lead") {
+				const fresh = askForOrder(initAgenda(agendaIdForRef(tree.root), tree, 100), 100);
+				const stuck = { deliver: { count: 3, reasons: ["one", "two", "three"] } };
+				await saveAgendaState(r.dataDir, { ...fresh, items: { ...fresh.items, [a.key]: { ...fresh.items[a.key]!, stuck } } });
+			}
+			const aFirst = Promise.withResolvers<void>();
+			const bLaunched = Promise.withResolvers<void>();
+			const aAgain = Promise.withResolvers<void>();
+			let aLaunches = 0;
+			let bMerged = false;
+			const host = controlledHost({
+				afterReady: ({ req, seat, done }) => {
+					if (req.targetKey === a.key) {
+						aLaunches += 1;
+						if (aLaunches === 1) setImmediate(() => aFirst.resolve());
+						else setImmediate(() => aAgain.resolve());
+					}
+					if (req.targetKey === b.key) {
+						setImmediate(() => bLaunched.resolve());
+						setImmediate(() => {
+							bMerged = true;
+							done({
+								kind: "handed_off",
+								handoff: { kind: "submit", prRef: ref(20), summary: "merged" },
+								sessionId: seat.sessionId,
+							});
 						});
-					});
-				}
-			},
-		});
-		const daemon = runAgendaDaemon({
-			rootRef: tree.root,
-			dataDir: r.dataDir,
-			policy: { ...policy, maxConcurrentSeats: 1 },
-			contract: contract({
-				loadGraph: async () => tree,
-				assessItem: async (node) =>
-					node.key === b.key && bMerged ? merged(r) : Promise.resolve({ kind: "needs_implementation", pr: null, reason: "还没有 PR" }),
-			}),
-			seatHost: host.host,
-			log: () => {},
-		});
-		try {
-			await within(aFirst.promise, "the first issue seat");
-			const ordered = await within(
-				leadOrder(host.launched, { sequence: null, waits: [{ issue: a.ref, waitsFor: [b.ref], note: "wait for #3" }], drop: [] }),
-				"the order",
-			);
-			expect(ordered.ok).toBe(true);
-			await within(bLaunched.promise, "the prerequisite seat");
-			await within(aAgain.promise, "the resumed seat");
-		} finally {
-			process.emit("SIGTERM");
-		}
-		const done = await daemon;
-		expect(done.ok).toBe(true);
-		if (!done.ok) return;
-		const requests = host.launched.filter((entry) => entry.req.targetKey === a.key);
-		expect(requests).toHaveLength(2);
-		const firstSeat = requests[0]?.seat;
-		const secondRequest = requests[1]?.req;
-		expect(firstSeat?.sessionId).toBeTruthy();
-		expect(secondRequest?.priorConversation).toMatchObject({
-			harness: firstSeat?.harness,
-			sessionId: firstSeat?.sessionId,
-			repo: firstSeat?.repo,
-			folder: firstSeat?.folder,
-			worktree: firstSeat?.worktree,
-		});
-		expect(secondRequest?.priorConversation?.folder).toBe(firstSeat?.folder);
-		expect(done.value.state.items[b.key]?.stage.kind).toBe("merged_to_transit");
-	}, 60_000);
+					}
+				},
+			});
+			const daemon = runAgendaDaemon({
+				rootRef: tree.root,
+				dataDir: r.dataDir,
+				policy: { ...policy, maxConcurrentSeats: 1 },
+				contract: contract({
+					loadGraph: async () => tree,
+					assessItem: async (node) =>
+						node.key === b.key && bMerged ? merged(r) : Promise.resolve({ kind: "needs_implementation", pr: null, reason: "还没有 PR" }),
+				}),
+				seatHost: host.host,
+				log: () => {},
+			});
+			try {
+				await within(aFirst.promise, "the first issue seat");
+				const ordered = await within(
+					leadOrder(host.launched, { sequence: null, waits: [{ issue: a.ref, waitsFor: [b.ref], note: "wait for #3" }], drop: [] }),
+					"the order",
+				);
+				expect(ordered.ok).toBe(true);
+				await within(bLaunched.promise, "the prerequisite seat");
+				await within(aAgain.promise, "the resumed seat");
+			} finally {
+				process.emit("SIGTERM");
+			}
+			const done = await daemon;
+			expect(done.ok).toBe(true);
+			if (!done.ok) return;
+			const requests = host.launched.filter((entry) => entry.req.targetKey === a.key);
+			expect(requests).toHaveLength(2);
+			const firstSeat = requests[0]?.seat;
+			const secondRequest = requests[1]?.req;
+			expect(firstSeat?.sessionId).toBeTruthy();
+			expect(secondRequest?.priorConversation).toMatchObject({
+				harness: firstSeat?.harness,
+				sessionId: firstSeat?.sessionId,
+				repo: firstSeat?.repo,
+				folder: firstSeat?.folder,
+				worktree: firstSeat?.worktree,
+			});
+			expect(secondRequest?.priorConversation?.folder).toBe(firstSeat?.folder);
+			expect(done.value.state.items[b.key]?.stage.kind).toBe("merged_to_transit");
+			expect(done.value.state.items[a.key]?.takeover?.conversation.sessionId === undefined).toBe(worker === "seat");
+		},
+		60_000,
+	);
 
 	test("a displacement requested while the launch is still in progress takes effect right after the launch", async () => {
 		const r = rig("displace-during-launch", "submit");
@@ -5310,6 +5347,45 @@ describe("issue DAG displacement and cross-tree order", () => {
 		expect(done.value.state.items[a.key]?.stage.kind).toBe("implementing");
 		expect(done.value.state.items[a.key]?.unpublished).toBe(unpublishedReason);
 		expect(host.launched.filter((entry) => entry.req.targetKey === a.key)).toHaveLength(2);
+	}, 60_000);
+
+	test("a daemon applies a queued change even when the file system never reports it", async () => {
+		const r = rig("unreported-change", "submit");
+		const a = node(2);
+		const graph = standaloneGraph(a);
+		await enqueuePoolEntry({ dataDir: r.dataDir, reference: a.key });
+		const elsewhere = join(r.dir, "pool-elsewhere.json");
+		renameSync(poolFilePath(r.dataDir), elsewhere);
+		symlinkSync(elsewhere, poolFilePath(r.dataDir));
+		const launched = Promise.withResolvers<void>();
+		const displaced = Promise.withResolvers<string>();
+		const host = controlledHost({
+			afterReady: () => setImmediate(() => launched.resolve()),
+			onDisplace: ({ targetKey }) => displaced.resolve(targetKey),
+		});
+		const daemon = runAgendaDaemon({
+			rootRef: a.ref,
+			dataDir: r.dataDir,
+			policy,
+			contract: contract({
+				loadGraph: async () => graph,
+				assessItem: async () => ({ kind: "needs_implementation", pr: null, reason: "还没有 PR" }),
+				issueState: async () => "OPEN",
+				getIssue: async (target) => issueData(target, { state: "OPEN" }),
+			}),
+			seatHost: host.host,
+			log: () => {},
+		});
+		try {
+			await within(launched.promise, "the seat");
+			const pool = JSON.parse(readFileSync(elsewhere, "utf8")) as { readonly entries: readonly Record<string, unknown>[] };
+			const change = { kind: "wait", issue: a.key, on: "acme/other#77", root: "acme/other#77", by: "acme/app#9", note: "first", at: 5 };
+			writeFileSync(elsewhere, JSON.stringify({ ...pool, entries: pool.entries.map((entry) => ({ ...entry, changes: [change] })) }));
+			expect(await within(displaced.promise, "the displacement")).toBe(a.key);
+		} finally {
+			process.emit("SIGTERM");
+		}
+		expect((await daemon).ok).toBe(true);
 	}, 60_000);
 
 	test("a change ordered by one tree's lead for another tree's issue is applied by that tree's daemon", async () => {

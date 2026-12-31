@@ -28,6 +28,8 @@ export const H2 = "b".repeat(40);
 
 export const ref = (number: number): Ref => ({ repo, number });
 
+export const noClaim = async (): Promise<null> => null;
+
 const fakeGateway = startFakeGateway();
 removeAtExit(fakeGateway.dir);
 export const gateway: GatewayConfig = fakeGateway.config;

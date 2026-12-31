@@ -3,6 +3,7 @@ import { mkdir, open } from "node:fs/promises";
 import { dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+	clearClosedClaim,
 	collectExternalDependencies,
 	conductorHolder,
 	describeClaim,
@@ -219,12 +220,13 @@ export async function spawnDetachedConductor(options: {
 		cliEntry,
 		"run",
 		refKey(ref),
-		...(options.configPath ? ["--config", options.configPath] : []),
+		...(options.configPath ? ["--config", expandPath(options.configPath)] : []),
 		...(options.extraArgs ?? []),
 	];
 	let child: Bun.Subprocess<"ignore", number, number>;
 	try {
 		child = Bun.spawn(argv, {
+			cwd: options.dataDir,
 			stdin: "ignore",
 			stdout: logFile.fd,
 			stderr: logFile.fd,
@@ -685,8 +687,11 @@ async function main(): Promise<number> {
 				process.stdout.write("No agendas found.\n");
 				return 0;
 			}
+			const pool = await loadPoolState(config.dataDir);
+			const queued = new Set(pool.ok ? pool.value.entries.filter((entry) => entry.status === "queued").map((entry) => entry.rootKey) : []);
 			for (const a of list) {
-				const st = a.status === "running" && !a.daemonAlive ? "running(dead)" : a.status;
+				const idle = queued.has(a.rootKey) ? "queued" : "running(dead)";
+				const st = a.status === "running" && !a.daemonAlive ? idle : a.status;
 				const driftTag = formatCodeDriftTag(a.daemonCodeRev, a.currentCodeRev, a.codeDrift);
 				let waitingOnText = "";
 				if (a.status === "waiting_external_deps") {
@@ -1191,6 +1196,7 @@ async function main(): Promise<number> {
 						const local = await reconcilePool({
 							dataDir: config.dataDir,
 							configPath: args.values.get("--config"),
+							clearClosedClaim,
 							spawn: spawnDetachedConductor,
 						});
 						if (!local.ok) {

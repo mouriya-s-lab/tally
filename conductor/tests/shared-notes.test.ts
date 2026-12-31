@@ -16,7 +16,7 @@ import {
 	visibleNotes,
 } from "../src/runtime/shared-notes.ts";
 import { agendaDir, agendaIdForRef, saveAgendaState } from "../src/runtime/store.ts";
-import { ref } from "./fixtures.ts";
+import { noClaim, ref } from "./fixtures.ts";
 
 const root = realpathSync(mkdtempSync("/tmp/tally-shared-notes-"));
 afterAll(() => rmSync(root, { recursive: true, force: true }));
@@ -108,6 +108,7 @@ describe("shared notes", () => {
 		expect(enqueued.ok).toBe(true);
 		const posted: string[] = [];
 		const result = await reconcilePool({
+			clearClosedClaim: noClaim,
 			dataDir,
 			isIssueClosed: async () => true,
 			postComment: async (issue, body) => posted.push(`${refKey(issue)} ${body}`),

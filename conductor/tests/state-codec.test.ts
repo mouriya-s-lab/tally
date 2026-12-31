@@ -112,6 +112,7 @@ describe("state.json through the store", () => {
 						lastError: kind,
 						stuck: { deliver: { count: 6, reasons: ["timed out", "hook failed"] } },
 						attempt: { role: "deliver" as const, subject: "" },
+						takeover: { role: "deliver" as const, conversation: conversation("sess-lead") },
 					},
 				];
 			}),
@@ -175,6 +176,7 @@ describe("state.json through the store", () => {
 						review: conversation("sess-r", { harness: { kind: "dim", model: "anthropic/m", effort: "low" } }),
 						acceptance: conversation("sess-a"),
 					},
+					takeover: { role: "conflict_fix", conversation: conversation("sess-lead-transit") },
 				},
 				lead: {
 					...b.lead,

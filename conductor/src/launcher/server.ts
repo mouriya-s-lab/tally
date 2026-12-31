@@ -4,7 +4,13 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { join, resolve } from "node:path";
-import { type RadarAnomaly, type RadarAnomalyKind, type Ref, scanInFlightRadar } from "../../../skills/gh-contract/src/contract/index.ts";
+import {
+	clearClosedClaim,
+	type RadarAnomaly,
+	type RadarAnomalyKind,
+	type Ref,
+	scanInFlightRadar,
+} from "../../../skills/gh-contract/src/contract/index.ts";
 import { type AlertSeverity, createWebhookNotifier, type WebhookNotifier } from "../ports/notifier.ts";
 import { spawnDetachedConductor } from "../runtime/cli.ts";
 import type { NotificationsConfig } from "../runtime/config.ts";
@@ -29,6 +35,7 @@ export type LinkServerPoolOptions = {
 	readonly rootClosedCheckIntervalMs?: number;
 	readonly externalAfterCheckIntervalMs?: number;
 	readonly isIssueClosed?: (ref: Ref) => Promise<boolean>;
+	readonly clearClosedClaim?: (root: Ref) => Promise<unknown>;
 	readonly spawn?: PoolSpawner;
 };
 
@@ -483,6 +490,7 @@ export async function serveLauncher(options: LinkServerOptions): Promise<LinkSer
 					configPath: options.configPath,
 					spawn: options.pool?.spawn ?? spawnDetachedConductor,
 					isIssueClosed: options.pool?.isIssueClosed,
+					clearClosedClaim: options.pool?.clearClosedClaim ?? clearClosedClaim,
 					fallbackIntervalMs: options.pool?.fallbackIntervalMs,
 					pidWatchIntervalMs: options.pool?.pidWatchIntervalMs,
 					debounceMs: options.pool?.debounceMs,

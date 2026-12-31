@@ -88,6 +88,7 @@ export type PoolReconcileOptions = {
 	readonly isIssueClosed?: (ref: Ref) => Promise<boolean>;
 	readonly spawn: PoolSpawner;
 	readonly postComment?: (root: Ref, body: string) => Promise<unknown>;
+	readonly clearClosedClaim: (root: Ref) => Promise<unknown>;
 	readonly checkClosedRoots?: boolean;
 	readonly knownClosedKeys?: ReadonlySet<string>;
 	readonly onAction?: (action: PoolAction) => void;
@@ -104,6 +105,7 @@ export type PoolSchedulerOptions = {
 	readonly configPath?: string;
 	readonly spawn: PoolSpawner;
 	readonly isIssueClosed?: (ref: Ref) => Promise<boolean>;
+	readonly clearClosedClaim: (root: Ref) => Promise<unknown>;
 	readonly now?: () => Millis;
 	readonly fallbackIntervalMs?: number;
 	readonly pidWatchIntervalMs?: number;
@@ -750,6 +752,9 @@ export async function reconcilePool(options: PoolReconcileOptions): Promise<Resu
 			if (root !== null) {
 				const failure = await publishSharedNotes({ dataDir: options.dataDir, agendaId, root, post: options.postComment ?? postComment });
 				if (failure !== null) emit({ kind: "error", rootKey, detail: failure });
+				await options.clearClosedClaim(root).catch((error) => {
+					emit({ kind: "error", rootKey, detail: `claim was not released: ${errMsg(error)}` });
+				});
 			}
 			await purgeAgenda(options.dataDir, agendaId);
 		};
@@ -1017,6 +1022,7 @@ export function startPoolScheduler(options: PoolSchedulerOptions): PoolScheduler
 			configPath: options.configPath,
 			now,
 			isIssueClosed: makeIssueClosedChecker(forceRootClosedCheck),
+			clearClosedClaim: options.clearClosedClaim,
 			spawn: options.spawn,
 			checkClosedRoots,
 			knownClosedKeys,

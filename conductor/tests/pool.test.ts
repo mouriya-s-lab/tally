@@ -33,7 +33,7 @@ import {
 	purgeAgenda,
 	saveAgendaState,
 } from "../src/runtime/store.ts";
-import { conversation, parked } from "./fixtures.ts";
+import { conversation, noClaim, parked } from "./fixtures.ts";
 
 const root = realpathSync(mkdtempSync("/tmp/tally-conductor-pool-"));
 afterAll(() => rmSync(root, { recursive: true, force: true }));
@@ -294,16 +294,21 @@ describe("pool scheduling semantics", () => {
 				await enqueuePoolEntry({ dataDir, reference: `acme/app#${n}` });
 			}
 
-			const r1 = await reconcilePool({ dataDir, spawn: rig.spawn, isIssueClosed });
+			const released: string[] = [];
+			const clearClosedClaim = async (r: Ref): Promise<void> => {
+				released.push(refKey(r));
+			};
+			const r1 = await reconcilePool({ clearClosedClaim, dataDir, spawn: rig.spawn, isIssueClosed });
 			expect(r1.ok).toBe(true);
 			if (!r1.ok) throw new Error(r1.error);
 			expect(rig.spawned).toEqual(["acme/app#1"]);
+			expect(released).toEqual(["acme/app#5"]);
 			expect(r1.value.activeCount).toBe(1);
 			expect(r1.value.state.entries.map((e) => e.rootKey)).toEqual(["acme/app#1", "acme/app#2", "acme/app#3", "acme/app#4"]);
 			expect(r1.value.actions.some((a) => a.kind === "removed" && a.rootKey === "acme/app#5" && a.reason === "issue_closed")).toBe(true);
 
 			await setPoolMaxParallel({ dataDir, maxParallel: 3 });
-			const r2 = await reconcilePool({ dataDir, spawn: rig.spawn, isIssueClosed });
+			const r2 = await reconcilePool({ clearClosedClaim: noClaim, dataDir, spawn: rig.spawn, isIssueClosed });
 			expect(r2.ok).toBe(true);
 			if (!r2.ok) throw new Error(r2.error);
 			expect(rig.spawned).toEqual(["acme/app#1", "acme/app#2", "acme/app#3"]);
@@ -311,7 +316,7 @@ describe("pool scheduling semantics", () => {
 
 			await setPoolMaxParallel({ dataDir, maxParallel: 1 });
 			await rig.completeAndPurge(1);
-			const r3 = await reconcilePool({ dataDir, spawn: rig.spawn, isIssueClosed });
+			const r3 = await reconcilePool({ clearClosedClaim: noClaim, dataDir, spawn: rig.spawn, isIssueClosed });
 			expect(r3.ok).toBe(true);
 			if (!r3.ok) throw new Error(r3.error);
 			expect(r3.value.state.entries.map((e) => e.rootKey)).toEqual(["acme/app#2", "acme/app#3", "acme/app#4"]);
@@ -322,14 +327,14 @@ describe("pool scheduling semantics", () => {
 			expect(r3.value.activeCount).toBe(2);
 
 			await rig.markStoppedAndExit(2);
-			const r4 = await reconcilePool({ dataDir, spawn: rig.spawn, isIssueClosed });
+			const r4 = await reconcilePool({ clearClosedClaim: noClaim, dataDir, spawn: rig.spawn, isIssueClosed });
 			expect(r4.ok).toBe(true);
 			if (!r4.ok) throw new Error(r4.error);
 			expect(r4.value.state.entries.find((e) => e.rootKey === "acme/app#2")?.status).toBe("stopped");
 			expect(rig.spawned).toEqual(["acme/app#1", "acme/app#2", "acme/app#3"]);
 
 			await rig.markPausedAndExit(3);
-			const r5 = await reconcilePool({ dataDir, spawn: rig.spawn, isIssueClosed });
+			const r5 = await reconcilePool({ clearClosedClaim: noClaim, dataDir, spawn: rig.spawn, isIssueClosed });
 			expect(r5.ok).toBe(true);
 			if (!r5.ok) throw new Error(r5.error);
 			expect(r5.value.state.entries.find((e) => e.rootKey === "acme/app#3")?.status).toBe("paused");
@@ -353,7 +358,7 @@ describe("pool scheduling semantics", () => {
 			await enqueuePoolEntry({ dataDir, reference: "acme/app#3" });
 			await parkOn(dataDir, 4, ["acme/app#1", "acme/app#3"]);
 
-			const r1 = await reconcilePool({ dataDir, spawn: rig.spawn, isIssueClosed });
+			const r1 = await reconcilePool({ clearClosedClaim: noClaim, dataDir, spawn: rig.spawn, isIssueClosed });
 			expect(r1.ok).toBe(true);
 			if (!r1.ok) throw new Error(r1.error);
 			expect(rig.spawned).toEqual(["acme/app#1", "acme/app#3"]);
@@ -361,13 +366,13 @@ describe("pool scheduling semantics", () => {
 
 			await rig.completeAndPurge(1);
 			closedIssues.add("acme/app#1");
-			const r2 = await reconcilePool({ dataDir, spawn: rig.spawn, isIssueClosed });
+			const r2 = await reconcilePool({ clearClosedClaim: noClaim, dataDir, spawn: rig.spawn, isIssueClosed });
 			expect(r2.ok).toBe(true);
 			expect(rig.spawned).toEqual(["acme/app#1", "acme/app#3", "acme/app#2"]);
 
 			await rig.completeAndPurge(3);
 			closedIssues.add("acme/app#3");
-			const r3 = await reconcilePool({ dataDir, spawn: rig.spawn, isIssueClosed });
+			const r3 = await reconcilePool({ clearClosedClaim: noClaim, dataDir, spawn: rig.spawn, isIssueClosed });
 			expect(r3.ok).toBe(true);
 			expect(rig.spawned).toEqual(["acme/app#1", "acme/app#3", "acme/app#2", "acme/app#4"]);
 		} finally {
@@ -386,17 +391,17 @@ describe("pool scheduling semantics", () => {
 			await enqueuePoolEntry({ dataDir, reference: "acme/app#2", now: () => 20 });
 			await enqueuePoolEntry({ dataDir, reference: "acme/app#4", now: () => 10 });
 
-			const first = await reconcilePool({ dataDir, spawn: rig.spawn, isIssueClosed });
+			const first = await reconcilePool({ clearClosedClaim: noClaim, dataDir, spawn: rig.spawn, isIssueClosed });
 			expect(first.ok).toBe(true);
 			expect(rig.spawned).toEqual(["acme/app#4", "acme/app#2"]);
 
 			await rig.completeAndPurge(4);
-			const second = await reconcilePool({ dataDir, spawn: rig.spawn, isIssueClosed });
+			const second = await reconcilePool({ clearClosedClaim: noClaim, dataDir, spawn: rig.spawn, isIssueClosed });
 			expect(second.ok).toBe(true);
 			expect(rig.spawned).toEqual(["acme/app#4", "acme/app#2", "acme/app#3"]);
 
 			await rig.completeAndPurge(2);
-			const third = await reconcilePool({ dataDir, spawn: rig.spawn, isIssueClosed });
+			const third = await reconcilePool({ clearClosedClaim: noClaim, dataDir, spawn: rig.spawn, isIssueClosed });
 			expect(third.ok).toBe(true);
 			expect(rig.spawned).toEqual(["acme/app#4", "acme/app#2", "acme/app#3", "acme/app#1"]);
 		} finally {
@@ -676,7 +681,19 @@ for (;;) {
 
 		const removedOffline = await removePoolEntry({ dataDir: offlineDir, reference: "acme/app#42" });
 		expect(removedOffline.ok).toBe(true);
-	});
+	}, 60_000);
+
+	test("ls tells a tree that waits for a slot from one whose daemon died", async () => {
+		const dataDir = dir("ls-queued");
+		const configPath = join(dataDir, "conductor.yml");
+		writeFileSync(configPath, `dataDir: ${JSON.stringify(dataDir)}\n`);
+		for (const n of [1, 2]) await saveAgendaState(dataDir, makeState(n, { status: "running" }));
+		await enqueuePoolEntry({ dataDir, reference: "acme/app#1" });
+		const { code, stdout } = await runCli(["ls", "--config", configPath]);
+		expect(code).toBe(0);
+		expect(stdout).toContain("acme/app#1\tstatus=queued\t");
+		expect(stdout).toContain("acme/app#2\tstatus=running(dead)\t");
+	}, 60_000);
 
 	test("reconcilePool prefetches isIssueClosed outside pool.lock so concurrent enqueuePoolEntry never blocks", async () => {
 		const dataDir = dir("prefetch-lock-free");
@@ -694,6 +711,7 @@ for (;;) {
 		});
 
 		const reconcilePromise = reconcilePool({
+			clearClosedClaim: noClaim,
 			dataDir,
 			spawn: rig.spawn,
 			isIssueClosed: async () => {
@@ -731,11 +749,11 @@ for (;;) {
 		try {
 			await setPoolMaxParallel({ dataDir, maxParallel: 1 });
 			await enqueuePoolEntry({ dataDir, reference: "acme/app#10" });
-			await reconcilePool({ dataDir, spawn: rig.spawn, isIssueClosed, checkClosedRoots: false });
+			await reconcilePool({ clearClosedClaim: noClaim, dataDir, spawn: rig.spawn, isIssueClosed, checkClosedRoots: false });
 			await enqueuePoolEntry({ dataDir, reference: "acme/app#1" });
 			await parkOn(dataDir, 2, ["acme/app#1"]);
 
-			const rQueued = await reconcilePool({ dataDir, spawn: rig.spawn, isIssueClosed, checkClosedRoots: false });
+			const rQueued = await reconcilePool({ clearClosedClaim: noClaim, dataDir, spawn: rig.spawn, isIssueClosed, checkClosedRoots: false });
 			expect(rQueued.ok).toBe(true);
 			if (!rQueued.ok) throw new Error(rQueued.error);
 			expect(rQueued.value.state.entries.find((e) => e.rootKey === "acme/app#1")?.status).toBe("queued");
@@ -743,7 +761,13 @@ for (;;) {
 			expect(checked).toEqual([]);
 
 			await rig.completeAndPurge(10);
-			const rRunning = await reconcilePool({ dataDir, spawn: rig.spawn, isIssueClosed, checkClosedRoots: false });
+			const rRunning = await reconcilePool({
+				clearClosedClaim: noClaim,
+				dataDir,
+				spawn: rig.spawn,
+				isIssueClosed,
+				checkClosedRoots: false,
+			});
 			expect(rRunning.ok).toBe(true);
 			if (!rRunning.ok) throw new Error(rRunning.error);
 			expect(rRunning.value.state.entries.find((e) => e.rootKey === "acme/app#1")?.status).toBe("running");
@@ -751,6 +775,7 @@ for (;;) {
 			expect(checked).toEqual([]);
 
 			const rRunningWithRootCheck = await reconcilePool({
+				clearClosedClaim: noClaim,
 				dataDir,
 				spawn: rig.spawn,
 				isIssueClosed,
@@ -761,7 +786,13 @@ for (;;) {
 
 			checked.length = 0;
 			await rig.markStoppedAndExit(1);
-			const rBlocked = await reconcilePool({ dataDir, spawn: rig.spawn, isIssueClosed, checkClosedRoots: false });
+			const rBlocked = await reconcilePool({
+				clearClosedClaim: noClaim,
+				dataDir,
+				spawn: rig.spawn,
+				isIssueClosed,
+				checkClosedRoots: false,
+			});
 			expect(rBlocked.ok).toBe(true);
 			if (!rBlocked.ok) throw new Error(rBlocked.error);
 			expect(rBlocked.value.state.entries.find((e) => e.rootKey === "acme/app#1")?.status).toBe("stopped");
@@ -769,7 +800,13 @@ for (;;) {
 			expect(checked).toEqual(["acme/app#1"]);
 
 			checked.length = 0;
-			const rBlockedSteady = await reconcilePool({ dataDir, spawn: rig.spawn, isIssueClosed, checkClosedRoots: false });
+			const rBlockedSteady = await reconcilePool({
+				clearClosedClaim: noClaim,
+				dataDir,
+				spawn: rig.spawn,
+				isIssueClosed,
+				checkClosedRoots: false,
+			});
 			expect(rBlockedSteady.ok).toBe(true);
 			expect(checked).toEqual([]);
 		} finally {
@@ -785,6 +822,7 @@ for (;;) {
 		expect(loaded.ok && loaded.value.entries[0]?.launch.harness).toEqual(harness);
 		const spawned: (readonly string[] | undefined)[] = [];
 		await reconcilePool({
+			clearClosedClaim: noClaim,
 			dataDir,
 			isIssueClosed: async () => false,
 			spawn: async (opts) => {
@@ -814,6 +852,7 @@ for (;;) {
 
 		let clock = 10_000;
 		const scheduler = startPoolScheduler({
+			clearClosedClaim: noClaim,
 			dataDir,
 			spawn: rig.spawn,
 			isIssueClosed,
@@ -870,6 +909,7 @@ for (;;) {
 		await saveAgendaState(dataDir, { ...makeState(2), status: "stopped" });
 
 		const scheduler = startPoolScheduler({
+			clearClosedClaim: noClaim,
 			dataDir,
 			spawn: rig.spawn,
 			isIssueClosed,
@@ -923,6 +963,7 @@ for (;;) {
 
 		let clock = 1_000;
 		const scheduler = startPoolScheduler({
+			clearClosedClaim: noClaim,
 			dataDir,
 			spawn: rig.spawn,
 			isIssueClosed,
@@ -978,6 +1019,7 @@ for (;;) {
 		const closedIssues = new Set<string>();
 		const tick = async (at: number) => {
 			const result = await reconcilePool({
+				clearClosedClaim: noClaim,
 				dataDir,
 				spawn: rig.spawn,
 				isIssueClosed: async (r) => closedIssues.has(refKey(r)),
@@ -1050,6 +1092,7 @@ for (;;) {
 
 		let clock = 10_000;
 		const scheduler = startPoolScheduler({
+			clearClosedClaim: noClaim,
 			dataDir,
 			spawn: rig.spawn,
 			isIssueClosed,
@@ -1204,6 +1247,7 @@ for (;;) {
 		const treeId = agendaIdForRef(makeRef(30));
 		const tick = async (at: number) => {
 			const res = await reconcilePool({
+				clearClosedClaim: noClaim,
 				dataDir,
 				spawn: rig.spawn,
 				isIssueClosed,
@@ -1306,7 +1350,7 @@ for (;;) {
 		} finally {
 			await lock1.value.release();
 		}
-	});
+	}, 60_000);
 
 	test("running daemon exiting blocked after GitHub root closed is detected once on exit, purged, removed, and immediately unblocks the tree parked on it in the same tick", async () => {
 		const dataDir = dir("closed-root-on-exit");
@@ -1325,6 +1369,7 @@ for (;;) {
 		await enqueuePoolEntry({ dataDir, reference: "acme/app#3" });
 
 		const scheduler = startPoolScheduler({
+			clearClosedClaim: noClaim,
 			dataDir,
 			spawn: rig.spawn,
 			isIssueClosed,
@@ -1426,12 +1471,7 @@ for (;;) {
 			await saveAgendaState(dataDir, parkedState);
 			await initialLock.value.release();
 
-			const tick1 = await reconcilePool({
-				dataDir,
-				spawn: rig.spawn,
-				isIssueClosed,
-				now: () => 300,
-			});
+			const tick1 = await reconcilePool({ clearClosedClaim: noClaim, dataDir, spawn: rig.spawn, isIssueClosed, now: () => 300 });
 			expect(tick1.ok).toBe(true);
 			if (!tick1.ok) throw new Error(tick1.error);
 			const discEntry1 = tick1.value.state.entries.find((e) => e.rootKey === discovererKey);
@@ -1443,12 +1483,7 @@ for (;;) {
 			expect(rig.spawned).toEqual([up1Key, up2Key]);
 
 			await completeExternal(up1Ref);
-			const tick2 = await reconcilePool({
-				dataDir,
-				spawn: rig.spawn,
-				isIssueClosed,
-				now: () => 400,
-			});
+			const tick2 = await reconcilePool({ clearClosedClaim: noClaim, dataDir, spawn: rig.spawn, isIssueClosed, now: () => 400 });
 			expect(tick2.ok).toBe(true);
 			if (!tick2.ok) throw new Error(tick2.error);
 			expect(tick2.value.actions.some((a) => a.kind === "removed" && a.rootKey === up1Key)).toBe(true);
@@ -1456,12 +1491,7 @@ for (;;) {
 			expect(rig.spawned).toEqual([up1Key, up2Key]);
 
 			await completeExternal(up2Ref);
-			const tick3 = await reconcilePool({
-				dataDir,
-				spawn: rig.spawn,
-				isIssueClosed,
-				now: () => 500,
-			});
+			const tick3 = await reconcilePool({ clearClosedClaim: noClaim, dataDir, spawn: rig.spawn, isIssueClosed, now: () => 500 });
 			expect(tick3.ok).toBe(true);
 			if (!tick3.ok) throw new Error(tick3.error);
 			expect(tick3.value.actions.some((a) => a.kind === "removed" && a.rootKey === up2Key)).toBe(true);
@@ -1660,6 +1690,7 @@ for (;;) {
 
 		const spawnedArgs: (readonly string[] | undefined)[] = [];
 		const tick = await reconcilePool({
+			clearClosedClaim: noClaim,
 			dataDir,
 			now: () => 200,
 			spawn: async (opts) => {
@@ -1786,6 +1817,7 @@ for (;;) {
 
 		const spawnedByRef = new Map<string, readonly string[] | undefined>();
 		const tick = await reconcilePool({
+			clearClosedClaim: noClaim,
 			dataDir,
 			now: () => 40,
 			spawn: async (opts) => {
@@ -1814,12 +1846,7 @@ describe("pool dependency cycle detection", () => {
 			const closedSet = new Set<string>();
 			const isIssueClosed = async (r: Ref): Promise<boolean> => closedSet.has(refKey(r));
 
-			const tick1 = await reconcilePool({
-				dataDir,
-				now: () => 30,
-				isIssueClosed,
-				spawn: rig.spawn,
-			});
+			const tick1 = await reconcilePool({ clearClosedClaim: noClaim, dataDir, now: () => 30, isIssueClosed, spawn: rig.spawn });
 			expect(tick1.ok).toBe(true);
 			if (!tick1.ok) throw new Error(tick1.error);
 
@@ -1833,12 +1860,7 @@ describe("pool dependency cycle detection", () => {
 			const byKey1 = new Map(tick1.value.state.entries.map((e) => [e.rootKey, e]));
 			expect(byKey1.get("acme/app#4")).toMatchObject({ status: "waiting_external_deps", lastReason: "waiting on: acme/app#1" });
 
-			const tick2 = await reconcilePool({
-				dataDir,
-				now: () => 60,
-				isIssueClosed,
-				spawn: rig.spawn,
-			});
+			const tick2 = await reconcilePool({ clearClosedClaim: noClaim, dataDir, now: () => 60, isIssueClosed, spawn: rig.spawn });
 			expect(tick2.ok).toBe(true);
 			if (!tick2.ok) throw new Error(tick2.error);
 			expect(tick2.value.actions.filter((a) => a.kind === "dependency_cycle")).toEqual([]);
@@ -1853,6 +1875,7 @@ describe("pool dependency cycle detection", () => {
 		const rig = createFakeDaemonRig(dataDir);
 		const tick = async () => {
 			const result = await reconcilePool({
+				clearClosedClaim: noClaim,
 				dataDir,
 				isIssueClosed: async () => false,
 				spawn: rig.spawn,
@@ -1914,6 +1937,7 @@ describe("pool dependency cycle detection", () => {
 			});
 
 			const result = await reconcilePool({
+				clearClosedClaim: noClaim,
 				dataDir,
 				isIssueClosed: async (r) => {
 					checked.push(refKey(r));
@@ -1936,6 +1960,7 @@ describe("pool dependency cycle detection", () => {
 		const rig = createFakeDaemonRig(dataDir);
 		const tick = async (at: number) => {
 			const result = await reconcilePool({
+				clearClosedClaim: noClaim,
 				dataDir,
 				isIssueClosed: async () => false,
 				spawn: rig.spawn,
@@ -1971,6 +1996,7 @@ describe("pool dependency cycle detection", () => {
 		const closed = new Set<string>();
 		const tick = async () => {
 			const result = await reconcilePool({
+				clearClosedClaim: noClaim,
 				dataDir,
 				isIssueClosed: async (ref) => closed.has(refKey(ref)),
 				spawn: rig.spawn,

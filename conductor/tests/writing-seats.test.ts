@@ -10,7 +10,7 @@ import { listBranchCheckouts } from "../src/ports/worktrees.ts";
 import { haltAgenda } from "../src/runtime/cli.ts";
 import { enqueuePoolEntry, reconcilePool } from "../src/runtime/pool.ts";
 import { eventsFilePath, loadAgendaState, purgeAgenda, saveAgendaState } from "../src/runtime/store.ts";
-import { gateway, node, ref, standaloneGraph } from "./fixtures.ts";
+import { gateway, noClaim, node, ref, standaloneGraph } from "./fixtures.ts";
 import {
 	callTool,
 	conversationOf,
@@ -395,7 +395,7 @@ describe("work left by a writing seat that ended without publishing it", () => {
 
 		await enqueuePoolEntry({ dataDir: r.dataDir, reference: "acme/app#7" });
 		const spawn = async () => ({ kind: "started" as const, pid: 1, logPath: "" });
-		const reconciled = await reconcilePool({ dataDir: r.dataDir, spawn, isIssueClosed: async () => true });
+		const reconciled = await reconcilePool({ clearClosedClaim: noClaim, dataDir: r.dataDir, spawn, isIssueClosed: async () => true });
 		expect(reconciled.ok && reconciled.value.actions).toMatchObject([
 			{ kind: "error", detail: expect.stringContaining(seat.worktree) },
 			{ kind: "removed", reason: "issue_closed" },

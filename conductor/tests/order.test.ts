@@ -12,7 +12,7 @@ import { runAgendaDaemon } from "../src/runtime/daemon.ts";
 import { enqueuePoolEntry, reconcilePool, setPoolMaxParallel } from "../src/runtime/pool.ts";
 import { parseAgendaState } from "../src/runtime/state-codec.ts";
 import { agendaIdForRef, loadAgendaState } from "../src/runtime/store.ts";
-import { child, contract, issueData, node, ref, standaloneGraph, treeGraph } from "./fixtures.ts";
+import { child, contract, issueData, noClaim, node, ref, standaloneGraph, treeGraph } from "./fixtures.ts";
 
 const root = realpathSync(mkdtempSync("/tmp/tally-conductor-order-"));
 afterAll(() => rmSync(root, { recursive: true, force: true }));
@@ -299,6 +299,7 @@ describe("the end of one prerequisite", () => {
 		};
 		const tick = async () => {
 			const result = await reconcilePool({
+				clearClosedClaim: noClaim,
 				dataDir,
 				isIssueClosed: async (r) => closed.has(refKey(r)),
 				spawn: async ({ reference }) => {

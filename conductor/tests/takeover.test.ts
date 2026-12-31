@@ -4,6 +4,7 @@ import { DEFAULT_POLICY } from "../src/domain/dsl.ts";
 import {
 	applyDirection,
 	applyResult,
+	continuesIn,
 	initAgenda,
 	planEffects,
 	reconcileItem,
@@ -14,7 +15,7 @@ import {
 import { planTakeover, stuckCount, type TakeoverStep } from "../src/domain/takeover.ts";
 import type { AgendaState, SeatResult, SeatRole } from "../src/domain/types.ts";
 import { seatToolDefinitions } from "../src/ports/seat-tools.ts";
-import { check, H1, H2, node, prSnap, ref, repo, standaloneGraph } from "./fixtures.ts";
+import { check, conversation, H1, H2, node, prSnap, ref, repo, standaloneGraph } from "./fixtures.ts";
 
 const spec = node(7);
 const graph = standaloneGraph(spec);
@@ -194,6 +195,56 @@ describe("counting how often a step got stuck", () => {
 		expect(stuckCount(state.items[spec.key]!.stuck, "deliver")).toBe(3);
 		expect(launch(state)).toEqual(["deliver"]);
 		expect(retryAgenda(state, 5).items[spec.key]!.stuck).toEqual({});
+	});
+});
+
+describe("an interrupted takeover", () => {
+	const seatConversation = conversation("seat-session");
+	const leadConversation = conversation("lead-session", { folder: "/data/seats/a/seat-2" });
+	const ended = (state: AgendaState, result: SeatResult): AgendaState =>
+		applyResult(
+			state,
+			{
+				kind: "seat_finished",
+				targetKey: spec.key,
+				seatId: "s",
+				mark: "m",
+				role: "deliver",
+				conversation: leadConversation,
+				takeover: true,
+				result,
+			},
+			2,
+		);
+	const takenOver = (): AgendaState => {
+		const state = assessItem(fresh(), needsWork);
+		const item = state.items[spec.key]!;
+		const stuck = { deliver: { count: 3, reasons: ["a", "b", "c"] } };
+		return { ...state, items: { [spec.key]: { ...item, stuck, conversations: { deliver: seatConversation } } } };
+	};
+
+	test("a displaced or paused takeover keeps its own conversation next to the role's, even with work left unpublished", () => {
+		for (const result of [
+			{ kind: "displaced", unpublished: null },
+			{ kind: "displaced", unpublished: "push refused" },
+			{ kind: "aborted", reason: "" },
+		] as const) {
+			const state = ended(takenOver(), result);
+			expect(state.items[spec.key]).toMatchObject({
+				takeover: { role: "deliver", conversation: leadConversation },
+				conversations: { deliver: seatConversation },
+			});
+			expect(launch(state)).toEqual(["deliver by lead"]);
+			expect(continuesIn(state, spec.key, leadConversation.folder)).toBe(true);
+		}
+	});
+
+	test("a takeover that ended by itself leaves no conversation to continue", () => {
+		for (const result of [handedOff, escalated, { kind: "unpublished", reason: "push refused" }] as const) {
+			const state = ended(ended(takenOver(), { kind: "displaced", unpublished: null }), result);
+			expect(state.items[spec.key]!.takeover).toBeUndefined();
+			expect(state.items[spec.key]!.conversations.deliver).toEqual(seatConversation);
+		}
 	});
 });
 

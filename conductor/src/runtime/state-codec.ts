@@ -12,6 +12,7 @@ import {
 	type EnvironmentRecord,
 	type HarnessSpec,
 	type Hold,
+	type InterruptedTakeover,
 	type ItemRecord,
 	type ItemStage,
 	type KnownWait,
@@ -251,6 +252,7 @@ function item(v: unknown, path: string): ItemRecord {
 		runs: runs(r.runs, `${path}.runs`),
 		lastError: strOrNull(r.lastError, `${path}.lastError`),
 		conversations: conversations(r.conversations, `${path}.conversations`),
+		...(r.takeover === undefined ? {} : { takeover: takeover(r.takeover, `${path}.takeover`) }),
 		updatedAt: int(r.updatedAt, `${path}.updatedAt`),
 	};
 }
@@ -304,6 +306,7 @@ function transit(v: unknown, path: string): TransitRecord {
 		runs: runs(r.runs, `${path}.runs`),
 		lastError: strOrNull(r.lastError, `${path}.lastError`),
 		conversations: conversations(r.conversations, `${path}.conversations`),
+		...(r.takeover === undefined ? {} : { takeover: takeover(r.takeover, `${path}.takeover`) }),
 		updatedAt: int(r.updatedAt, `${path}.updatedAt`),
 	};
 }
@@ -333,6 +336,11 @@ function conversations(v: unknown, path: string): SeatConversations {
 		out[role] = conversation(value, `${path}.${role}`);
 	}
 	return out;
+}
+
+function takeover(v: unknown, path: string): InterruptedTakeover {
+	const r = rec(v, path);
+	return { role: oneOf<SeatRole>(r.role, `${path}.role`, SEAT_ROLES), conversation: conversation(r.conversation, `${path}.conversation`) };
 }
 
 function decision(v: unknown, path: string): LeadDecision {

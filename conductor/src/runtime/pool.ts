@@ -677,7 +677,11 @@ export function isHoldingResource(spec: ResourceSpec, state: AgendaState | null)
 	if (state === null) return false;
 	const kind = state.transit.stage.kind;
 	if (spec.mode === "acceptance") {
-		return isAcceptanceStage(kind) || Object.values(state.activeSeats).some(isAcceptanceSeat);
+		return (
+			isAcceptanceStage(kind) ||
+			(kind === "waiting_ci" && state.transit.resourceHeldSince !== null) ||
+			Object.values(state.activeSeats).some(isAcceptanceSeat)
+		);
 	}
 	if (spec.mode === "transit") {
 		return kind !== "waiting_items" && kind !== "done" && kind !== "blocked";

@@ -2897,7 +2897,12 @@ describe("pool dependency cycle detection and read-only resource peek", () => {
 			await tick();
 			expect(rig.spawned).toEqual(["acme/app#1"]);
 
-			await saveAgendaState(dataDir, withTransit(running, { kind: "waiting_ci", reasons: ["ci"] }, 400));
+			const waitingCi = withTransit(running, { kind: "waiting_ci", reasons: ["mergeable = UNKNOWN"] }, 400);
+			await saveAgendaState(dataDir, { ...waitingCi, transit: { ...waitingCi.transit, resourceHeldSince: 350 } });
+			await tick();
+			expect(rig.spawned).toEqual(["acme/app#1"]);
+
+			await saveAgendaState(dataDir, waitingCi);
 			await tick();
 			expect(rig.spawned).toEqual(["acme/app#1", "acme/app#2"]);
 		} finally {

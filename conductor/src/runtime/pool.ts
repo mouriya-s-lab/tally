@@ -2127,7 +2127,9 @@ export async function reconcilePool(options: PoolReconcileOptions): Promise<Resu
 		}
 
 		const slotsFor = (entry: PoolEntry): number =>
-			ranks.get(entry.rootKey.toLowerCase())?.urgent === true ? mostSlots(prevPool.maxParallel) : prevPool.maxParallel;
+			entry.overtaken >= MAX_OVERTAKES || ranks.get(entry.rootKey.toLowerCase())?.urgent === true
+				? mostSlots(prevPool.maxParallel)
+				: prevPool.maxParallel;
 		const localActiveRootKeys = new Set(entries.map((e) => e.rootKey));
 		const wokenState = async (entry: PoolEntry, state: AgendaState): Promise<AgendaState | null> => {
 			const known = takeQueuedWaits(state, entry.after, ts);

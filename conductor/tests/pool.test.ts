@@ -3243,6 +3243,59 @@ describe("pool dependency cycle detection and read-only resource peek", () => {
 		}
 	});
 
+	test("a tree that nobody may pass any more starts beyond the ordinary slots, so that it does not leave a free resource idle", async () => {
+		const dataDir = dir("overtaken-tree-gets-slot");
+		const rig = createFakeDaemonRig(dataDir);
+		const shared = ["testbed:acceptance-shared"];
+		const exclusive = ["testbed:acceptance"];
+		const wait = async (num: number, resources: readonly string[], priority: boolean) => {
+			await enqueuePoolEntry({ dataDir, reference: `acme/app#${num}`, resources, priority });
+			await saveAgendaState(dataDir, {
+				...pauseAgenda(
+					withTransit(
+						makeState(num, { resources }),
+						{ kind: "collecting_evidence", target: `acme/app#${num}`, reasons: ["need"], nextActions: [] },
+						Date.now(),
+					),
+					num * 100,
+				),
+				pausedForResource: resources[0]!,
+			});
+		};
+		const tick = async () => {
+			const result = await reconcilePool({
+				dataDir,
+				isIssueClosed: async () => false,
+				spawn: rig.spawn,
+				pause: rig.pause,
+				checkClosedRoots: false,
+			});
+			if (!result.ok) throw new Error(result.error);
+			return result.value.state;
+		};
+		try {
+			await setPoolMaxParallel({ dataDir, maxParallel: 2 });
+			for (const num of [1, 2]) await enqueuePoolEntry({ dataDir, reference: `acme/app#${num}` });
+			await tick();
+			expect(rig.spawned).toEqual(["acme/app#1", "acme/app#2"]);
+
+			await wait(3, shared, false);
+			await wait(4, exclusive, true);
+			const pool = await loadPoolState(dataDir);
+			if (!pool.ok) throw new Error(pool.error);
+			await savePoolState(dataDir, {
+				...pool.value,
+				entries: pool.value.entries.map((entry) => (entry.rootKey === "acme/app#3" ? { ...entry, overtaken: 3 } : entry)),
+			});
+
+			await tick();
+			expect(rig.spawned).toEqual(["acme/app#1", "acme/app#2", "acme/app#3"]);
+			expect(rig.paused).toEqual([]);
+		} finally {
+			await rig.cleanup();
+		}
+	});
+
 	test("a resource registered on a running tree does not take it from the tree that claimed it", async () => {
 		const dataDir = dir("resource-late-registration");
 		const rig = createFakeDaemonRig(dataDir);

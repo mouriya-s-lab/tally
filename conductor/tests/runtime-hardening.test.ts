@@ -688,7 +688,7 @@ describe("P0-2b: pool entryNeedsResourceNow gates transit-ready trees on busy or
 				if (!poolWithRes.ok) return;
 				await savePoolState(dataDir, {
 					...poolWithRes.value,
-					reservations: { testbed: { rootKey: "acme/app#1", reservedAt: 105 } },
+					reservations: { testbed: [{ rootKey: "acme/app#1", reservedAt: 105 }] },
 				});
 				const tick2 = await reconcilePool({
 					dataDir,
@@ -1535,7 +1535,7 @@ describe("R2 hardening regressions (P0 #1-#2, P1 #3-#4, P2 path safety)", () => 
 		expect(tick.ok).toBe(true);
 		if (!tick.ok) return;
 		expect(spawned).toEqual(["acme/app#731"]);
-		expect(tick.value.state.reservations?.other).toEqual({ rootKey: "acme/app#731", reservedAt: 100 });
+		expect(tick.value.state.reservations?.other).toEqual([{ rootKey: "acme/app#731", reservedAt: 100 }]);
 		expect(tick.value.state.reservations?.testbed).toBeUndefined();
 		expect(tick.value.state.entries.find((e) => e.rootKey === "acme/app#732")?.status).toBe("queued");
 	});

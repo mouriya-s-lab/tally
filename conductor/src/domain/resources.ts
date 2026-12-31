@@ -2,7 +2,7 @@ import type { Result, TransitStage } from "./types.ts";
 
 export type ResourceSpec =
 	| { readonly raw: string; readonly name: string; readonly mode: "whole" }
-	| { readonly raw: string; readonly name: string; readonly mode: "acceptance" }
+	| { readonly raw: string; readonly name: string; readonly mode: "acceptance"; readonly shared?: true }
 	| { readonly raw: string; readonly name: string; readonly mode: "transit" }
 	| { readonly raw: string; readonly name: string; readonly mode: "stage"; readonly stage: TransitStage["kind"] };
 
@@ -37,6 +37,21 @@ export function isAcceptanceScoped(spec: ResourceSpec): boolean {
 	return spec.mode === "acceptance" || (spec.mode === "stage" && isAcceptanceStage(spec.stage));
 }
 
+export function isSharedUse(spec: ResourceSpec): boolean {
+	return spec.mode === "acceptance" && spec.shared === true;
+}
+
+export function usesResourceShared(resources: readonly string[], name: string): boolean {
+	let shared = false;
+	for (const raw of resources) {
+		const parsed = parseResourceSpec(raw);
+		if (!parsed.ok || parsed.value.name !== name) continue;
+		if (!isSharedUse(parsed.value)) return false;
+		shared = true;
+	}
+	return shared;
+}
+
 export function parseResourceSpec(raw: string): Result<ResourceSpec, string> {
 	const trimmed = raw.trim();
 	if (trimmed === "") return { ok: false, error: "resource tag must be non-empty" };
@@ -55,6 +70,9 @@ export function parseResourceSpec(raw: string): Result<ResourceSpec, string> {
 	if (scope === "acceptance") {
 		return { ok: true, value: { raw: `${name}:acceptance`, name, mode: "acceptance" } };
 	}
+	if (scope === "acceptance-shared") {
+		return { ok: true, value: { raw: `${name}:acceptance-shared`, name, mode: "acceptance", shared: true } };
+	}
 	if (scope === "transit") {
 		return { ok: true, value: { raw: `${name}:transit`, name, mode: "transit" } };
 	}
@@ -64,22 +82,23 @@ export function parseResourceSpec(raw: string): Result<ResourceSpec, string> {
 	}
 	return {
 		ok: false,
-		error: `invalid resource stage "${scope}" in "${raw}": expected acceptance, transit, or a valid transit stage`,
+		error: `invalid resource stage "${scope}" in "${raw}": expected acceptance, acceptance-shared, transit, or a valid transit stage`,
 	};
 }
 
 export function normalizeResources(resources: readonly string[]): Result<readonly string[], string> {
-	const out: string[] = [];
-	const seen = new Set<string>();
+	const specs = new Map<string, ResourceSpec>();
+	const exclusiveNames = new Set<string>();
 	for (const raw of resources) {
 		const parsed = parseResourceSpec(raw);
 		if (!parsed.ok) return parsed;
-		if (!seen.has(parsed.value.raw)) {
-			seen.add(parsed.value.raw);
-			out.push(parsed.value.raw);
-		}
+		specs.set(parsed.value.raw, parsed.value);
+		if (!isSharedUse(parsed.value)) exclusiveNames.add(parsed.value.name);
 	}
-	return { ok: true, value: out };
+	return {
+		ok: true,
+		value: [...specs.values()].filter((spec) => !isSharedUse(spec) || !exclusiveNames.has(spec.name)).map((spec) => spec.raw),
+	};
 }
 
 export function validateResourceScopesAcrossPool(allResources: readonly string[]): Result<void, string> {

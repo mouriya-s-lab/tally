@@ -75,6 +75,7 @@ import {
 	normalizeResources,
 	parseResourceSpec,
 	type ResourceSpec,
+	usesResourceShared,
 	validateResourceScopesAcrossPool,
 } from "../domain/resources.ts";
 import { describeTakeover, leadTakesOver, planTakeover, type TakeoverStep } from "../domain/takeover.ts";
@@ -591,18 +592,9 @@ function seatResult(outcome: SeatOutcome): Extract<EffectResult, { readonly kind
 }
 
 function mergeNormalizedResources(...lists: readonly (readonly string[] | undefined)[]): readonly string[] {
-	const out: string[] = [];
-	const seen = new Set<string>();
-	for (const list of lists) {
-		if (list === undefined) continue;
-		for (const raw of list) {
-			const parsed = parseResourceSpec(raw);
-			if (!parsed.ok || seen.has(parsed.value.raw)) continue;
-			seen.add(parsed.value.raw);
-			out.push(parsed.value.raw);
-		}
-	}
-	return out;
+	const valid = lists.flatMap((list) => list ?? []).filter((raw) => parseResourceSpec(raw).ok);
+	const merged = normalizeResources(valid);
+	return merged.ok ? merged.value : valid;
 }
 
 function mergeResourceNames(...lists: readonly (readonly string[] | undefined)[]): readonly string[] {
@@ -628,6 +620,12 @@ function parseResourcesSilent(resources: readonly string[]): readonly ResourceSp
 		if (parsed.ok) out.push(parsed.value);
 	}
 	return out;
+}
+
+function formatSharedUse(resources: readonly string[], heldNames: readonly string[]): string {
+	const shared = heldNames.filter((name) => usesResourceShared(resources, name));
+	if (shared.length === 0) return "";
+	return `\n\n## Shared use of ${shared.join(", ")}\n\nOther trees use ${shared.map((name) => `\`${name}\``).join(", ")} at the same time as this seat. Work only in instances that belong to this tree alone, and only read what the trees have in common. Before you change anything that other trees also use (a common variable, a \`latest\` image, the ingress, a central service), call \`tally_acquire_resource\` with ${shared.map((name) => `\`${name}:acceptance\``).join(", ")}: it grants exclusive use, or parks this seat until the other trees are done.`;
 }
 
 function usesReservedResources(role: SeatRole): boolean {
@@ -2659,7 +2657,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 								transitBranch: g.transitBranch,
 								items,
 								issueBody: mat.body,
-								context: `${context}${formatCompanions(companions)}${formatMaterialized(mat.materialized, mat.warning)}`,
+								context: `${context}${formatSharedUse(s.resources, seatHeldResources)}${formatCompanions(companions)}${formatMaterialized(mat.materialized, mat.warning)}`,
 								worktree,
 							});
 						},

@@ -2683,7 +2683,7 @@ describe("seat supervision", () => {
 		await savePoolState(r.dataDir, {
 			...pool.value,
 			entries: pool.value.entries.map((e) => ({ ...e, status: "running", startedAt: 100 })),
-			reservations: { testbed: { rootKey: refKey(tree.root), reservedAt: Date.now() } },
+			reservations: { testbed: [{ rootKey: refKey(tree.root), reservedAt: Date.now() }] },
 		});
 		const host = r.seatHost();
 		const heldAtLaunch: (readonly string[])[] = [];
@@ -5532,7 +5532,7 @@ for await (const chunk of Bun.stdin.stream()) {
 		await savePoolState(rReserve.dataDir, {
 			...loadedPoolRes.value,
 			entries: loadedPoolRes.value.entries.map((e) => ({ ...e, status: "running", startedAt: 100 })),
-			reservations: { testbed: { rootKey: "acme/app#82", reservedAt: Date.now() } },
+			reservations: { testbed: [{ rootKey: "acme/app#82", reservedAt: Date.now() }] },
 		});
 		const observedEnvPath = join(rReserve.dir, "res-env.json");
 		const rBin = join(rReserve.dir, "omp-reg3-reserve");

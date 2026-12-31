@@ -7,10 +7,12 @@ import { clearAgendaExternalWait, parkAgendaForExternalDeps } from "../domain/ma
 import {
 	isAcceptanceScoped,
 	isAcceptanceStage,
+	isSharedUse,
 	normalizeResources,
 	parseResourceSpec,
 	type ResourceSpec,
 	TRANSIT_STAGE_KINDS,
+	usesResourceShared,
 	validateResourceScopesAcrossPool,
 } from "../domain/resources.ts";
 import {
@@ -67,11 +69,13 @@ export type PoolEntry = {
 	readonly updatedAt: Millis;
 };
 
+export type PoolReservations = Readonly<Record<string, readonly PoolReservation[]>>;
+
 export type PoolState = {
 	readonly version: typeof POOL_STATE_VERSION;
 	readonly maxParallel: number;
 	readonly entries: readonly PoolEntry[];
-	readonly reservations?: Readonly<Record<string, PoolReservation>>;
+	readonly reservations?: PoolReservations;
 	readonly updatedAt: Millis;
 };
 
@@ -262,17 +266,14 @@ function parseEntry(v: unknown, path: string): PoolEntry {
 		}
 	}
 	if (!Array.isArray(r.resources)) fail(`${path}.resources`, "array");
-	const resources: string[] = [];
-	const seenRes = new Set<string>();
-	for (let i = 0; i < r.resources.length; i += 1) {
-		const rawRes = str(r.resources[i], `${path}.resources[${i}]`);
-		const parsed = parseResourceSpec(rawRes);
-		if (!parsed.ok) fail(`${path}.resources[${i}]`, parsed.error);
-		if (!seenRes.has(parsed.value.raw)) {
-			seenRes.add(parsed.value.raw);
-			resources.push(parsed.value.raw);
-		}
-	}
+	const normalizedRes = normalizeResources(
+		r.resources.map((raw, i) => {
+			const parsed = parseResourceSpec(str(raw, `${path}.resources[${i}]`));
+			return parsed.ok ? parsed.value.raw : fail(`${path}.resources[${i}]`, parsed.error);
+		}),
+	);
+	if (!normalizedRes.ok) fail(`${path}.resources`, normalizedRes.error);
+	const resources = normalizedRes.value;
 	const pausedForResource = strOrNull(r.pausedForResource, `${path}.pausedForResource`);
 	if (pausedForResource !== null) {
 		const parsed = parseResourceSpec(pausedForResource);
@@ -296,21 +297,23 @@ function parseEntry(v: unknown, path: string): PoolEntry {
 	};
 }
 
-function parseReservations(v: unknown, path: string): Readonly<Record<string, PoolReservation>> {
+function parseReservations(v: unknown, path: string): PoolReservations {
 	if (v === undefined) return {};
 	const r = rec(v, path);
-	const out: Record<string, PoolReservation> = {};
+	const out: Record<string, readonly PoolReservation[]> = {};
 	for (const [name, val] of Object.entries(r)) {
 		const parsedName = parseResourceSpec(name);
 		if (!parsedName.ok || parsedName.value.mode !== "whole") {
 			fail(`${path}.${name}`, "valid resource name");
 		}
-		const item = rec(val, `${path}.${name}`);
-		const rootRaw = str(item.rootKey, `${path}.${name}.rootKey`);
-		const rootRef = parseRef(rootRaw);
-		if (rootRef === null) fail(`${path}.${name}.rootKey`, "valid owner/repo#N reference");
-		const reservedAt = int(item.reservedAt, `${path}.${name}.reservedAt`);
-		out[parsedName.value.name] = { rootKey: refKey(rootRef), reservedAt };
+		if (!Array.isArray(val)) fail(`${path}.${name}`, "array");
+		out[parsedName.value.name] = val.map((raw, i) => {
+			const itemPath = `${path}.${name}[${i}]`;
+			const item = rec(raw, itemPath);
+			const rootRef = parseRef(str(item.rootKey, `${itemPath}.rootKey`));
+			if (rootRef === null) fail(`${itemPath}.rootKey`, "valid owner/repo#N reference");
+			return { rootKey: refKey(rootRef), reservedAt: int(item.reservedAt, `${itemPath}.reservedAt`) };
+		});
 	}
 	return out;
 }
@@ -599,16 +602,41 @@ export async function enqueuePoolEntry(options: {
 }
 
 function dropReservationsForRoot(
-	reservations: Readonly<Record<string, PoolReservation>> | undefined,
+	reservations: PoolReservations | undefined,
 	rootKey: string,
-): Record<string, PoolReservation> {
-	const out: Record<string, PoolReservation> = {};
+	names?: readonly string[],
+): Record<string, readonly PoolReservation[]> {
+	const out: Record<string, readonly PoolReservation[]> = {};
 	if (reservations === undefined) return out;
 	const lower = rootKey.toLowerCase();
-	for (const [name, res] of Object.entries(reservations)) {
-		if (res.rootKey.toLowerCase() !== lower) out[name] = res;
+	for (const [name, list] of Object.entries(reservations)) {
+		const kept = names !== undefined && !names.includes(name) ? list : list.filter((res) => res.rootKey.toLowerCase() !== lower);
+		if (kept.length > 0) out[name] = kept;
 	}
 	return out;
+}
+
+type ResourceHolder = { readonly rootKey: string; readonly shared: boolean };
+type ResourceHolders = Map<string, ResourceHolder[]>;
+
+function addHolder(holders: ResourceHolders, name: string, holder: ResourceHolder): void {
+	const list = holders.get(name);
+	if (list === undefined) holders.set(name, [holder]);
+	else if (!list.some((h) => h.rootKey.toLowerCase() === holder.rootKey.toLowerCase())) list.push(holder);
+}
+
+function reservationHolders(entries: readonly PoolEntry[], reservations: PoolReservations, name: string): readonly ResourceHolder[] {
+	return (reservations[name] ?? []).map((res) => {
+		const lower = res.rootKey.toLowerCase();
+		const entry = entries.find((e) => e.rootKey.toLowerCase() === lower);
+		return { rootKey: res.rootKey, shared: entry !== undefined && usesResourceShared(entry.resources, name) };
+	});
+}
+
+function conflictingHolder(spec: ResourceSpec, holders: readonly ResourceHolder[] | undefined, rootKey: string): string | undefined {
+	const lower = rootKey.toLowerCase();
+	const shared = isSharedUse(spec);
+	return holders?.find((h) => h.rootKey.toLowerCase() !== lower && !(shared && h.shared))?.rootKey;
 }
 
 export async function removePoolEntry(options: {
@@ -783,17 +811,17 @@ export function entryNeedsResourceNow(spec: ResourceSpec, entry: PoolEntry, stat
 
 async function pruneReservations(
 	dataDir: string,
-	reservations: Readonly<Record<string, PoolReservation>> | undefined,
+	reservations: PoolReservations | undefined,
 	entries: readonly PoolEntry[],
 	agendaStates: ReadonlyMap<string, AgendaState> | null,
 	now: Millis,
 	ttlMs: number,
 	liveAgendaIds?: ReadonlySet<string> | null,
-): Promise<Record<string, PoolReservation>> {
-	const out: Record<string, PoolReservation> = {};
+): Promise<Record<string, readonly PoolReservation[]>> {
+	const out: Record<string, readonly PoolReservation[]> = {};
 	if (reservations === undefined) return out;
 	const entryByLower = new Map(entries.map((e) => [e.rootKey.toLowerCase(), e]));
-	for (const [name, res] of Object.entries(reservations)) {
+	for (const [name, res] of Object.entries(reservations).flatMap(([key, list]) => list.map((r) => [key, r] as const))) {
 		if (now - res.reservedAt >= ttlMs) continue;
 		const entry = entryByLower.get(res.rootKey.toLowerCase());
 		if (entry === undefined || entry.status !== "running") continue;
@@ -822,14 +850,14 @@ async function pruneReservations(
 		) {
 			continue;
 		}
-		out[name] = res;
+		out[name] = [...(out[name] ?? []), res];
 	}
 	return out;
 }
 
-async function collectActiveHolders(dataDir: string, pool: PoolState, excludeRootKey: string): Promise<Map<string, string>> {
+async function collectActiveHolders(dataDir: string, pool: PoolState, excludeRootKey: string): Promise<ResourceHolders> {
 	const excludeLower = excludeRootKey.toLowerCase();
-	const holders = new Map<string, string>();
+	const holders: ResourceHolders = new Map();
 	const entryById = new Map<string, PoolEntry>();
 	const aliveById = new Map<string, { readonly rootKey: string; readonly state: AgendaState | null }>();
 
@@ -864,25 +892,13 @@ async function collectActiveHolders(dataDir: string, pool: PoolState, excludeRoo
 		if (info.rootKey.toLowerCase() === excludeLower) continue;
 		const poolEntry = entryById.get(id);
 		const rawResources = [...(poolEntry?.resources ?? []), ...(info.state?.resources ?? [])];
-		const seenSpec = new Set<string>();
+		const hold = (name: string) => addHolder(holders, name, { rootKey: info.rootKey, shared: usesResourceShared(rawResources, name) });
 		for (const raw of rawResources) {
 			const parsed = parseResourceSpec(raw);
-			if (!parsed.ok || seenSpec.has(parsed.value.raw)) continue;
-			seenSpec.add(parsed.value.raw);
-			if (isHoldingResource(parsed.value, info.state)) {
-				if (!holders.has(parsed.value.name)) {
-					holders.set(parsed.value.name, info.rootKey);
-				}
-			}
+			if (parsed.ok && isHoldingResource(parsed.value, info.state)) hold(parsed.value.name);
 		}
-		if (info.state !== null) {
-			for (const seat of Object.values(info.state.activeSeats)) {
-				for (const name of seat.heldResources ?? []) {
-					if (!holders.has(name)) {
-						holders.set(name, info.rootKey);
-					}
-				}
-			}
+		for (const seat of Object.values(info.state?.activeSeats ?? {})) {
+			for (const name of seat.heldResources ?? []) hold(name);
 		}
 	}
 	return holders;
@@ -925,29 +941,12 @@ export async function peekActiveResourceHolder(
 		const pool = loaded.value;
 		const activeHolders = await collectActiveHolders(dataDir, pool, normalizedRootKey);
 		const reservations = await pruneReservations(dataDir, pool.reservations, pool.entries, null, now, reservationTtlMs);
-		const selfLower = normalizedRootKey.toLowerCase();
 		for (const spec of specs) {
-			const activeHolder = activeHolders.get(spec.name);
-			if (activeHolder !== undefined && activeHolder.toLowerCase() !== selfLower) {
-				return {
-					ok: true,
-					value: {
-						resourceRaw: spec.raw,
-						resourceName: spec.name,
-						holder: activeHolder,
-					},
-				};
-			}
-			const reserved = reservations[spec.name];
-			if (reserved !== undefined && reserved.rootKey.toLowerCase() !== selfLower) {
-				return {
-					ok: true,
-					value: {
-						resourceRaw: spec.raw,
-						resourceName: spec.name,
-						holder: reserved.rootKey,
-					},
-				};
+			const holder =
+				conflictingHolder(spec, activeHolders.get(spec.name), normalizedRootKey) ??
+				conflictingHolder(spec, reservationHolders(pool.entries, reservations, spec.name), normalizedRootKey);
+			if (holder !== undefined) {
+				return { ok: true, value: { resourceRaw: spec.raw, resourceName: spec.name, holder } };
 			}
 		}
 		return { ok: true, value: null };
@@ -1048,9 +1047,8 @@ export async function activeReservedResourceSpecsForRoot(
 	}
 	const out: ResourceSpec[] = [];
 	const seenOut = new Set<string>();
-	for (const [name, res] of Object.entries(reservations)) {
-		if (res.rootKey.toLowerCase() !== lower) continue;
-		if (now - res.reservedAt >= ttlMs) continue;
+	for (const [name, list] of Object.entries(reservations)) {
+		if (!list.some((res) => res.rootKey.toLowerCase() === lower && now - res.reservedAt < ttlMs)) continue;
 		const matched = knownSpecs.filter((sp) => sp.name === name);
 		if (matched.length > 0) {
 			for (const sp of matched) {
@@ -1180,14 +1178,19 @@ function compareResourceWaiters(blocked: ReadonlyMap<string, number>): (a: PoolE
 		a.enqueuedAt - b.enqueuedAt;
 }
 
-function nextWaiter(pool: PoolState, resourceName: string, claimantKey: string, claimantPriority: boolean): PoolEntry | undefined {
+function nextWaiter(pool: PoolState, spec: ResourceSpec, claimantKey: string, claimantPriority: boolean): PoolEntry | undefined {
 	return pool.entries
 		.filter((e) => {
 			if (e.status !== "paused_for_resource" || e.pausedForResource === null || e.rootKey.toLowerCase() === claimantKey.toLowerCase()) {
 				return false;
 			}
 			const waited = parseResourceSpec(e.pausedForResource);
-			return waited.ok && waited.value.name === resourceName && (e.priority || !claimantPriority);
+			return (
+				waited.ok &&
+				waited.value.name === spec.name &&
+				!(isSharedUse(spec) && isSharedUse(waited.value)) &&
+				(e.priority || !claimantPriority)
+			);
 		})
 		.sort(compareResourceWaiters(blockedTreeCounts(pool.entries)))[0];
 }
@@ -1238,18 +1241,15 @@ export async function tryClaimOrDeferResources(
 
 		let blocker: { readonly spec: ResourceSpec; readonly holder: string } | null = null;
 		for (const spec of specs) {
-			const activeHolder = activeHolders.get(spec.name);
-			if (activeHolder !== undefined && activeHolder.toLowerCase() !== normalizedRootKey.toLowerCase()) {
-				blocker = { spec, holder: activeHolder };
+			const reserved = reservationHolders(prevPool.entries, reservations, spec.name);
+			const holder =
+				conflictingHolder(spec, activeHolders.get(spec.name), normalizedRootKey) ?? conflictingHolder(spec, reserved, normalizedRootKey);
+			if (holder !== undefined) {
+				blocker = { spec, holder };
 				break;
 			}
-			const reserved = reservations[spec.name];
-			if (reserved !== undefined && reserved.rootKey.toLowerCase() !== normalizedRootKey.toLowerCase()) {
-				blocker = { spec, holder: reserved.rootKey };
-				break;
-			}
-			if (reserved !== undefined || opts?.alreadyHeld === true) continue;
-			const waiter = nextWaiter(prevPool, spec.name, normalizedRootKey, claimantPriority);
+			if (opts?.alreadyHeld === true || reserved.some((h) => h.rootKey.toLowerCase() === normalizedRootKey.toLowerCase())) continue;
+			const waiter = nextWaiter(prevPool, spec, normalizedRootKey, claimantPriority);
 			if (waiter !== undefined) {
 				blocker = { spec, holder: waiter.rootKey };
 				break;
@@ -1312,13 +1312,11 @@ export async function tryClaimOrDeferResources(
 			};
 		}
 
-		const nextReservations: Record<string, PoolReservation> = { ...reservations };
-		for (const spec of specs) {
-			const own = nextReservations[spec.name];
-			if (own !== undefined && own.rootKey.toLowerCase() === normalizedRootKey.toLowerCase()) {
-				delete nextReservations[spec.name];
-			}
-		}
+		const nextReservations = dropReservationsForRoot(
+			reservations,
+			normalizedRootKey,
+			specs.map((spec) => spec.name),
+		);
 		const entries = [...prevPool.entries];
 		if (existingIdx >= 0) {
 			const prev = entries[existingIdx]!;
@@ -1443,14 +1441,11 @@ export async function tryAcquireDynamicResources(
 
 		let blocker: { readonly spec: ResourceSpec; readonly holder: string } | null = null;
 		for (const spec of addSpecs) {
-			const activeHolder = activeHolders.get(spec.name);
-			if (activeHolder !== undefined && activeHolder.toLowerCase() !== normalizedRootKey.toLowerCase()) {
-				blocker = { spec, holder: activeHolder };
-				break;
-			}
-			const reserved = reservations[spec.name];
-			if (reserved !== undefined && reserved.rootKey.toLowerCase() !== normalizedRootKey.toLowerCase()) {
-				blocker = { spec, holder: reserved.rootKey };
+			const holder =
+				conflictingHolder(spec, activeHolders.get(spec.name), normalizedRootKey) ??
+				conflictingHolder(spec, reservationHolders(prevPool.entries, reservations, spec.name), normalizedRootKey);
+			if (holder !== undefined) {
+				blocker = { spec, holder };
 				break;
 			}
 		}
@@ -1506,13 +1501,11 @@ export async function tryAcquireDynamicResources(
 			};
 		}
 
-		const nextReservations: Record<string, PoolReservation> = { ...reservations };
-		for (const spec of addSpecs) {
-			const own = nextReservations[spec.name];
-			if (own !== undefined && own.rootKey.toLowerCase() === normalizedRootKey.toLowerCase()) {
-				delete nextReservations[spec.name];
-			}
-		}
+		const nextReservations = dropReservationsForRoot(
+			reservations,
+			normalizedRootKey,
+			addSpecs.map((spec) => spec.name),
+		);
 		if (existingIdx >= 0) {
 			const prev = entries[existingIdx]!;
 			entries[existingIdx] = updateEntry(
@@ -1943,11 +1936,12 @@ export async function reconcilePool(options: PoolReconcileOptions): Promise<Resu
 		const pausedIndices = new Set<number>();
 		for (const [resName, contenders] of claimsByResource) {
 			const activeContenders = contenders.filter((c) => !pausedIndices.has(c.idx));
-			const reserved = nextReservations[resName];
-			if (reserved !== undefined) {
+			const reserved = reservationHolders(entries, nextReservations, resName);
+			if (reserved.length > 0) {
 				for (const intruder of activeContenders) {
-					if (intruder.entry.rootKey.toLowerCase() === reserved.rootKey.toLowerCase()) continue;
-					if (pausedIndices.has(intruder.idx)) continue;
+					if (reserved.some((h) => h.rootKey.toLowerCase() === intruder.entry.rootKey.toLowerCase())) continue;
+					const reservedBy = conflictingHolder(intruder.spec, reserved, intruder.entry.rootKey);
+					if (reservedBy === undefined || pausedIndices.has(intruder.idx)) continue;
 					const intruderRef = parseRef(intruder.entry.rootKey);
 					if (intruderRef === null) continue;
 					try {
@@ -1961,7 +1955,7 @@ export async function reconcilePool(options: PoolReconcileOptions): Promise<Resu
 								status: "paused_for_resource",
 								pausedForResource: intruder.spec.raw,
 								pausedForResourceAt: ts,
-								lastReason: `paused for resource ${intruder.spec.raw} (held by ${reserved.rootKey})`,
+								lastReason: `paused for resource ${intruder.spec.raw} (held by ${reservedBy})`,
 							},
 							ts,
 						);
@@ -1969,7 +1963,7 @@ export async function reconcilePool(options: PoolReconcileOptions): Promise<Resu
 							kind: "paused_for_resource",
 							rootKey: intruder.entry.rootKey,
 							resource: intruder.spec.raw,
-							heldBy: reserved.rootKey,
+							heldBy: reservedBy,
 						});
 					} catch (error) {
 						emit({ kind: "error", rootKey: intruder.entry.rootKey, detail: `pause failed: ${errMsg(error)}` });
@@ -1987,8 +1981,13 @@ export async function reconcilePool(options: PoolReconcileOptions): Promise<Resu
 				if (a.entry.enqueuedAt !== b.entry.enqueuedAt) return a.entry.enqueuedAt - b.entry.enqueuedAt;
 				return a.entry.rootKey.localeCompare(b.entry.rootKey);
 			});
-			const winner = remainingContenders[0]!;
-			for (const loser of remainingContenders.slice(1)) {
+			const winners: ResourceHolder[] = [];
+			for (const loser of remainingContenders) {
+				const winner = conflictingHolder(loser.spec, winners, loser.entry.rootKey);
+				if (winner === undefined) {
+					winners.push({ rootKey: loser.entry.rootKey, shared: isSharedUse(loser.spec) });
+					continue;
+				}
 				if (pausedIndices.has(loser.idx)) continue;
 				const loserRef = parseRef(loser.entry.rootKey);
 				if (loserRef === null) continue;
@@ -2003,7 +2002,7 @@ export async function reconcilePool(options: PoolReconcileOptions): Promise<Resu
 							status: "paused_for_resource",
 							pausedForResource: loser.spec.raw,
 							pausedForResourceAt: ts,
-							lastReason: `paused for resource ${loser.spec.raw} (held by ${winner.entry.rootKey})`,
+							lastReason: `paused for resource ${loser.spec.raw} (held by ${winner})`,
 						},
 						ts,
 					);
@@ -2011,7 +2010,7 @@ export async function reconcilePool(options: PoolReconcileOptions): Promise<Resu
 						kind: "paused_for_resource",
 						rootKey: loser.entry.rootKey,
 						resource: loser.spec.raw,
-						heldBy: winner.entry.rootKey,
+						heldBy: winner,
 					});
 				} catch (error) {
 					emit({ kind: "error", rootKey: loser.entry.rootKey, detail: `pause failed: ${errMsg(error)}` });
@@ -2019,32 +2018,37 @@ export async function reconcilePool(options: PoolReconcileOptions): Promise<Resu
 			}
 		}
 
-		const heldResources = new Map<string, string>();
-		const inFlightResourceGates = new Map<string, string>();
+		const heldResources: ResourceHolders = new Map();
+		const inFlightResourceGates: ResourceHolders = new Map();
 		for (const entry of entries) {
 			if (entry.status !== "running") continue;
 			const ref = parseRef(entry.rootKey);
 			if (ref === null) continue;
 			const agendaState = agendaStates.get(agendaIdForRef(ref)) ?? null;
 			for (const spec of parseEntryResources(entry)) {
+				const holder = { rootKey: entry.rootKey, shared: isSharedUse(spec) };
 				if (isHoldingResource(spec, agendaState)) {
-					heldResources.set(spec.name, entry.rootKey);
-				} else if (entryNeedsResourceNow(spec, entry, agendaState) && !inFlightResourceGates.has(spec.name)) {
-					inFlightResourceGates.set(spec.name, entry.rootKey);
+					addHolder(heldResources, spec.name, holder);
+				} else if (entryNeedsResourceNow(spec, entry, agendaState)) {
+					addHolder(inFlightResourceGates, spec.name, holder);
 				}
 			}
 		}
 
-		const effectiveHolder = (resourceName: string): string | undefined => {
-			return heldResources.get(resourceName) ?? nextReservations[resourceName]?.rootKey ?? inFlightResourceGates.get(resourceName);
-		};
+		const committedHolder = (spec: ResourceSpec, rootKey: string): string | undefined =>
+			conflictingHolder(spec, heldResources.get(spec.name), rootKey) ??
+			conflictingHolder(spec, reservationHolders(entries, nextReservations, spec.name), rootKey);
 
-		const resumeBlocker = (resourceName: string): string | undefined => {
-			const holder = effectiveHolder(resourceName);
-			if (holder === undefined || heldResources.has(resourceName) || nextReservations[resourceName] !== undefined) return holder;
-			const ref = parseRef(holder);
-			const state = ref === null ? null : (agendaStates.get(agendaIdForRef(ref)) ?? null);
-			return state !== null && hasStepsBeforeAcceptance(state) ? undefined : holder;
+		const effectiveHolder = (spec: ResourceSpec, rootKey: string): string | undefined =>
+			committedHolder(spec, rootKey) ?? conflictingHolder(spec, inFlightResourceGates.get(spec.name), rootKey);
+
+		const resumeBlocker = (spec: ResourceSpec, rootKey: string): string | undefined => {
+			const nearing = inFlightResourceGates.get(spec.name)?.filter((h) => {
+				const ref = parseRef(h.rootKey);
+				const state = ref === null ? null : (agendaStates.get(agendaIdForRef(ref)) ?? null);
+				return state === null || !hasStepsBeforeAcceptance(state);
+			});
+			return committedHolder(spec, rootKey) ?? conflictingHolder(spec, nearing, rootKey);
 		};
 
 		const dependencyCycles = detectPoolDependencyCycles(entries);
@@ -2079,6 +2083,7 @@ export async function reconcilePool(options: PoolReconcileOptions): Promise<Resu
 			[...agendaStates.values()].flatMap((s) => (s === null ? [] : Object.keys(s.items).map((key) => key.toLowerCase()))),
 		);
 		const compareWaiters = compareResourceWaiters(blockedTreeCounts(entries));
+		const exclusiveWaiters = new Map<string, string>();
 		for (const tierPriority of [true, false]) {
 			const pausedCandidates = entries
 				.map((entry, idx) => ({ entry, idx }))
@@ -2096,13 +2101,16 @@ export async function reconcilePool(options: PoolReconcileOptions): Promise<Resu
 				let blocker: { readonly spec: ResourceSpec; readonly holder: string } | null = null;
 				for (const spec of specs) {
 					if (!entryNeedsResourceNow(spec, entry, agendaState)) continue;
-					const holder = resumeBlocker(spec.name);
-					if (holder !== undefined && holder.toLowerCase() !== entry.rootKey.toLowerCase()) {
+					const holder = resumeBlocker(spec, entry.rootKey) ?? (isSharedUse(spec) ? exclusiveWaiters.get(spec.name) : undefined);
+					if (holder !== undefined) {
 						blocker = { spec, holder };
 						break;
 					}
 				}
 				if (blocker !== null) {
+					if (!isSharedUse(blocker.spec) && !exclusiveWaiters.has(blocker.spec.name)) {
+						exclusiveWaiters.set(blocker.spec.name, entry.rootKey);
+					}
 					entries[idx] = updateEntry(entry, { lastReason: `paused for resource ${blocker.spec.raw} (held by ${blocker.holder})` }, ts);
 					continue;
 				}
@@ -2127,13 +2135,15 @@ export async function reconcilePool(options: PoolReconcileOptions): Promise<Resu
 					liveAgendaIds.add(agendaId);
 					for (const spec of specs) {
 						if (entryNeedsResourceNow(spec, entry, agendaState)) {
-							inFlightResourceGates.set(spec.name, entry.rootKey);
+							const holder = { rootKey: entry.rootKey, shared: isSharedUse(spec) };
+							addHolder(inFlightResourceGates, spec.name, holder);
 							const shouldReserve = entry.pausedForResource === spec.raw || isHoldingResource(spec, agendaState);
 							if (spec.mode === "whole" || shouldReserve) {
-								heldResources.set(spec.name, entry.rootKey);
+								addHolder(heldResources, spec.name, holder);
 							}
 							if (spec.mode !== "whole" && shouldReserve) {
-								nextReservations[spec.name] = { rootKey: entry.rootKey, reservedAt: ts };
+								nextReservations = dropReservationsForRoot(nextReservations, entry.rootKey, [spec.name]);
+								nextReservations[spec.name] = [...(nextReservations[spec.name] ?? []), { rootKey: entry.rootKey, reservedAt: ts }];
 							}
 						}
 					}
@@ -2214,8 +2224,8 @@ export async function reconcilePool(options: PoolReconcileOptions): Promise<Resu
 				let resourceBlocker: { readonly spec: ResourceSpec; readonly holder: string } | null = null;
 				for (const spec of specs) {
 					if (!entryNeedsResourceNow(spec, entry, agendaState)) continue;
-					const holder = effectiveHolder(spec.name);
-					if (holder !== undefined && holder.toLowerCase() !== entry.rootKey.toLowerCase()) {
+					const holder = effectiveHolder(spec, entry.rootKey);
+					if (holder !== undefined) {
 						resourceBlocker = { spec, holder };
 						break;
 					}
@@ -2256,9 +2266,10 @@ export async function reconcilePool(options: PoolReconcileOptions): Promise<Resu
 					liveAgendaIds.add(agendaId);
 					for (const spec of specs) {
 						if (entryNeedsResourceNow(spec, entry, agendaState)) {
-							inFlightResourceGates.set(spec.name, entry.rootKey);
+							const holder = { rootKey: entry.rootKey, shared: isSharedUse(spec) };
+							addHolder(inFlightResourceGates, spec.name, holder);
 							if (spec.mode === "whole" || isHoldingResource(spec, agendaState)) {
-								heldResources.set(spec.name, entry.rootKey);
+								addHolder(heldResources, spec.name, holder);
 							}
 						}
 					}

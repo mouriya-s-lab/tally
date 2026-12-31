@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync
 import { join } from "node:path";
 import { type Ref, refKey, type TallyGraph } from "../../skills/gh-contract/src/contract/index.ts";
 import { initPendingAgenda, newItem, parkAgendaForExternalDeps, pauseAgenda } from "../src/domain/machine.ts";
-import { isAcceptanceScoped } from "../src/domain/resources.ts";
+import { isAcceptanceScoped, normalizeResources } from "../src/domain/resources.ts";
 import { AGENDA_STATE_VERSION, type AgendaState, EMPTY_LAUNCH, type TransitStage } from "../src/domain/types.ts";
 import { serveLauncher } from "../src/launcher/server.ts";
 import { haltAgenda, preflightQueueAdd } from "../src/runtime/cli.ts";
@@ -281,6 +281,14 @@ describe("pool state codec and persistence", () => {
 		expect(whole).toEqual({ ok: true, value: { raw: "testbed", name: "testbed", mode: "whole" } });
 		const acc = parseResourceSpec("testbed:acceptance");
 		expect(acc).toEqual({ ok: true, value: { raw: "testbed:acceptance", name: "testbed", mode: "acceptance" } });
+		expect(parseResourceSpec("testbed:acceptance-shared")).toEqual({
+			ok: true,
+			value: { raw: "testbed:acceptance-shared", name: "testbed", mode: "acceptance", shared: true },
+		});
+		expect(normalizeResources(["testbed:acceptance-shared", "gpu:acceptance-shared", "testbed:acceptance"])).toEqual({
+			ok: true,
+			value: ["gpu:acceptance-shared", "testbed:acceptance"],
+		});
 		const transit = parseResourceSpec("testbed:transit");
 		expect(transit).toEqual({ ok: true, value: { raw: "testbed:transit", name: "testbed", mode: "transit" } });
 		const explicit = parseResourceSpec("testbed:landing");
@@ -1957,7 +1965,7 @@ for (;;) {
 			expect(wake2.ok).toBe(true);
 			if (!wake2.ok) throw new Error(wake2.error);
 			expect(wake2.value.actions.some((a) => a.kind === "resumed_from_resource" && a.rootKey === "acme/app#2")).toBe(true);
-			expect(wake2.value.state.reservations?.testbed).toEqual({ rootKey: "acme/app#2", reservedAt: 110 });
+			expect(wake2.value.state.reservations?.testbed).toEqual([{ rootKey: "acme/app#2", reservedAt: 110 }]);
 
 			await saveAgendaState(dataDir, withTransit(makeState(2), { kind: "beginning_queue_transaction", prs: [makeRef(20)] }, 120));
 
@@ -1982,7 +1990,7 @@ for (;;) {
 			if (!poolBeforeTtl.ok) throw new Error(poolBeforeTtl.error);
 			await savePoolState(dataDir, {
 				...poolBeforeTtl.value,
-				reservations: { testbed: { rootKey: "acme/app#2", reservedAt: 1_000 } },
+				reservations: { testbed: [{ rootKey: "acme/app#2", reservedAt: 1_000 }] },
 			});
 			const expiredTick = await reconcilePool({
 				dataDir,
@@ -2000,7 +2008,7 @@ for (;;) {
 			if (!poolBeforeRm.ok) throw new Error(poolBeforeRm.error);
 			await savePoolState(dataDir, {
 				...poolBeforeRm.value,
-				reservations: { testbed: { rootKey: "acme/app#2", reservedAt: 2_100 } },
+				reservations: { testbed: [{ rootKey: "acme/app#2", reservedAt: 2_100 }] },
 			});
 			const removed = await removePoolEntry({ dataDir, reference: "acme/app#2", now: () => 2_200 });
 			expect(removed.ok && removed.value.removed).toBe(true);
@@ -2383,7 +2391,7 @@ for (;;) {
 			});
 			expect(wake.ok).toBe(true);
 			if (!wake.ok) throw new Error(wake.error);
-			expect(wake.value.state.reservations?.testbed).toEqual({ rootKey: "acme/app#2", reservedAt: 110 });
+			expect(wake.value.state.reservations?.testbed).toEqual([{ rootKey: "acme/app#2", reservedAt: 110 }]);
 
 			const state2BeforeRewrite = await loadAgendaState(dataDir, agendaIdForRef(makeRef(2)));
 			expect(state2BeforeRewrite.ok && state2BeforeRewrite.value?.status).toBe("paused");
@@ -2398,7 +2406,7 @@ for (;;) {
 			});
 			expect(tickDuringBootWindow.ok).toBe(true);
 			if (!tickDuringBootWindow.ok) throw new Error(tickDuringBootWindow.error);
-			expect(tickDuringBootWindow.value.state.reservations?.testbed).toEqual({ rootKey: "acme/app#2", reservedAt: 110 });
+			expect(tickDuringBootWindow.value.state.reservations?.testbed).toEqual([{ rootKey: "acme/app#2", reservedAt: 110 }]);
 
 			const hijack = await tryClaimOrDeferResources(dataDir, "acme/app#3", ["testbed:acceptance"], 125);
 			expect(hijack.ok).toBe(true);
@@ -2942,7 +2950,7 @@ describe("pool dependency cycle detection and read-only resource peek", () => {
 		const reserve = async () => {
 			const pool = await loadPoolState(dataDir);
 			if (!pool.ok) throw new Error(pool.error);
-			await savePoolState(dataDir, { ...pool.value, reservations: { testbed: { rootKey: "acme/app#1", reservedAt: Date.now() } } });
+			await savePoolState(dataDir, { ...pool.value, reservations: { testbed: [{ rootKey: "acme/app#1", reservedAt: Date.now() }] } });
 		};
 		try {
 			await setPoolMaxParallel({ dataDir, maxParallel: 4 });
@@ -2956,7 +2964,7 @@ describe("pool dependency cycle detection and read-only resource peek", () => {
 
 			await saveAgendaState(dataDir, withTransit(running, { kind: "waiting_ci", reasons: ["mergeable = UNKNOWN"] }, 300));
 			await reserve();
-			expect((await tick()).reservations?.testbed?.rootKey).toBe("acme/app#1");
+			expect((await tick()).reservations?.testbed?.map((r) => r.rootKey)).toEqual(["acme/app#1"]);
 			expect(rig.spawned).toEqual(["acme/app#1"]);
 
 			await saveAgendaState(
@@ -2977,9 +2985,84 @@ describe("pool dependency cycle detection and read-only resource peek", () => {
 					400,
 				),
 			);
-			expect((await tick()).reservations?.testbed?.rootKey).toBe("acme/app#2");
+			expect((await tick()).reservations?.testbed?.map((r) => r.rootKey)).toEqual(["acme/app#2"]);
 			expect(rig.spawned).toEqual(["acme/app#1", "acme/app#2"]);
 			expect(rig.paused).toEqual([]);
+		} finally {
+			await rig.cleanup();
+		}
+	});
+
+	test("trees that share a resource run acceptance together, and an exclusive tree waits for them and then goes before later sharers", async () => {
+		const dataDir = dir("resource-shared-use");
+		const rig = createFakeDaemonRig(dataDir);
+		const shared = ["testbed:acceptance-shared"];
+		const exclusive = ["testbed:acceptance"];
+		const collecting = (num: number, resources: readonly string[]) =>
+			withTransit(
+				makeState(num, { resources }),
+				{ kind: "collecting_evidence", target: `acme/app#${num}`, reasons: ["need"], nextActions: [] },
+				Date.now(),
+			);
+		const wait = async (num: number, resources: readonly string[]) => {
+			await enqueuePoolEntry({ dataDir, reference: `acme/app#${num}`, resources });
+			await saveAgendaState(dataDir, { ...pauseAgenda(collecting(num, resources), num * 100), pausedForResource: resources[0]! });
+		};
+		const tick = async () => {
+			const result = await reconcilePool({
+				dataDir,
+				isIssueClosed: async () => false,
+				spawn: rig.spawn,
+				pause: rig.pause,
+				checkClosedRoots: false,
+			});
+			if (!result.ok) throw new Error(result.error);
+			return result.value.state;
+		};
+		const finish = async (num: number, resources: readonly string[]) =>
+			saveAgendaState(
+				dataDir,
+				withTransit(makeState(num, { resources }), { kind: "publishing_evidence", target: `acme/app#${num}`, reason: "ok" }, Date.now()),
+			);
+		try {
+			await setPoolMaxParallel({ dataDir, maxParallel: 8 });
+			await wait(1, shared);
+			await wait(2, shared);
+			const woken = await tick();
+			expect(rig.spawned).toEqual(["acme/app#1", "acme/app#2"]);
+			expect(woken.reservations?.testbed?.map((r) => r.rootKey)).toEqual(["acme/app#1", "acme/app#2"]);
+
+			for (const num of [1, 2]) {
+				await saveAgendaState(dataDir, collecting(num, shared));
+				const claim = await tryClaimOrDeferResources(dataDir, `acme/app#${num}`, shared, Date.now());
+				expect(claim.ok && claim.value.kind).toBe("claimed");
+			}
+			await wait(3, exclusive);
+			await wait(4, shared);
+			await tick();
+			expect(rig.spawned).toEqual(["acme/app#1", "acme/app#2"]);
+			expect(rig.paused).toEqual([]);
+
+			const late = await tryClaimOrDeferResources(dataDir, "acme/app#5", shared, Date.now());
+			expect(late.ok && late.value).toMatchObject({ kind: "deferred", holder: "acme/app#3" });
+			await removePoolEntry({ dataDir, reference: "acme/app#5" });
+
+			await finish(1, shared);
+			await tick();
+			expect(rig.spawned).toEqual(["acme/app#1", "acme/app#2"]);
+			const upgrade = await tryAcquireDynamicResources(dataDir, "acme/app#2", exclusive, undefined, Date.now(), { mayDefer: false });
+			expect(upgrade.ok && upgrade.value.kind).toBe("granted");
+
+			await finish(2, exclusive);
+			await tick();
+			expect(rig.spawned).toEqual(["acme/app#1", "acme/app#2", "acme/app#3"]);
+			await saveAgendaState(dataDir, collecting(3, exclusive));
+			await tick();
+			expect(rig.spawned).toEqual(["acme/app#1", "acme/app#2", "acme/app#3"]);
+
+			await finish(3, exclusive);
+			await tick();
+			expect(rig.spawned).toEqual(["acme/app#1", "acme/app#2", "acme/app#3", "acme/app#4"]);
 		} finally {
 			await rig.cleanup();
 		}

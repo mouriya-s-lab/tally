@@ -625,7 +625,12 @@ function parseResourcesSilent(resources: readonly string[]): readonly ResourceSp
 function formatSharedUse(resources: readonly string[], heldNames: readonly string[]): string {
 	const shared = heldNames.filter((name) => usesResourceShared(resources, name));
 	if (shared.length === 0) return "";
-	return `\n\n## Shared use of ${shared.join(", ")}\n\nOther trees use ${shared.map((name) => `\`${name}\``).join(", ")} at the same time as this seat. Work only in instances that belong to this tree alone, and only read what the trees have in common. Before you change anything that other trees also use (a common variable, a \`latest\` image, the ingress, a central service), call \`tally_acquire_resource\` with ${shared.map((name) => `\`${name}:acceptance\``).join(", ")}: it grants exclusive use, or parks this seat until the other trees are done.`;
+	const alone = heldNames.filter((name) => !shared.includes(name));
+	const owned =
+		alone.length === 0
+			? ""
+			: ` This seat alone holds ${alone.map((name) => `\`${name}\``).join(", ")}: do what that name covers, its common variables included, without acquiring anything more, and restore those variables as soon as that step is done.`;
+	return `\n\n## Shared use of ${shared.join(", ")}\n\nOther trees use ${shared.map((name) => `\`${name}\``).join(", ")} at the same time as this seat. Work only in instances that belong to this tree alone, and only read what the trees have in common. Take images you depend on by an immutable tag or digest and check the commit it was built from, because \`latest\` can hold another tree's branch.${owned} Before you change anything else that other trees also use (a common variable, a \`latest\` image, the ingress, a central service), call \`tally_acquire_resource\` with ${shared.map((name) => `\`${name}:acceptance\``).join(", ")}: it grants exclusive use, or parks this seat until the other trees are done.`;
 }
 
 function usesReservedResources(role: SeatRole): boolean {

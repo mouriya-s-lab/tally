@@ -212,81 +212,89 @@ describe("P0-1a: stageMark for replaying_evidence ignores runnableCount", () => 
 });
 
 describe("P0-1b: autoReplayEvidence is orthogonal to shared resources and respects explicit opt-out", () => {
-	test("autoReplayEvidence: true with resources: [testbed:acceptance] runs replayEvidence under pool lock with TALLY_HELD_RESOURCES=testbed", async () => {
-		const dataDir = makeDir("p0-1b-replay-with-resource-lock");
-		const spec = makeNode(101);
-		const graph = makeStandaloneGraph(spec);
-		const replayCalls: ReplayOptions[] = [];
-		const launchedRequests: SeatLaunchRequest[] = [];
-		const seatHost: SeatHost = {
-			launch: async (req, onDone) => {
-				launchedRequests.push(req);
-				if (req.role !== "env_prep") return { ok: false, error: "acceptance seat should not launch when replay succeeds" };
-				const seat = {
-					seatId: "seat-prep",
-					targetKey: req.targetKey,
-					role: req.role,
-					harness: req.harness,
-					repo: "acme/app",
-					folder: "/tmp",
-					worktree: "/tmp/wt",
-					sessionId: null,
-					pid: null,
-					revision: req.revision,
-					startedAt: 100,
-				};
-				queueMicrotask(() =>
-					onDone(seat, { kind: "handed_off", handoff: { kind: "submit", prRef: null, summary: "ready" }, sessionId: null }),
-				);
-				return { ok: true, value: seat };
-			},
-			reclaim: async () => ({ unpublished: [], failures: [] }),
-			discardAgenda: async () => ({ unpublished: [], failures: [] }),
-			cancelAll: async () => {},
-			dispose: async () => {},
-		};
-		const port: TallyContractPort = makeContractPort({
-			loadGraph: async () => graph,
-			assessItem: async () => ({ kind: "merged_to_transit", mergeCommit: "abc", prNumber: 111, mergedAt: "2026-12-01T00:00:00Z" }),
-			assessTransit: async (): Promise<TransitAssessment> => {
-				if (replayCalls.length === 0) {
-					return { kind: "evidence_replayable", target: spec.ref, runnableCount: 3, manualCount: 0, check: check(false) };
-				}
-				return { kind: "closed" };
-			},
-			replayEvidence: async (target, opts) => {
-				replayCalls.push(opts ?? {});
-				const pool = await loadPoolState(dataDir);
-				expect(pool.ok).toBe(true);
-				return {
-					targetRef: refKey(target),
-					issueRef: refKey(spec.ref),
-					replayed: [{ sourceRecordId: "ev-1", ok: true, exitCode: 0, command: "bun test" }],
-					manual: [],
-					unpushed: [],
-					check: check(true),
-				};
-			},
-		});
+	test.each([
+		["testbed:acceptance", false],
+		["testbed:acceptance-shared", true],
+	] as const)(
+		"autoReplayEvidence: true with resources: [%s] runs replayEvidence under pool lock with TALLY_HELD_RESOURCES=testbed and tells the seat whether it shares the resource",
+		async (resource, shared) => {
+			const dataDir = makeDir(`p0-1b-replay-with-resource-lock-${shared}`);
+			const spec = makeNode(101);
+			const graph = makeStandaloneGraph(spec);
+			const replayCalls: ReplayOptions[] = [];
+			const launchedRequests: SeatLaunchRequest[] = [];
+			const seatHost: SeatHost = {
+				launch: async (req, onDone) => {
+					launchedRequests.push(req);
+					if (req.role !== "env_prep") return { ok: false, error: "acceptance seat should not launch when replay succeeds" };
+					const seat = {
+						seatId: "seat-prep",
+						targetKey: req.targetKey,
+						role: req.role,
+						harness: req.harness,
+						repo: "acme/app",
+						folder: "/tmp",
+						worktree: "/tmp/wt",
+						sessionId: null,
+						pid: null,
+						revision: req.revision,
+						startedAt: 100,
+					};
+					queueMicrotask(() =>
+						onDone(seat, { kind: "handed_off", handoff: { kind: "submit", prRef: null, summary: "ready" }, sessionId: null }),
+					);
+					return { ok: true, value: seat };
+				},
+				reclaim: async () => ({ unpublished: [], failures: [] }),
+				discardAgenda: async () => ({ unpublished: [], failures: [] }),
+				cancelAll: async () => {},
+				dispose: async () => {},
+			};
+			const port: TallyContractPort = makeContractPort({
+				loadGraph: async () => graph,
+				assessItem: async () => ({ kind: "merged_to_transit", mergeCommit: "abc", prNumber: 111, mergedAt: "2026-12-01T00:00:00Z" }),
+				assessTransit: async (): Promise<TransitAssessment> => {
+					if (replayCalls.length === 0) {
+						return { kind: "evidence_replayable", target: spec.ref, runnableCount: 3, manualCount: 0, check: check(false) };
+					}
+					return { kind: "closed" };
+				},
+				replayEvidence: async (target, opts) => {
+					replayCalls.push(opts ?? {});
+					const pool = await loadPoolState(dataDir);
+					expect(pool.ok).toBe(true);
+					return {
+						targetRef: refKey(target),
+						issueRef: refKey(spec.ref),
+						replayed: [{ sourceRecordId: "ev-1", ok: true, exitCode: 0, command: "bun test" }],
+						manual: [],
+						unpushed: [],
+						check: check(true),
+					};
+				},
+			});
 
-		const res = await runAgendaDaemon({
-			rootRef: graph.root,
-			dataDir,
-			policy: { ...fastPolicy, autoReplayEvidence: true },
-			contract: port,
-			seatHost,
-			resources: ["testbed:acceptance"],
-			log: () => {},
-		});
-		expect(res.ok).toBe(true);
-		if (!res.ok) return;
-		expect(res.value.exitCode).toBe(0);
-		expect(res.value.state.status).toBe("completed");
-		expect(replayCalls).toHaveLength(1);
-		expect(replayCalls[0]?.env?.TALLY_HELD_RESOURCES).toBe("testbed");
-		expect(replayCalls[0]?.env?.TALLY_AGENDA_ROOT).toBe("acme/app#101");
-		expect(launchedRequests.map((req) => [req.role, req.heldResources])).toEqual([["env_prep", ["testbed"]]]);
-	});
+			const res = await runAgendaDaemon({
+				rootRef: graph.root,
+				dataDir,
+				policy: { ...fastPolicy, autoReplayEvidence: true },
+				contract: port,
+				seatHost,
+				resources: [resource],
+				log: () => {},
+			});
+			expect(res.ok).toBe(true);
+			if (!res.ok) return;
+			expect(res.value.exitCode).toBe(0);
+			expect(res.value.state.status).toBe("completed");
+			expect(replayCalls).toHaveLength(1);
+			expect(replayCalls[0]?.env?.TALLY_HELD_RESOURCES).toBe("testbed");
+			expect(replayCalls[0]?.env?.TALLY_AGENDA_ROOT).toBe("acme/app#101");
+			expect(launchedRequests.map((req) => [req.role, req.heldResources])).toEqual([["env_prep", ["testbed"]]]);
+			const brief = await launchedRequests[0]!.brief("/tmp/wt", {});
+			expect(brief.includes("## Shared use of testbed")).toBe(shared);
+		},
+	);
 
 	test("autoReplayEvidence: true with resources: [testbed:acceptance] defers replay_evidence to paused_for_resource when another agenda holds testbed", async () => {
 		const dataDir = makeDir("p0-1b-replay-deferred-by-lock");

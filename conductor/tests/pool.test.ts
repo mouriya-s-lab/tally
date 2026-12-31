@@ -3182,6 +3182,63 @@ describe("pool dependency cycle detection and read-only resource peek", () => {
 		}
 	});
 
+	test("trees sharing an environment prepare it one at a time and collect evidence together", async () => {
+		const dataDir = dir("resource-preparing-stage");
+		const rig = createFakeDaemonRig(dataDir);
+		const resources = ["testbed:acceptance-shared", "build-refs:preparing_environment"];
+		const at = (num: number, stage: "preparing_environment" | "collecting_evidence") => {
+			const key = `acme/app#${num}`;
+			const merged = {
+				...newItem(key, 100),
+				stage: { kind: "merged_to_transit" as const, mergeCommit: "abc1234", prNumber: 55 },
+			};
+			return withTransit(
+				makeState(num, { resources, items: { [key]: merged } }),
+				stage === "preparing_environment" ? { kind: stage, target: key } : { kind: stage, target: key, reasons: ["need"], nextActions: [] },
+				Date.now(),
+			);
+		};
+		const tick = async () => {
+			const result = await reconcilePool({
+				dataDir,
+				isIssueClosed: async () => false,
+				spawn: rig.spawn,
+				pause: rig.pause,
+				checkClosedRoots: false,
+			});
+			if (!result.ok) throw new Error(result.error);
+		};
+		try {
+			await setPoolMaxParallel({ dataDir, maxParallel: 8 });
+			for (const num of [1, 2]) {
+				await enqueuePoolEntry({ dataDir, reference: `acme/app#${num}`, resources });
+				await saveAgendaState(dataDir, {
+					...pauseAgenda(at(num, "preparing_environment"), num * 100),
+					pausedForResource: "testbed:acceptance-shared",
+				});
+			}
+			await tick();
+			expect(rig.spawned).toEqual(["acme/app#1"]);
+
+			await saveAgendaState(dataDir, at(1, "preparing_environment"));
+			const claim = await tryClaimOrDeferResources(dataDir, "acme/app#1", resources, Date.now());
+			expect(claim.ok && claim.value.kind).toBe("claimed");
+			await tick();
+			expect(rig.spawned).toEqual(["acme/app#1"]);
+
+			await saveAgendaState(dataDir, at(1, "collecting_evidence"));
+			await tick();
+			expect(rig.spawned).toEqual(["acme/app#1", "acme/app#2"]);
+			await saveAgendaState(dataDir, at(2, "preparing_environment"));
+			const second = await tryClaimOrDeferResources(dataDir, "acme/app#2", resources, Date.now());
+			expect(second.ok && second.value.kind).toBe("claimed");
+			await tick();
+			expect(rig.paused).toEqual([]);
+		} finally {
+			await rig.cleanup();
+		}
+	});
+
 	test("a running tree that still has steps before acceptance does not keep a waiting tree from the free resource", async () => {
 		const dataDir = dir("no-early-resource-gate");
 		const rig = createFakeDaemonRig(dataDir);

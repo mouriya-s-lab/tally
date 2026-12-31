@@ -93,9 +93,12 @@ import {
 import { loadPromptTemplate, renderTemplate } from "../domain/prompts.ts";
 import {
 	isAcceptanceScoped,
+	isAnyOfSpec,
 	normalizeResources,
 	parseResourceSpec,
 	type ResourceSpec,
+	singleSpecForCandidate,
+	specCandidates,
 	usesResourceShared,
 	validateResourceScopesAcrossPool,
 } from "../domain/resources.ts";
@@ -134,10 +137,12 @@ import {
 	applyWorkspaceConfigToLaunch,
 	defaultResourcesForRepo,
 	expandPath,
+	loadEffectiveEnvironments,
 	loadWorkspaceConductorConfig,
 	mergeRepoResources,
 	type WorkspaceConductorConfig,
 } from "./config.ts";
+import type { EnvironmentConfigs } from "./environments.ts";
 import { type AgendaHistoryOutcome, recordAgendaHistory } from "./history.ts";
 import {
 	describeNotices,
@@ -161,6 +166,7 @@ import {
 	notifyLauncherPoolTick,
 	type PoolSnapshot,
 	peekActiveResourceHolder,
+	releaseUnavailableEnvironment,
 	resourceWaiters,
 	tryAcquireDynamicResources,
 	tryClaimOrDeferResources,
@@ -189,6 +195,8 @@ export type DaemonOptions = {
 	readonly worktrees?: WorktreeManager;
 	readonly launch?: AgendaLaunch;
 	readonly configLaunch?: AgendaLaunch;
+	readonly configPath?: string;
+	readonly environments?: EnvironmentConfigs;
 	readonly resources?: readonly string[];
 	readonly repoResources?: Readonly<Record<string, readonly string[]>>;
 	readonly launcherLinkPort?: number | null;
@@ -636,8 +644,29 @@ const LOCKED_WORK: ReadonlySet<AgendaState["transit"]["stage"]["kind"]> = new Se
 	"reviewing_evidence",
 ]);
 
-function holdingResourceSpecs(resources: readonly string[], currentState: AgendaState): readonly ResourceSpec[] {
-	return parseResourcesSilent(resources).filter((spec) => isHoldingResource(spec, currentState));
+function resolvedResourceSpecs(
+	resources: readonly string[],
+	grants: Readonly<Record<string, string>> | undefined,
+): readonly ResourceSpec[] {
+	const out: ResourceSpec[] = [];
+	for (const parsed of parseResourcesSilent(resources)) {
+		if (!isAnyOfSpec(parsed)) {
+			out.push(parsed);
+			continue;
+		}
+		const grant = grants?.[parsed.raw];
+		if (grant === undefined || !specCandidates(parsed).includes(grant)) continue;
+		out.push(singleSpecForCandidate(parsed, grant));
+	}
+	return out;
+}
+
+function holdingResourceSpecs(
+	resources: readonly string[],
+	currentState: AgendaState,
+	grants?: Readonly<Record<string, string>>,
+): readonly ResourceSpec[] {
+	return resolvedResourceSpecs(resources, grants).filter((spec) => isHoldingResource(spec, currentState));
 }
 
 function projectStateForEffect(currentState: AgendaState, effect: ConductorEffect): AgendaState {
@@ -668,7 +697,7 @@ function matchingResourceSpecsForEffect(
 	effect: ConductorEffect,
 ): readonly ResourceSpec[] {
 	const projected = projectStateForEffect(currentState, effect);
-	return holdingResourceSpecs(resources, projected);
+	return parseResourcesSilent(resources).filter((spec) => isHoldingResource(spec, projected));
 }
 
 const META_FENCE_RE = /^\s*(```|~~~)/;
@@ -1164,6 +1193,8 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 	let effectiveRepoResources: Readonly<Record<string, readonly string[]>> | undefined = options.repoResources;
 	let transitAutoReplayOverride: boolean | undefined;
 	let rootEffectiveLaunch = expandLaunchPaths(mergeAgendaLaunch(configLaunch, cliLaunch));
+	let activeGrants: Readonly<Record<string, string>> = {};
+	let effectiveEnvironments: EnvironmentConfigs = options.environments ?? {};
 	let graph: TallyGraph | null = null;
 	let lastMetaError: string | null = null;
 
@@ -1482,6 +1513,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 		const initialPoolEntry = initialPool?.ok
 			? initialPool.value.entries.find((e) => e.rootKey.toLowerCase() === rootKey.toLowerCase())
 			: undefined;
+		activeGrants = initialPoolEntry?.grants ?? {};
 		if (loaded.ok && loaded.value !== null) {
 			effectiveCliLaunch = mergeAgendaLaunch(loaded.value.cliLaunch ?? loaded.value.launch, cliLaunch);
 		}
@@ -1500,6 +1532,13 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 		rootEffectiveLaunch = expandLaunchPaths(
 			mergeAgendaLaunch(applyWorkspaceConfigToLaunch(baseConfigLaunch, activeWorkspaceConfig), effectiveCliLaunch),
 		);
+		const envLoaded = await loadEffectiveEnvironments({
+			environments: options.environments,
+			configPath: options.configPath ?? rootEffectiveLaunch.configPath ?? null,
+			workspaces: initialWorkspace !== null ? [initialWorkspace] : [],
+		});
+		if (!envLoaded.ok) return envLoaded;
+		effectiveEnvironments = envLoaded.value;
 		if (loaded.ok && loaded.value !== null) {
 			const startedAt = now();
 			const baseState = loaded.value.status === "paused" ? resumeWaitTimestamps(loaded.value, startedAt) : loaded.value;
@@ -2106,22 +2145,23 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 			}): Promise<Result<AcquireResourceOutcome, string>> => {
 				const at = now();
 				const currentGraph = graph ?? g;
-				const requestedNames = mergeResourceNames(input.resources);
 				const acquired = await tryAcquireDynamicResources(options.dataDir, rootKey, input.resources, rootEffectiveLaunch, at, {
 					existingResources: state.resources,
 					cliLaunch: effectiveCliLaunch,
 					priority: hasBugLabel(currentGraph.rootLabels),
 					closed: await readForQueue(),
 					mayDefer: input.mayPause,
-					onGranted: async (effectiveResources) => {
-						for (const name of requestedNames) currentlyHeldResourceNames.add(name);
-						const mergedTargetHeld = mergeResourceNames(dynamicHeldByTarget.get(seatTargetKey), requestedNames);
+					environments: effectiveEnvironments,
+					onGranted: async (effectiveResources, heldResourceNames, grantedResources) => {
+						activeGrants = grantedResources;
+						for (const name of heldResourceNames) currentlyHeldResourceNames.add(name);
+						const mergedTargetHeld = mergeResourceNames(dynamicHeldByTarget.get(seatTargetKey), heldResourceNames);
 						dynamicHeldByTarget.set(seatTargetKey, mergedTargetHeld);
 						for (const [sid, active] of seats) {
 							if (active.targetKey !== seatTargetKey) continue;
 							seats.set(sid, {
 								...active,
-								heldResources: mergeResourceNames(active.heldResources, requestedNames),
+								heldResources: mergeResourceNames(active.heldResources, heldResourceNames),
 							});
 						}
 						state = {
@@ -2131,7 +2171,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 							transit: {
 								...state.transit,
 								resourceHeldSince: state.transit.resourceHeldSince ?? at,
-								heldResources: mergeResourceNames(state.transit.heldResources, requestedNames),
+								heldResources: mergeResourceNames(state.transit.heldResources, heldResourceNames),
 							},
 							updatedAt: at,
 						};
@@ -2141,6 +2181,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 				if (!acquired.ok) return acquired;
 				if (acquired.value.kind === "would_defer") return { ok: true, value: { kind: "would_pause" } };
 				if (acquired.value.kind === "granted") {
+					if (acquired.value.grantedResources !== undefined) activeGrants = acquired.value.grantedResources;
 					for (const name of acquired.value.heldResourceNames) currentlyHeldResourceNames.add(name);
 					const heldResources = [...currentlyHeldResourceNames];
 					await emit("resource_acquired", `acquired ${input.resources.join(", ")}: ${input.reason}`, seatTargetKey, {
@@ -2273,7 +2314,10 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 			});
 			const names: string[] = [];
 			const seen = new Set<string>();
-			for (const spec of matched) {
+			for (const spec of resolvedResourceSpecs(
+				matched.map((item) => item.raw),
+				activeGrants,
+			)) {
 				if (currentlyHeldResourceNames.has(spec.name) && !seen.has(spec.name)) {
 					seen.add(spec.name);
 					names.push(spec.name);
@@ -4077,7 +4121,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 				s = withActiveSeats(s, seats, now());
 				if (inflight.size === seats.size) {
 					const stillHeld = new Set<string>();
-					for (const sp of holdingResourceSpecs(s.resources, s)) stillHeld.add(sp.name);
+					for (const sp of holdingResourceSpecs(s.resources, s, activeGrants)) stillHeld.add(sp.name);
 					for (const seat of seats.values()) {
 						for (const name of seat.heldResources ?? []) stillHeld.add(name);
 					}
@@ -4266,7 +4310,16 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 					parseResourcesSilent(s.resources).some(isAcceptanceScoped)
 				) {
 					const closed = await readForQueue();
-					const peek = await peekActiveResourceHolder(options.dataDir, rootKey, s.resources, isAcceptanceScoped, now(), undefined, closed);
+					const peek = await peekActiveResourceHolder(
+						options.dataDir,
+						rootKey,
+						s.resources,
+						isAcceptanceScoped,
+						now(),
+						undefined,
+						closed,
+						effectiveEnvironments,
+					);
 					if (!peek.ok) {
 						peekFailed = true;
 						await emit("resource_claim_error", peek.error, s.transit.key, {
@@ -4333,8 +4386,10 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 								seenNeeded.add(spec.raw);
 								neededSpecs.push(spec);
 							}
-							if (!reservedNamesForSeats.includes(spec.name)) {
-								reservedNamesForSeats.push(spec.name);
+							for (const effective of resolvedResourceSpecs([spec.raw], activeGrants)) {
+								if (!reservedNamesForSeats.includes(effective.name)) {
+									reservedNamesForSeats.push(effective.name);
+								}
 							}
 						}
 					}
@@ -4353,16 +4408,17 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 							priority: hasBugLabel(graph.rootLabels),
 							heldNames: s.transit.heldResources,
 							closed,
-							onClaimed: async () => {
+							environments: effectiveEnvironments,
+							onClaimed: async (info) => {
+								const heldNames = info?.heldResourceNames ?? neededSpecs.map((sp) => sp.name);
+								if (info !== undefined) activeGrants = info.grantedResources;
+								for (const name of heldNames) currentlyHeldResourceNames.add(name);
 								s = {
 									...s,
 									transit: {
 										...s.transit,
 										resourceHeldSince: s.transit.resourceHeldSince ?? claimAt,
-										heldResources: mergeResourceNames(
-											s.transit.heldResources,
-											neededSpecs.map((sp) => sp.name),
-										),
+										heldResources: mergeResourceNames(s.transit.heldResources, heldNames),
 									},
 								};
 								state = s;

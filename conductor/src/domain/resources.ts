@@ -1,10 +1,14 @@
 import type { Result, TransitStage } from "./types.ts";
 
-export type ResourceSpec =
-	| { readonly raw: string; readonly name: string; readonly mode: "whole" }
-	| { readonly raw: string; readonly name: string; readonly mode: "acceptance"; readonly shared?: true }
-	| { readonly raw: string; readonly name: string; readonly mode: "transit" }
-	| { readonly raw: string; readonly name: string; readonly mode: "stage"; readonly stage: TransitStage["kind"] };
+type ResourceSpecBase = { readonly raw: string; readonly name: string; readonly candidates?: readonly string[] };
+
+type ResourceScopeFields =
+	| { readonly mode: "whole" }
+	| { readonly mode: "acceptance"; readonly shared?: true }
+	| { readonly mode: "transit" }
+	| { readonly mode: "stage"; readonly stage: TransitStage["kind"] };
+
+export type ResourceSpec = ResourceSpecBase & ResourceScopeFields;
 
 const RESOURCE_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 
@@ -41,11 +45,19 @@ export function isSharedUse(spec: ResourceSpec): boolean {
 	return spec.mode === "acceptance" && spec.shared === true;
 }
 
+export function specCandidates(spec: ResourceSpec): readonly string[] {
+	return spec.candidates ?? [spec.name];
+}
+
+export function isAnyOfSpec(spec: ResourceSpec): boolean {
+	return specCandidates(spec).length > 1;
+}
+
 export function usesResourceShared(resources: readonly string[], name: string): boolean {
 	let shared = false;
 	for (const raw of resources) {
 		const parsed = parseResourceSpec(raw);
-		if (!parsed.ok || parsed.value.name !== name) continue;
+		if (!parsed.ok || !specCandidates(parsed.value).includes(name)) continue;
 		if (!isSharedUse(parsed.value)) return false;
 		shared = true;
 	}
@@ -57,43 +69,33 @@ export function parseResourceSpec(raw: string): Result<ResourceSpec, string> {
 	if (trimmed === "") return { ok: false, error: "resource tag must be non-empty" };
 	const colon = trimmed.indexOf(":");
 	if (colon < 0) {
-		if (!RESOURCE_NAME.test(trimmed)) {
-			return { ok: false, error: `invalid resource tag "${raw}": expected <name> or <name>:<stage>` };
-		}
-		return { ok: true, value: { raw: trimmed, name: trimmed, mode: "whole" } };
+		return specFromParts(trimmed.split("|"), null, raw);
 	}
-	const name = trimmed.slice(0, colon);
+	const namePart = trimmed.slice(0, colon);
 	const scope = trimmed.slice(colon + 1);
-	if (!RESOURCE_NAME.test(name) || scope === "" || scope.includes(":")) {
+	if (namePart === "" || scope === "" || scope.includes(":")) {
 		return { ok: false, error: `invalid resource tag "${raw}": expected <name> or <name>:<stage>` };
 	}
-	if (scope === "acceptance") {
-		return { ok: true, value: { raw: `${name}:acceptance`, name, mode: "acceptance" } };
-	}
-	if (scope === "acceptance-shared") {
-		return { ok: true, value: { raw: `${name}:acceptance-shared`, name, mode: "acceptance", shared: true } };
-	}
-	if (scope === "transit") {
-		return { ok: true, value: { raw: `${name}:transit`, name, mode: "transit" } };
-	}
-	const stage = TRANSIT_STAGE_KINDS.find((k) => k === scope);
-	if (stage !== undefined) {
-		return { ok: true, value: { raw: `${name}:${stage}`, name, mode: "stage", stage } };
-	}
-	return {
-		ok: false,
-		error: `invalid resource stage "${scope}" in "${raw}": expected acceptance, acceptance-shared, transit, or a valid transit stage`,
-	};
+	return specFromParts(namePart.split("|"), scope, raw);
+}
+
+function sameModeFamily(a: ResourceSpec, b: ResourceSpec): boolean {
+	if (a.mode === "acceptance" && b.mode === "acceptance") return true;
+	if (a.mode !== b.mode) return false;
+	if (a.mode === "stage" && b.mode === "stage") return a.stage === b.stage;
+	return true;
 }
 
 export function normalizeResources(resources: readonly string[]): Result<readonly string[], string> {
-	const specs = new Map<string, ResourceSpec>();
-	const exclusiveNames = new Set<string>();
+	const specs: ResourceSpec[] = [];
+	const seen = new Set<string>();
 	for (const raw of resources) {
 		const parsed = parseResourceSpec(raw);
 		if (!parsed.ok) return parsed;
-		specs.set(parsed.value.raw, parsed.value);
-		if (!isSharedUse(parsed.value)) exclusiveNames.add(parsed.value.name);
+		if (!seen.has(parsed.value.raw)) {
+			seen.add(parsed.value.raw);
+			specs.push(parsed.value);
+		}
 	}
 	return {
 		ok: true,
@@ -107,15 +109,17 @@ export function validateResourceScopesAcrossPool(allResources: readonly string[]
 		const parsed = parseResourceSpec(raw);
 		if (!parsed.ok) return parsed;
 		const spec = parsed.value;
-		const entry = scopesByName.get(spec.name) ?? { acceptanceRaw: null, broadRaw: null };
-		if (isAcceptanceScoped(spec) && entry.acceptanceRaw === null) entry.acceptanceRaw = spec.raw;
-		if (!isAcceptanceScoped(spec) && entry.broadRaw === null) entry.broadRaw = spec.raw;
-		scopesByName.set(spec.name, entry);
-		if (entry.acceptanceRaw !== null && entry.broadRaw !== null) {
-			return {
-				ok: false,
-				error: `conflicting resource scopes for "${spec.name}": "${entry.acceptanceRaw}" cannot be mixed with "${entry.broadRaw}" (mixing :acceptance with :transit, non-acceptance :stage, or whole-agenda scope inverts 2PL < Resource lock order and risks deadlock)`,
-			};
+		for (const name of specCandidates(spec)) {
+			const entry = scopesByName.get(name) ?? { acceptanceRaw: null, broadRaw: null };
+			if (isAcceptanceScoped(spec) && entry.acceptanceRaw === null) entry.acceptanceRaw = spec.raw;
+			if (!isAcceptanceScoped(spec) && entry.broadRaw === null) entry.broadRaw = spec.raw;
+			scopesByName.set(name, entry);
+			if (entry.acceptanceRaw !== null && entry.broadRaw !== null) {
+				return {
+					ok: false,
+					error: `conflicting resource scopes for "${name}": "${entry.acceptanceRaw}" cannot be mixed with "${entry.broadRaw}" (mixing :acceptance with :transit, non-acceptance :stage, or whole-agenda scope inverts 2PL < Resource lock order and risks deadlock)`,
+				};
+			}
 		}
 	}
 	return { ok: true, value: undefined };

@@ -32,7 +32,7 @@
   - **独占与共享**：独占使用者还进不去时，后来的共享使用者可以先用；任何等待者最多被后来者越过 3 次，之后与它冲突的新使用者都排在它后面，它也按加急树的名额上限启动。
   - **停着的树**：没有可做的步骤时，daemon 释放未提交的事务锁并退出，树进入 `waiting_external_deps`，不占名额；前置完成（含 `issues.closed` webhook 与 `queue tick`）、出现新的前置或成环时由 `pool` 重新启动。只为通知主席位而启动的树不需要也不占用共享资源；主席位连续失败时，它在重试间隔内退出并让出名额，到时再启动并重发通知。`status` 列出每条等待，`queue ls` 列出原因与被越过的次数。
 - **独立 daemon 与暂停恢复**：通过 `tally-conductor` 前台运行或后台常驻，按 issue 树为单位在 `<dataDir>/agendas/<agendaId>/` 独立持久化启动参数与状态机进度；`pause`（单树或 `--all`）优雅暂停并可在超时或 `--force` 下强杀 daemon 及全部席位子进程树，清理 `omp` 席位的临时 worktree、停止遗留的 dim App Server 后保存 `paused` 状态（保留的席位目录不动，见下文）；`resume`（单树或 `--all --max-parallel N`）从持久化状态机进度恢复；一棵树完成后（`completed`）先发布席位共享信息的汇总，再永久删除该树的全部持久化记录、worktree、保留的席位目录与 session 目录。`tally-launcher` 提供本机启动链接（`http://127.0.0.1:47591/<owner>/<repo>/issues/<N>`）与 GitHub App webhook（webhook 不会唤醒已 `paused` 的树）。
-- **跨仓库工作目录、工作区配置与隐藏元信息**：除 CLI 参数（`--workspace`、`--env`、`--harness`、`--prompts-dir`、`--resource`）与全局 `~/.config/tally/conductor.yml` 默认值外，支持工作区级 `<workspace>/.tally/conductor.yml`（仅允许工作区级字段：`env`、`repos`、`promptsDir`、`harness`、`autoReplayEvidence`、`repoResources`，显式拒绝 `dataDir` / `launcher` / `notifications` / `gateway` 等宿主机字段）以及在 issue 正文中用隐藏 HTML 注释 `<!-- tally-conductor ... -->` 声明 `workspace`、`repos`、`env`、`harness`、`promptsDir`、`autoReplayEvidence` 与执行期资源锁 `resources`（`ghc lint` 自动忽略；行为前置依赖只写在 `## 依赖关系` 的 `- Depends on:` 中，隐藏元信息显式拒绝 `after`）。配置优先级固定为 `DEFAULT_POLICY < ~/.config/tally/conductor.yml < <workspace>/.tally/conductor.yml < issue <!-- tally-conductor --> < CLI 参数`。其中 `autoReplayEvidence` 与 `resources` 资源锁完全正交：开启时 daemon 在持锁前提下自动回放过期的 `ghc ev run` 记录，关闭（`autoReplayEvidence: false`）时跳过裸回放直接交由 `acceptance` 席位执行。指定 `workspace` 后，每个席位在独立 worktree 父目录内安全软链兄弟仓库与根级 `AGENTS.md`；多仓树 `ci_fix` 自动切入失败 PR 所在仓库，`acceptance` 与 `replay_evidence` 自动准备全部中转分支 companion checkout 并绑定 worktree 路径与环境。`tally-conductor ls`/`status` 与 `tally-launcher status` 通过零子进程 `codeRev` 检查运行中进程与磁盘检出的版本漂移。
+- **跨仓库工作目录、工作区配置与隐藏元信息**：除 CLI 参数（`--workspace`、`--env`、`--harness`、`--prompts-dir`、`--resource`）与全局 `~/.config/tally/conductor.yml` 默认值外，支持工作区级 `<workspace>/.tally/conductor.yml`（仅允许工作区级字段：`env`、`repos`、`promptsDir`、`harness`、`autoReplayEvidence`、`repoResources`、`environments`，显式拒绝 `dataDir` / `launcher` / `notifications` / `gateway` 等宿主机字段）以及在 issue 正文中用隐藏 HTML 注释 `<!-- tally-conductor ... -->` 声明 `workspace`、`repos`、`env`、`harness`、`promptsDir`、`autoReplayEvidence` 与执行期资源锁 `resources`（`ghc lint` 自动忽略；行为前置依赖只写在 `## 依赖关系` 的 `- Depends on:` 中，隐藏元信息显式拒绝 `after`）。配置优先级固定为 `DEFAULT_POLICY < ~/.config/tally/conductor.yml < <workspace>/.tally/conductor.yml < issue <!-- tally-conductor --> < CLI 参数`。其中 `autoReplayEvidence` 与 `resources` 资源锁完全正交：开启时 daemon 在持锁前提下自动回放过期的 `ghc ev run` 记录，关闭（`autoReplayEvidence: false`）时跳过裸回放直接交由 `acceptance` 席位执行。指定 `workspace` 后，每个席位在独立 worktree 父目录内安全软链兄弟仓库与根级 `AGENTS.md`；多仓树 `ci_fix` 自动切入失败 PR 所在仓库，`acceptance` 与 `replay_evidence` 自动准备全部中转分支 companion checkout 并绑定 worktree 路径与环境。`tally-conductor ls`/`status` 与 `tally-launcher status` 通过零子进程 `codeRev` 检查运行中进程与磁盘检出的版本漂移。
 - **离屏 Webhook 告警推送**：在宿主机 `~/.config/tally/conductor.yml` 配置 `notifications` 后，驻留 `tally-launcher` 以零子进程方式增量监听 `<dataDir>/agendas/*/events.jsonl`（启动时游标定位至既有文件末尾，不重放历史事件；捕获 `lead_stuck`、`seat_unpublished`、`acceptance_circuit_broken`、`wait_stalled`、`resource_hold_warning`）、池调度 `dependency_cycle` / `error` 动作以及可选定时 `scanInFlightRadar` 在途异常，在 `coalesceWindowSeconds` 窗口内合并同类突发告警、在 `cooldownSeconds` 冷却期内去重，并附带 `X-Request-ID` 与可选 HMAC-SHA256 V2 签名头（`X-Webhook-Timestamp`、`X-Webhook-Signature-V2`，密钥从 `secretEnv` 指定的环境变量读取）向 `webhookUrl` 发送 HTTP POST JSON。
 - **席位 Harness**：支持 `omp`、`agy`、`dim`，七个席位角色都可以使用其中任一个，写其他名称时配置报错并列出这三个。新增 harness 时，在 `HarnessSpec` 中加一种配置，在 `conductor/src/harness/` 下加一个模块，并在该目录的登记表中加一项。隔离工作树统一由 `conductor` 经 `worktrees.prepare` 预建（检测到 `ovnfs` 时优先 `ovnfs new/rm`，否则调用 `omp worktree add` 执行 copy-on-write 克隆与 `post-checkout` 钩子，并安全软链工作区兄弟仓库与根级 `AGENTS.md`）。
   - `omp` / `omp:<profile>`（默认 `omp:tally`）：通过 `omp --profile <name> --mode rpc` 直接在预建隔离工作树内启动，固定使用 `--session-dir <dataDir>/sessions/<agendaId>` 保存会话（`reopen` 直接通过 `--resume <sessionFile>` 恢复，不泄漏到全局 `~/.omp` 会话目录），进程 stderr 落盘至 `<dataDir>/sessions/<agendaId>/<seatId>.stderr.log`；其余行为由 profile 决定，可自行在 profile 内定制。要让席位派出的子代理也收到工作区与仓库的指令文件，profile 需在 `disabledProviders` 中关闭 `agents-md` 与 `claude-md`，并在 `extensions` 中加载 `repo-rules` 扩展。
@@ -114,10 +114,19 @@ notifications:
     - acme
   radarRepos:
     - acme/app
-  radarStaleMinutes: 60
-```
-
-`gateway` 供 `dim` 席位使用，只能写在这份全局配置中，只接受 `url` 与 `tokenFile`，示例中的值就是默认值；token 本身不写进配置。
+ radarStaleMinutes: 60
+ environments:
+   env-a:
+     probe: ./scripts/env-load.sh env-a
+     maxLoad: 8
+     minMemoryFreeMb: 4096
+     minDiskFreeMb: 20480
+     timeoutMs: 5000
+ ```
+ 
+ `environments` 为每个候选环境配置探针：`probe` 是在 `sh -c` 下执行的只读命令，标准输出返回 JSON `{ "online": true, "load": 1.2, "memoryFreeMb": 6000, "diskFreeMb": 30000 }`；`online: false`、非零退出、超时或缺少配置都视为不可用。`load`、`memoryFreeMb`、`diskFreeMb` 分别与 `maxLoad`、`minMemoryFreeMb`、`minDiskFreeMb` 比较，通过后按余量正常化求和，选择得分最高的候选（同分按声明顺序）。`timeoutMs` 省略时为 5000。
+ 
+ `gateway` 供 `dim` 席位使用，只能写在这份全局配置中，只接受 `url` 与 `tokenFile`，示例中的值就是默认值；token 本身不写进配置。
 
 harness 可以写成字符串 `omp`、`omp:<profile>`、`agy`、`dim`，或写成对象：`{kind: omp, profile, model, effort}`、`{kind: agy, model, effort}`、`{kind: dim, model, effort}`，除 `kind` 外的字段都可省略。`policy.routing.default` 与 `policy.routing.roles.<角色>`、工作区配置和 issue 隐藏元信息的 `harness`，以及 `run` / `start` / `queue add` 的 `--harness`（对象写成 JSON）都接受这些形式。工作区、issue 与命令行的设置只替换默认 harness，`routing.roles` 中单独指定的角色不受影响。
 
@@ -138,7 +147,9 @@ repoResources:
     - testbed:acceptance
 ```
 
-`autoReplayEvidence` 默认为 `true`（仅由显式配置控制，不会被 `resources` 资源锁静默覆写）；当某项目的采证前置步骤无法纳入 `ghc ev run` 独立重放时，可在 `<workspace>/.tally/conductor.yml` 或 issue `<!-- tally-conductor -->` 中显式设为 `false`。
+多个可互换的环境用 `|` 声明为一组资源，例如 `env-a|env-b:acceptance` 或 `env-a|env-b:acceptance-shared`；候选按 `environments` 中各自的实时负载选择，只占用选中的一个，离线或超过阈值的候选不参与选择。issue 或命令行单独指定组内某一个环境时只使用该环境，覆盖工作区默认的任选组；只写一个资源名时仍是原来的独占、共享或整树资源。分到的环境记录在队列条目（`granted`）与席位环境变量 `TALLY_HELD_RESOURCES` 中，重试、恢复与重启后沿用；席位确认环境不可用时释放它并改选其他候选，全部候选不可用时排队并写明原因。
+ 
+ `autoReplayEvidence` 默认为 `true`（仅由显式配置控制，不会被 `resources` 资源锁静默覆写）；当某项目的采证前置步骤无法纳入 `ghc ev run` 独立重放时，可在 `<workspace>/.tally/conductor.yml` 或 issue `<!-- tally-conductor -->` 中显式设为 `false`。
 
 ## 常用命令
 

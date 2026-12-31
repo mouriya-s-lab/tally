@@ -20,7 +20,7 @@ import {
 	reopenWaits,
 	waitingIssue,
 } from "./order.ts";
-import { parseResourceSpec } from "./resources.ts";
+import { parseResourceSpec, specCandidates } from "./resources.ts";
 import { addStuck, clearStuck, leadTakesOver, STUCK_BEFORE_TAKEOVER, stepOf, stuckCount, takeoverFailed } from "./takeover.ts";
 import {
 	type ActiveSeat,
@@ -190,7 +190,7 @@ function transitWideHoldings(state: AgendaState): readonly string[] {
 	const names = new Set(
 		state.resources.flatMap((raw) => {
 			const spec = parseResourceSpec(raw);
-			return spec.ok && spec.value.mode === "transit" ? [spec.value.name] : [];
+			return spec.ok && spec.value.mode === "transit" ? specCandidates(spec.value) : [];
 		}),
 	);
 	return state.transit.heldResources.filter((name) => names.has(name));

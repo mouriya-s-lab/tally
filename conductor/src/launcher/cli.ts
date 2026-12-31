@@ -111,6 +111,7 @@ async function main(): Promise<number> {
 				launch: linkLaunch,
 				log,
 				notifications: config.notifications,
+				pool: { environments: config.environments },
 			});
 			const webhook = await serveWebhook({
 				host: config.launcher.webhookHost,

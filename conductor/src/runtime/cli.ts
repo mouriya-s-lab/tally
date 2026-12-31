@@ -33,6 +33,7 @@ import {
 	defaultResourcesForRepo,
 	expandPath,
 	loadConductorConfig,
+	loadEffectiveEnvironments,
 	loadWorkspaceConductorConfig,
 	mergeRepoResources,
 } from "./config.ts";
@@ -727,11 +728,29 @@ async function main(): Promise<number> {
 				process.stderr.write(`tally-conductor: ${mergedRepoResources.error}\n`);
 				return 2;
 			}
+			const effectiveEnvironments = await loadEffectiveEnvironments({
+				environments: config.environments,
+				workspaces: workspaceDir !== null ? [workspaceDir] : [],
+			});
+			if (!effectiveEnvironments.ok) {
+				process.stderr.write(`tally-conductor: ${effectiveEnvironments.error}\n`);
+				return 2;
+			}
 			const effectiveLaunch = mergeAgendaLaunch(applyWorkspaceConfigToLaunch(config.launchDefaults, wsLoaded.value), cliLaunch);
 			const policy = applyPolicyOverrides(config.policy, effectiveLaunch);
 			if (json) {
 				process.stdout.write(
-					`${JSON.stringify({ ...config, policy, launchDefaults: effectiveLaunch, repoResources: mergedRepoResources.value }, null, 2)}\n`,
+					`${JSON.stringify(
+						{
+							...config,
+							environments: effectiveEnvironments.value,
+							policy,
+							launchDefaults: effectiveLaunch,
+							repoResources: mergedRepoResources.value,
+						},
+						null,
+						2,
+					)}\n`,
 				);
 			} else {
 				process.stdout.write(`configPath: ${config.configPath}\n`);
@@ -741,6 +760,8 @@ async function main(): Promise<number> {
 				process.stdout.write(`promptsDir: ${policy.routing.promptsDir ?? "(built-in)"}\n`);
 				process.stdout.write(`autoReplayEvidence: ${policy.autoReplayEvidence}\n`);
 				process.stdout.write(`workspace: ${effectiveLaunch.workspace ?? "(none)"}\n`);
+				process.stdout.write(`repoResources: ${JSON.stringify(mergedRepoResources.value)}\n`);
+				process.stdout.write(`environments: ${JSON.stringify(effectiveEnvironments.value)}\n`);
 			}
 			return 0;
 		}
@@ -802,6 +823,10 @@ async function main(): Promise<number> {
 			const daemonCodeRev = holder?.codeRev ?? null;
 			const codeDrift = holder !== null && holder.pid > 0 && currentCodeRev !== null && daemonCodeRev !== currentCodeRev;
 			const progressAt = lastProgressAt(state);
+			const poolLoaded = await loadPoolState(config.dataDir);
+			const poolEntry = poolLoaded.ok
+				? poolLoaded.value.entries.find((entry) => entry.rootKey.toLowerCase() === refKey(ref).toLowerCase())
+				: undefined;
 			if (json) {
 				process.stdout.write(
 					`${JSON.stringify(
@@ -812,6 +837,7 @@ async function main(): Promise<number> {
 							currentCodeRev,
 							codeDrift,
 							daemon: { pid: holder?.pid ?? null, pgid: holder?.pgid ?? null, alive: holder !== null, codeRev: daemonCodeRev },
+							...(poolEntry !== undefined ? { poolEntry } : {}),
 						},
 						null,
 						2,
@@ -823,6 +849,12 @@ async function main(): Promise<number> {
 			process.stdout.write(
 				`${state.rootKey} (${state.status}) daemon=${holder !== null ? `pid:${holder.pid}` : "stopped"}${driftTag ? ` ${driftTag}` : ""} lastProgress=${new Date(progressAt).toISOString()}${state.launch.workspace ? ` workspace=${state.launch.workspace}` : ""}\n`,
 			);
+			for (const [raw, granted] of Object.entries(poolEntry?.grants ?? {})) {
+				process.stdout.write(`  granted: ${raw} => ${granted}\n`);
+			}
+			for (const [candidate, reason] of Object.entries(poolEntry?.unavailableEnvironments ?? {})) {
+				process.stdout.write(`  unavailable: ${candidate} (${reason})\n`);
+			}
 			for (const { issue, on, step } of externalWaits(state)) {
 				process.stdout.write(`  order: ${issue} waits for ${on} from ${step}\n`);
 			}
@@ -1097,6 +1129,8 @@ async function main(): Promise<number> {
 				worktrees,
 				launch: cliLaunch,
 				configLaunch: config.launchDefaults,
+				configPath: args.values.get("--config") ?? config.configPath,
+				environments: config.environments,
 				...(poolEntry !== undefined && poolEntry.resources.length > 0 ? { resources: poolEntry.resources } : {}),
 				...(config.repoResources !== undefined ? { repoResources: config.repoResources } : {}),
 				launcherLinkPort: config.launcher.linkPort,
@@ -1287,6 +1321,7 @@ async function main(): Promise<number> {
 						const local = await reconcilePool({
 							dataDir: config.dataDir,
 							configPath: args.values.get("--config"),
+							environments: config.environments,
 							spawn: spawnDetachedConductor,
 							pause: (ref) => haltAgenda({ dataDir: config.dataDir, ref, mode: "pause", force: false, graceMs: 5_000, releaseLocks: true }),
 						});

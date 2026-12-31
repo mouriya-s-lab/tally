@@ -46,6 +46,7 @@ export type ConductorConfig = {
 	readonly gateway: GatewayConfig;
 	readonly launchDefaults: AgendaLaunch;
 	readonly repoResources?: Readonly<Record<string, readonly string[]>>;
+	readonly environments: EnvironmentConfigs;
 };
 
 export const DEFAULT_CONFIG_PATH = join(homedir(), ".config", "tally", "conductor.yml");
@@ -148,10 +149,11 @@ export type WorkspaceConductorConfig = {
 	readonly env: Readonly<Record<string, string>>;
 	readonly autoReplayEvidence?: boolean;
 	readonly repoResources: Readonly<Record<string, readonly string[]>>;
+	readonly environments: EnvironmentConfigs;
 };
 
 export const WORKSPACE_CONFIG_REL_PATH = join(".tally", "conductor.yml");
-const WORKSPACE_ALLOWED_KEYS = new Set(["env", "repos", "promptsDir", "harness", "autoReplayEvidence", "repoResources"]);
+const WORKSPACE_ALLOWED_KEYS = new Set(["env", "repos", "promptsDir", "harness", "autoReplayEvidence", "repoResources", "environments"]);
 const HOST_ONLY_KEYS = new Set(["dataDir", "launcher", "notifications", "gateway"]);
 
 const ENV_KEY = /^[A-Za-z_][A-Za-z0-9_]*$/;
@@ -482,6 +484,7 @@ export async function loadWorkspaceConductorConfig(workspaceDir: string): Promis
 				repos: {},
 				env: {},
 				repoResources: {},
+				environments: {},
 			},
 		};
 	}
@@ -526,6 +529,8 @@ export async function loadWorkspaceConductorConfig(workspaceDir: string): Promis
 	}
 	const repoResources = parseRepoResources(rec.repoResources);
 	if (!repoResources.ok) return { ok: false, error: `${configPath}: ${repoResources.error}` };
+	const environments = parseEnvironments(rec.environments, "environments");
+	if (!environments.ok) return { ok: false, error: `${configPath}: ${environments.error}` };
 	return {
 		ok: true,
 		value: {
@@ -536,6 +541,7 @@ export async function loadWorkspaceConductorConfig(workspaceDir: string): Promis
 			env: env.value,
 			...(autoReplayEvidence !== undefined ? { autoReplayEvidence } : {}),
 			repoResources: repoResources.value,
+			environments: environments.value,
 		},
 	};
 }
@@ -579,6 +585,8 @@ export async function loadConductorConfig(overridePath?: string | null): Promise
 	if (!launchDefaults.ok) return { ok: false, error: `${configPath}: ${launchDefaults.error}` };
 	const repoResources = parseRepoResources(rec.repoResources);
 	if (!repoResources.ok) return { ok: false, error: `${configPath}: ${repoResources.error}` };
+	const environments = parseEnvironments(rec.environments, "environments");
+	if (!environments.ok) return { ok: false, error: `${configPath}: ${environments.error}` };
 	return {
 		ok: true,
 		value: {
@@ -590,6 +598,35 @@ export async function loadConductorConfig(overridePath?: string | null): Promise
 			gateway: gateway.value,
 			launchDefaults: launchDefaults.value,
 			repoResources: repoResources.value,
+			environments: environments.value,
 		},
 	};
+}
+
+export function mergeWorkspaceEnvironments(
+	base: EnvironmentConfigs | undefined,
+	workspace: WorkspaceConductorConfig | null | undefined,
+): EnvironmentConfigs {
+	return mergeEnvironments(base, workspace?.environments);
+}
+
+export async function loadEffectiveEnvironments(options: {
+	readonly environments?: EnvironmentConfigs;
+	readonly configPath?: string | null;
+	readonly workspaces?: readonly (string | null | undefined)[];
+}): Promise<Result<EnvironmentConfigs, string>> {
+	let base: EnvironmentConfigs = options.environments ?? {};
+	if (options.environments === undefined && options.configPath !== undefined && options.configPath !== null) {
+		const loaded = await loadConductorConfig(options.configPath);
+		if (!loaded.ok) return loaded;
+		base = loaded.value.environments;
+	}
+	let merged = base;
+	for (const workspace of options.workspaces ?? []) {
+		if (workspace === undefined || workspace === null) continue;
+		const wsLoaded = await loadWorkspaceConductorConfig(workspace);
+		if (!wsLoaded.ok) return wsLoaded;
+		merged = mergeEnvironments(merged, wsLoaded.value?.environments);
+	}
+	return { ok: true, value: merged };
 }

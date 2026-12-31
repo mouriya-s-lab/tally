@@ -8,6 +8,7 @@ import { type RadarAnomaly, type RadarAnomalyKind, type Ref, scanInFlightRadar }
 import { type AlertSeverity, createWebhookNotifier, type WebhookNotifier } from "../ports/notifier.ts";
 import { haltAgenda, spawnDetachedConductor } from "../runtime/cli.ts";
 import type { NotificationsConfig } from "../runtime/config.ts";
+import type { EnvironmentConfigs } from "../runtime/environments.ts";
 import { loadPoolState, type PoolPauser, type PoolReconcileResult, type PoolSpawner, startPoolScheduler } from "../runtime/pool.ts";
 import { agendaIdForRef, currentConductorCodeRev, loadAgendaState } from "../runtime/store.ts";
 import { isUserNavigation, LAUNCHER_PORT, type LaunchTarget, resolveTarget } from "./link.ts";
@@ -31,6 +32,7 @@ export type LinkServerPoolOptions = {
 	readonly isIssueClosed?: (ref: Ref) => Promise<boolean>;
 	readonly spawn?: PoolSpawner;
 	readonly pause?: PoolPauser;
+	readonly environments?: EnvironmentConfigs;
 };
 
 export type LinkServerOptions = {
@@ -493,6 +495,7 @@ export async function serveLauncher(options: LinkServerOptions): Promise<LinkSer
 					debounceMs: options.pool?.debounceMs,
 					rootClosedCheckIntervalMs: options.pool?.rootClosedCheckIntervalMs,
 					externalAfterCheckIntervalMs: options.pool?.externalAfterCheckIntervalMs,
+					...(options.pool?.environments !== undefined ? { environments: options.pool.environments } : {}),
 					log: poolLog,
 				});
 

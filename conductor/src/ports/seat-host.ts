@@ -2,7 +2,6 @@ import { randomUUID } from "node:crypto";
 import { basename } from "node:path";
 import { type Ref, type Repo, refKey, repoKey } from "../../../skills/gh-contract/src/contract/index.ts";
 import { DEFAULT_RECOVERY, planRecovery, type RecoveryPolicy, type SeatFailure, ZERO_COUNTS } from "../domain/recovery.ts";
-import { parseResourceSpec } from "../domain/resources.ts";
 import type { ActiveSeat, GatewayConfig, HarnessSpec, Millis, Result, SeatConversation, SeatRole } from "../domain/types.ts";
 import { HARNESSES, harnessOf } from "../harness/index.ts";
 import type { HarnessSession, HarnessTable } from "../harness/strategy.ts";

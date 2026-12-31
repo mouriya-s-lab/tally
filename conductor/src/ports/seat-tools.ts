@@ -142,7 +142,7 @@ const ALL_DEFINITIONS: Readonly<Record<SeatToolName, SeatToolDefinition>> = {
 								description:
 									"The issues put before it, in owner/repo#N format. An issue of the same tree counts as done once it is merged into the transit branch, any other issue once it is closed.",
 							},
-							note: { type: "string", description: "Why it waits. Its seats and the lead of its tree read this." },
+							note: { type: "string", description: "Why it waits. The lead of its tree reads this." },
 						},
 						required: ["issue", "waits_for", "note"],
 						additionalProperties: false,

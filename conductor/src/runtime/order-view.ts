@@ -1,19 +1,16 @@
 import {
 	buildOrderGraph,
 	cyclesThrough,
-	externalWaits,
 	isInTree,
 	isSettled,
 	isSubmitted,
 	type OrderGraph,
 	openWaits,
-	rankTrees,
 	sameKey,
-	type TreeRank,
 	treeOf,
 	type Wait,
 } from "../domain/order.ts";
-import type { AgendaState, LeadNotice, Millis, WaitSource, WaitStep } from "../domain/types.ts";
+import type { AgendaState, LeadNotice, Millis, WaitSource } from "../domain/types.ts";
 import { orderTrees, type PoolEntry, type PoolSnapshot } from "./pool.ts";
 
 export type IssueReading = { readonly state: "OPEN" | "CLOSED"; readonly at: Millis };
@@ -32,20 +29,9 @@ export function sightOrder(
 ): OrderSight {
 	const own = snapshot.entries.find((entry) => sameKey(entry.rootKey, state.rootKey));
 	const others = orderTrees({ ...snapshot, entries: snapshot.entries.filter((entry) => entry !== own) }, closed);
-	const graph = buildOrderGraph([treeOf(state, own?.priority ?? false, own?.after ?? [], closed), ...others], outside);
+	const graph = buildOrderGraph([treeOf(state, own?.after ?? [], own?.changes ?? [], closed), ...others], outside);
 	return { snapshot, graph, cycles: cyclesThrough(graph, state.rootKey) };
 }
-
-export function rankOf(sight: OrderSight, rootKey: string): TreeRank {
-	return rankTrees(sight.graph).get(rootKey.toLowerCase()) ?? { urgent: false, path: 0, blocks: [] };
-}
-
-const STEP_NAMES: Readonly<Record<WaitStep, string>> = {
-	implement: "implement（开始实现前）",
-	merge: "merge（交付 PR 合入中转分支前）",
-	evidence: "evidence（取合并队列锁与采证前）",
-	land: "land（落盘默认分支前）",
-};
 
 function describeSource(source: WaitSource): string {
 	switch (source.kind) {
@@ -53,6 +39,8 @@ function describeSource(source: WaitSource): string {
 			return "issue 正文的 Depends on";
 		case "queue":
 			return "入队时给出";
+		case "lead":
+			return `${source.root} 的主席位：${source.note}`;
 		case "seat":
 			return `${source.role} 席位：${source.reason}`;
 	}
@@ -84,7 +72,6 @@ export function describeProgress(
 export type WaitReport = {
 	readonly issue: string;
 	readonly waitsFor: string;
-	readonly fromStep: WaitStep;
 	readonly tooLate: boolean;
 	readonly decidedByLead: boolean;
 	readonly note: string | null;
@@ -103,7 +90,6 @@ export function reportWaits(
 	return openWaits(state, closed).map((wait) => ({
 		issue: wait.issue,
 		waitsFor: wait.on,
-		fromStep: wait.step,
 		tooLate,
 		decidedByLead: wait.planned !== null,
 		note: wait.planned?.note ?? null,
@@ -121,7 +107,7 @@ export function describeWaits(reports: readonly WaitReport[]): string {
 	return reports
 		.map(
 			(report) =>
-				`- \`${report.issue}\` 等 \`${report.waitsFor}\`，从 ${STEP_NAMES[report.fromStep]} 起（${report.decidedByLead ? `主席位决定：${report.note}` : "默认，主席位还没有决定"}）${report.tooLate ? `；${TOO_LATE}` : ""}\n  - 依据：${report.sources.join("；") || "主席位"}\n  - 对方：${report.prerequisite}`,
+				`- \`${report.issue}\` 等 \`${report.waitsFor}\`（${report.decidedByLead ? `主席位决定：${report.note}` : "不是由本树主席位决定"}）${report.tooLate ? `；${TOO_LATE}` : ""}\n  - 依据：${report.sources.join("；") || "主席位"}\n  - 对方：${report.prerequisite}`,
 		)
 		.join("\n");
 }
@@ -131,20 +117,21 @@ function describeNotice(rootKey: string, notice: LeadNotice, reports: readonly W
 		case "arrange":
 			return "这棵树刚开始。请确认每个 issue 的做法已经确定，并提交先后顺序与等待关系；在你交接之前，还没有 PR 的 issue 不会开工。";
 		case "must_wait": {
-			const waits = notice.waits.map(({ issue, on, step }) => {
+			const waits = notice.waits.map(({ issue, on }) => {
 				const report = reports.find((candidate) => sameKey(candidate.issue, issue) && sameKey(candidate.waitsFor, on));
-				const effect = report?.tooLate === true ? TOO_LATE : `现在从 ${step} 起等`;
-				return `\`${issue}\` 等 \`${on}\`（${effect}；对方：${report?.prerequisite ?? "状态未知"}）`;
+				const effect = report?.tooLate === true ? TOO_LATE : "前置完成前不运行";
+				const sources = report === undefined || report.sources.length === 0 ? "未知" : report.sources.join("；");
+				return `\`${issue}\` 等 \`${on}\`（${effect}；来源：${sources}；对方：${report?.prerequisite ?? "状态未知"}）`;
 			});
-			return `这些 issue 必须等待，尚未由你决定在哪一步等：${waits.join("；")}`;
+			return `这些 issue 前面有不是由你安排的前置，需要调整时提交新的顺序：${waits.join("；")}`;
 		}
 		case "unblocked": {
-			const released = notice.released.map(({ issue, step, closed }) => {
+			const released = notice.released.map(({ issue, closed }) => {
 				const rest = reports
 					.filter((report) => sameKey(report.issue, issue) || sameKey(report.issue, rootKey))
-					.map((report) => `${report.waitsFor}（${report.fromStep}）`);
+					.map((report) => report.waitsFor);
 				const left = rest.length === 0 ? "没有其他前置" : `仍要等 ${rest.join(", ")}`;
-				return `\`${issue}\` 在 ${step} 这一步等的 ${closed.join(", ")} 已全部关闭，${left}`;
+				return `\`${issue}\` 等的 ${closed.join(", ")} 已全部关闭，${left}`;
 			});
 			return `前置已关闭：${released.join("；")}`;
 		}
@@ -158,16 +145,3 @@ export function describeNotices(rootKey: string, notices: readonly LeadNotice[],
 		.join("\n");
 }
 
-export function describeSeatWaits(state: AgendaState, targetKey: string, closed: ReadonlySet<string>): string {
-	const open = externalWaits(state).filter(
-		(wait) =>
-			!closed.has(wait.on.toLowerCase()) &&
-			(targetKey === state.transit.key || sameKey(wait.issue, targetKey) || sameKey(wait.issue, state.rootKey)),
-	);
-	if (open.length === 0) return "";
-	const lines = open.map(
-		(wait) =>
-			`- ${wait.on}：尚未关闭，${wait.issue} 从 ${STEP_NAMES[wait.step]} 起等它${wait.planned === null ? "" : `。主席位说明：${wait.planned.note}`}`,
-	);
-	return `\n\n未完成的前置（在所写步骤之前的工作照常完成，不要自己等待它们关闭）：\n${lines.join("\n")}`;
-}

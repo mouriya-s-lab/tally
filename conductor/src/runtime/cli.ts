@@ -6,7 +6,6 @@ import {
 	collectExternalDependencies,
 	conductorHolder,
 	describeClaim,
-	hasBugLabel,
 	issueState,
 	loadTallyGraph,
 	parseRef,
@@ -771,8 +770,8 @@ async function main(): Promise<number> {
 			process.stdout.write(
 				`${state.rootKey} (${state.status}) daemon=${holder !== null ? `pid:${holder.pid}` : "stopped"}${driftTag ? ` ${driftTag}` : ""} lastProgress=${new Date(progressAt).toISOString()}${state.launch.workspace ? ` workspace=${state.launch.workspace}` : ""}\n`,
 			);
-			for (const { issue, on, step } of externalWaits(state)) {
-				process.stdout.write(`  order: ${issue} waits for ${on} from ${step}\n`);
+			for (const { issue, on } of externalWaits(state)) {
+				process.stdout.write(`  order: ${issue} waits for ${on}\n`);
 			}
 			if (state.heldBy !== undefined) {
 				process.stdout.write(`  held by: ${state.heldBy.holder} (waiting since ${new Date(state.heldBy.since).toISOString()})\n`);

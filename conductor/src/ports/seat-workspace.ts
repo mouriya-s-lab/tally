@@ -3,8 +3,8 @@ import { basename, dirname, join } from "node:path";
 import { repoKey } from "../../../skills/gh-contract/src/contract/index.ts";
 import { slugifyBranch } from "../domain/dsl.ts";
 import type { Result, SeatConversation } from "../domain/types.ts";
-import type { HarnessTable, SeatFolderPolicy } from "../harness/strategy.ts";
-import { describeReport, discardFolder, discardKeptSeats, keptSeatsAgendaDir, stopLeftovers, worktreeAgendaDir } from "./kept-seats.ts";
+import type { HarnessTable } from "../harness/strategy.ts";
+import { describeReport, discardKeptSeats, keptSeatsAgendaDir, stopLeftovers, worktreeAgendaDir } from "./kept-seats.ts";
 import type { SeatLaunchRequest } from "./seat-host.ts";
 import {
 	type BranchCheckout,

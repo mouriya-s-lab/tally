@@ -1285,43 +1285,45 @@ for (;;) {
 		}
 	});
 
-	test("a tree held by an unfinished prerequisite says so while no slot is free, even after another prerequisite's tree left the pool", async () => {
+	test("while no slot is free, a tree says whether an unfinished prerequisite or the missing slot holds it", async () => {
 		const dataDir = dir("held-without-slot");
 		const rig = createFakeDaemonRig(dataDir);
-		const checked: string[] = [];
-		const treeKey = "acme/app#30";
-		const treeId = agendaIdForRef(makeRef(30));
 		const tick = async () => {
 			const res = await reconcilePool({
 				clearClosedClaim: noClaim,
 				dataDir,
 				spawn: rig.spawn,
-				isIssueClosed: async (r) => {
-					checked.push(refKey(r));
-					return refKey(r) === "acme/app#41";
-				},
+				isIssueClosed: async (r) => refKey(r) === "acme/app#41",
 				checkClosedRoots: false,
 			});
 			if (!res.ok) throw new Error(res.error);
-			return res.value.state.entries.find((e) => e.rootKey === treeKey);
+			return Object.fromEntries(res.value.state.entries.map((e) => [e.rootKey, e.lastReason]));
+		};
+		const park = async (n: number, waits: readonly number[]) => {
+			const key = `acme/app#${n}`;
+			const id = agendaIdForRef(makeRef(n));
+			await enqueuePoolEntry({ dataDir, reference: key, now: () => n });
+			const on = waits.map((wait) => `acme/app#${wait}`);
+			const waiting = parked(initPendingAgenda(id, key, 10, EMPTY_LAUNCH), on, 11);
+			const told = Object.fromEntries(on.map((wait) => [`${key} ${wait}`, "attended" as const]));
+			await saveAgendaState(dataDir, { ...waiting, order: { ...waiting.order, told } });
 		};
 		try {
 			await setPoolMaxParallel({ dataDir, maxParallel: 1 });
 			await enqueuePoolEntry({ dataDir, reference: "acme/app#40", now: () => 5 });
 			await tick();
-			await enqueuePoolEntry({ dataDir, reference: treeKey, now: () => 6 });
-			const waiting = parked(initPendingAgenda(treeId, treeKey, 10, EMPTY_LAUNCH), ["acme/app#40", "acme/app#41"], 11);
-			const told = { "acme/app#30 acme/app#40": "attended", "acme/app#30 acme/app#41": "attended" } as const;
-			await saveAgendaState(dataDir, { ...waiting, order: { ...waiting.order, told } });
+			await park(30, [40, 41]);
+			await park(31, [41]);
 
-			expect((await tick())?.lastReason).toBe("waiting on: acme/app#40, acme/app#41");
+			expect(await tick()).toMatchObject({
+				"acme/app#30": "waiting on: acme/app#40, acme/app#41",
+				"acme/app#31": "waiting for slot (max-parallel=1)",
+			});
 			expect(rig.spawned).toEqual(["acme/app#40"]);
-			expect(checked).not.toContain("acme/app#41");
 
-			await setPoolMaxParallel({ dataDir, maxParallel: 2 });
-			expect((await tick())?.status).toBe("waiting_external_deps");
-			expect(checked).toContain("acme/app#41");
-			expect(rig.spawned).toEqual(["acme/app#40"]);
+			await setPoolMaxParallel({ dataDir, maxParallel: 3 });
+			await tick();
+			expect(rig.spawned).toEqual(["acme/app#40", "acme/app#31"]);
 		} finally {
 			await rig.cleanup();
 		}

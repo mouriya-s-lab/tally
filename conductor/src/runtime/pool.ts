@@ -658,7 +658,7 @@ export async function reconcilePool(options: PoolReconcileOptions): Promise<Resu
 			if (!alive && (checkClosedRoots || entry.status === "running" || options.knownClosedKeys?.has(entry.rootKey))) {
 				refsToCheck.set(entry.rootKey, ref);
 			}
-			if (!alive && summary?.status === "waiting_external_deps" && aliveSnap.size < snap.value.maxParallel) {
+			if (!alive && summary?.status === "waiting_external_deps") {
 				const loaded = await loadAgendaState(options.dataDir, agendaId);
 				if (loaded.ok && loaded.value !== null) {
 					for (const { on } of openPrerequisites(takeQueuedWaits(loaded.value, entry.after, entry.changes, 0), NONE_CLOSED)) {
@@ -853,10 +853,8 @@ export async function reconcilePool(options: PoolReconcileOptions): Promise<Resu
 		const wokenState = async (entry: PoolEntry, state: AgendaState): Promise<AgendaState | null> => {
 			const known = takeQueuedWaits(state, entry.after, entry.changes, ts);
 			const closed = new Set(knownClosed);
-			const unread = openPrerequisites(known, closed).filter(({ on }) => !localActiveRootKeys.has(on));
-			if (unread.length > 0 && liveAgendaIds.size >= prevPool.maxParallel) return null;
-			for (const { on } of unread) {
-				const waited = parseRef(on);
+			for (const { on } of openPrerequisites(known, closed)) {
+				const waited = localActiveRootKeys.has(on) ? null : parseRef(on);
 				if (waited !== null && (await checkClosed(waited)) === true) closed.add(on.toLowerCase());
 			}
 			const attended = ({ on, root }: { readonly on: string; readonly root: string }): boolean => isAttended(graph, on, root);

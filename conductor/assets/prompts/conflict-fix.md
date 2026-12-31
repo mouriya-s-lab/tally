@@ -10,12 +10,10 @@ Conflicting HEAD: `{{head}}` (attempt #{{cycle}}, remaining conflicting PRs: {{r
 Worktree: `{{worktree}}`
 Delivered items on transit: {{items}}
 
-## Lock Ownership
+## Merge Queue
 
-- Read the PR labels before you start: `gh pr view {{prNumber}} --repo {{repoKey}} --json labels`. They tell you whether this seat runs inside a lock.
-- **Without `merge-queue: preparing`: no lock is held.** This is the case for `direct` and GitHub `native` merge-queue repositories. The PR may still carry `merge-queue: action-required` from a prior eviction.
-- **With both `merge-queue: processing` and `merge-queue: preparing`: this seat runs inside the held merge-queue transaction lock.** This is the normal case in a label merge-queue repository: every transit PR queues before it is verified. The lock serializes access to `origin/{{baseBranch}}`, so your rebased branch lands without a second rebase race.
-- You MUST NEVER add, remove, or modify any PR labels (`merge-queue:*`, `ghc`, `bug`, etc.).
+- Conductor manages this PR's place in the merge queue. Your push keeps that place; the queue then compares the new branch with the others again.
+- The labels on the PR do not change what you do here. You MUST NEVER add, remove, or modify any PR labels (`merge-queue:*`, `ghc`, `bug`, etc.).
 
 ## Conflict Details
 
@@ -39,14 +37,10 @@ Delivered items on transit: {{items}}
 4. Follow repository conventions (including comment rules, generated artifacts, lockfiles, design/trace manifests, and structural checks).
 5. Run the repository's real verification suite according to the repository's own docs and issue contract (never substitute `--dry-run` or mocks for real verification) to catch any semantic merge breakages (for example changed types or signatures from `origin/{{baseBranch}}`), and fix them cleanly on the rebased branch.
 6. Verify `git status` is clean and `git merge-base --is-ancestor origin/{{baseBranch}} HEAD` succeeds.
-7. **Lock check before handing off**:
-   - **If no lock was held when you started**, do NOT require `merge-queue: processing` or `merge-queue: preparing`, and NEVER abort even if `merge-queue: action-required` remains from an earlier eviction; proceed directly to step 10.
-   - **If the lock was held when you started**, read the PR labels again right BEFORE calling `tally_submit`, and confirm that **BOTH** `merge-queue: processing` and `merge-queue: preparing` are still present and `merge-queue: action-required` is absent.
-   - If the lock was lost or the PR was evicted (`merge-queue: processing` or `merge-queue: preparing` is missing, or `merge-queue: action-required` is present), do not wait for it and do not try to restore it: finish or abort the rebase, then call `tally_submit` and say in the summary that the lock was lost. Your work is pushed all the same; conductor re-reads the labels and re-acquires the lock before anything lands.
-8. The tally tools commit and push your work: `tally_submit` and `tally_wait_upstream` first commit everything left in `{{worktree}}` (repository hooks run) and push the rebased history to `{{headRefName}}`. When such a call is refused, nothing was handed off: fix the reported cause and call the tool again. If the cause is commits on `origin/{{headRefName}}` that you have not integrated, another delivery landed there meanwhile: fetch, integrate them, and re-verify first.
-9. Do NOT modify merge-queue labels or run `ghc land`; conductor manages the transaction lock and queue submission, waits for GitHub mergeability and CI on the new HEAD, runs acceptance verification, and commits/lands the PR.
-10. Once the rebase is finished and verified, call `tally_submit` with `pr: "{{prKey}}"` and a concise summary of the conflicts resolved and checks passed.
-11. If blocked on an already-open external prerequisite (or after filing one via `tally_file_upstream_issue`), call `tally_wait_upstream`; if an in-scope defect in `{{repoKey}}` needs a separate fix child under `{{rootKey}}`, call `tally_file_issue` and then `tally_submit`. Call `tally_escalate` only per the rules below (for example an irreconcilable product/contract contradiction between `origin/{{baseBranch}}` and this tree).
+7. The tally tools commit and push your work: `tally_submit` and `tally_wait_upstream` first commit everything left in `{{worktree}}` (repository hooks run) and push the rebased history to `{{headRefName}}`. When such a call is refused, nothing was handed off: fix the reported cause and call the tool again. If the cause is commits on `origin/{{headRefName}}` that you have not integrated, another delivery landed there meanwhile: fetch, integrate them, and re-verify first.
+8. Do NOT run `ghc land`; conductor waits for the queue, GitHub mergeability and CI on the new HEAD, runs acceptance verification, and lands the PR.
+9. Once the rebase is finished and verified, call `tally_submit` with `pr: "{{prKey}}"` and a concise summary of the conflicts resolved and checks passed.
+10. If blocked on an already-open external prerequisite (or after filing one via `tally_file_upstream_issue`), call `tally_wait_upstream`; if an in-scope defect in `{{repoKey}}` needs a separate fix child under `{{rootKey}}`, call `tally_file_issue` and then `tally_submit`. Call `tally_escalate` only per the rules below (for example an irreconcilable product/contract contradiction between `origin/{{baseBranch}}` and this tree).
 
 ## Blocker & Escalation Rules
 
@@ -56,6 +50,6 @@ Delivered items on transit: {{items}}
 - **In-scope / tree-allowed defect**: file a `角色：发现` child issue under the root via `tally_file_issue`, then call `tally_submit`. `tally_file_issue` is strictly limited to the current seat's own repository (or a planned repository of a multi-repo tree for transit `ci_fix`/`acceptance` seats); **NEVER attach a bug from another repository under the current root via `tally_file_issue`**.
 - **Newly discovered bug in another repository (no open upstream issue)**:
   1. First check for duplicates via `gh issue list -R <owner/repo> --state open`; if an open upstream issue already exists, call `tally_wait_upstream` directly.
-  2. If no open issue exists and the target is a deliverable sibling/upstream repository, draft a standalone top-level managed issue using `ghc template --scene <场景>` (no `角色：` line, `测试形态：e2e`, `## 上下文` `**Repo**` matching `repo`, cite the discovering issue in `原始意图`/`现场` prose only, and NEVER reverse-depend on the current task or any node in its tree under `## 依赖关系`), then call `tally_file_upstream_issue` (`{ repo, title, body }`) to create it as a standalone managed bug issue (`parent = null`, `--label ghc` and `bug`) and auto-enqueue it in the pool. Set the verification boundary according to the target repository's own docs and contract (never substitute `--dry-run` or mocks for real verification). NEVER run raw `gh issue create`.
+  2. If no open issue exists and the target is a deliverable sibling/upstream repository, draft a standalone top-level bug issue using `ghc template --bug --scene <场景>` (head line `类型：bug`, `测试形态：e2e`, `## 上下文` `**Repo**` matching `repo`, cite the discovering issue in `原始意图`/`现场` prose only; no `角色：` line and no `## 依赖关系`, because a bug issue has to be solvable on its own), then call `tally_file_upstream_issue` (`{ repo, title, body }`) to create it as a standalone managed bug issue (`parent = null`, `--label ghc` and `bug`) and auto-enqueue it in the pool. Set the verification boundary according to the target repository's own docs and contract (never substitute `--dry-run` or mocks for real verification). NEVER run raw `gh issue create`.
   3. NEVER poll, sleep, or loop in the shell waiting for a newly filed upstream issue to close — immediately follow up with `tally_wait_upstream` to record the wait until the upstream issue lands (if you also need to finish a same-repo PR or same-repo `tally_file_issue` child in this turn, you may finish and call `tally_submit` normally — conductor still waits for that issue before running this issue again, unless the lead changes the wait).
 - **`tally_escalate` (strictly limited)**: ONLY for (a) a genuine product/contract contradiction in the issue spec or across planned units, (b) an external infra, runner, or permission outage, or (c) a defect in a third-party external repository without write permission (where `tally_file_upstream_issue` cannot create a managed issue) — report verbatim repro and external `owner/repo` `file:line` only; NEVER run raw `gh issue create`, and NEVER propose scope cuts.

@@ -158,7 +158,7 @@ describe("built-in seat prompt contracts", () => {
 			expect(blockerSection).toContain("tally_file_issue");
 			expect(blockerSection).toContain("NEVER attach a bug from another repository under the current root via `tally_file_issue`");
 			expect(blockerSection).toContain("Newly discovered bug in another repository (no open upstream issue)");
-			expect(blockerSection).toContain("ghc template --scene <场景>");
+			expect(blockerSection).toContain("ghc template --bug --scene <场景>");
 			expect(blockerSection).toContain("测试形态：e2e");
 			expect(blockerSection).toContain("## 依赖关系");
 			expect(blockerSection).toContain("tally_file_upstream_issue");
@@ -180,15 +180,13 @@ describe("built-in seat prompt contracts", () => {
 		}
 	});
 
-	test("conflict_fix prompt requires the transaction lock only when the PR held it at the start", async () => {
+	test("conflict_fix prompt leaves the queue place and the labels to conductor", async () => {
 		const template = await loadPromptTemplate("conflict_fix", null);
 		const rendered = renderTemplate(template, SAMPLE_VARS.conflict_fix);
 
-		expect(rendered).toContain("Without `merge-queue: preparing`: no lock is held.");
-		expect(rendered).toContain("If the lock was held when you started");
-		expect(rendered).toContain("do NOT require");
-		expect(rendered).toContain("NEVER abort");
-		expect(rendered).toContain("merge-queue: action-required");
+		expect(rendered).toContain("Conductor manages this PR's place in the merge queue");
+		expect(rendered).toContain("NEVER add, remove, or modify any PR labels");
+		expect(rendered).not.toContain("merge-queue: processing");
 		expect(rendered).not.toContain("git push");
 		expect(rendered).toContain("The tally tools commit and push your work");
 	});

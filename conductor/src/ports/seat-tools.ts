@@ -216,7 +216,7 @@ const ALL_DEFINITIONS: Readonly<Record<SeatToolName, SeatToolDefinition>> = {
 				body: {
 					type: "string",
 					description:
-						"Standalone top-level managed issue markdown body drafted with `ghc template --scene <场景>` (no `角色：` line, `测试形态：e2e`, `## 上下文` `**Repo**` equal to `repo`, and `## 依赖关系` must not reverse-depend on the current task or tree). Define real verification steps in `## 预期结果` matching the target repository's contract and documentation — never substitute `--dry-run` or fake mocks.",
+						"Standalone top-level bug issue markdown body drafted with `ghc template --bug --scene <场景>` (head line `类型：bug`, `测试形态：e2e`, `## 上下文` `**Repo**` equal to `repo`; no `角色：` line and no `## 依赖关系`, because a bug issue has to be solvable on its own). Define real verification steps in `## 预期结果` matching the target repository's contract and documentation — never substitute `--dry-run` or fake mocks.",
 				},
 			},
 			required: ["repo", "title", "body"],

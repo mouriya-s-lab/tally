@@ -288,7 +288,7 @@ export async function haltAgenda(options: {
 	readonly mode: "pause" | "stop";
 	readonly force: boolean;
 	readonly graceMs: number;
-	readonly releaseLocks?: boolean;
+	readonly releaseLocks?: false;
 	readonly contract?: Pick<
 		TallyContractPort,
 		"loadGraph" | "openHeldTransitPrs" | "releaseTransitTransaction" | "readClaim" | "releaseClaim"
@@ -335,7 +335,7 @@ export async function haltAgenda(options: {
 		for (const event of events) await appendAgendaEvent(options.dataDir, agendaId, event);
 		return describeReport(report);
 	};
-	if (holder === null && beforeState !== null && beforeState.status === targetStatus && options.releaseLocks !== true) {
+	if (holder === null && beforeState !== null && beforeState.status === targetStatus) {
 		const lock = await acquireAgendaLock(options.dataDir, agendaId, rootKey);
 		if (!lock.ok) return { kind: "already", status: targetStatus, rootKey, stopFailures: [] };
 		try {
@@ -394,11 +394,7 @@ export async function haltAgenda(options: {
 			stopFailures = await stopSeats();
 			const loaded = await loadAgendaState(options.dataDir, agendaId);
 			if (loaded.ok && loaded.value !== null) {
-				const releaseLocks = options.releaseLocks ?? true;
-				const shouldReleaseLocks =
-					loaded.value.transit.stage.kind !== "done" &&
-					(options.releaseLocks === true || (releaseLocks && loaded.value.status !== targetStatus));
-				if (shouldReleaseLocks) {
+				if (options.releaseLocks !== false && loaded.value.transit.stage.kind !== "done" && loaded.value.status !== targetStatus) {
 					try {
 						const claim = await contract.readClaim(options.ref);
 						const heldElsewhere = claim !== null && !sameHolder(claim.holder, claimHolder);

@@ -236,7 +236,7 @@ export function contract(over: Partial<TallyContractPort>): TallyContractPort {
 export function parked(state: AgendaState, keys: readonly string[], now: number, issue: string = state.rootKey): AgendaState {
 	const known = recordWaits(
 		state,
-		keys.map((on) => ({ issue, on, root: on, step: "implement", source: { kind: "queue" }, at: now })),
+		keys.map((on) => ({ issue, on, root: on, source: { kind: "queue" }, at: now })),
 	);
 	const told = refreshOrder(known, { closed: new Set(), attended: () => false, cycles: [] }, now);
 	const quiet = dropNotices(

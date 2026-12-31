@@ -1572,18 +1572,6 @@ for (;;) {
 		});
 		expect(defaultPause.kind).toBe("paused");
 		expect(released).toEqual(["acme/app#900"]);
-
-		const forcedLockPause = await haltAgenda({
-			dataDir,
-			ref: r,
-			mode: "pause",
-			force: false,
-			graceMs: 1_000,
-			releaseLocks: true,
-			contract: fakeContract,
-		});
-		expect(forcedLockPause.kind).toBe("paused");
-		expect(released).toEqual(["acme/app#900", "acme/app#900"]);
 	});
 
 	test("pool.json preserves optional launch.autoReplayEvidence and preflightQueueAdd/enqueuePoolEntry apply workspace conductor.yml precedence", async () => {

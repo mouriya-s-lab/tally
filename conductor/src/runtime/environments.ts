@@ -117,25 +117,51 @@ function parseProbeOutput(text: string): EnvironmentProbeOutcome {
 export async function probeEnvironment(config: EnvironmentConfig): Promise<EnvironmentProbeOutcome> {
 	let proc: Bun.Subprocess<"ignore", "pipe", "pipe">;
 	try {
-		proc = Bun.spawn(["sh", "-c", config.probe], { stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+		proc = Bun.spawn(["sh", "-c", config.probe], {
+			stdin: "ignore",
+			stdout: "pipe",
+			stderr: "pipe",
+			detached: true,
+		});
 	} catch (error) {
 		return { ok: false, reason: `probe failed to start: ${error instanceof Error ? error.message : String(error)}` };
 	}
+	const killGroup = (): void => {
+		try {
+			process.kill(-proc.pid, "SIGKILL");
+		} catch {}
+		try {
+			proc.kill("SIGKILL");
+		} catch {}
+	};
 	let timedOut = false;
+	const timeoutResolver = Promise.withResolvers<"timeout">();
+	const timeout = timeoutResolver.promise;
 	const timer = setTimeout(() => {
 		timedOut = true;
-		try {
-			proc.kill();
-		} catch {}
+		killGroup();
+		timeoutResolver.resolve("timeout");
 	}, config.timeoutMs);
+	const exited = proc.exited.then(
+		(code) => ({ kind: "exit" as const, code }),
+		() => ({ kind: "exit" as const, code: null }),
+	);
+	const stdout = new Response(proc.stdout).text().catch(() => "");
+	const stderr = new Response(proc.stderr).text().catch(() => "");
+	const timedOutResult = { ok: false as const, reason: `probe timed out after ${config.timeoutMs}ms` };
 	try {
-		const [stdout, stderr, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
-		if (timedOut) return { ok: false, reason: `probe timed out after ${config.timeoutMs}ms` };
-		if (code !== 0) {
-			const detail = stderr.trim() !== "" ? `: ${stderr.trim().slice(0, 200)}` : "";
-			return { ok: false, reason: `probe exited ${code}${detail}` };
+		const first = await Promise.race([exited, timeout]);
+		if (first === "timeout" || timedOut) return timedOutResult;
+		const output = await Promise.race([
+			Promise.all([stdout, stderr]).then(([out, err]) => ({ kind: "output" as const, out, err })),
+			timeout,
+		]);
+		if (output === "timeout" || timedOut) return timedOutResult;
+		if (first.code !== 0) {
+			const detail = output.err.trim() !== "" ? `: ${output.err.trim().slice(0, 200)}` : "";
+			return { ok: false, reason: `probe exited ${first.code ?? "unknown"}${detail}` };
 		}
-		return parseProbeOutput(stdout);
+		return parseProbeOutput(output.out);
 	} finally {
 		clearTimeout(timer);
 	}

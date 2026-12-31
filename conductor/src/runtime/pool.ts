@@ -2162,6 +2162,18 @@ export async function reconcilePool(options: PoolReconcileOptions): Promise<Resu
 
 	const prefetchedClosed = new Map<string, boolean | null>();
 	const snap = await loadPoolState(options.dataDir, now).catch(() => null);
+
+	const prefetchedEntries = snap?.ok ? snap.value.entries : [];
+	const prefetchedEnvLoaded = await loadEffectiveEnvironments({
+		environments: options.environments,
+		configPath: options.configPath,
+		workspaces: prefetchedEntries.map((entry) => entry.launch.workspace),
+	});
+	if (!prefetchedEnvLoaded.ok) return prefetchedEnvLoaded;
+	const prefetchedProbes = await probeEnvironments(
+		prefetchedEnvLoaded.value,
+		groupCandidateNames(prefetchedEntries.flatMap((entry) => parseEntryResources(entry).filter(isAnyOfSpec))),
+	);
 	if (snap?.ok && snap.value.entries.length > 0) {
 		const summariesSnap = await listAgendas(options.dataDir).catch(() => []);
 		const summaryById = new Map(summariesSnap.map((s) => [s.agendaId, s]));
@@ -2446,15 +2458,7 @@ export async function reconcilePool(options: PoolReconcileOptions): Promise<Resu
 			reservationTtlMs,
 			liveAgendaIds,
 		);
-		const envLoaded = await loadEffectiveEnvironments({
-			environments: options.environments,
-			configPath: options.configPath,
-			workspaces: entries.map((entry) => entry.launch.workspace),
-		});
-		if (!envLoaded.ok) return envLoaded;
-		const environments = envLoaded.value;
-		const groupSpecs = entries.flatMap((entry) => parseEntryResources(entry).filter(isAnyOfSpec));
-		const probes = await probeEnvironments(environments, groupCandidateNames(groupSpecs));
+		const probes = prefetchedProbes;
 		const stateLookup = (rootKey: string): AgendaState | null => {
 			const ref = parseRef(rootKey);
 			return ref === null ? null : (agendaStates.get(agendaIdForRef(ref)) ?? null);
@@ -2962,6 +2966,7 @@ export function startPoolScheduler(options: PoolSchedulerOptions): PoolScheduler
 		const res = await reconcilePool({
 			dataDir: options.dataDir,
 			configPath: options.configPath,
+			environments: options.environments,
 			now,
 			isIssueClosed: makeIssueClosedChecker(forceRootClosedCheck),
 			spawn: options.spawn,

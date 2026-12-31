@@ -617,8 +617,8 @@ export async function loadEffectiveEnvironments(options: {
 	readonly workspaces?: readonly (string | null | undefined)[];
 }): Promise<Result<EnvironmentConfigs, string>> {
 	let base: EnvironmentConfigs = options.environments ?? {};
-	if (options.environments === undefined && options.configPath !== undefined && options.configPath !== null) {
-		const loaded = await loadConductorConfig(options.configPath);
+	if (options.environments === undefined) {
+		const loaded = await loadConductorConfig(options.configPath ?? null);
 		if (!loaded.ok) return loaded;
 		base = loaded.value.environments;
 	}

@@ -1,12 +1,16 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { refKey } from "../../skills/gh-contract/src/contract/index.ts";
+import { type ItemAssessment, refKey, type TransitAssessment } from "../../skills/gh-contract/src/contract/index.ts";
+import { DEFAULT_POLICY } from "../src/domain/dsl.ts";
 import { initPendingAgenda, pauseAgenda } from "../src/domain/machine.ts";
 import { normalizeResources, parseResourceSpec } from "../src/domain/resources.ts";
-import { type AgendaState, EMPTY_LAUNCH } from "../src/domain/types.ts";
+import { type ActiveSeat, type AgendaState, EMPTY_LAUNCH } from "../src/domain/types.ts";
+import { serveLauncher } from "../src/launcher/server.ts";
+import type { SeatHost } from "../src/ports/seat-host.ts";
 import { loadEffectiveEnvironments, loadWorkspaceConductorConfig, mergeRepoResources } from "../src/runtime/config.ts";
-import type { EnvironmentConfig, EnvironmentConfigs } from "../src/runtime/environments.ts";
+import { runAgendaDaemon } from "../src/runtime/daemon.ts";
+import { type EnvironmentConfig, type EnvironmentConfigs, probeEnvironment } from "../src/runtime/environments.ts";
 import {
 	enqueuePoolEntry,
 	loadPoolState,
@@ -19,6 +23,7 @@ import {
 	tryClaimOrDeferResources,
 } from "../src/runtime/pool.ts";
 import { acquireAgendaLock, agendaIdForRef, saveAgendaState } from "../src/runtime/store.ts";
+import { check, contract as makeContractPort, node, standaloneGraph } from "./fixtures.ts";
 
 const root = mkdtempSync("/tmp/tally-conductor-anyof-");
 afterAll(() => rmSync(root, { recursive: true, force: true }));
@@ -80,6 +85,30 @@ function env(
 		minMemoryFreeMb: limits.minMemoryFreeMb ?? 100,
 		minDiskFreeMb: limits.minDiskFreeMb ?? 100,
 	};
+}
+
+const CLI = join(import.meta.dir, "../src/runtime/cli.ts");
+
+async function runCli(
+	args: readonly string[],
+	env: Record<string, string> = {},
+): Promise<{ readonly code: number; readonly stdout: string; readonly stderr: string }> {
+	const proc = Bun.spawn([process.execPath, CLI, ...args], {
+		env: { ...process.env, TALLY_QUEUE_PREFLIGHT: "0", ...env },
+		stdout: "pipe",
+		stderr: "pipe",
+	});
+	const [stdout, stderr, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
+	return { code, stdout, stderr };
+}
+
+async function waitFor(cond: () => Promise<boolean> | boolean, timeoutMs = 4_000): Promise<void> {
+	const deadline = Date.now() + timeoutMs;
+	while (Date.now() < deadline) {
+		if (await cond()) return;
+		await Bun.sleep(25);
+	}
+	throw new Error(`waitFor timed out after ${timeoutMs}ms`);
 }
 
 async function claim(
@@ -414,6 +443,352 @@ describe("any-of resource environments", () => {
 		expect(second.value.kind).toBe("granted");
 		if (second.value.kind !== "granted") throw new Error("expected granted");
 		expect(second.value.heldResourceNames).toEqual(["env-a"]);
+	});
+
+	test("scheduler started by the launcher selects a configured environment for a parked any-of tree", async () => {
+		const dataDir = dir();
+		const group = "env-a|env-b:acceptance";
+		const environments: EnvironmentConfigs = {
+			"env-a": env({ load: 8 }),
+			"env-b": env({ load: 1 }),
+		};
+		await enqueuePoolEntry({ dataDir, reference: "acme/app#1", resources: [group], now: () => 100 });
+		await saveAgendaState(dataDir, pauseAgenda(acceptingState(1, [group]), 210, group));
+		const pool = await loadPoolState(dataDir);
+		if (!pool.ok) throw new Error(pool.error);
+		await savePoolState(dataDir, {
+			...pool.value,
+			entries: pool.value.entries.map((entry) =>
+				entry.rootKey === "acme/app#1"
+					? {
+							...entry,
+							status: "paused_for_resource" as const,
+							pausedForResource: group,
+							pausedForResourceAt: 210,
+							lastReason: `paused for resource ${group}`,
+						}
+					: entry,
+			),
+		});
+		const spawned: string[] = [];
+		const server = await serveLauncher({
+			port: 0,
+			dataDir,
+			log: () => {},
+			pool: {
+				environments,
+				spawn: async (opts) => {
+					spawned.push(opts.reference);
+					return { kind: "started", pid: process.pid, logPath: "/tmp/anyof-scheduler.log" };
+				},
+				pause: async () => {},
+				isIssueClosed: async () => false,
+				fallbackIntervalMs: 60_000,
+				pidWatchIntervalMs: 50,
+				debounceMs: 25,
+			},
+		});
+		try {
+			await waitFor(() => spawned.length > 0, 3_000);
+			expect(spawned).toEqual(["acme/app#1"]);
+			const after = await loadPoolState(dataDir);
+			expect(after.ok).toBe(true);
+			if (!after.ok) throw new Error(after.error);
+			expect(after.value.entries.find((entry) => entry.rootKey === "acme/app#1")?.grants).toEqual({ [group]: "env-b" });
+		} finally {
+			await server.close();
+		}
+	});
+
+	test("a probe whose child keeps stdout open past the timeout returns and kills the process group", async () => {
+		const folder = dir();
+		const pidFile = join(folder, "child.pid");
+		const config: EnvironmentConfig = {
+			probe: `sleep 10 & echo $! > ${JSON.stringify(pidFile)}; printf '%s' '${JSON.stringify({
+				online: true,
+				load: 1,
+				memoryFreeMb: 512,
+				diskFreeMb: 512,
+			})}'`,
+			timeoutMs: 300,
+			maxLoad: 10,
+			minMemoryFreeMb: 100,
+			minDiskFreeMb: 100,
+		};
+		const started = Date.now();
+		const outcome = await probeEnvironment(config);
+		expect(outcome).toEqual({ ok: false, reason: "probe timed out after 300ms" });
+		expect(Date.now() - started).toBeLessThan(2_000);
+		const childPid = Number(readFileSync(pidFile, "utf8").trim());
+		expect(Number.isInteger(childPid) && childPid > 0).toBe(true);
+		await waitFor(() => {
+			try {
+				process.kill(childPid, 0);
+				return false;
+			} catch {
+				return true;
+			}
+		}, 1_000);
+	});
+
+	test("daemon environment rejection releases the granted environment and reassigns, exposing the held name to seats", async () => {
+		const dataDir = dir();
+		const group = "env-a|env-b:acceptance";
+		const environments: EnvironmentConfigs = {
+			"env-a": env({ load: 1 }),
+			"env-b": env({ load: 3 }),
+		};
+		const spec = node(501);
+		const graph = standaloneGraph(spec);
+		const launches: { readonly role: string; readonly held: readonly string[] }[] = [];
+		const heldAtSecondPrep: {
+			readonly grants: Readonly<Record<string, string>> | undefined;
+			readonly unavailable: Readonly<Record<string, string>> | undefined;
+		}[] = [];
+		let acceptanceLaunches = 0;
+		let acceptanceDone = false;
+		const seatHost: SeatHost = {
+			launch: async (req, onDone) => {
+				launches.push({ role: req.role, held: req.heldResources ?? [] });
+				let acceptanceIndex = 0;
+				if (req.role === "acceptance") {
+					acceptanceLaunches += 1;
+					acceptanceIndex = acceptanceLaunches;
+				}
+				if (req.role === "env_prep" && launches.length === 3) {
+					const snapshot = await loadPoolState(dataDir);
+					const entry = snapshot.ok ? snapshot.value.entries.find((item) => item.rootKey === refKey(spec.ref)) : undefined;
+					heldAtSecondPrep.push({ grants: entry?.grants, unavailable: entry?.unavailableEnvironments });
+				}
+				const seat: ActiveSeat = {
+					seatId: `seat-${req.role}-${launches.length}`,
+					targetKey: req.targetKey,
+					role: req.role,
+					harness: req.harness,
+					repo: "acme/app",
+					folder: "/tmp",
+					worktree: "/tmp/wt",
+					sessionId: null,
+					pid: null,
+					revision: req.revision,
+					startedAt: 100,
+					heldResources: req.heldResources,
+				};
+				queueMicrotask(() => {
+					if (req.role === "acceptance" && acceptanceIndex === 1) {
+						onDone(seat, {
+							kind: "handed_off",
+							handoff: { kind: "request_environment", reason: "env-a down" },
+							sessionId: null,
+						});
+						return;
+					}
+					if (req.role === "acceptance") acceptanceDone = true;
+					onDone(seat, {
+						kind: "handed_off",
+						handoff: { kind: "submit", prRef: null, summary: req.role === "env_prep" ? "env ready" : "evidence collected" },
+						sessionId: null,
+					});
+				});
+				return { ok: true, value: seat };
+			},
+			reclaim: async () => ({ unpublished: [], failures: [] }),
+			discardAgenda: async () => ({ unpublished: [], failures: [] }),
+			cancelAll: async () => {},
+			dispose: async () => {},
+		};
+		const port = makeContractPort({
+			loadGraph: async () => graph,
+			assessItem: async (): Promise<ItemAssessment> => ({
+				kind: "merged_to_transit",
+				mergeCommit: "abc",
+				prNumber: 511,
+				mergedAt: "2026-12-01T00:00:00Z",
+			}),
+			assessTransit: async (): Promise<TransitAssessment> =>
+				acceptanceDone
+					? { kind: "closed" }
+					: {
+							kind: "needs_evidence",
+							target: spec.ref,
+							reasons: ["结果 1 缺证据"],
+							nextActions: [],
+							check: check(false),
+						},
+		});
+		const result = await runAgendaDaemon({
+			rootRef: spec.ref,
+			dataDir,
+			policy: {
+				...DEFAULT_POLICY,
+				recomputeIntervalSeconds: 0.05,
+				ciPollSeconds: 0.05,
+				landTimeoutSeconds: 5,
+				seatIdleTimeoutSeconds: 5,
+				waitStallTimeoutSeconds: 10,
+				queueWaitStallTimeoutSeconds: 10,
+				autoReplayEvidence: false,
+			},
+			contract: port,
+			seatHost,
+			resources: [group],
+			environments,
+			log: () => {},
+		});
+		expect(result.ok).toBe(true);
+		if (!result.ok) throw new Error(result.error);
+		expect(result.value.state.status).toBe("completed");
+		expect(launches).toEqual([
+			{ role: "env_prep", held: ["env-a"] },
+			{ role: "acceptance", held: ["env-a"] },
+			{ role: "env_prep", held: ["env-b"] },
+			{ role: "acceptance", held: ["env-b"] },
+		]);
+		expect(heldAtSecondPrep).toEqual([{ grants: { [group]: "env-b" }, unavailable: { "env-a": "rejected: env-a down" } }]);
+	});
+
+	test("CLI config and queue output expose any-of groups, environments, grants and unavailable candidates", async () => {
+		const dataDir = dir();
+		const workspace = dir();
+		const group = "env-a|env-b:acceptance";
+		const configPath = join(dataDir, "conductor.yml");
+		const envAConfig = env({ load: 1 });
+		const envBConfig = env({ load: 3 });
+		writeFileSync(
+			configPath,
+			[
+				`dataDir: ${JSON.stringify(dataDir)}`,
+				"launcher:",
+				"  linkPort: 1",
+				"environments:",
+				"  env-a:",
+				`    probe: ${JSON.stringify(envAConfig.probe)}`,
+				"    maxLoad: 10",
+				"    minMemoryFreeMb: 100",
+				"    minDiskFreeMb: 100",
+				"    timeoutMs: 3000",
+				"",
+			].join("\n"),
+		);
+		mkdirSync(join(workspace, ".tally"), { recursive: true });
+		writeFileSync(
+			join(workspace, ".tally/conductor.yml"),
+			[
+				"repoResources:",
+				"  acme/app:",
+				`    - ${group}`,
+				"environments:",
+				"  env-b:",
+				`    probe: ${JSON.stringify(envBConfig.probe)}`,
+				"    maxLoad: 10",
+				"    minMemoryFreeMb: 100",
+				"    minDiskFreeMb: 100",
+				"    timeoutMs: 3000",
+				"",
+			].join("\n"),
+		);
+		const cfgJson = await runCli(["config", "--config", configPath, "--workspace", workspace, "--json"], {
+			TALLY_CONDUCTOR_DATA_DIR: dataDir,
+		});
+		expect(cfgJson.code).toBe(0);
+		const parsedCfg = JSON.parse(cfgJson.stdout) as {
+			readonly environments: Readonly<Record<string, { readonly probe: string }>>;
+			readonly repoResources: Readonly<Record<string, readonly string[]>>;
+		};
+		expect(parsedCfg.repoResources["acme/app"]).toEqual([group]);
+		expect(Object.keys(parsedCfg.environments).sort()).toEqual(["env-a", "env-b"]);
+		expect(parsedCfg.environments["env-b"]?.probe).toBe(envBConfig.probe);
+		const cfgText = await runCli(["config", "--config", configPath, "--workspace", workspace], {
+			TALLY_CONDUCTOR_DATA_DIR: dataDir,
+		});
+		expect(cfgText.code).toBe(0);
+		expect(cfgText.stdout).toContain(`repoResources: {"acme/app":["${group}"]}`);
+		expect(cfgText.stdout).toContain(`"env-a"`);
+		expect(cfgText.stdout).toContain(`"env-b"`);
+
+		await saveAgendaState(dataDir, acceptingState(1, [group]));
+		const pool = await loadPoolState(dataDir);
+		if (!pool.ok) throw new Error(pool.error);
+		await savePoolState(dataDir, {
+			...pool.value,
+			entries: [
+				{
+					rootKey: "acme/app#1",
+					priority: false,
+					after: [],
+					resources: [group],
+					launch: EMPTY_LAUNCH,
+					grants: { [group]: "env-a" },
+					unavailableEnvironments: { "env-b": "offline: host down" },
+					enqueuedAt: 100,
+					status: "running",
+					startedAt: 100,
+					pausedForResource: null,
+					pausedForResourceAt: null,
+					overtaken: 0,
+					lastReason: null,
+					updatedAt: 100,
+				},
+				{
+					rootKey: "acme/app#2",
+					priority: false,
+					after: [],
+					resources: [group],
+					launch: EMPTY_LAUNCH,
+					enqueuedAt: 110,
+					status: "paused_for_resource",
+					startedAt: null,
+					pausedForResource: group,
+					pausedForResourceAt: 120,
+					overtaken: 0,
+					lastReason: `paused for resource ${group} (env-a: held by acme/app#1; env-b: offline: host down)`,
+					updatedAt: 120,
+				},
+			],
+		});
+		const statusText = await runCli(["status", "acme/app#1", "--config", configPath, "--workspace", workspace], {
+			TALLY_CONDUCTOR_DATA_DIR: dataDir,
+		});
+		expect(statusText.code).toBe(0);
+		expect(statusText.stdout).toContain(`granted: ${group} => env-a`);
+		expect(statusText.stdout).toContain("unavailable: env-b (offline: host down)");
+		const statusJson = await runCli(["status", "acme/app#1", "--config", configPath, "--workspace", workspace, "--json"], {
+			TALLY_CONDUCTOR_DATA_DIR: dataDir,
+		});
+		expect(statusJson.code).toBe(0);
+		const parsedStatus = JSON.parse(statusJson.stdout) as {
+			readonly poolEntry?: {
+				readonly grants?: Readonly<Record<string, string>>;
+				readonly unavailableEnvironments?: Readonly<Record<string, string>>;
+			};
+		};
+		expect(parsedStatus.poolEntry?.grants).toEqual({ [group]: "env-a" });
+		expect(parsedStatus.poolEntry?.unavailableEnvironments).toEqual({ "env-b": "offline: host down" });
+		const queueText = await runCli(["queue", "ls", "--config", configPath, "--workspace", workspace], {
+			TALLY_CONDUCTOR_DATA_DIR: dataDir,
+		});
+		expect(queueText.code).toBe(0);
+		expect(queueText.stdout).toContain(`resources=${group}`);
+		expect(queueText.stdout).toContain(`granted=${group}=>env-a`);
+		expect(queueText.stdout).toContain("unavailable=env-b: offline: host down");
+		expect(queueText.stdout).toContain(
+			"reason=paused for resource env-a|env-b:acceptance (env-a: held by acme/app#1; env-b: offline: host down)",
+		);
+		const queueJson = await runCli(["queue", "ls", "--config", configPath, "--workspace", workspace, "--json"], {
+			TALLY_CONDUCTOR_DATA_DIR: dataDir,
+		});
+		expect(queueJson.code).toBe(0);
+		const parsedQueue = JSON.parse(queueJson.stdout) as {
+			readonly entries: readonly {
+				readonly rootKey: string;
+				readonly grants?: Readonly<Record<string, string>>;
+				readonly unavailableEnvironments?: Readonly<Record<string, string>>;
+			}[];
+		};
+		expect(parsedQueue.entries.find((entry) => entry.rootKey === "acme/app#1")?.grants).toEqual({ [group]: "env-a" });
+		expect(parsedQueue.entries.find((entry) => entry.rootKey === "acme/app#1")?.unavailableEnvironments).toEqual({
+			"env-b": "offline: host down",
+		});
 	});
 
 	test("single-name resource parsing and claiming stay unchanged", async () => {

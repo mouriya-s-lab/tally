@@ -8,6 +8,7 @@ import {
 	type TransitAssessment,
 } from "../../../skills/gh-contract/src/contract/index.ts";
 import { harnessOf } from "../harness/index.ts";
+import { parseResourceSpec } from "./resources.ts";
 import { addStuck, clearStuck, leadTakesOver, STUCK_BEFORE_TAKEOVER, stepOf, stuckCount, takeoverFailed } from "./takeover.ts";
 import {
 	type ActiveSeat,
@@ -170,17 +171,27 @@ export function initAgenda(
 	return syncGraph(initPendingAgenda(agendaId, graph.rootKey, now, launch, resources, cliLaunch), graph, now);
 }
 
+function transitWideHoldings(state: AgendaState): readonly string[] {
+	const names = new Set(
+		state.resources.flatMap((raw) => {
+			const spec = parseResourceSpec(raw);
+			return spec.ok && spec.value.mode === "transit" ? [spec.value.name] : [];
+		}),
+	);
+	return state.transit.heldResources.filter((name) => names.has(name));
+}
+
 export function pauseAgenda(state: AgendaState, now: Millis, pausedForResource: string | null = null): AgendaState {
 	const resetRuns = pausedForResource !== null;
 	const items = resetRuns
 		? Object.fromEntries(Object.entries(state.items).map(([key, item]) => [key, item.runs !== null ? { ...item, runs: null } : item]))
 		: state.items;
 	const transit =
-		state.transit.resourceHeldSince !== null || (resetRuns && state.transit.runs !== null)
+		state.transit.resourceHeldSince !== null || state.transit.heldResources.length > 0 || (resetRuns && state.transit.runs !== null)
 			? {
 					...state.transit,
 					resourceHeldSince: null,
-					heldResources: [],
+					heldResources: resetRuns ? transitWideHoldings(state) : [],
 					...(resetRuns ? { runs: null } : {}),
 				}
 			: state.transit;

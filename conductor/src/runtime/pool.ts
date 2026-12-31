@@ -900,6 +900,11 @@ async function collectActiveHolders(dataDir: string, pool: PoolState, excludeRoo
 					rootKey: entry.rootKey,
 					state: loaded.ok ? loaded.value : null,
 				});
+			} else if (entry.status === "paused_for_resource" && entry.rootKey.toLowerCase() !== excludeLower) {
+				const loaded = await loadAgendaState(dataDir, id);
+				for (const name of (loaded.ok ? loaded.value?.transit.heldResources : undefined) ?? []) {
+					addHolder(holders, name, { rootKey: entry.rootKey, shared: false });
+				}
 			}
 		}
 	}
@@ -2054,10 +2059,15 @@ export async function reconcilePool(options: PoolReconcileOptions): Promise<Resu
 		const heldResources: ResourceHolders = new Map();
 		const inFlightResourceGates: ResourceHolders = new Map();
 		for (const entry of entries) {
-			if (entry.status !== "running") continue;
+			if (entry.status !== "running" && entry.status !== "paused_for_resource") continue;
 			const ref = parseRef(entry.rootKey);
 			if (ref === null) continue;
 			const agendaState = agendaStates.get(agendaIdForRef(ref)) ?? null;
+			if (entry.status === "paused_for_resource") {
+				for (const name of agendaState?.transit.heldResources ?? [])
+					addHolder(heldResources, name, { rootKey: entry.rootKey, shared: false });
+				continue;
+			}
 			for (const spec of parseEntryResources(entry)) {
 				const holder = { rootKey: entry.rootKey, shared: isSharedUse(spec) };
 				if (occupiesResource(spec, agendaState)) {

@@ -3224,6 +3224,61 @@ describe("pool dependency cycle detection and read-only resource peek", () => {
 		}
 	});
 
+	test("a tree waiting for a short resource keeps the transit-wide resource it already claimed", async () => {
+		const dataDir = dir("resource-kept-while-waiting");
+		const rig = createFakeDaemonRig(dataDir);
+		const migration = "lab-migration:transit";
+		const refs = "build-refs:preparing_environment";
+		const tick = async () => {
+			const result = await reconcilePool({
+				dataDir,
+				isIssueClosed: async () => false,
+				spawn: rig.spawn,
+				pause: rig.pause,
+				checkClosedRoots: false,
+			});
+			if (!result.ok) throw new Error(result.error);
+		};
+		const preparing = (num: number, resources: readonly string[]) =>
+			withTransit(makeState(num, { resources }), { kind: "preparing_environment", target: `acme/app#${num}` }, 100);
+		try {
+			await setPoolMaxParallel({ dataDir, maxParallel: 8 });
+			await enqueuePoolEntry({ dataDir, reference: "acme/app#1", resources: [refs] });
+			await tick();
+			await saveAgendaState(dataDir, preparing(1, [refs]));
+
+			const holder = preparing(2, [migration, refs]);
+			await enqueuePoolEntry({ dataDir, reference: "acme/app#2", resources: [migration, refs] });
+			await saveAgendaState(
+				dataDir,
+				pauseAgenda({ ...holder, transit: { ...holder.transit, resourceHeldSince: 100, heldResources: ["lab-migration"] } }, 200, refs),
+			);
+			await enqueuePoolEntry({ dataDir, reference: "acme/app#3", resources: [migration] });
+			await saveAgendaState(
+				dataDir,
+				pauseAgenda(withTransit(makeState(3, { resources: [migration] }), { kind: "waiting_ci", reasons: ["ci"] }, 100), 150, migration),
+			);
+			await tick();
+			expect(rig.spawned).toEqual(["acme/app#1"]);
+			const other = await tryClaimOrDeferResources(dataDir, "acme/app#4", [migration], 300);
+			expect(other.ok && other.value).toMatchObject({ kind: "deferred", holder: "acme/app#2" });
+			await removePoolEntry({ dataDir, reference: "acme/app#4" });
+
+			await saveAgendaState(
+				dataDir,
+				withTransit(
+					makeState(1, { resources: [refs] }),
+					{ kind: "collecting_evidence", target: "acme/app#1", reasons: ["need"], nextActions: [] },
+					300,
+				),
+			);
+			await tick();
+			expect(rig.spawned).toEqual(["acme/app#1", "acme/app#2"]);
+		} finally {
+			await rig.cleanup();
+		}
+	});
+
 	test("trees sharing an environment prepare it one at a time and collect evidence together", async () => {
 		const dataDir = dir("resource-preparing-stage");
 		const rig = createFakeDaemonRig(dataDir);

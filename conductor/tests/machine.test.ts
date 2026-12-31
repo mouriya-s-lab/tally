@@ -1722,7 +1722,8 @@ describe("resource deferral pause resets runs without relaxing real no-progress 
 		);
 		state = {
 			...state,
-			transit: { ...state.transit, resourceHeldSince: 4, heldResources: ["testbed"] },
+			resources: ["testbed:acceptance", "lab-migration:transit"],
+			transit: { ...state.transit, resourceHeldSince: 4, heldResources: ["testbed", "lab-migration"] },
 		};
 		expect(state.items[spec.key]!.runs).toEqual({ mark: itemMark, count: 1 });
 		expect(state.transit.runs).toEqual({ mark: transitMark, count: 1 });
@@ -1731,6 +1732,7 @@ describe("resource deferral pause resets runs without relaxing real no-progress 
 		expect(manualPause.status).toBe("paused");
 		expect(manualPause.pausedForResource).toBeNull();
 		expect(manualPause.transit.resourceHeldSince).toBeNull();
+		expect(manualPause.transit.heldResources).toEqual([]);
 		expect(manualPause.items[spec.key]!.runs).toEqual({ mark: itemMark, count: 1 });
 		expect(manualPause.transit.runs).toEqual({ mark: transitMark, count: 1 });
 
@@ -1738,7 +1740,8 @@ describe("resource deferral pause resets runs without relaxing real no-progress 
 		expect(resourcePause.status).toBe("paused");
 		expect(resourcePause.pausedForResource).toBe("testbed:acceptance");
 		expect(resourcePause.transit.resourceHeldSince).toBeNull();
-		expect(resourcePause.transit.heldResources).toEqual([]);
+		expect(resourcePause.transit.heldResources).toEqual(["lab-migration"]);
+		expect(pauseAgenda(resourcePause, 7).transit.heldResources).toEqual([]);
 		expect(resourcePause.items[spec.key]!.runs).toBeNull();
 		expect(resourcePause.transit.runs).toBeNull();
 	});

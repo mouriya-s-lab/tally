@@ -4206,7 +4206,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 							s = escalateWaitStall(s, stall, now());
 							s = {
 								...s,
-								transit: s.transit.resourceHeldSince !== null ? { ...s.transit, resourceHeldSince: null, heldResources: [] } : s.transit,
+								transit: { ...s.transit, resourceHeldSince: null, heldResources: [] },
 							};
 							currentlyHeldResourceNames.clear();
 							await emit("wait_stalled", stall.reason, stall.targetKey, {
@@ -4269,7 +4269,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 					currentlyHeldResourceNames.clear();
 					s = {
 						...s,
-						transit: s.transit.resourceHeldSince !== null ? { ...s.transit, resourceHeldSince: null, heldResources: [] } : s.transit,
+						transit: { ...s.transit, resourceHeldSince: null, heldResources: [] },
 					};
 					state = s;
 					if (!options.once) {

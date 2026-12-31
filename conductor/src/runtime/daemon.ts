@@ -3464,38 +3464,39 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 				}
 				displacing = new Set(displaced);
 				for (const key of displaced) options.seatHost.displace(key, DISPLACED_REASON);
-				s = await heldNow(s);
-				for (const { key, stage } of Object.values(s.items)) {
-					if (stage.kind === "waiting_external_deps" || (stage.kind === "pending_deps" && stage.waitingOn.length > 0))
-						dirtyItems.delete(key);
-					else if (stage.kind === "pending_deps") dirtyItems.add(key);
-				}
-				const items = { ...s.items };
-
-				if (s.graphErrors.length === 0 && !rateLimitHitThisTick) {
-					const toAssess = itemNodes(graph).filter((n) => dirtyItems.has(n.key));
-					if (toAssess.length > 0) {
-						tickCache ??= createTickCache();
-						for (const node of toAssess) {
-							if (rateLimitHitThisTick) break;
-							const item = items[node.key];
-							if (item === undefined) {
-								dirtyItems.delete(node.key);
-								continue;
-							}
-							try {
-								const assessment = await contract.assessItem(node, item.prRef, tickCache);
-								items[node.key] = reconcileItem(item, assessment, activePolicy, now());
-								dirtyItems.delete(node.key);
-							} catch (error) {
-								unreadable += 1;
-								if (await recordGitHubError(error, "assess_error", node.key)) rateLimitHitThisTick = true;
-							}
+				const assessedItems = new Set<string>();
+				for (;;) {
+					s = await heldNow(s);
+					for (const { key, stage } of Object.values(s.items)) {
+						if (stage.kind === "waiting_external_deps" || (stage.kind === "pending_deps" && stage.waitingOn.length > 0))
+							dirtyItems.delete(key);
+						else if (stage.kind === "pending_deps") dirtyItems.add(key);
+					}
+					if (s.graphErrors.length > 0 || rateLimitHitThisTick) break;
+					const toAssess = itemNodes(activeGraph).filter((n) => dirtyItems.has(n.key) && !assessedItems.has(n.key));
+					if (toAssess.length === 0) break;
+					tickCache ??= createTickCache();
+					const items = { ...s.items };
+					for (const node of toAssess) {
+						if (rateLimitHitThisTick) break;
+						assessedItems.add(node.key);
+						const item = items[node.key];
+						if (item === undefined) {
+							dirtyItems.delete(node.key);
+							continue;
+						}
+						try {
+							const assessment = await contract.assessItem(node, item.prRef, tickCache);
+							items[node.key] = reconcileItem(item, assessment, activePolicy, now());
+							dirtyItems.delete(node.key);
+						} catch (error) {
+							unreadable += 1;
+							if (await recordGitHubError(error, "assess_error", node.key)) rateLimitHitThisTick = true;
 						}
 					}
+					s = { ...s, items };
 				}
-
-				s = dropNeedlessArrangement(await heldNow({ ...s, items }));
+				s = dropNeedlessArrangement(s);
 
 				const unmerged = unsettledItems(s);
 				if (unmerged.length > 0) {

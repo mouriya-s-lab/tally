@@ -163,6 +163,44 @@ describe("the lead's order", () => {
 		]);
 	});
 
+	test("a chain inside a tree runs issue after issue without troubling the lead again", async () => {
+		const launched: string[] = [];
+		const problems: unknown[] = [];
+		const delivered = new Set<string>();
+		const tree = treeGraph([child(2), child(3), child(4)], null);
+		const result = await runDag(
+			"in-tree-chain",
+			contract({
+				loadGraph: async () => tree,
+				getIssue: async (r) => issueData(r, { parent: r.number === 1 ? null : ref(1) }),
+				assessItem: async (item) => (delivered.has(item.key) ? merged : { kind: "needs_implementation", pr: null, reason: "no PR" }),
+				assessTransit: async () => ({ kind: "closed" }),
+			}),
+			hostFor(async (req) => {
+				launched.push(`${req.role} ${req.targetKey}`);
+				if (req.role !== "lead") {
+					delivered.add(req.targetKey);
+					return handedOff;
+				}
+				problems.push(...JSON.parse(await req.seatContext()).problems);
+				const ordered = await req.onOrder!({
+					sequence: null,
+					waits: [
+						{ issue: ref(3), waitsFor: [ref(2)], note: "2 first" },
+						{ issue: ref(4), waitsFor: [ref(3)], note: "3 first" },
+					],
+					drop: [],
+				});
+				if (!ordered.ok) throw new Error(ordered.error);
+				return handedOff;
+			}),
+			tree.root,
+		);
+		expect(problems).toEqual([]);
+		expect(launched).toEqual(["lead lead:acme/app#1", "deliver acme/app#2", "deliver acme/app#3", "deliver acme/app#4"]);
+		expect(result.state.status).toBe("completed");
+	});
+
 	test("startable issues start in the lead's sequence", async () => {
 		const launched: string[] = [];
 		const delivered = new Set<string>();

@@ -3440,6 +3440,60 @@ describe("pool dependency cycle detection and read-only resource peek", () => {
 		}
 	});
 
+	test("a tree whose last prerequisite closed starts while its resource is busy, so that it queues for it, and takes nothing from the holder", async () => {
+		const dataDir = dir("released-tree-queues-for-busy-resource");
+		const rig = createFakeDaemonRig(dataDir);
+		const testbed = ["testbed:acceptance"];
+		const closed = new Set<string>();
+		const tick = async () => {
+			const result = await reconcilePool({
+				dataDir,
+				isIssueClosed: async (ref) => closed.has(refKey(ref)),
+				spawn: rig.spawn,
+				pause: rig.pause,
+				checkClosedRoots: false,
+			});
+			if (!result.ok) throw new Error(result.error);
+			return result.value.state;
+		};
+		const merged = (num: number) => ({
+			[`acme/app#${num}`]: {
+				...newItem(`acme/app#${num}`, 100),
+				stage: { kind: "merged_to_transit" as const, mergeCommit: "abc1234", prNumber: 50 + num },
+			},
+		});
+		try {
+			await setPoolMaxParallel({ dataDir, maxParallel: 4 });
+			await enqueuePoolEntry({ dataDir, reference: "acme/app#1", resources: testbed });
+			await tick();
+			await saveAgendaState(
+				dataDir,
+				withTransit(
+					makeState(1, { resources: testbed, items: merged(1) }),
+					{ kind: "collecting_evidence", target: "acme/app#30", reasons: [], nextActions: [] },
+					200,
+				),
+			);
+			await enqueuePoolEntry({ dataDir, reference: "acme/app#2", resources: testbed });
+			await saveAgendaState(dataDir, parked(makeState(2, { resources: testbed, items: merged(2) }), ["ext/repo#9"], 150));
+			await tick();
+			expect(rig.spawned).toEqual(["acme/app#1"]);
+
+			closed.add("ext/repo#9");
+			const state = await tick();
+			expect(rig.spawned).toEqual(["acme/app#1", "acme/app#2"]);
+			expect(rig.paused).toEqual([]);
+			expect(state.reservations?.testbed ?? []).toEqual([]);
+
+			const claim = await tryClaimOrDeferResources(dataDir, "acme/app#2", testbed);
+			expect(claim).toMatchObject({ ok: true, value: { kind: "deferred", holder: "acme/app#1" } });
+			const waiting = (await tick()).entries.find((entry) => entry.rootKey === "acme/app#2");
+			expect(waiting?.pausedForResource).toBe("testbed:acceptance");
+		} finally {
+			await rig.cleanup();
+		}
+	});
+
 	test("a tree that wakes only so that its lead learns of a wait neither needs the busy resource nor passes the trees queued for it", async () => {
 		const dataDir = dir("notice-needs-no-resource");
 		const rig = createFakeDaemonRig(dataDir);

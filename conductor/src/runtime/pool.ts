@@ -2175,7 +2175,8 @@ export async function reconcilePool(options: PoolReconcileOptions): Promise<Resu
 					break;
 				}
 			}
-			if (blocker !== null) {
+			const joinsQueue = entry.status === "waiting_external_deps" && woken !== null && !isParked(woken);
+			if (blocker !== null && !joinsQueue) {
 				if (entry.overtaken >= MAX_OVERTAKES) passedOver.push({ rootKey, needs });
 				const verb = resumed ? "paused for" : "waiting on";
 				entries[idx] = updateEntry(entry, { lastReason: `${verb} resource ${blocker.spec.raw} (held by ${blocker.holder})` }, ts);
@@ -2201,8 +2202,9 @@ export async function reconcilePool(options: PoolReconcileOptions): Promise<Resu
 					extraArgs: launchToCliArgs(spawnCliLaunch),
 				});
 				liveAgendaIds.add(agendaId);
-				const taken = needs.filter((spec) => isHoldingResource(spec, woken) || (resumed && entry.pausedForResource === spec.raw));
-				for (const spec of needs) {
+				const claimed = blocker === null ? needs : [];
+				const taken = claimed.filter((spec) => isHoldingResource(spec, woken) || (resumed && entry.pausedForResource === spec.raw));
+				for (const spec of claimed) {
 					const holder = { rootKey, shared: isSharedUse(spec) };
 					addHolder(inFlightResourceGates, spec.name, holder);
 					if (!taken.includes(spec)) continue;

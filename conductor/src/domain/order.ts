@@ -10,16 +10,13 @@ import type {
 	NoticeBody,
 	OrderRecord,
 	PlannedWait,
+	QueuedChange,
 	ReleasedIssue,
 	TransitRecord,
 	TransitStage,
 	WaitPair,
 	WaitSource,
-	WaitStep,
 } from "./types.ts";
-import { WAIT_STEPS } from "./types.ts";
-
-export const MAX_OVERTAKES = 3;
 
 export const EMPTY_ORDER: OrderRecord = {
 	sequence: [],
@@ -36,11 +33,7 @@ const lower = (key: string): string => key.toLowerCase();
 
 export const sameKey = (a: string, b: string): boolean => lower(a) === lower(b);
 
-const stepIndex = (step: WaitStep): number => WAIT_STEPS.indexOf(step);
-
-export const reaches = (position: WaitStep, step: WaitStep): boolean => stepIndex(position) >= stepIndex(step);
-
-const pairKey = ({ issue, on }: { readonly issue: string; readonly on: string }): string => `${lower(issue)} ${lower(on)}`;
+const pairKey = ({ issue, on }: WaitPair): string => `${lower(issue)} ${lower(on)}`;
 
 export function isSettled(item: ItemRecord): boolean {
 	return item.stage.kind === "done" || item.stage.kind === "merged_to_transit";
@@ -57,21 +50,17 @@ export function waitsOf(state: AgendaState): readonly Wait[] {
 	const out = new Map<string, Wait>();
 	for (const known of state.order.waits) {
 		const key = pairKey(known);
-		const planned = plans.get(key) ?? null;
-		const earlier = out.get(key);
-		const step = planned?.step ?? (earlier !== undefined && reaches(known.step, earlier.step) ? earlier.step : known.step);
 		out.set(key, {
 			issue: known.issue,
 			on: known.on,
 			root: known.root,
-			step,
-			planned,
-			sources: [...(earlier?.sources ?? []), known.source],
+			planned: plans.get(key) ?? null,
+			sources: [...(out.get(key)?.sources ?? []), known.source],
 		});
 	}
 	for (const [key, planned] of plans) {
 		if (!out.has(key)) {
-			out.set(key, { issue: planned.issue, on: planned.on, root: planned.root, step: planned.step, planned, sources: [] });
+			out.set(key, { issue: planned.issue, on: planned.on, root: planned.root, planned, sources: [] });
 		}
 	}
 	return [...out.values()];
@@ -103,82 +92,88 @@ type WaitTarget = { readonly kind: "item"; readonly key: string } | { readonly k
 
 function holdsTarget(state: AgendaState, wait: Wait, target: WaitTarget): boolean {
 	const treeWide = sameKey(wait.issue, state.rootKey);
-	const late = wait.step === "evidence" || wait.step === "land";
-	if (target.kind === "item") return !late && (treeWide || sameKey(wait.issue, target.key));
-	return treeWide || late || itemOf(state, wait.issue) === undefined;
+	if (target.kind === "item") return treeWide || sameKey(wait.issue, target.key);
+	return treeWide || itemOf(state, wait.issue) === undefined;
 }
 
-export type Gate = { readonly step: WaitStep; readonly waits: readonly Wait[] };
-
-function firstGate(waits: readonly Wait[]): Gate | null {
-	const step = WAIT_STEPS.find((candidate) => waits.some((wait) => wait.step === candidate));
-	return step === undefined ? null : { step, waits: waits.filter((wait) => wait.step === step) };
+function waitsHolding(state: AgendaState, open: readonly Wait[], target: WaitTarget): readonly Wait[] {
+	return open.filter((wait) => holdsTarget(state, wait, target) && (target.kind === "item" || !isInTree(state, wait)));
 }
 
-function gateOf(state: AgendaState, open: readonly Wait[], target: WaitTarget): Gate | null {
-	return firstGate(open.filter((wait) => holdsTarget(state, wait, target)));
-}
-
-function heldReason(state: AgendaState, gate: Gate): string {
-	const notes = gate.waits.flatMap((wait) =>
-		wait.planned !== null ? [wait.planned.note] : wait.sources.flatMap((source) => (source.kind === "seat" ? [source.reason] : [])),
-	);
-	const keys = gate.waits.filter((wait) => !isInTree(state, wait)).map((wait) => wait.on);
-	return [`从 ${gate.step} 开始等待前置 issue 关闭：${[...new Set(keys)].join(", ")}`, ...new Set(notes)].join("；");
-}
-
-function heldKeys(gate: Gate): readonly string[] {
-	return [...new Set(gate.waits.map((wait) => wait.on))];
-}
-
-function itemPosition(stage: ItemStage): WaitStep | null {
-	switch (stage.kind) {
-		case "pending_deps":
-			return stage.step ?? "implement";
-		case "waiting_external_deps":
-			return stage.step;
-		case "implementing":
-		case "publishing":
-		case "reviewing":
-			return "implement";
-		case "waiting_mergeable":
-		case "landing":
-			return "merge";
-		case "merged_to_transit":
-		case "done":
-		case "blocked":
-			return null;
+function noteOf(source: WaitSource): readonly string[] {
+	switch (source.kind) {
+		case "seat":
+			return [source.reason];
+		case "lead":
+			return [source.note];
+		case "issue":
+		case "queue":
+			return [];
 	}
 }
 
-function transitPosition(stage: TransitStage): WaitStep | null {
+function heldReason(state: AgendaState, waits: readonly Wait[]): string {
+	const notes = waits.flatMap((wait) => (wait.planned !== null ? [wait.planned.note] : wait.sources.flatMap(noteOf)));
+	const keys = heldKeys(waits.filter((wait) => !isInTree(state, wait)));
+	return [`等待前置 issue 关闭：${keys.join(", ")}`, ...new Set(notes)].join("；");
+}
+
+function heldKeys(waits: readonly Wait[]): readonly string[] {
+	return [...new Set(waits.map((wait) => wait.on))];
+}
+
+function canItemWait(stage: ItemStage): boolean {
+	switch (stage.kind) {
+		case "pending_deps":
+		case "waiting_external_deps":
+		case "implementing":
+		case "publishing":
+		case "reviewing":
+		case "waiting_mergeable":
+		case "landing":
+			return true;
+		case "merged_to_transit":
+		case "done":
+		case "blocked":
+			return false;
+	}
+}
+
+function canTransitWait(stage: TransitStage): boolean {
 	switch (stage.kind) {
 		case "waiting_items":
-			return stage.unmerged.length === 0 ? "merge" : null;
+			return stage.unmerged.length === 0;
+		case "waiting_merge_queue":
+			return stage.submitted !== true;
 		case "opening_transit_prs":
 		case "syncing_transit_prs":
 		case "resolving_conflicts":
 		case "waiting_ci":
 		case "fixing_ci":
-			return "merge";
-		case "waiting_merge_queue":
-			return stage.submitted === true ? null : "merge";
 		case "beginning_queue_transaction":
 		case "preparing_environment":
 		case "replaying_evidence":
 		case "collecting_evidence":
 		case "publishing_evidence":
 		case "reviewing_evidence":
-			return "evidence";
 		case "landing":
-			return "land";
 		case "waiting_external_deps":
-			return stage.step;
+			return true;
 		case "releasing_queue_transaction":
 		case "done":
 		case "blocked":
-			return null;
+			return false;
 	}
+}
+
+export function displacedTargets(state: AgendaState, closed: ReadonlySet<string>, running: Iterable<string>): readonly string[] {
+	const open = openWaits(state, closed);
+	if (open.length === 0) return [];
+	return [...running].filter((key) => {
+		const item = state.items[key];
+		if (item !== undefined) return canItemWait(item.stage) && waitsHolding(state, open, { kind: "item", key }).length > 0;
+		return key === state.transit.key && canTransitWait(state.transit.stage) && waitsHolding(state, open, { kind: "transit" }).length > 0;
+	});
 }
 
 export function isSubmitted({ transit: { stage } }: AgendaState): boolean {
@@ -189,31 +184,20 @@ export function waitingIssue(state: AgendaState, targetKey: string): string {
 	return targetKey === state.transit.key ? state.rootKey : targetKey;
 }
 
-export function currentStep(state: AgendaState, targetKey: string): WaitStep {
-	const item = state.items[targetKey];
-	return (item !== undefined ? itemPosition(item.stage) : transitPosition(state.transit.stage)) ?? "implement";
-}
-
 function restaged<R extends ItemRecord | TransitRecord>(record: R, stage: R["stage"], now: Millis): R {
 	if (JSON.stringify(record.stage) === JSON.stringify(stage)) return record;
 	return { ...record, stage, revision: record.revision + 1, updatedAt: now };
 }
 
 function holdItem(state: AgendaState, item: ItemRecord, open: readonly Wait[], now: Millis): ItemRecord {
-	const position = itemPosition(item.stage);
-	if (position === null) return item;
-	const gate = gateOf(state, open, { kind: "item", key: item.key });
-	if (gate !== null && reaches(position, gate.step)) {
-		const external = gate.waits.filter((wait) => !isInTree(state, wait));
+	if (!canItemWait(item.stage)) return item;
+	const waits = waitsHolding(state, open, { kind: "item", key: item.key });
+	if (waits.length > 0) {
+		const external = waits.filter((wait) => !isInTree(state, wait));
 		const stage: ItemStage =
 			external.length > 0
-				? {
-						kind: "waiting_external_deps",
-						waitingOn: heldKeys({ ...gate, waits: external }),
-						reason: heldReason(state, gate),
-						step: gate.step,
-					}
-				: { kind: "pending_deps", waitingOn: heldKeys(gate), ...(gate.step === "merge" ? { step: gate.step } : {}) };
+				? { kind: "waiting_external_deps", waitingOn: heldKeys(external), reason: heldReason(state, waits) }
+				: { kind: "pending_deps", waitingOn: heldKeys(waits) };
 		return restaged(item, stage, now);
 	}
 	const parked = item.stage.kind === "waiting_external_deps" || (item.stage.kind === "pending_deps" && item.stage.waitingOn.length > 0);
@@ -223,25 +207,16 @@ function holdItem(state: AgendaState, item: ItemRecord, open: readonly Wait[], n
 
 function holdTransit(state: AgendaState, open: readonly Wait[], now: Millis): TransitRecord {
 	const { transit } = state;
-	const position = transitPosition(transit.stage);
-	if (position === null) return transit;
+	if (!canTransitWait(transit.stage)) return transit;
 	const unmerged = Object.values(state.items)
 		.filter((item) => !isSettled(item))
 		.map((item) => item.key);
 	if (unmerged.length > 0) {
 		return transit.stage.kind === "waiting_external_deps" ? restaged(transit, { kind: "waiting_items", unmerged }, now) : transit;
 	}
-	const gate = gateOf(
-		state,
-		open.filter((wait) => !isInTree(state, wait)),
-		{ kind: "transit" },
-	);
-	if (gate !== null && reaches(position, gate.step)) {
-		return restaged(
-			transit,
-			{ kind: "waiting_external_deps", waitingOn: heldKeys(gate), reason: heldReason(state, gate), step: gate.step },
-			now,
-		);
+	const waits = waitsHolding(state, open, { kind: "transit" });
+	if (waits.length > 0) {
+		return restaged(transit, { kind: "waiting_external_deps", waitingOn: heldKeys(waits), reason: heldReason(state, waits) }, now);
 	}
 	if (transit.stage.kind !== "waiting_external_deps") return transit;
 	return { ...restaged(transit, { kind: "waiting_items", unmerged: [] }, now), runs: null, lastError: null };
@@ -292,7 +267,7 @@ function concernsIssue(state: AgendaState, wait: Wait, issue: string): boolean {
 
 function stillMatters(state: AgendaState, wait: Wait): boolean {
 	const item = itemOf(state, wait.issue);
-	return item === undefined || !isSettled(item) || sameKey(wait.issue, state.rootKey) || wait.step === "evidence" || wait.step === "land";
+	return item === undefined || !isSettled(item) || sameKey(wait.issue, state.rootKey);
 }
 
 export function openPrerequisites(state: AgendaState, closed: ReadonlySet<string>): readonly Wait[] {
@@ -310,23 +285,21 @@ export function refreshOrder(state: AgendaState, view: OrderView, now: Millis): 
 	const open = openPrerequisites(state, view.closed);
 	const holds: Record<string, Hold> = {};
 	const released: ReleasedIssue[] = [];
-	const frontierOf = (issue: string): Gate | null => firstGate(open.filter((wait) => concernsIssue(state, wait, issue)));
+	const openFor = (issue: string): readonly Wait[] => open.filter((wait) => concernsIssue(state, wait, issue));
 	const issues = new Map([...Object.keys(order.holds), ...open.map((wait) => wait.issue)].map((issue) => [lower(issue), issue]));
 	for (const issue of issues.values()) {
 		const before = order.holds[issue];
-		const gate = frontierOf(issue);
-		const advanced = before !== undefined && (gate === null || !reaches(before.step, gate.step));
-		if (before !== undefined && advanced && before.on.every((key) => view.closed.has(lower(key)))) {
-			released.push({ issue, step: before.step, closed: [...before.done, ...before.on] });
+		const on = heldKeys(openFor(issue));
+		if (on.length === 0) {
+			if (before?.on.every((key) => view.closed.has(lower(key))) === true) {
+				released.push({ issue, closed: [...before.done, ...before.on] });
+			}
+			continue;
 		}
-		if (gate === null) continue;
-		const on = heldKeys(gate);
-		const same = before !== undefined && before.step === gate.step;
 		holds[issue] = {
-			step: gate.step,
 			on,
-			done: same ? [...before.done, ...before.on.filter((key) => !on.includes(key) && view.closed.has(lower(key)))] : [],
-			since: same ? before.since : now,
+			done: before === undefined ? [] : [...before.done, ...before.on.filter((key) => !on.includes(key) && view.closed.has(lower(key)))],
+			since: before?.since ?? now,
 		};
 	}
 
@@ -337,15 +310,12 @@ export function refreshOrder(state: AgendaState, view: OrderView, now: Millis): 
 		const attendance = view.attended(wait) ? "attended" : "unattended";
 		const before = order.told[key];
 		const abandoned = before === "attended" && attendance === "unattended";
-		if (abandoned || (before === undefined && wait.planned === null)) untold.push({ issue: wait.issue, on: wait.on, step: wait.step });
+		if (abandoned || (before === undefined && wait.planned === null)) untold.push({ issue: wait.issue, on: wait.on });
 		told[key] = attendance;
 	}
 
 	const openPairs = new Set(open.map(pairKey));
-	const isStale = ({ issue, step }: ReleasedIssue): boolean => {
-		const gate = frontierOf(issue);
-		return gate !== null && reaches(step, gate.step);
-	};
+	const isStale = ({ issue }: ReleasedIssue): boolean => openFor(issue).length > 0;
 	const stillTrue = (notice: LeadNotice): LeadNotice | null => {
 		switch (notice.kind) {
 			case "arrange":
@@ -407,18 +377,31 @@ export function recordWaits(state: AgendaState, added: readonly KnownWait[]): Ag
 	return { ...state, order: { ...state.order, waits: [...state.order.waits.filter((wait) => !keys.has(keyOf(wait))), ...added] } };
 }
 
-export function takeQueuedWaits(state: AgendaState, after: readonly string[], now: Millis): AgendaState {
+export function takeQueuedWaits(
+	state: AgendaState,
+	after: readonly string[],
+	changes: readonly QueuedChange[],
+	now: Millis,
+): AgendaState {
 	const taken = new Set(
 		state.order.waits
 			.filter(({ source, issue }) => source.kind === "queue" || (source.kind === "issue" && sameKey(issue, state.rootKey)))
 			.map((wait) => lower(wait.on)),
 	);
-	return recordWaits(
+	const queued = recordWaits(
 		state,
 		after
 			.filter((on) => !taken.has(lower(on)))
-			.map((on) => ({ issue: state.rootKey, on, root: on, step: "implement", source: { kind: "queue" }, at: now })),
+			.map((on) => ({ issue: state.rootKey, on, root: on, source: { kind: "queue" }, at: now })),
 	);
+	return changes.reduce(takeQueuedChange, queued);
+}
+
+function takeQueuedChange(state: AgendaState, change: QueuedChange): AgendaState {
+	const { issue, on } = change;
+	if (change.kind === "drop") return applyOrder(state, { sequence: null, waits: [], drop: [{ issue, on }] });
+	const { root, by, note, at } = change;
+	return recordWaits(reopenWaits(state, [{ issue, on }]), [{ issue, on, root, source: { kind: "lead", root: by, note }, at }]);
 }
 
 export function declareWaits(state: AgendaState, declared: readonly KnownWait[], treeKeys: ReadonlySet<string>): AgendaState {
@@ -441,13 +424,13 @@ export function resolveRoots(state: AgendaState, rootOf: (on: string) => string 
 	return waits.every((wait, i) => wait === state.order.waits[i]) ? state : { ...state, order: { ...state.order, waits } };
 }
 
-export function withoutPairs(state: AgendaState, pairs: readonly { readonly issue: string; readonly on: string }[]): AgendaState {
+export function withoutPairs(state: AgendaState, pairs: readonly WaitPair[]): AgendaState {
 	const gone = new Set(pairs.map(pairKey));
-	const kept = (wait: { readonly issue: string; readonly on: string }): boolean => !gone.has(pairKey(wait));
+	const kept = (wait: WaitPair): boolean => !gone.has(pairKey(wait));
 	return { ...state, order: { ...state.order, waits: state.order.waits.filter(kept), plan: state.order.plan.filter(kept) } };
 }
 
-export function reopenWaits(state: AgendaState, pairs: readonly { readonly issue: string; readonly on: string }[]): AgendaState {
+export function reopenWaits(state: AgendaState, pairs: readonly WaitPair[]): AgendaState {
 	const reopened = new Set(pairs.map(pairKey));
 	return {
 		...state,
@@ -462,7 +445,7 @@ export function reopenWaits(state: AgendaState, pairs: readonly { readonly issue
 export type OrderChange = {
 	readonly sequence: readonly string[] | null;
 	readonly waits: readonly PlannedWait[];
-	readonly drop: readonly { readonly issue: string; readonly on: string }[];
+	readonly drop: readonly WaitPair[];
 };
 
 export function applyOrder(state: AgendaState, change: OrderChange): AgendaState {
@@ -488,22 +471,36 @@ export function inSequence(state: AgendaState): readonly ItemRecord[] {
 
 export type OrderTree = {
 	readonly rootKey: string;
-	readonly urgent: boolean;
 	readonly items: readonly { readonly key: string; readonly settled: boolean }[];
 	readonly waits: readonly (WaitPair & { readonly root: string })[];
 };
 
-export function treeOf(state: AgendaState, urgent: boolean, after: readonly string[], closed: ReadonlySet<string>): OrderTree {
+export function treeOf(
+	state: AgendaState,
+	after: readonly string[],
+	changes: readonly QueuedChange[],
+	closed: ReadonlySet<string>,
+): OrderTree {
 	return {
 		rootKey: state.rootKey,
-		urgent,
 		items: Object.values(state.items).map((item) => ({ key: item.key, settled: isSettled(item) })),
-		waits: openWaits(takeQueuedWaits(state, after, 0), closed),
+		waits: openWaits(takeQueuedWaits(state, after, changes, 0), closed),
 	};
 }
 
-export function queuedTree(rootKey: string, urgent: boolean, after: readonly string[]): OrderTree {
-	return { rootKey, urgent, items: [], waits: after.map((on) => ({ issue: rootKey, on, root: on, step: "implement" })) };
+export function queuedTree(
+	rootKey: string,
+	after: readonly string[],
+	changes: readonly QueuedChange[],
+	closed: ReadonlySet<string>,
+): OrderTree {
+	const waits = new Map(after.map((on) => [pairKey({ issue: rootKey, on }), { issue: rootKey, on, root: on }]));
+	for (const change of changes) {
+		const { issue, on } = change;
+		if (change.kind === "drop") waits.delete(pairKey(change));
+		else waits.set(pairKey(change), { issue, on, root: change.root });
+	}
+	return { rootKey, items: [], waits: [...waits.values()].filter(({ on }) => !closed.has(lower(on))) };
 }
 
 export function isAttended({ owners }: Pick<OrderGraph, "owners">, on: string, root: string): boolean {
@@ -555,9 +552,8 @@ export function buildOrderGraph(trees: readonly OrderTree[], outside: ReadonlyMa
 			link(edges, own, node);
 		}
 		for (const wait of tree.waits) {
-			const early = wait.step === "implement" || wait.step === "merge";
 			const treeWide = sameKey(wait.issue, tree.rootKey);
-			const waiting = unsettled.filter((item) => early && (treeWide || sameKey(item.key, wait.issue)));
+			const waiting = unsettled.filter((item) => treeWide || sameKey(item.key, wait.issue));
 			const inTree = sameKey(wait.root, tree.rootKey);
 			const prerequisite = inTree ? itemNode(tree.rootKey, wait.on) : completionOf(wait.on, wait.root);
 			for (const item of waiting) link(edges, itemNode(tree.rootKey, item.key), prerequisite);
@@ -659,41 +655,12 @@ export function cyclesThrough(graph: OrderGraph, rootKey: string): readonly (rea
 	});
 }
 
-export type TreeRank = { readonly urgent: boolean; readonly path: number; readonly blocks: readonly string[] };
-
-export type ResourceEdge = { readonly waiter: string; readonly holder: string };
-
-export function rankTrees(graph: OrderGraph, resourceEdges: readonly ResourceEdge[] = []): ReadonlyMap<string, TreeRank> {
-	const edges: Edges = new Map([...graph.edges].map(([node, targets]) => [node, new Set(targets)]));
-	for (const { waiter, holder } of resourceEdges) {
-		if (graph.trees.has(lower(waiter)) && graph.trees.has(lower(holder))) link(edges, treeNode(waiter), treeNode(holder));
-	}
-	const dependents: Edges = new Map([...edges.keys()].map((node) => [node, new Set<string>()]));
-	for (const [node, targets] of edges) for (const target of targets) link(dependents, target, node);
-	const groups = components(edges);
-	const groupOf = new Map(groups.flatMap((members, i) => members.map((node) => [node, i] as const)));
-	const beyond: number[] = [];
-	for (let i = groups.length - 1; i >= 0; i -= 1) {
-		let longest = 0;
-		for (const node of groups[i]!) {
-			for (const next of dependents.get(node) ?? []) {
-				const group = groupOf.get(next)!;
-				if (group !== i) longest = Math.max(longest, beyond[group]! + groups[group]!.length);
-			}
-		}
-		beyond[i] = longest;
-	}
-	const ranks = new Map<string, TreeRank>();
-	for (const [root, tree] of graph.trees) {
-		const own = treeNode(root);
-		const reached = new Set([own]);
-		for (const node of reached) for (const next of dependents.get(node) ?? []) reached.add(next);
-		const blocked = [...graph.trees].filter(([other]) => other !== root && reached.has(treeNode(other))).map(([, other]) => other);
-		ranks.set(root, {
-			urgent: tree.urgent || blocked.some((other) => other.urgent),
-			path: beyond[groupOf.get(own)!]!,
-			blocks: blocked.map((other) => other.rootKey),
-		});
-	}
-	return ranks;
+export function treesBehind(graph: OrderGraph, rootKey: string): readonly string[] {
+	const dependents: Edges = new Map();
+	for (const [node, targets] of graph.edges) for (const target of targets) link(dependents, target, node);
+	const reached = new Set([treeNode(rootKey)]);
+	for (const node of reached) for (const next of dependents.get(node) ?? []) reached.add(next);
+	return [...graph.trees.values()]
+		.filter((tree) => !sameKey(tree.rootKey, rootKey) && reached.has(treeNode(tree.rootKey)))
+		.map((tree) => tree.rootKey);
 }

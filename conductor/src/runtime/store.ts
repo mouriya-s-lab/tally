@@ -318,12 +318,10 @@ export type AgendaSummary = {
 	readonly codeDrift: boolean;
 	readonly pausedAt: Millis | null;
 	readonly workspace: string | null;
-	readonly resources: readonly string[];
 	readonly acceptanceCycles: number;
 	readonly dynamicFindings: number;
 	readonly dynamicFindingsByRepo: Readonly<Record<string, number>>;
 	readonly upstreamIssuesFiled: number;
-	readonly resourceHeldSince: Millis | null;
 	readonly activeSeatCount: number;
 	readonly itemCount: number;
 	readonly lastProgressAt: Millis;
@@ -355,12 +353,10 @@ export async function listAgendas(dataDir: string): Promise<readonly AgendaSumma
 			codeDrift,
 			pausedAt: state.pausedAt,
 			workspace: state.launch.workspace,
-			resources: state.resources,
 			acceptanceCycles: state.transit.acceptanceCycles,
 			dynamicFindings: state.transit.dynamicFindings,
 			dynamicFindingsByRepo: state.transit.dynamicFindingsByRepo,
 			upstreamIssuesFiled: state.transit.upstreamIssuesFiled,
-			resourceHeldSince: state.transit.resourceHeldSince,
 			activeSeatCount: Object.keys(state.activeSeats).length,
 			itemCount: Object.keys(state.items).length,
 			lastProgressAt: lastProgressAt(state),

@@ -48,11 +48,8 @@ export type HarnessLeftovers = {
 	discard(scope: LeftoverScope): Promise<readonly string[]>;
 };
 
-export type SeatFolderPolicy = "per_seat" | "kept";
-
 export type HarnessStrategy<S extends HarnessSpec = HarnessSpec> = {
 	readonly forms: readonly string[];
-	readonly seatFolder: SeatFolderPolicy;
 	readonly leftovers: HarnessLeftovers | null;
 	parseText(text: string, path: string): Result<S, string>;
 	parseFields(fields: Readonly<Record<string, unknown>>, path: string): Result<S, string>;

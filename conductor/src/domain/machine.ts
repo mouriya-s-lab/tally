@@ -7,10 +7,8 @@ import {
 	type TallyNodeSpec,
 	type TransitAssessment,
 } from "../../../skills/gh-contract/src/contract/index.ts";
-import { harnessOf } from "../harness/index.ts";
 import {
 	awaitsArrangement,
-	currentStep,
 	dropNotices,
 	EMPTY_ORDER,
 	inSequence,
@@ -20,7 +18,6 @@ import {
 	reopenWaits,
 	waitingIssue,
 } from "./order.ts";
-import { parseResourceSpec } from "./resources.ts";
 import { addStuck, clearStuck, leadTakesOver, STUCK_BEFORE_TAKEOVER, stepOf, stuckCount, takeoverFailed } from "./takeover.ts";
 import {
 	type ActiveSeat,
@@ -106,8 +103,6 @@ export function newTransit(rootKey: string, now: Millis): TransitRecord {
 		dynamicFindings: 0,
 		dynamicFindingsByRepo: {},
 		upstreamIssuesFiled: 0,
-		resourceHeldSince: null,
-		heldResources: [],
 		stuck: {},
 		attempt: null,
 		runs: null,
@@ -151,7 +146,6 @@ export function initPendingAgenda(
 	rootKey: string,
 	now: Millis,
 	launch: AgendaLaunch = EMPTY_LAUNCH,
-	resources: readonly string[] = [],
 	cliLaunch?: AgendaLaunch,
 ): AgendaState {
 	return {
@@ -161,9 +155,7 @@ export function initPendingAgenda(
 		status: "running",
 		launch,
 		...(cliLaunch !== undefined ? { cliLaunch } : {}),
-		resources,
 		pausedAt: null,
-		pausedForResource: null,
 		graphErrors: [],
 		order: EMPTY_ORDER,
 		items: {},
@@ -180,57 +172,17 @@ export function initAgenda(
 	graph: TallyGraph,
 	now: Millis,
 	launch: AgendaLaunch = EMPTY_LAUNCH,
-	resources: readonly string[] = [],
 	cliLaunch?: AgendaLaunch,
 ): AgendaState {
-	return syncGraph(initPendingAgenda(agendaId, graph.rootKey, now, launch, resources, cliLaunch), graph, now);
+	return syncGraph(initPendingAgenda(agendaId, graph.rootKey, now, launch, cliLaunch), graph, now);
 }
 
-function transitWideHoldings(state: AgendaState): readonly string[] {
-	const names = new Set(
-		state.resources.flatMap((raw) => {
-			const spec = parseResourceSpec(raw);
-			return spec.ok && spec.value.mode === "transit" ? [spec.value.name] : [];
-		}),
-	);
-	return state.transit.heldResources.filter((name) => names.has(name));
-}
-
-export function pauseAgenda(state: AgendaState, now: Millis, pausedForResource: string | null = null): AgendaState {
-	const resetRuns = pausedForResource !== null;
-	const items = resetRuns
-		? Object.fromEntries(Object.entries(state.items).map(([key, item]) => [key, item.runs !== null ? { ...item, runs: null } : item]))
-		: state.items;
-	const transit =
-		state.transit.resourceHeldSince !== null || state.transit.heldResources.length > 0 || (resetRuns && state.transit.runs !== null)
-			? {
-					...state.transit,
-					resourceHeldSince: null,
-					heldResources: resetRuns ? transitWideHoldings(state) : [],
-					...(resetRuns ? { runs: null } : {}),
-				}
-			: state.transit;
-	return {
-		...state,
-		status: "paused",
-		pausedAt: state.pausedAt ?? now,
-		pausedForResource,
-		items,
-		transit,
-		activeSeats: {},
-		updatedAt: now,
-	};
+export function pauseAgenda(state: AgendaState, now: Millis): AgendaState {
+	return { ...state, status: "paused", pausedAt: state.pausedAt ?? now, activeSeats: {}, updatedAt: now };
 }
 
 export function stopAgenda(state: AgendaState, now: Millis): AgendaState {
-	return {
-		...state,
-		status: "stopped",
-		pausedForResource: null,
-		transit: { ...state.transit, resourceHeldSince: null, heldResources: [] },
-		activeSeats: {},
-		updatedAt: now,
-	};
+	return { ...state, status: "stopped", activeSeats: {}, updatedAt: now };
 }
 
 export function forgetConversations(state: AgendaState): AgendaState {
@@ -795,7 +747,7 @@ function updateTarget(state: AgendaState, targetKey: string, update: TargetUpdat
 }
 
 export function seatConversation(seat: ActiveSeat, sessionId: string | null = seat.sessionId): SeatConversation | null {
-	if (sessionId === null || seat.takeover === true || harnessOf(seat.harness).seatFolder !== "kept") return null;
+	if (sessionId === null || seat.takeover === true) return null;
 	return { harness: seat.harness, sessionId, repo: seat.repo, folder: seat.folder, worktree: seat.worktree };
 }
 
@@ -973,11 +925,10 @@ function applySeatResult(state: AgendaState, result: Extract<EffectResult, { rea
 		case "handed_off": {
 			const nextBase = recordWaits(
 				base,
-				(seat.filedUpstream ?? []).map((on) => ({
-					issue: state.rootKey,
+				(seat.filedUpstream ?? []).map(({ issue, on }) => ({
+					issue,
 					on,
 					root: on,
-					step: "evidence",
 					source: { kind: "seat", role: result.role, reason: `${result.targetKey} 的席位发现的上游缺陷` },
 					at: now,
 				})),
@@ -997,9 +948,8 @@ function applySeatResult(state: AgendaState, result: Extract<EffectResult, { rea
 		}
 		case "waiting_external_deps": {
 			const waitingOn = [...new Set(seat.waitingOn)];
-			const step = currentStep(base, result.targetKey);
 			const issue = waitingIssue(base, result.targetKey);
-			const stage = { kind: "waiting_external_deps" as const, waitingOn, reason: seat.reason, step };
+			const stage = { kind: "waiting_external_deps" as const, waitingOn, reason: seat.reason };
 			const source = { kind: "seat", role: result.role, reason: seat.reason } as const;
 			return updateTarget(
 				{
@@ -1008,7 +958,7 @@ function applySeatResult(state: AgendaState, result: Extract<EffectResult, { rea
 							base,
 							waitingOn.map((on) => ({ issue, on })),
 						),
-						waitingOn.map((on) => ({ issue, on, root: on, step, source, at: now })),
+						waitingOn.map((on) => ({ issue, on, root: on, source, at: now })),
 					),
 					activeSeats: withoutActiveSeat(base.activeSeats, result.seatId),
 				},
@@ -1044,6 +994,8 @@ function applySeatResult(state: AgendaState, result: Extract<EffectResult, { rea
 		}
 		case "unpublished":
 			return blockUnpublished(recordStuck(base, result.targetKey, result.role, seat.reason), result.targetKey, seat.reason, now);
+		case "displaced":
+			return seat.unpublished === null ? base : markUnpublished(base, result.targetKey, seat.unpublished);
 		case "aborted":
 			return updateTarget(base, result.targetKey, {
 				item: (i) => ({ ...i, lastError: seat.reason === "" ? i.lastError : seat.reason }),
@@ -1106,8 +1058,6 @@ function resetTransit({ environment: _, ...transit }: TransitRecord, now: Millis
 		dynamicFindings: 0,
 		dynamicFindingsByRepo: {},
 		upstreamIssuesFiled: 0,
-		resourceHeldSince: null,
-		heldResources: [],
 		attempt: null,
 		runs: null,
 		lastError: null,
@@ -1120,7 +1070,6 @@ export function retryAgenda(state: AgendaState, now: Millis): AgendaState {
 		...state,
 		status: "running",
 		pausedAt: null,
-		pausedForResource: null,
 		order: { ...state.order, told: {} },
 		items: Object.fromEntries(Object.entries(state.items).map(([key, item]) => [key, { ...resetItem(item, now), stuck: {} }])),
 		transit: { ...resetTransit(state.transit, now), stuck: {} },

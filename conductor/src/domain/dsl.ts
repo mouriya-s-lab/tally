@@ -26,7 +26,6 @@ export const DEFAULT_POLICY: ConductorPolicy = {
 	maxCiFixCycles: 3,
 	maxConflictFixCycles: 3,
 	maxRunsWithoutProgress: 3,
-	warnResourceHoldSeconds: 3600,
 	maxAcceptanceCycles: 4,
 	maxBugAcceptanceCycles: 3,
 	maxDynamicFindingsPerRepo: 3,
@@ -66,9 +65,7 @@ export function continuableConversation(
 	repo: string,
 ): SeatConversation | null {
 	const prior = conversations[role];
-	const strategy = harnessOf(harness);
-	if (prior === undefined || prior.repo !== repo || strategy.seatFolder !== "kept") return null;
-	return strategy.sameConversation(harness, prior.harness) ? prior : null;
+	return prior !== undefined && prior.repo === repo && harnessOf(harness).sameConversation(harness, prior.harness) ? prior : null;
 }
 
 function parseRouting(value: unknown, base: RoutingConfig): Result<RoutingConfig, string> {
@@ -151,8 +148,6 @@ export function parsePolicyObject(raw: unknown, base: ConductorPolicy = DEFAULT_
 	if (!maxConflictFixCycles.ok) return maxConflictFixCycles;
 	const maxRunsWithoutProgress = positiveInt(rec.value.maxRunsWithoutProgress, "maxRunsWithoutProgress", base.maxRunsWithoutProgress);
 	if (!maxRunsWithoutProgress.ok) return maxRunsWithoutProgress;
-	const warnResourceHoldSeconds = positiveInt(rec.value.warnResourceHoldSeconds, "warnResourceHoldSeconds", base.warnResourceHoldSeconds);
-	if (!warnResourceHoldSeconds.ok) return warnResourceHoldSeconds;
 	const maxAcceptanceCycles = positiveInt(rec.value.maxAcceptanceCycles, "maxAcceptanceCycles", base.maxAcceptanceCycles);
 	if (!maxAcceptanceCycles.ok) return maxAcceptanceCycles;
 	const maxBugAcceptanceCycles = positiveInt(rec.value.maxBugAcceptanceCycles, "maxBugAcceptanceCycles", base.maxBugAcceptanceCycles);
@@ -185,7 +180,6 @@ export function parsePolicyObject(raw: unknown, base: ConductorPolicy = DEFAULT_
 			maxCiFixCycles: maxCiFixCycles.value,
 			maxConflictFixCycles: maxConflictFixCycles.value,
 			maxRunsWithoutProgress: maxRunsWithoutProgress.value,
-			warnResourceHoldSeconds: warnResourceHoldSeconds.value,
 			maxAcceptanceCycles: maxAcceptanceCycles.value,
 			maxBugAcceptanceCycles: maxBugAcceptanceCycles.value,
 			maxDynamicFindingsPerRepo: maxDynamicFindingsPerRepo.value,

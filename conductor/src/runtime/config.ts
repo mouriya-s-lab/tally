@@ -4,7 +4,6 @@ import { isAbsolute, join, resolve } from "node:path";
 import { parseRepo, repoKey } from "../../../skills/gh-contract/src/contract/index.ts";
 import { DEFAULT_POLICY, parsePolicyObject } from "../domain/dsl.ts";
 import { mergeAgendaLaunch } from "../domain/issue-meta.ts";
-import { normalizeResources, parseResourceSpec, validateResourceScopesAcrossPool } from "../domain/resources.ts";
 import {
 	type AgendaLaunch,
 	type ConductorPolicy,
@@ -45,7 +44,6 @@ export type ConductorConfig = {
 	readonly notifications: NotificationsConfig;
 	readonly gateway: GatewayConfig;
 	readonly launchDefaults: AgendaLaunch;
-	readonly repoResources?: Readonly<Record<string, readonly string[]>>;
 };
 
 export const DEFAULT_CONFIG_PATH = join(homedir(), ".config", "tally", "conductor.yml");
@@ -147,11 +145,10 @@ export type WorkspaceConductorConfig = {
 	readonly repos: Readonly<Record<string, string>>;
 	readonly env: Readonly<Record<string, string>>;
 	readonly autoReplayEvidence?: boolean;
-	readonly repoResources: Readonly<Record<string, readonly string[]>>;
 };
 
 export const WORKSPACE_CONFIG_REL_PATH = join(".tally", "conductor.yml");
-const WORKSPACE_ALLOWED_KEYS = new Set(["env", "repos", "promptsDir", "harness", "autoReplayEvidence", "repoResources"]);
+const WORKSPACE_ALLOWED_KEYS = new Set(["env", "repos", "promptsDir", "harness", "autoReplayEvidence"]);
 const HOST_ONLY_KEYS = new Set(["dataDir", "launcher", "notifications", "gateway"]);
 
 const ENV_KEY = /^[A-Za-z_][A-Za-z0-9_]*$/;
@@ -380,68 +377,6 @@ function parseLaunchDefaults(rec: Readonly<Record<string, unknown>>, configPath:
 	};
 }
 
-function parseRepoResources(raw: unknown): Result<Readonly<Record<string, readonly string[]>>, string> {
-	if (raw === undefined || raw === null) return { ok: true, value: {} };
-	if (typeof raw !== "object" || Array.isArray(raw)) {
-		return { ok: false, error: "repoResources must be a mapping of owner/repo to resource tags" };
-	}
-	const out: Record<string, string[]> = {};
-	const allResources: string[] = [];
-	for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
-		const parsedRepo = parseRepo(k);
-		if (parsedRepo === null) return { ok: false, error: `repoResources.${k}: expected owner/repo` };
-		if (!Array.isArray(v)) return { ok: false, error: `repoResources.${k} must be an array of resource tags` };
-		const key = repoKey(parsedRepo).toLowerCase();
-		const bucket = out[key] ?? [];
-		for (let i = 0; i < v.length; i += 1) {
-			const entry = v[i];
-			if (typeof entry !== "string") return { ok: false, error: `repoResources.${k}[${i}] must be a string` };
-			const parsedRes = parseResourceSpec(entry);
-			if (!parsedRes.ok) return { ok: false, error: `repoResources.${k}[${i}]: ${parsedRes.error}` };
-			if (!bucket.includes(parsedRes.value.raw)) bucket.push(parsedRes.value.raw);
-			allResources.push(parsedRes.value.raw);
-		}
-		out[key] = bucket;
-	}
-	const scopeCheck = validateResourceScopesAcrossPool(allResources);
-	if (!scopeCheck.ok) return { ok: false, error: `repoResources: ${scopeCheck.error}` };
-	return { ok: true, value: out };
-}
-
-export function defaultResourcesForRepo(
-	repoResources: Readonly<Record<string, readonly string[]>> | undefined,
-	repo: string,
-): readonly string[] {
-	if (repoResources === undefined) return [];
-	return repoResources[repo.trim().toLowerCase()] ?? [];
-}
-
-export function mergeRepoResources(
-	base: Readonly<Record<string, readonly string[]>> | undefined,
-	override: Readonly<Record<string, readonly string[]>> | undefined,
-): Result<Readonly<Record<string, readonly string[]>>, string> {
-	const merged: Record<string, readonly string[]> = {};
-	const applySource = (source: Readonly<Record<string, readonly string[]>> | undefined): Result<void, string> => {
-		if (source === undefined) return { ok: true, value: undefined };
-		for (const [k, v] of Object.entries(source)) {
-			const parsedRepo = parseRepo(k);
-			if (parsedRepo === null) return { ok: false, error: `repoResources.${k}: expected owner/repo` };
-			const normalized = normalizeResources(v);
-			if (!normalized.ok) return { ok: false, error: `repoResources.${k}: ${normalized.error}` };
-			merged[repoKey(parsedRepo).toLowerCase()] = normalized.value;
-		}
-		return { ok: true, value: undefined };
-	};
-	const baseRes = applySource(base);
-	if (!baseRes.ok) return baseRes;
-	const overrideRes = applySource(override);
-	if (!overrideRes.ok) return overrideRes;
-	const allResources = Object.values(merged).flat();
-	const scopeCheck = validateResourceScopesAcrossPool(allResources);
-	if (!scopeCheck.ok) return { ok: false, error: `repoResources: ${scopeCheck.error}` };
-	return { ok: true, value: merged };
-}
-
 export function applyWorkspaceConfigToLaunch(base: AgendaLaunch, ws: WorkspaceConductorConfig | null): AgendaLaunch {
 	if (ws === null) return base;
 	return mergeAgendaLaunch(base, {
@@ -481,7 +416,6 @@ export async function loadWorkspaceConductorConfig(workspaceDir: string): Promis
 				promptsDir: null,
 				repos: {},
 				env: {},
-				repoResources: {},
 			},
 		};
 	}
@@ -524,8 +458,6 @@ export async function loadWorkspaceConductorConfig(workspaceDir: string): Promis
 		}
 		autoReplayEvidence = rec.autoReplayEvidence;
 	}
-	const repoResources = parseRepoResources(rec.repoResources);
-	if (!repoResources.ok) return { ok: false, error: `${configPath}: ${repoResources.error}` };
 	return {
 		ok: true,
 		value: {
@@ -535,7 +467,6 @@ export async function loadWorkspaceConductorConfig(workspaceDir: string): Promis
 			repos: repos.value,
 			env: env.value,
 			...(autoReplayEvidence !== undefined ? { autoReplayEvidence } : {}),
-			repoResources: repoResources.value,
 		},
 	};
 }
@@ -577,8 +508,6 @@ export async function loadConductorConfig(overridePath?: string | null): Promise
 	if (!gateway.ok) return { ok: false, error: `${configPath}: ${gateway.error}` };
 	const launchDefaults = parseLaunchDefaults(rec, configPath);
 	if (!launchDefaults.ok) return { ok: false, error: `${configPath}: ${launchDefaults.error}` };
-	const repoResources = parseRepoResources(rec.repoResources);
-	if (!repoResources.ok) return { ok: false, error: `${configPath}: ${repoResources.error}` };
 	return {
 		ok: true,
 		value: {
@@ -589,7 +518,6 @@ export async function loadConductorConfig(overridePath?: string | null): Promise
 			notifications: notifications.value,
 			gateway: gateway.value,
 			launchDefaults: launchDefaults.value,
-			repoResources: repoResources.value,
 		},
 	};
 }

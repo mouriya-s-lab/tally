@@ -7,7 +7,6 @@ export function createAgyStrategy(options: { readonly runtime?: Runtime } = {}):
 	const runtime = options.runtime ?? antigravityRuntime;
 	return {
 		forms: ["agy"],
-		seatFolder: "kept",
 		leftovers: null,
 		parseText: (text, path) =>
 			text === "agy"

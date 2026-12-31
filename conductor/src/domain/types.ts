@@ -49,7 +49,6 @@ export type ConductorPolicy = {
 	readonly maxCiFixCycles: number;
 	readonly maxConflictFixCycles: number;
 	readonly maxRunsWithoutProgress: number;
-	readonly warnResourceHoldSeconds: number;
 	readonly maxAcceptanceCycles: number;
 	readonly maxBugAcceptanceCycles: number;
 	readonly maxDynamicFindingsPerRepo: number;
@@ -59,27 +58,29 @@ export type ConductorPolicy = {
 
 export type RunMark = { readonly mark: string; readonly count: number };
 
-export const WAIT_STEPS = ["implement", "merge", "evidence", "land"] as const;
-
-export type WaitStep = (typeof WAIT_STEPS)[number];
-
 export type WaitSource =
-	{ readonly kind: "issue" } | { readonly kind: "queue" } | { readonly kind: "seat"; readonly role: SeatRole; readonly reason: string };
+	| { readonly kind: "issue" }
+	| { readonly kind: "queue" }
+	| { readonly kind: "lead"; readonly root: string; readonly note: string }
+	| { readonly kind: "seat"; readonly role: SeatRole; readonly reason: string };
 
-export type WaitPair = { readonly issue: string; readonly on: string; readonly step: WaitStep };
+export type WaitPair = { readonly issue: string; readonly on: string };
+
+export type QueuedChange =
+	| (WaitPair & { readonly kind: "wait"; readonly root: string; readonly by: string; readonly note: string; readonly at: Millis })
+	| (WaitPair & { readonly kind: "drop" });
 
 export type KnownWait = WaitPair & { readonly root: string; readonly source: WaitSource; readonly at: Millis };
 
 export type PlannedWait = WaitPair & { readonly root: string; readonly note: string; readonly at: Millis };
 
 export type Hold = {
-	readonly step: WaitStep;
 	readonly on: readonly string[];
 	readonly done: readonly string[];
 	readonly since: Millis;
 };
 
-export type ReleasedIssue = { readonly issue: string; readonly step: WaitStep; readonly closed: readonly string[] };
+export type ReleasedIssue = { readonly issue: string; readonly closed: readonly string[] };
 
 export type NoticeBody =
 	| { readonly kind: "arrange" }
@@ -102,17 +103,12 @@ export type OrderRecord = {
 };
 
 export type ItemStage =
-	| { readonly kind: "pending_deps"; readonly waitingOn: readonly string[]; readonly step?: "merge" }
+	| { readonly kind: "pending_deps"; readonly waitingOn: readonly string[] }
 	| { readonly kind: "implementing"; readonly prKey: string | null; readonly reason: string }
 	| { readonly kind: "publishing"; readonly prKey: string; readonly reasons: readonly string[] }
 	| { readonly kind: "reviewing"; readonly prKey: string; readonly mode: "full" | "incremental"; readonly cycle: number }
 	| { readonly kind: "waiting_mergeable"; readonly prKey: string }
-	| {
-			readonly kind: "waiting_external_deps";
-			readonly waitingOn: readonly string[];
-			readonly reason: string;
-			readonly step: WaitStep;
-	  }
+	| { readonly kind: "waiting_external_deps"; readonly waitingOn: readonly string[]; readonly reason: string }
 	| { readonly kind: "landing"; readonly prKey: string }
 	| { readonly kind: "merged_to_transit"; readonly mergeCommit: string; readonly prNumber: number }
 	| { readonly kind: "done" }
@@ -155,12 +151,7 @@ export type TransitStage =
 	| { readonly kind: "reviewing_evidence"; readonly target: string; readonly packUrl: string; readonly cycle: number }
 	| { readonly kind: "landing"; readonly treePrs: readonly string[] }
 	| { readonly kind: "waiting_merge_queue"; readonly prs: readonly string[]; readonly submitted?: true }
-	| {
-			readonly kind: "waiting_external_deps";
-			readonly waitingOn: readonly string[];
-			readonly reason: string;
-			readonly step: WaitStep;
-	  }
+	| { readonly kind: "waiting_external_deps"; readonly waitingOn: readonly string[]; readonly reason: string }
 	| { readonly kind: "done" }
 	| { readonly kind: "blocked"; readonly reason: string };
 
@@ -207,8 +198,6 @@ export type TransitRecord = {
 	readonly dynamicFindings: number;
 	readonly dynamicFindingsByRepo: Readonly<Record<string, number>>;
 	readonly upstreamIssuesFiled: number;
-	readonly resourceHeldSince: Millis | null;
-	readonly heldResources: readonly string[];
 	readonly environment?: EnvironmentRecord;
 	readonly stuck: StuckSteps;
 	readonly attempt: StepAttempt | null;
@@ -269,16 +258,13 @@ export type ActiveSeat = {
 	readonly pid: number | null;
 	readonly revision: number;
 	readonly startedAt: Millis;
-	readonly heldResources?: readonly string[];
 	readonly takeover?: true;
 };
 
 export type AgendaEventKind =
 	| "dynamic_findings_warning"
 	| "repeated_repo_rework_warning"
-	| "resource_hold_warning"
-	| "resource_acquired"
-	| "resource_deferred"
+	| "seat_displaced"
 	| "evidence_outdated"
 	| "acceptance_circuit_broken";
 
@@ -293,9 +279,7 @@ export type AgendaState = {
 	readonly status: AgendaStatus;
 	readonly launch: AgendaLaunch;
 	readonly cliLaunch?: AgendaLaunch;
-	readonly resources: readonly string[];
 	readonly pausedAt: Millis | null;
-	readonly pausedForResource: string | null;
 	readonly graphErrors: readonly string[];
 	readonly heldBy?: ClaimWait | undefined;
 	readonly order: OrderRecord;
@@ -362,7 +346,7 @@ export type SeatResult =
 	| {
 			readonly kind: "handed_off";
 			readonly submittedPr: Ref | null;
-			readonly filedUpstream?: readonly string[];
+			readonly filedUpstream?: readonly WaitPair[];
 			readonly seenNotices?: readonly string[];
 	  }
 	| {
@@ -373,6 +357,7 @@ export type SeatResult =
 	| { readonly kind: "environment_rejected"; readonly reason: string }
 	| { readonly kind: "escalated"; readonly reason: string }
 	| { readonly kind: "unpublished"; readonly reason: string }
+	| { readonly kind: "displaced"; readonly unpublished: string | null }
 	| { readonly kind: "aborted"; readonly reason: string };
 
 export type EffectResult =

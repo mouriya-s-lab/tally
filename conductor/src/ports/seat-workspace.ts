@@ -29,7 +29,7 @@ export type FreshWorkspace = SeatWorkspace & { discard(): Promise<readonly strin
 export type RefreshedWorkspace = { readonly workspace: SeatWorkspace; readonly position: WorktreePosition };
 
 export type SeatWorkspaces = {
-	prepare(req: SeatLaunchRequest, seatId: string, policy: SeatFolderPolicy): Promise<Result<FreshWorkspace, string>>;
+	prepare(req: SeatLaunchRequest, seatId: string): Promise<Result<FreshWorkspace, string>>;
 	refresh(req: SeatLaunchRequest, prior: SeatConversation): Promise<Result<RefreshedWorkspace | null, string>>;
 	publishLeftovers(
 		req: SeatLaunchRequest,
@@ -39,12 +39,6 @@ export type SeatWorkspaces = {
 };
 
 type CompanionPlace = { readonly path: string; readonly worktreeDir: string };
-
-type FolderLayout = {
-	readonly folder: string;
-	companion(spec: WorktreeSpec): CompanionPlace;
-	discard(): Promise<readonly string[]>;
-};
 
 function keptCompanionPlace(folder: string, spec: WorktreeSpec): CompanionPlace {
 	const worktreeDir = join(folder, ".companions", `${spec.repo.owner}__${spec.repo.name}`.toLowerCase());
@@ -121,48 +115,18 @@ export function createSeatWorkspaces(options: {
 			.catch(() => {});
 	};
 
-	const layoutFor = (agendaId: string, seatId: string, policy: SeatFolderPolicy): FolderLayout => {
-		switch (policy) {
-			case "per_seat": {
-				const root = worktreeAgendaDir(dataDir, agendaId);
-				const folder = join(root, seatId);
-				const companions = join(root, `${seatId}-companions`);
-				return {
-					folder,
-					companion: ({ repo }) => ({
-						path: join(companions, `${repo.owner}__${repo.name}`.toLowerCase()),
-						worktreeDir: companions,
-					}),
-					async discard() {
-						const reports = [await discardFolder(folder, worktrees), await discardFolder(companions, worktrees)];
-						return reports.flatMap(describeReport);
-					},
-				};
-			}
-			case "kept": {
-				const folder = join(keptSeatsAgendaDir(dataDir, agendaId), seatId);
-				return {
-					folder,
-					companion: (spec) => keptCompanionPlace(folder, spec),
-					discard: async () => describeReport(await discardKeptSeats({ dataDir, agendaId, folderId: seatId }, worktrees, harnesses)),
-				};
-			}
-		}
-	};
-
 	return {
-		async prepare(req, seatId, policy) {
-			const layout = layoutFor(req.agendaId, seatId, policy);
-			const { folder } = layout;
+		async prepare(req, seatId) {
+			const folder = join(keptSeatsAgendaDir(dataDir, req.agendaId), seatId);
 			const prepared: PreparedWorktree[] = [];
 			const companionPaths: Record<string, string> = {};
 			const discard = async (): Promise<readonly string[]> => {
 				for (const worktree of prepared) await worktrees.release(worktree).catch(() => {});
-				return layout.discard();
+				return describeReport(await discardKeptSeats({ dataDir, agendaId: req.agendaId, folderId: seatId }, worktrees, harnesses));
 			};
 
 			for (const spec of req.companionSpecs ?? []) {
-				const place = layout.companion(spec);
+				const place = keptCompanionPlace(folder, spec);
 				const companion = await worktrees.prepare(place.path, spec, { worktreeDir: place.worktreeDir });
 				if (!companion.ok) {
 					return { ok: false, error: withCleanup(`Companion worktree ${repoKey(spec.repo)} failed: ${companion.error}`, await discard()) };

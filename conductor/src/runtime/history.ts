@@ -26,7 +26,6 @@ export type AgendaHistoryCycles = {
 
 export type AgendaHistoryDurationsMs = {
 	readonly seatActiveMs: number;
-	readonly resourceWaitMs: number;
 	readonly externalWaitMs: number;
 	readonly queueAndCiWaitMs: number;
 };
@@ -115,10 +114,9 @@ const TERMINAL_OR_PAUSE_EVENTS = new Set<string>([
 	"daemon_stopped",
 	"daemon_paused",
 	"daemon_waiting_external_deps",
-	"resource_deferred",
 	"wait_stalled",
 ]);
-const SEAT_END_EVENTS = new Set<string>(["seat_handed_off", "seat_aborted", "seat_escalated", "seat_unpublished"]);
+const SEAT_END_EVENTS = new Set<string>(["seat_handed_off", "seat_aborted", "seat_displaced", "seat_escalated", "seat_unpublished"]);
 const RELATIVE_SINCE_RE = /^(\d+(?:\.\d+)?)([smhdw])$/i;
 const UNIT_MS: Readonly<Record<string, number>> = {
 	s: 1_000,
@@ -219,11 +217,9 @@ export function computeDurationsFromEvents(events: readonly AgendaEvent[], finis
 	const closedSeatIds = new Set<string>();
 	const openSeatsByTarget = new Map<string, number[]>();
 	let seatActiveMs = 0;
-	let resourceWaitMs = 0;
 	let externalWaitMs = 0;
 	let queueAndCiWaitMs = 0;
 
-	let resourceWaitStart: number | null = null;
 	let externalWaitStart: number | null = null;
 	let queueCiWaitStart: number | null = null;
 	let queueCiWaitSource: "stage" | "begin_queue" | "queued" | null = null;
@@ -237,12 +233,6 @@ export function computeDurationsFromEvents(events: readonly AgendaEvent[], finis
 			for (const startTs of list) seatActiveMs += Math.max(0, endTs - startTs);
 		}
 		openSeatsByTarget.clear();
-	};
-
-	const closeResourceWait = (endTs: number): void => {
-		if (resourceWaitStart === null) return;
-		resourceWaitMs += Math.max(0, endTs - resourceWaitStart);
-		resourceWaitStart = null;
 	};
 
 	const closeExternalWait = (endTs: number): void => {
@@ -295,22 +285,12 @@ export function computeDurationsFromEvents(events: readonly AgendaEvent[], finis
 			}
 			continue;
 		}
-		if (event.kind === "resource_deferred") {
-			closeQueueCiWait(ts);
-			if (resourceWaitStart === null) resourceWaitStart = ts;
-			continue;
-		}
-		if (event.kind === "resource_acquired") {
-			closeResourceWait(ts);
-			continue;
-		}
 		if (event.kind === "daemon_waiting_external_deps") {
 			closeQueueCiWait(ts);
 			if (externalWaitStart === null) externalWaitStart = ts;
 			continue;
 		}
 		if (event.kind === "daemon_started") {
-			closeResourceWait(ts);
 			closeExternalWait(ts);
 			continue;
 		}
@@ -345,21 +325,16 @@ export function computeDurationsFromEvents(events: readonly AgendaEvent[], finis
 		if (TERMINAL_OR_PAUSE_EVENTS.has(event.kind)) {
 			closeAllOpenSeats(ts);
 			closeQueueCiWait(ts);
-			if (event.kind !== "daemon_paused") {
-				closeResourceWait(ts);
-				closeExternalWait(ts);
-			}
+			if (event.kind !== "daemon_paused") closeExternalWait(ts);
 		}
 	}
 
 	closeAllOpenSeats(finishedAt);
-	closeResourceWait(finishedAt);
 	closeExternalWait(finishedAt);
 	closeQueueCiWait(finishedAt);
 
 	return {
 		seatActiveMs: Math.max(0, Math.round(seatActiveMs)),
-		resourceWaitMs: Math.max(0, Math.round(resourceWaitMs)),
 		externalWaitMs: Math.max(0, Math.round(externalWaitMs)),
 		queueAndCiWaitMs: Math.max(0, Math.round(queueAndCiWaitMs)),
 	};
@@ -755,7 +730,6 @@ function parseHistoryRecord(raw: unknown): AgendaHistoryRecord | null {
 		},
 		durationsMs: {
 			seatActiveMs: nonNegInt(raw.durationsMs.seatActiveMs),
-			resourceWaitMs: nonNegInt(raw.durationsMs.resourceWaitMs),
 			externalWaitMs: nonNegInt(raw.durationsMs.externalWaitMs),
 			queueAndCiWaitMs: nonNegInt(raw.durationsMs.queueAndCiWaitMs),
 		},
@@ -897,7 +871,6 @@ export function summarizeConductorHistory(
 	};
 	const durationsMs = {
 		seatActiveMs: 0,
-		resourceWaitMs: 0,
 		externalWaitMs: 0,
 		queueAndCiWaitMs: 0,
 	};
@@ -926,7 +899,6 @@ export function summarizeConductorHistory(
 		cycles.upstreamIssuesFiled += r.cycles.upstreamIssuesFiled;
 
 		durationsMs.seatActiveMs += r.durationsMs.seatActiveMs;
-		durationsMs.resourceWaitMs += r.durationsMs.resourceWaitMs;
 		durationsMs.externalWaitMs += r.durationsMs.externalWaitMs;
 		durationsMs.queueAndCiWaitMs += r.durationsMs.queueAndCiWaitMs;
 
@@ -1030,7 +1002,7 @@ export function formatConductorStatsText(
 		`Cycles: review=${summary.cycles.review} ciFix=${summary.cycles.ciFix} conflictFix=${summary.cycles.conflictFix} acceptance=${summary.cycles.acceptance} evidenceReview=${summary.cycles.evidenceReview} dynamicFindings=${summary.cycles.dynamicFindings} upstreamIssuesFiled=${summary.cycles.upstreamIssuesFiled}`,
 	);
 	lines.push(
-		`Durations: seatActive=${formatDurationMs(summary.durationsMs.seatActiveMs)} resourceWait=${formatDurationMs(summary.durationsMs.resourceWaitMs)} externalWait=${formatDurationMs(summary.durationsMs.externalWaitMs)} queueAndCiWait=${formatDurationMs(summary.durationsMs.queueAndCiWaitMs)}`,
+		`Durations: seatActive=${formatDurationMs(summary.durationsMs.seatActiveMs)} externalWait=${formatDurationMs(summary.durationsMs.externalWaitMs)} queueAndCiWait=${formatDurationMs(summary.durationsMs.queueAndCiWaitMs)}`,
 	);
 	lines.push(
 		`Wall-clock: median=${formatDurationMs(summary.wallClockMs.medianMs)} p90=${formatDurationMs(summary.wallClockMs.p90Ms)} total=${formatDurationMs(summary.wallClockMs.totalMs)}`,

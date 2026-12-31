@@ -7,8 +7,7 @@ import {
 	refKey,
 	type Verdict,
 } from "../../../skills/gh-contract/src/contract/index.ts";
-import { parseResourceSpec } from "../domain/resources.ts";
-import { type Result, type SeatRole, WAIT_STEPS, type WaitStep } from "../domain/types.ts";
+import type { Result, SeatRole } from "../domain/types.ts";
 
 export type SeatToolName =
 	| "tally_seat"
@@ -21,7 +20,6 @@ export type SeatToolName =
 	| "tally_verdict"
 	| "tally_record_evidence"
 	| "tally_wait_upstream"
-	| "tally_acquire_resource"
 	| "tally_request_environment"
 	| "tally_share"
 	| "tally_escalate";
@@ -35,8 +33,7 @@ export type SeatToolDefinition = {
 export type SeatHandoff =
 	| { readonly kind: "submit"; readonly prRef: Ref | null; readonly summary: string }
 	| { readonly kind: "verdict"; readonly verdict: Verdict; readonly body: string; readonly design: string | null }
-	| { readonly kind: "wait_upstream"; readonly issues: readonly Ref[]; readonly reason: string; readonly resources?: readonly string[] }
-	| { readonly kind: "acquire_resource_wait"; readonly resources: readonly string[]; readonly reason: string }
+	| { readonly kind: "wait_upstream"; readonly issues: readonly Ref[]; readonly reason: string }
 	| { readonly kind: "request_environment"; readonly reason: string }
 	| { readonly kind: "escalate"; readonly reason: string };
 
@@ -51,7 +48,6 @@ export type OrderInput = {
 	readonly waits: readonly {
 		readonly issue: Ref;
 		readonly waitsFor: readonly Ref[];
-		readonly fromStep: WaitStep;
 		readonly note: string;
 	}[];
 	readonly drop: readonly { readonly issue: Ref; readonly waitsFor: readonly Ref[] }[];
@@ -67,7 +63,6 @@ export type SeatToolHandlers = {
 		readonly repo: Repo;
 		readonly title: string;
 		readonly body: string;
-		readonly resources: readonly string[];
 	}) => Promise<Result<string, string>>;
 	submit(input: { readonly prRef: Ref | null; readonly summary: string }): Promise<Result<string, string>>;
 	verdict(input: { readonly verdict: Verdict; readonly body: string; readonly design: string | null }): Promise<Result<string, string>>;
@@ -83,12 +78,7 @@ export type SeatToolHandlers = {
 		readonly step: string | null;
 		readonly timeoutSeconds: number | null;
 	}): Promise<Result<string, string>>;
-	waitUpstream(input: {
-		readonly issues: readonly Ref[];
-		readonly reason: string;
-		readonly resources?: readonly string[];
-	}): Promise<Result<string, string>>;
-	readonly acquireResource?: (input: { readonly resources: readonly string[]; readonly reason: string }) => Promise<Result<string, string>>;
+	waitUpstream(input: { readonly issues: readonly Ref[]; readonly reason: string }): Promise<Result<string, string>>;
 	readonly requestEnvironment?: (input: { readonly reason: string }) => Promise<Result<string, string>>;
 	readonly share?: (input: { readonly text: string }) => Promise<Result<string, string>>;
 	escalate(input: { readonly reason: string }): Promise<Result<string, string>>;
@@ -126,7 +116,7 @@ const ALL_DEFINITIONS: Readonly<Record<SeatToolName, SeatToolDefinition>> = {
 	tally_order: {
 		name: "tally_order",
 		description:
-			"Submit or change the order of this tree's issues: which come first, what each has to wait for, and from which step. Prerequisites may be issues of this tree or open issues of any other tree or repository; managed ones among them are scheduled. Only the entries you pass change, and they apply at once: a running seat finishes its step first. tally-conductor merges the orders of all trees into one graph, gives a shared resource or free slot to the tree with the longest chain behind it, and tells the lead of every waiting tree when its prerequisites have closed. A wait that would close a dependency cycle is refused with the cycle.",
+			"Submit or change the dependency graph: put any issue before any other issue, in this tree or in another managed tree, at any time. tally-conductor merges the graphs of all trees into one and only ever runs its starting points: issues without an unfinished prerequisite. Only the entries you pass change, and they apply at once: a running issue that gets an unfinished prerequisite is stopped, and it continues in the same session once it is a starting point again. The lead of a tree is told when its issues have to wait and when their prerequisites are done. A wait that would close a dependency cycle is refused with the cycle.",
 		parameters: {
 			type: "object",
 			properties: {
@@ -134,7 +124,7 @@ const ALL_DEFINITIONS: Readonly<Record<SeatToolName, SeatToolDefinition>> = {
 					type: "array",
 					items: { type: "string" },
 					description:
-						"Issues of this tree in owner/repo#N format, first to last: seats go to them in this order when not all can run at once. Replaces the earlier sequence. It does not make an issue wait; use waits for that.",
+						"Issues of this tree in owner/repo#N format, first to last: starting points get seats in this order when not all can run at once. Replaces the earlier sequence. It does not make an issue wait; use waits for that.",
 				},
 				waits: {
 					type: "array",
@@ -143,22 +133,18 @@ const ALL_DEFINITIONS: Readonly<Record<SeatToolName, SeatToolDefinition>> = {
 						properties: {
 							issue: {
 								type: "string",
-								description: "The issue of this tree that waits, in owner/repo#N format; the root issue stands for the whole tree.",
-							},
-							waits_for: { type: "array", items: { type: "string" }, description: "Its prerequisites in owner/repo#N format." },
-							from_step: {
-								type: "string",
-								enum: [...WAIT_STEPS],
 								description:
-									"The first step that must not start before the prerequisites are done: implement (any work on the issue), merge (its delivery PR into the transit branch), evidence (merge queue locks and evidence), land (the transit branch into the default branch). Every earlier step goes on. An issue of this tree counts as done once it is merged into the transit branch, any other issue once it is closed.",
+									"The issue that waits, in owner/repo#N format: an issue of this tree or of another managed tree. A root issue stands for its whole tree; the integration issue stands for the work after all other issues are merged into the transit branch.",
 							},
-							note: {
-								type: "string",
+							waits_for: {
+								type: "array",
+								items: { type: "string" },
 								description:
-									"Why it waits, and what its seats have to do or avoid while the prerequisite is still open. They read it in their first prompt.",
+									"The issues put before it, in owner/repo#N format. An issue of the same tree counts as done once it is merged into the transit branch, any other issue once it is closed.",
 							},
+							note: { type: "string", description: "Why it waits. Its seats and the lead of its tree read this." },
 						},
-						required: ["issue", "waits_for", "from_step", "note"],
+						required: ["issue", "waits_for", "note"],
 						additionalProperties: false,
 					},
 					description: "Waits to add, or to change when the same issue already waits for the same prerequisite.",
@@ -216,7 +202,7 @@ const ALL_DEFINITIONS: Readonly<Record<SeatToolName, SeatToolDefinition>> = {
 	tally_file_upstream_issue: {
 		name: "tally_file_upstream_issue",
 		description:
-			'Validate and create a standalone top-level (parent = null) managed bug issue with `--label ghc` in another deliverable repository and auto-enqueue it for independent pool scheduling. The resources configured for the target repository are added on their own; pass `resources` (for example `["<resource>:acceptance"]`) only when verification has to change what other trees also use, because that tree then uses the resource alone. NEVER poll or sleep in the shell waiting for the newly filed upstream issue to close — follow up with tally_wait_upstream to release held locks and park until it lands.',
+			"Validate and create a standalone top-level (parent = null) managed bug issue with `--label ghc` in another deliverable repository and enqueue it as its own tree. NEVER poll or sleep in the shell waiting for the newly filed upstream issue to close — follow up with tally_wait_upstream to park until it lands.",
 		parameters: {
 			type: "object",
 			properties: {
@@ -230,12 +216,6 @@ const ALL_DEFINITIONS: Readonly<Record<SeatToolName, SeatToolDefinition>> = {
 					type: "string",
 					description:
 						"Standalone top-level managed issue markdown body drafted with `ghc template --scene <场景>` (no `角色：` line, `测试形态：e2e`, `## 上下文` `**Repo**` equal to `repo`, and `## 依赖关系` must not reverse-depend on the current task or tree). Define real verification steps in `## 预期结果` matching the target repository's contract and documentation — never substitute `--dry-run` or fake mocks.",
-				},
-				resources: {
-					type: "array",
-					items: { type: "string" },
-					description:
-						'Optional resource specs for exclusive use (for example `["<resource>:acceptance"]`): pass them only when verification has to change what other trees also use. The resources configured for the target repository are added on their own.',
 				},
 			},
 			required: ["repo", "title", "body"],
@@ -313,7 +293,7 @@ const ALL_DEFINITIONS: Readonly<Record<SeatToolName, SeatToolDefinition>> = {
 	tally_wait_upstream: {
 		name: "tally_wait_upstream",
 		description:
-			"Park this seat cleanly and release held locks when blocked on one or more already-open external GitHub issues outside the current issue tree. On a seat that works on a branch it first commits and pushes the work and is refused with the reason when that fails. Optionally pass resources to monotonically union shared resource requirements onto the waited external issue(s).",
+			"Park this seat cleanly when blocked on one or more already-open external GitHub issues outside the current issue tree. On a seat that works on a branch it first commits and pushes the work and is refused with the reason when that fails.",
 		parameters: {
 			type: "object",
 			properties: {
@@ -323,35 +303,8 @@ const ALL_DEFINITIONS: Readonly<Record<SeatToolName, SeatToolDefinition>> = {
 					description: "Nonempty list of open external GitHub issue references in owner/repo#N format.",
 				},
 				reason: { type: "string", description: "Concise explanation of why this seat must wait on those upstream issues." },
-				resources: {
-					type: "array",
-					items: { type: "string" },
-					description:
-						'Optional shared resource specs (for example ["<resource>:acceptance"]) to monotonically union onto the waited external issue(s) when promoting/enqueuing them.',
-				},
 			},
 			required: ["issues", "reason"],
-			additionalProperties: false,
-		},
-	},
-	tally_acquire_resource: {
-		name: "tally_acquire_resource",
-		description:
-			'Dynamically claim one or more shared resources (such as ["<resource>:acceptance"]) before touching a shared testbed or execution resource when this seat does not already hold them in $TALLY_HELD_RESOURCES. If free, conductor grants ownership and this seat may continue; if held by another agenda, conductor commits and pushes the work of a seat that works on a branch (refusing the call with the reason when that fails) and cleanly parks this seat in paused_for_resource until the resource is free.',
-		parameters: {
-			type: "object",
-			properties: {
-				resources: {
-					type: "array",
-					items: { type: "string" },
-					description: 'Nonempty list of shared resource specs to acquire (for example ["<resource>:acceptance"]).',
-				},
-				reason: {
-					type: "string",
-					description: "Concise explanation of why this seat needs exclusive access to the shared resource(s).",
-				},
-			},
-			required: ["resources", "reason"],
 			additionalProperties: false,
 		},
 	},
@@ -404,7 +357,6 @@ const ROLE_TOOLS: Readonly<Record<SeatRole, readonly SeatToolName[]>> = {
 		"tally_order",
 		"tally_file_issue",
 		"tally_file_upstream_issue",
-		"tally_acquire_resource",
 		"tally_share",
 		"tally_submit",
 	],
@@ -415,7 +367,6 @@ const ROLE_TOOLS: Readonly<Record<SeatRole, readonly SeatToolName[]>> = {
 		"tally_file_upstream_issue",
 		"tally_submit",
 		"tally_wait_upstream",
-		"tally_acquire_resource",
 		"tally_share",
 		"tally_escalate",
 	],
@@ -426,7 +377,6 @@ const ROLE_TOOLS: Readonly<Record<SeatRole, readonly SeatToolName[]>> = {
 		"tally_file_upstream_issue",
 		"tally_submit",
 		"tally_wait_upstream",
-		"tally_acquire_resource",
 		"tally_share",
 		"tally_escalate",
 	],
@@ -436,7 +386,6 @@ const ROLE_TOOLS: Readonly<Record<SeatRole, readonly SeatToolName[]>> = {
 		"tally_file_upstream_issue",
 		"tally_submit",
 		"tally_wait_upstream",
-		"tally_acquire_resource",
 		"tally_share",
 		"tally_escalate",
 	],
@@ -446,7 +395,6 @@ const ROLE_TOOLS: Readonly<Record<SeatRole, readonly SeatToolName[]>> = {
 		"tally_file_upstream_issue",
 		"tally_submit",
 		"tally_wait_upstream",
-		"tally_acquire_resource",
 		"tally_share",
 		"tally_escalate",
 	],
@@ -458,7 +406,6 @@ const ROLE_TOOLS: Readonly<Record<SeatRole, readonly SeatToolName[]>> = {
 		"tally_record_evidence",
 		"tally_request_environment",
 		"tally_wait_upstream",
-		"tally_acquire_resource",
 		"tally_share",
 		"tally_escalate",
 	],
@@ -477,30 +424,6 @@ function asOptionalString(value: unknown, field: string): Result<string | null, 
 	if (value === undefined || value === null || value === "") return { ok: true, value: null };
 	if (typeof value !== "string") return { ok: false, error: `${field} must be a string` };
 	return { ok: true, value: value.trim() };
-}
-
-function parseResources(value: unknown, field: string, opts: { readonly allowEmpty: boolean }): Result<readonly string[], string> {
-	if (!Array.isArray(value)) {
-		return { ok: false, error: `${field} must be an array of resource specs` };
-	}
-	if (!opts.allowEmpty && value.length === 0) {
-		return { ok: false, error: `${field} must be a nonempty array of resource specs` };
-	}
-	const seen = new Set<string>();
-	const out: string[] = [];
-	for (const raw of value) {
-		if (typeof raw !== "string" || raw.trim() === "") {
-			return { ok: false, error: `${field} must contain only nonempty resource strings` };
-		}
-		const parsed = parseResourceSpec(raw);
-		if (!parsed.ok) {
-			return { ok: false, error: `${field}: ${parsed.error}` };
-		}
-		if (seen.has(parsed.value.raw)) continue;
-		seen.add(parsed.value.raw);
-		out.push(parsed.value.raw);
-	}
-	return { ok: true, value: out };
 }
 
 function parseIssueRefs(value: unknown, field: string): Result<readonly Ref[], string> {
@@ -546,11 +469,9 @@ function parseOrder(args: Readonly<Record<string, unknown>>): Result<OrderInput,
 	if (!drop.ok) return drop;
 	const waits: OrderInput["waits"][number][] = [];
 	for (const [i, { issue, waitsFor, raw }] of parsedWaits.value.entries()) {
-		const fromStep = WAIT_STEPS.find((step) => step === raw.from_step);
-		if (fromStep === undefined) return { ok: false, error: `waits[${i}].from_step must be one of ${WAIT_STEPS.join(", ")}` };
 		const note = asString(raw.note, `waits[${i}].note`);
 		if (!note.ok) return note;
-		waits.push({ issue, waitsFor, fromStep, note: note.value });
+		waits.push({ issue, waitsFor, note: note.value });
 	}
 	if (sequence.value === null && waits.length === 0 && drop.value.length === 0) {
 		return { ok: false, error: "pass at least one of sequence, waits and drop_waits" };
@@ -616,15 +537,10 @@ export async function dispatchSeatTool(
 			if (!title.ok) return title;
 			const body = asString(args.body, "body");
 			if (!body.ok) return body;
-			const resources =
-				args.resources === undefined
-					? ({ ok: true, value: [] } as const)
-					: parseResources(args.resources, "resources", { allowEmpty: true });
-			if (!resources.ok) return resources;
 			if (handlers.fileUpstreamIssue === undefined) {
 				return { ok: false, error: "tally_file_upstream_issue is not available for this seat" };
 			}
-			return handlers.fileUpstreamIssue({ repo, title: title.value, body: body.value, resources: resources.value });
+			return handlers.fileUpstreamIssue({ repo, title: title.value, body: body.value });
 		}
 		case "tally_submit": {
 			const summary = asString(args.summary, "summary");
@@ -705,23 +621,7 @@ export async function dispatchSeatTool(
 			if (!issues.ok) return issues;
 			const reason = asString(args.reason, "reason");
 			if (!reason.ok) return reason;
-			let resources: readonly string[] | undefined;
-			if (args.resources !== undefined) {
-				const parsedResources = parseResources(args.resources, "resources", { allowEmpty: true });
-				if (!parsedResources.ok) return parsedResources;
-				resources = parsedResources.value;
-			}
-			return handlers.waitUpstream({ issues: issues.value, reason: reason.value, ...(resources !== undefined ? { resources } : {}) });
-		}
-		case "tally_acquire_resource": {
-			const resources = parseResources(args.resources, "resources", { allowEmpty: false });
-			if (!resources.ok) return resources;
-			const reason = asString(args.reason, "reason");
-			if (!reason.ok) return reason;
-			if (handlers.acquireResource === undefined) {
-				return { ok: false, error: "tally_acquire_resource is not available for this seat" };
-			}
-			return handlers.acquireResource({ resources: resources.value, reason: reason.value });
+			return handlers.waitUpstream({ issues: issues.value, reason: reason.value });
 		}
 		case "tally_request_environment": {
 			const reason = asString(args.reason, "reason");

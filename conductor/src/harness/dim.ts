@@ -81,7 +81,6 @@ export function createDimStrategy(options: { readonly runtime?: Runtime } = {}):
 	const runtime = options.runtime ?? createDimRuntime();
 	return {
 		forms: ["dim"],
-		seatFolder: "kept",
 		leftovers: {
 			stop: (scope) => inEachHome(scope, stopDimServer),
 			discard: (scope) => inEachHome(scope, discardDimHome),

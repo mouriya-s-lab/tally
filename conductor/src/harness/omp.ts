@@ -1,4 +1,5 @@
 import { existsSync } from "node:fs";
+import { readdir } from "node:fs/promises";
 import { join } from "node:path";
 import type { Result } from "../domain/types.ts";
 import { type OmpRpcSession, openOmpRpcSession } from "../ports/omp-rpc-host.ts";
@@ -28,6 +29,16 @@ async function openOmpSession(
 			...(bin !== undefined ? { ompBin: bin } : {}),
 			now: context.now,
 		});
+	if (context.resume !== null) {
+		const { resume } = context;
+		const saved = await readdir(join(context.dataDir, "sessions", context.agendaId)).catch((error: NodeJS.ErrnoException) => {
+			if (error.code === "ENOENT") return [];
+			throw error;
+		});
+		if (!saved.some((name) => name.endsWith(".jsonl") && name.includes(resume))) {
+			return { ok: false, error: { kind: "session_gone", error: `omp session ${resume} not found`, stopFailure: null } };
+		}
+	}
 	const first = await openWith(context.resume);
 	if (!first.ok) return { ok: false, error: { kind: "failed", error: first.error } };
 	let current: OmpRpcSession | null = first.value;
@@ -68,7 +79,6 @@ export function createOmpStrategy(options: { readonly bin?: string } = {}): Harn
 	const label = (spec: HarnessSpecOf<"omp">): string => `omp:${spec.profile}`;
 	return {
 		forms: ["omp", "omp:<profile>"],
-		seatFolder: "per_seat",
 		leftovers: null,
 		parseText(text, path) {
 			const profile = text === "omp" ? DEFAULT_OMP_PROFILE : text.slice("omp:".length).trim();

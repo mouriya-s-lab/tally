@@ -20,7 +20,6 @@ import {
 import { applyMetaToLaunch, launchToCliArgs, mergeAgendaLaunch, parseIssueConductorMeta } from "../domain/issue-meta.ts";
 import { forgetConversations, lastProgressAt, openProblems, pauseAgenda, retryAgenda, stopAgenda } from "../domain/machine.ts";
 import { externalWaits, parkedOn } from "../domain/order.ts";
-import { normalizeResources, validateResourceScopesAcrossPool } from "../domain/resources.ts";
 import { type AgendaLaunch, type AgendaState, type ConductorPolicy, EMPTY_LAUNCH, type HarnessSpec, type Result } from "../domain/types.ts";
 import { HARNESS_FORMS, parseHarnessSpec } from "../harness/index.ts";
 import { isProcessAlive, killProcessTree, signalProcess } from "../ports/flock.ts";
@@ -30,11 +29,9 @@ import { createLiveTallyContractPort, type TallyContractPort } from "../ports/ta
 import { createWorktreeManager } from "../ports/worktrees.ts";
 import {
 	applyWorkspaceConfigToLaunch,
-	defaultResourcesForRepo,
 	expandPath,
 	loadConductorConfig,
 	loadWorkspaceConductorConfig,
-	mergeRepoResources,
 } from "./config.ts";
 import { runAgendaDaemon } from "./daemon.ts";
 import {
@@ -80,7 +77,7 @@ Usage:
   tally-conductor logs <owner/repo#N> [--tail N] [--config PATH]
   tally-conductor stats [--since <Nd|Nh|ISO>] [--repo <owner/repo>] [--config PATH] [--json]
   tally-conductor config [--config PATH] [--workspace DIR] [--json]
-  tally-conductor queue add <owner/repo#N> [--after <owner/repo#M>]... [--resource <tag>]... [--priority] [--harness ...] [--prompts-dir DIR] [--workspace DIR] [--auto-replay-evidence|--no-auto-replay-evidence] [--env K=V]... [--config PATH] [--json]
+  tally-conductor queue add <owner/repo#N> [--after <owner/repo#M>]... [--harness ...] [--prompts-dir DIR] [--workspace DIR] [--auto-replay-evidence|--no-auto-replay-evidence] [--env K=V]... [--config PATH] [--json]
   tally-conductor queue ls [--config PATH] [--json]
   tally-conductor queue rm <owner/repo#N> [--config PATH] [--json]
   tally-conductor queue parallel <N> [--config PATH] [--json]
@@ -117,13 +114,12 @@ function parseArgs(argv: readonly string[]): ParsedArgs {
 		"--since",
 		"--repo",
 	]);
-	const repeatable = new Set(["--after", "--resource"]);
+	const repeatable = new Set(["--after"]);
 	const bools = new Set([
 		"--once",
 		"--json",
 		"--all",
 		"--force",
-		"--priority",
 		"--auto-replay-evidence",
 		"--no-auto-replay-evidence",
 		"--help",
@@ -546,10 +542,7 @@ export type QueueAddPreflightDeps = {
 export type QueueAddPreflightInput = {
 	readonly dataDir: string;
 	readonly reference: string;
-	readonly cliPriority?: boolean;
 	readonly cliAfter?: readonly string[];
-	readonly cliResources?: readonly string[];
-	readonly repoResources?: Readonly<Record<string, readonly string[]>>;
 	readonly configLaunch?: AgendaLaunch;
 	readonly cliLaunch: AgendaLaunch;
 	readonly skipPreflight?: boolean;
@@ -557,9 +550,7 @@ export type QueueAddPreflightInput = {
 };
 
 export type QueueAddPreflightOutput = {
-	readonly priority: boolean;
 	readonly after?: readonly string[];
-	readonly resources?: readonly string[];
 	readonly launch: AgendaLaunch;
 	readonly cliLaunch?: AgendaLaunch;
 	readonly warnings: readonly string[];
@@ -574,26 +565,11 @@ export async function preflightQueueAdd(input: QueueAddPreflightInput): Promise<
 		const workspaceDir = input.cliLaunch.workspace ?? baseLaunch.workspace;
 		const wsLoaded = workspaceDir !== null ? await loadWorkspaceConductorConfig(workspaceDir) : { ok: true as const, value: null };
 		if (!wsLoaded.ok) return wsLoaded;
-		const mergedRepoResources = mergeRepoResources(input.repoResources, wsLoaded.value?.repoResources);
-		if (!mergedRepoResources.ok) return mergedRepoResources;
-		const refRepoDefaults = defaultResourcesForRepo(mergedRepoResources.value, repoKey(ref.repo));
 		const launch = mergeAgendaLaunch(applyWorkspaceConfigToLaunch(baseLaunch, wsLoaded.value), input.cliLaunch);
-		const rawResources = [...refRepoDefaults, ...(input.cliResources ?? [])];
-		const normalized = normalizeResources(rawResources);
-		if (!normalized.ok) return normalized;
-		const hasResources = normalized.value.length > 0 || input.cliResources !== undefined;
-		if (normalized.value.length > 0) {
-			const poolLoaded = await loadPoolState(input.dataDir);
-			const existingRes = poolLoaded.ok ? poolLoaded.value.entries.flatMap((e) => e.resources) : [];
-			const scopeCheck = validateResourceScopesAcrossPool([...existingRes, ...normalized.value]);
-			if (!scopeCheck.ok) return scopeCheck;
-		}
 		return {
 			ok: true,
 			value: {
-				priority: Boolean(input.cliPriority),
 				...(input.cliAfter !== undefined ? { after: input.cliAfter } : {}),
-				...(hasResources ? { resources: normalized.value } : {}),
 				launch,
 				cliLaunch: input.cliLaunch,
 				warnings: [],
@@ -626,23 +602,8 @@ export async function preflightQueueAdd(input: QueueAddPreflightInput): Promise<
 	const workspaceDir = input.cliLaunch.workspace ?? meta?.workspace ?? baseLaunch.workspace;
 	const wsLoaded = workspaceDir !== null ? await loadWorkspaceConductorConfig(workspaceDir) : { ok: true as const, value: null };
 	if (!wsLoaded.ok) return wsLoaded;
-	const mergedRepoResources = mergeRepoResources(input.repoResources, wsLoaded.value?.repoResources);
-	if (!mergedRepoResources.ok) return mergedRepoResources;
 	const launch = mergeAgendaLaunch(applyMetaToLaunch(applyWorkspaceConfigToLaunch(baseLaunch, wsLoaded.value), meta), input.cliLaunch);
-	const refRepoDefaults = defaultResourcesForRepo(mergedRepoResources.value, repoKey(ref.repo));
-	const targetRepo = graph.nodes.find((n) => n.key === graph.rootKey)?.codeRepo ?? graph.plannedRepos[0] ?? graph.root.repo;
-	const targetRepoDefaults = defaultResourcesForRepo(mergedRepoResources.value, repoKey(targetRepo));
-	const metaResources = meta?.resources ?? [];
-	const normalizedRes = normalizeResources([...refRepoDefaults, ...targetRepoDefaults, ...metaResources, ...(input.cliResources ?? [])]);
-	if (!normalizedRes.ok) return normalizedRes;
-	const hasResources = normalizedRes.value.length > 0 || input.cliResources !== undefined;
-	const resources = hasResources ? normalizedRes.value : undefined;
 	const poolLoaded = await loadPoolState(input.dataDir);
-	if (resources !== undefined && resources.length > 0) {
-		const existingRes = poolLoaded.ok ? poolLoaded.value.entries.flatMap((e) => e.resources) : [];
-		const scopeCheck = validateResourceScopesAcrossPool([...existingRes, ...resources]);
-		if (!scopeCheck.ok) return scopeCheck;
-	}
 
 	const getIssueState = input.deps?.getIssueState ?? issueState;
 	const external = collectExternalDependencies(graph).map(refKey);
@@ -682,14 +643,10 @@ export async function preflightQueueAdd(input: QueueAddPreflightInput): Promise<
 		}
 	}
 
-	const priority = Boolean(input.cliPriority) || hasBugLabel(graph.rootLabels);
-
 	return {
 		ok: true,
 		value: {
-			priority,
 			...(after !== undefined ? { after } : {}),
-			...(resources !== undefined ? { resources } : {}),
 			launch,
 			cliLaunch: input.cliLaunch,
 			warnings,
@@ -722,17 +679,10 @@ async function main(): Promise<number> {
 				process.stderr.write(`tally-conductor: ${wsLoaded.error}\n`);
 				return 2;
 			}
-			const mergedRepoResources = mergeRepoResources(config.repoResources, wsLoaded.value?.repoResources);
-			if (!mergedRepoResources.ok) {
-				process.stderr.write(`tally-conductor: ${mergedRepoResources.error}\n`);
-				return 2;
-			}
 			const effectiveLaunch = mergeAgendaLaunch(applyWorkspaceConfigToLaunch(config.launchDefaults, wsLoaded.value), cliLaunch);
 			const policy = applyPolicyOverrides(config.policy, effectiveLaunch);
 			if (json) {
-				process.stdout.write(
-					`${JSON.stringify({ ...config, policy, launchDefaults: effectiveLaunch, repoResources: mergedRepoResources.value }, null, 2)}\n`,
-				);
+				process.stdout.write(`${JSON.stringify({ ...config, policy, launchDefaults: effectiveLaunch }, null, 2)}\n`);
 			} else {
 				process.stdout.write(`configPath: ${config.configPath}\n`);
 				process.stdout.write(`dataDir: ${config.dataDir}\n`);
@@ -765,10 +715,8 @@ async function main(): Promise<number> {
 					}
 				}
 				const metricsText = [
-					a.resources.length > 0 ? `resources=${a.resources.join(",")}` : "",
 					a.acceptanceCycles > 0 ? `acceptanceCycles=${a.acceptanceCycles}` : "",
 					a.dynamicFindings > 0 ? `dynamicFindings=${a.dynamicFindings}` : "",
-					a.resourceHeldSince !== null ? `resourceHeldSince=${new Date(a.resourceHeldSince).toISOString()}` : "",
 				]
 					.filter((x) => x !== "")
 					.map((x) => `\t${x}`)
@@ -1084,10 +1032,6 @@ async function main(): Promise<number> {
 				maxRuntimeMs: (config.policy.seatMaxRuntimeSeconds ?? 7200) * 1000,
 			});
 			const contract = createLiveTallyContractPort();
-			const poolLoaded = await loadPoolState(config.dataDir);
-			const poolEntry = poolLoaded.ok
-				? poolLoaded.value.entries.find((e) => e.rootKey.toLowerCase() === refKey(ref).toLowerCase())
-				: undefined;
 			const result = await runAgendaDaemon({
 				rootRef: ref,
 				dataDir: config.dataDir,
@@ -1097,8 +1041,6 @@ async function main(): Promise<number> {
 				worktrees,
 				launch: cliLaunch,
 				configLaunch: config.launchDefaults,
-				...(poolEntry !== undefined && poolEntry.resources.length > 0 ? { resources: poolEntry.resources } : {}),
-				...(config.repoResources !== undefined ? { repoResources: config.repoResources } : {}),
 				launcherLinkPort: config.launcher.linkPort,
 				once: args.bools.has("--once"),
 				...(json ? { log: (line: string) => process.stderr.write(`${line}\n`) } : {}),
@@ -1123,10 +1065,7 @@ async function main(): Promise<number> {
 					const preflight = await preflightQueueAdd({
 						dataDir: config.dataDir,
 						reference: refArg,
-						cliPriority: args.bools.has("--priority"),
 						...(args.multi.has("--after") ? { cliAfter: args.multi.get("--after")! } : {}),
-						...(args.multi.has("--resource") ? { cliResources: args.multi.get("--resource")! } : {}),
-						...(config.repoResources !== undefined ? { repoResources: config.repoResources } : {}),
 						configLaunch: config.launchDefaults,
 						cliLaunch,
 						skipPreflight: process.env.TALLY_QUEUE_PREFLIGHT === "0",
@@ -1138,9 +1077,7 @@ async function main(): Promise<number> {
 					const added = await enqueuePoolEntry({
 						dataDir: config.dataDir,
 						reference: refArg,
-						priority: preflight.value.priority,
 						...(preflight.value.after !== undefined ? { after: preflight.value.after } : {}),
-						...(preflight.value.resources !== undefined ? { resources: preflight.value.resources } : {}),
 						launch: preflight.value.launch,
 						cliLaunch: preflight.value.cliLaunch ?? cliLaunch,
 					});
@@ -1160,15 +1097,9 @@ async function main(): Promise<number> {
 					for (const warning of preflight.value.warnings) {
 						process.stderr.write(`${warning}\n`);
 					}
-					const extra = [
-						finalEntry.priority ? "priority=true" : "",
-						finalEntry.after.length > 0 ? `after=${finalEntry.after.join(",")}` : "",
-						finalEntry.resources.length > 0 ? `resources=${finalEntry.resources.join(",")}` : "",
-					]
-						.filter((x) => x !== "")
-						.join(" ");
+					const after = finalEntry.after.length > 0 ? `, after=${finalEntry.after.join(",")}` : "";
 					process.stdout.write(
-						`${added.value.created ? "Queued" : "Updated"} ${finalEntry.rootKey} (status=${finalEntry.status}, max-parallel=${finalState.maxParallel}${extra ? `, ${extra}` : ""})\n`,
+						`${added.value.created ? "Queued" : "Updated"} ${finalEntry.rootKey} (status=${finalEntry.status}, max-parallel=${finalState.maxParallel}${after})\n`,
 					);
 					return 0;
 				}
@@ -1192,7 +1123,6 @@ async function main(): Promise<number> {
 									dynamicFindings: summary?.dynamicFindings ?? 0,
 									dynamicFindingsByRepo: summary?.dynamicFindingsByRepo ?? {},
 									upstreamIssuesFiled: summary?.upstreamIssuesFiled ?? 0,
-									resourceHeldSince: summary?.resourceHeldSince ?? null,
 								};
 							}),
 						};
@@ -1209,16 +1139,9 @@ async function main(): Promise<number> {
 						const parts = [
 							e.rootKey,
 							`status=${e.status}`,
-							...(e.priority ? ["priority=true"] : []),
 							...(e.after.length > 0 ? [`after=${e.after.join(",")}`] : []),
-							...(e.resources.length > 0 ? [`resources=${e.resources.join(",")}`] : []),
-							...(e.pausedForResource !== null ? [`pausedFor=${e.pausedForResource}`] : []),
 							...(summary !== undefined && summary.acceptanceCycles > 0 ? [`acceptanceCycles=${summary.acceptanceCycles}`] : []),
 							...(summary !== undefined && summary.dynamicFindings > 0 ? [`dynamicFindings=${summary.dynamicFindings}`] : []),
-							...(summary !== undefined && summary.resourceHeldSince !== null
-								? [`resourceHeldSince=${new Date(summary.resourceHeldSince).toISOString()}`]
-								: []),
-							...(e.overtaken > 0 ? [`overtaken=${e.overtaken}`] : []),
 							...(e.lastReason !== null ? [`reason=${e.lastReason}`] : []),
 						];
 						process.stdout.write(`${parts.join("\t")}\n`);
@@ -1288,7 +1211,6 @@ async function main(): Promise<number> {
 							dataDir: config.dataDir,
 							configPath: args.values.get("--config"),
 							spawn: spawnDetachedConductor,
-							pause: (ref) => haltAgenda({ dataDir: config.dataDir, ref, mode: "pause", force: false, graceMs: 5_000, releaseLocks: true }),
 						});
 						if (!local.ok) {
 							process.stderr.write(`tally-conductor queue tick: ${local.error}\n`);

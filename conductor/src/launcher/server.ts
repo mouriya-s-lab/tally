@@ -6,9 +6,9 @@ import type { AddressInfo } from "node:net";
 import { join, resolve } from "node:path";
 import { type RadarAnomaly, type RadarAnomalyKind, type Ref, scanInFlightRadar } from "../../../skills/gh-contract/src/contract/index.ts";
 import { type AlertSeverity, createWebhookNotifier, type WebhookNotifier } from "../ports/notifier.ts";
-import { haltAgenda, spawnDetachedConductor } from "../runtime/cli.ts";
+import { spawnDetachedConductor } from "../runtime/cli.ts";
 import type { NotificationsConfig } from "../runtime/config.ts";
-import { loadPoolState, type PoolPauser, type PoolReconcileResult, type PoolSpawner, startPoolScheduler } from "../runtime/pool.ts";
+import { loadPoolState, type PoolReconcileResult, type PoolSpawner, startPoolScheduler } from "../runtime/pool.ts";
 import { agendaIdForRef, currentConductorCodeRev, loadAgendaState } from "../runtime/store.ts";
 import { isUserNavigation, LAUNCHER_PORT, type LaunchTarget, resolveTarget } from "./link.ts";
 
@@ -30,7 +30,6 @@ export type LinkServerPoolOptions = {
 	readonly externalAfterCheckIntervalMs?: number;
 	readonly isIssueClosed?: (ref: Ref) => Promise<boolean>;
 	readonly spawn?: PoolSpawner;
-	readonly pause?: PoolPauser;
 };
 
 export type LinkServerOptions = {
@@ -121,7 +120,6 @@ const AGENDA_ALERT_EVENTS: Readonly<Record<string, AlertSeverity>> = {
 	seat_unpublished: "warning",
 	acceptance_circuit_broken: "warning",
 	wait_stalled: "warning",
-	resource_hold_warning: "warning",
 };
 
 const RADAR_CRITICAL_KINDS = new Set<RadarAnomalyKind>([
@@ -484,9 +482,6 @@ export async function serveLauncher(options: LinkServerOptions): Promise<LinkSer
 					dataDir: options.dataDir,
 					configPath: options.configPath,
 					spawn: options.pool?.spawn ?? spawnDetachedConductor,
-					pause:
-						options.pool?.pause ??
-						((ref) => haltAgenda({ dataDir: options.dataDir, ref, mode: "pause", force: false, graceMs: 5_000, releaseLocks: true })),
 					isIssueClosed: options.pool?.isIssueClosed,
 					fallbackIntervalMs: options.pool?.fallbackIntervalMs,
 					pidWatchIntervalMs: options.pool?.pidWatchIntervalMs,

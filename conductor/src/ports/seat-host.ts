@@ -19,11 +19,6 @@ export type WaitUpstreamCallbackResult = {
 	readonly resolvedIssues: readonly Ref[];
 };
 
-export type AcquireResourceOutcome =
-	| { readonly kind: "granted"; readonly message: string; readonly heldResources?: readonly string[] }
-	| { readonly kind: "would_pause" }
-	| { readonly kind: "paused_for_resource"; readonly message: string };
-
 export type SeatLaunchRequest = {
 	readonly agendaId: string;
 	readonly agendaRootKey?: string;
@@ -36,7 +31,6 @@ export type SeatLaunchRequest = {
 	readonly workspace?: string | null;
 	readonly repos?: Readonly<Record<string, string>>;
 	readonly env?: Readonly<Record<string, string>>;
-	readonly heldResources?: readonly string[];
 	readonly brief: (worktree: string, companions: Readonly<Record<string, string>>) => string | Promise<string>;
 	readonly priorConversation?: SeatConversation | null;
 	readonly seatContext: () => Promise<string>;
@@ -54,7 +48,6 @@ export type SeatLaunchRequest = {
 		readonly repo: Repo;
 		readonly title: string;
 		readonly body: string;
-		readonly resources: readonly string[];
 	}) => Promise<Result<string, string>>;
 	readonly onVerdict: (input: {
 		readonly verdict: Extract<SeatHandoff, { readonly kind: "verdict" }>["verdict"];
@@ -69,19 +62,14 @@ export type SeatLaunchRequest = {
 	readonly onWaitUpstream?: (input: {
 		readonly issues: readonly Ref[];
 		readonly reason: string;
-		readonly resources?: readonly string[];
 	}) => Promise<Result<string | WaitUpstreamCallbackResult | undefined, string>>;
-	readonly onAcquireResource?: (input: {
-		readonly resources: readonly string[];
-		readonly reason: string;
-		readonly mayPause: boolean;
-	}) => Promise<Result<AcquireResourceOutcome, string>>;
 };
 
 export type SeatOutcome =
 	| { readonly kind: "handed_off"; readonly handoff: SeatHandoff; readonly sessionId: string | null }
 	| { readonly kind: "escalated"; readonly reason: string; readonly sessionId: string | null }
 	| { readonly kind: "aborted"; readonly reason: string; readonly sessionId: string | null }
+	| { readonly kind: "displaced"; readonly reason: string; readonly unpublished: string | null; readonly sessionId: string | null }
 	| { readonly kind: "unpublished"; readonly reason: string; readonly sessionId: string | null };
 
 export type UnpublishedLeftovers = { readonly ok: false; readonly error: string; readonly unpublished: true };
@@ -96,6 +84,7 @@ export type SeatHost = {
 	reclaim(agendaId: string): Promise<FolderReport>;
 	discardAgenda(agendaId: string): Promise<FolderReport>;
 	cancelAll(reason?: string, targetKey?: string): Promise<void>;
+	displace(targetKey: string, reason: string): void;
 	dispose(): Promise<void>;
 };
 
@@ -117,7 +106,6 @@ type OpenedSeat = {
 	readonly session: HarnessSession;
 	readonly preface: string;
 	readonly stopFailures: readonly string[];
-	close(): Promise<readonly string[]>;
 };
 
 function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
@@ -156,24 +144,6 @@ function formatMaxRuntimeReason(elapsedMs: number, limitMs: number): string {
 	return `Seat exceeded maximum wall-clock runtime (${elapsedSec}s >= ${limitSec}s)`;
 }
 
-function normalizeHeldResourceNames(resources: readonly string[] | undefined): readonly string[] {
-	if (resources === undefined || resources.length === 0) return [];
-	const names: string[] = [];
-	const seen = new Set<string>();
-	for (const raw of resources) {
-		const parsed = parseResourceSpec(raw);
-		const token = parsed.ok ? parsed.value.name : raw.trim();
-		if (token === "" || seen.has(token)) continue;
-		seen.add(token);
-		names.push(token);
-	}
-	return names;
-}
-
-function formatHeldResourcesEnv(resources: readonly string[] | undefined): string {
-	return normalizeHeldResourceNames(resources).join(",");
-}
-
 const COMMIT_SUBJECT_LIMIT = 72;
 
 function submitCommitMessage(summary: string): string {
@@ -187,6 +157,7 @@ type PublishActivity = { running: number; lastEndedAt: Millis };
 
 type LiveSeat = {
 	readonly targetKey: string;
+	displaced: boolean;
 	readonly abort: AbortController;
 	readonly done: Promise<void>;
 	readonly branch: SeatBranch | null;
@@ -214,9 +185,6 @@ export function createSeatHost(options: SeatHostOptions): SeatHost {
 	const live = new Map<string, LiveSeat>();
 	let mcpPromise: Promise<ConductorMcpServer> | null = null;
 	let disposed = false;
-
-	const keptConversation = (req: SeatLaunchRequest): SeatConversation | null =>
-		harnessOf(req.harness, harnesses).seatFolder === "kept" ? (req.priorConversation ?? null) : null;
 
 	const openSeat = async (
 		req: SeatLaunchRequest,
@@ -248,7 +216,7 @@ export function createSeatHost(options: SeatHostOptions): SeatHost {
 			);
 
 		const stopFailures: string[] = [];
-		const prior = keptConversation(req);
+		const prior = req.priorConversation ?? null;
 		const branch = branchOf(req.worktreeSpec);
 		const others = () => [...live].filter(([id]) => id !== seatId);
 		if (branch !== null && others().some(([, other]) => other.branch?.name === branch.name && other.branch.repo === branch.repo)) {
@@ -272,7 +240,7 @@ export function createSeatHost(options: SeatHostOptions): SeatHost {
 				const resumed = await openIn(workspace, prior.sessionId);
 				if (resumed.ok) {
 					const preface = `${describeContinuation(kept.value, own)}\n\n`;
-					return { ok: true, value: { workspace, session: resumed.value, preface, stopFailures, close: async () => [] } };
+					return { ok: true, value: { workspace, session: resumed.value, preface, stopFailures } };
 				}
 				if (resumed.error.kind === "failed") return { ok: false, error: resumed.error.error };
 				if (resumed.error.stopFailure !== null) stopFailures.push(resumed.error.stopFailure);
@@ -280,15 +248,14 @@ export function createSeatHost(options: SeatHostOptions): SeatHost {
 		}
 
 		if (own !== undefined) return refuse();
-		const prepared = await workspaces.prepare(req, seatId, strategy.seatFolder);
+		const prepared = await workspaces.prepare(req, seatId);
 		if (!prepared.ok) return { ok: false, error: [prepared.error, ...stopFailures].join("; ") };
 		const workspace = prepared.value;
 		const opened = await openIn(workspace, null);
 		if (!opened.ok) {
 			return { ok: false, error: [opened.error.error, ...(await workspace.discard()), ...stopFailures].join("; ") };
 		}
-		const close = async (): Promise<readonly string[]> => (strategy.seatFolder === "per_seat" ? workspace.discard() : []);
-		return { ok: true, value: { workspace, session: opened.value, preface: "", stopFailures, close } };
+		return { ok: true, value: { workspace, session: opened.value, preface: "", stopFailures } };
 	};
 
 	const watchedPrompt = async (
@@ -367,14 +334,12 @@ export function createSeatHost(options: SeatHostOptions): SeatHost {
 			let handoff: SeatHandoff | null = null;
 			let resolvedCheckouts: readonly string[] | null = null;
 			let branchCheckout: BranchCheckout | null = null;
-			let currentHeldResources: readonly string[] = req.heldResources ?? [];
 			let handoffTimer: ReturnType<typeof setTimeout> | null = null;
 			const handoffReady = Promise.withResolvers<void>();
 			const seatEnv = (): Readonly<Record<string, string>> => ({
 				...(req.env ?? {}),
 				TALLY_SEAT_ID: seatId,
 				TALLY_AGENDA_ROOT: req.agendaRootKey ?? req.agendaId,
-				TALLY_HELD_RESOURCES: formatHeldResourcesEnv(currentHeldResources),
 			});
 			let seatEnded = false;
 			let publishChain: Promise<unknown> = Promise.resolve();
@@ -472,62 +437,14 @@ export function createSeatHost(options: SeatHostOptions): SeatHost {
 						verified.value !== undefined && typeof verified.value !== "string" ? verified.value.resolvedIssues : input.issues;
 					const responseJson =
 						verified.value === undefined
-							? JSON.stringify({
-									ok: true,
-									accepted: "wait_upstream",
-									issues: resolvedIssues.map(refKey),
-									...(input.resources !== undefined ? { resources: input.resources } : {}),
-								})
+							? JSON.stringify({ ok: true, accepted: "wait_upstream", issues: resolvedIssues.map(refKey) })
 							: typeof verified.value === "string"
 								? verified.value
 								: verified.value.responseJson;
-					markHandoff({
-						kind: "wait_upstream",
-						issues: resolvedIssues,
-						reason: input.reason,
-						...(input.resources !== undefined ? { resources: input.resources } : {}),
-					});
+					markHandoff({ kind: "wait_upstream", issues: resolvedIssues, reason: input.reason });
 					return {
 						ok: true,
 						value: responseJson,
-					};
-				},
-				async acquireResource(input) {
-					if (handoff !== null) return { ok: false, error: "Seat has already handed off" };
-					if (req.onAcquireResource === undefined) {
-						return { ok: false, error: "tally_acquire_resource is not available for this seat" };
-					}
-					let decision = await req.onAcquireResource({ ...input, mayPause: req.worktreeSpec.kind !== "branch" });
-					if (decision.ok && decision.value.kind === "would_pause") {
-						const refused = await publishForTool("tally_acquire_resource");
-						if (refused !== null) return refused;
-						decision = await req.onAcquireResource({ ...input, mayPause: true });
-					}
-					if (!decision.ok) return decision;
-					if (decision.value.kind === "would_pause")
-						return { ok: false, error: "The resource request was not decided; call the tool again" };
-					if (decision.value.kind === "granted") {
-						currentHeldResources = decision.value.heldResources ?? [...new Set([...currentHeldResources, ...input.resources])];
-						return {
-							ok: true,
-							value: JSON.stringify({
-								ok: true,
-								status: "granted",
-								resources: input.resources,
-								heldResources: currentHeldResources,
-								message: decision.value.message,
-							}),
-						};
-					}
-					markHandoff({ kind: "acquire_resource_wait", resources: input.resources, reason: input.reason });
-					return {
-						ok: true,
-						value: JSON.stringify({
-							ok: true,
-							status: "paused_for_resource",
-							resources: input.resources,
-							message: decision.value.message,
-						}),
 					};
 				},
 				async requestEnvironment(input) {
@@ -556,13 +473,15 @@ export function createSeatHost(options: SeatHostOptions): SeatHost {
 			const abort = new AbortController();
 			const ended = Promise.withResolvers<void>();
 			const branch = branchOf(req.worktreeSpec);
-			live.set(seatId, {
+			const own: LiveSeat = {
 				targetKey: req.targetKey,
+				displaced: false,
 				abort,
 				done: ended.promise,
 				branch,
-				priorFolder: keptConversation(req)?.folder ?? null,
-			});
+				priorFolder: req.priorConversation?.folder ?? null,
+			};
+			live.set(seatId, own);
 			const opened = await openSeat(req, seatId, handlers, seatEnv).catch((error) => ({
 				ok: false as const,
 				error: error instanceof Error ? error.message : String(error),
@@ -572,7 +491,7 @@ export function createSeatHost(options: SeatHostOptions): SeatHost {
 				ended.resolve();
 				return opened;
 			}
-			const { workspace, session, preface, close } = opened.value;
+			const { workspace, session, preface } = opened.value;
 			const stopFailures = new Set(opened.value.stopFailures);
 			const stopSession = async (): Promise<void> => {
 				const stopped = await session
@@ -587,7 +506,6 @@ export function createSeatHost(options: SeatHostOptions): SeatHost {
 			}
 
 			const seatStartedAt = now();
-			const initialHeldNames = normalizeHeldResourceNames(currentHeldResources);
 			const seat: ActiveSeat = {
 				seatId,
 				targetKey: req.targetKey,
@@ -600,7 +518,6 @@ export function createSeatHost(options: SeatHostOptions): SeatHost {
 				pid: session.pid(),
 				revision: req.revision,
 				startedAt: seatStartedAt,
-				...(initialHeldNames.length > 0 ? { heldResources: initialHeldNames } : {}),
 			};
 			const supervise = async (): Promise<void> => {
 				let counts = ZERO_COUNTS;
@@ -693,12 +610,12 @@ export function createSeatHost(options: SeatHostOptions): SeatHost {
 					await stopSession();
 					let ended: SeatOutcome = outcome ?? { kind: "aborted", reason: "ended", sessionId: seat.sessionId };
 					const kept = await publish("none", seatCommitMessage);
-					if (kept === null) {
-						for (const failure of await close()) stopFailures.add(failure);
-					} else {
+					if (own.displaced && ended.kind === "aborted") {
+						const unpublished = kept === null ? null : describeBlocked(kept, ended.sessionId !== null);
+						ended = { kind: "displaced", reason: ended.reason, unpublished, sessionId: ended.sessionId };
+					} else if (kept !== null) {
 						const endedWith = ended.kind === "handed_off" ? ended.handoff.kind : ended.reason;
-						const continues = harnessOf(req.harness, harnesses).seatFolder === "kept" && ended.sessionId !== null;
-						const reason = `${describeBlocked(kept, continues)}. The seat ended with: ${endedWith}`;
+						const reason = `${describeBlocked(kept, ended.sessionId !== null)}. The seat ended with: ${endedWith}`;
 						ended = { kind: "unpublished", reason, sessionId: ended.sessionId };
 					}
 					live.delete(seatId);
@@ -722,6 +639,14 @@ export function createSeatHost(options: SeatHostOptions): SeatHost {
 			const entries = [...live.values()].filter((entry) => targetKey === undefined || entry.targetKey === targetKey);
 			for (const entry of entries) entry.abort.abort(reason);
 			await Promise.allSettled(entries.map((e) => e.done));
+		},
+
+		displace(targetKey, reason) {
+			for (const entry of live.values()) {
+				if (entry.targetKey !== targetKey || entry.abort.signal.aborted) continue;
+				entry.displaced = true;
+				entry.abort.abort(reason);
+			}
 		},
 
 		async dispose() {

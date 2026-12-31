@@ -3342,6 +3342,56 @@ describe("pool dependency cycle detection and read-only resource peek", () => {
 		}
 	});
 
+	test("a tree parked in transit restarts once its prerequisite closes, while a running tree is still repairing", async () => {
+		const dataDir = dir("resource-restart-after-external-wait");
+		const rig = createFakeDaemonRig(dataDir);
+		const testbed = ["testbed:acceptance"];
+		const closed = new Set<string>();
+		const tick = async () => {
+			const result = await reconcilePool({
+				dataDir,
+				isIssueClosed: async (ref) => closed.has(refKey(ref)),
+				spawn: rig.spawn,
+				pause: rig.pause,
+				checkClosedRoots: false,
+			});
+			if (!result.ok) throw new Error(result.error);
+		};
+		const merged = (num: number) => ({
+			[`acme/app#${num}`]: {
+				...newItem(`acme/app#${num}`, 100),
+				stage: { kind: "merged_to_transit" as const, mergeCommit: "abc1234", prNumber: 50 + num },
+			},
+		});
+		try {
+			await setPoolMaxParallel({ dataDir, maxParallel: 4 });
+			await enqueuePoolEntry({ dataDir, reference: "acme/app#1", resources: testbed });
+			await tick();
+			await saveAgendaState(
+				dataDir,
+				withTransit(makeState(1, { resources: testbed, items: merged(1) }), { kind: "waiting_ci", reasons: ["ci"] }, 200),
+			);
+			await enqueuePoolEntry({ dataDir, reference: "acme/app#2", resources: testbed, after: ["ext/repo#9"] });
+			await saveAgendaState(dataDir, {
+				...withTransit(
+					makeState(2, { resources: testbed, items: merged(2) }),
+					{ kind: "waiting_external_deps", waitingOn: ["ext/repo#9"], reason: "one outcome left" },
+					150,
+				),
+				status: "waiting_external_deps",
+				waitingOn: ["ext/repo#9"],
+			});
+			await tick();
+			expect(rig.spawned).toEqual(["acme/app#1"]);
+
+			closed.add("ext/repo#9");
+			await tick();
+			expect(rig.spawned).toEqual(["acme/app#1", "acme/app#2"]);
+		} finally {
+			await rig.cleanup();
+		}
+	});
+
 	test("a running tree that still has steps before acceptance does not keep a waiting tree from the free resource", async () => {
 		const dataDir = dir("no-early-resource-gate");
 		const rig = createFakeDaemonRig(dataDir);

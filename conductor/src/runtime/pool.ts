@@ -2286,10 +2286,11 @@ export async function reconcilePool(options: PoolReconcileOptions): Promise<Resu
 				}
 
 				const specs = parseEntryResources(entry);
+				const blockerOf = agendaState?.transit.stage.kind === "waiting_external_deps" ? resumeBlocker : effectiveHolder;
 				let resourceBlocker: { readonly spec: ResourceSpec; readonly holder: string } | null = null;
 				for (const spec of specs) {
 					if (!entryNeedsResourceNow(spec, entry, agendaState)) continue;
-					const holder = effectiveHolder(spec, entry.rootKey);
+					const holder = blockerOf(spec, entry.rootKey);
 					if (holder !== undefined) {
 						resourceBlocker = { spec, holder };
 						break;

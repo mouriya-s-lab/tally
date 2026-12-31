@@ -576,6 +576,12 @@ const DISPLACED_REASON = "前面插入了未完成的前置，前置完成后在
 
 const isBugRoot = ({ isTree, rootBody }: TallyGraph): boolean => !isTree && rootBody !== undefined && isBugText(rootBody);
 
+const withTransit = (s: AgendaState, transit: AgendaState["transit"], g: TallyGraph, at: number): AgendaState => {
+	const landedNow = transit.stage.kind === "done" && s.transit.stage.kind !== "done";
+	const next = { ...s, transit };
+	return landedNow && isBugRoot(g) ? announceLandedFix(next, at) : next;
+};
+
 function inTreeKeySet(g: TallyGraph): ReadonlySet<string> {
 	const keys = new Set<string>([g.rootKey]);
 	for (const n of g.nodes) keys.add(n.key);
@@ -2893,11 +2899,8 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 			}
 			next = { ...next, items: syncedItems };
 			if (loadedGraph.rootState === "CLOSED") {
-				next = {
-					...next,
-					graphErrors: [],
-					transit: reconcileTransit(next.transit, { kind: "closed" }, activePolicy, now()),
-				};
+				const closed = reconcileTransit(next.transit, { kind: "closed" }, activePolicy, now());
+				next = withTransit({ ...next, graphErrors: [] }, closed, loadedGraph, now());
 				waitingQueuePrs = [];
 				dirtyTransit = false;
 			} else if (isBootSync && unsettledItems(next).length === 0) {
@@ -3515,9 +3518,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 								if (nextTransit.stage.kind !== "waiting_merge_queue" && nextTransit.stage.kind !== "beginning_queue_transaction") {
 									queueAcquisitionStep = null;
 								}
-								const landedNow = nextTransit.stage.kind === "done" && s.transit.stage.kind !== "done";
-								s = { ...s, transit: nextTransit };
-								if (landedNow && isBugRoot(graph)) s = announceLandedFix(s, now());
+								s = withTransit(s, nextTransit, graph, now());
 								if (
 									breakReason !== null &&
 									(nextTransit.stage.kind === "blocked" || nextTransit.stage.kind === "releasing_queue_transaction")

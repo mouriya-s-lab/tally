@@ -13,7 +13,20 @@ import type { TallyContractPort } from "../src/ports/tally-contract.ts";
 import { runAgendaDaemon } from "../src/runtime/daemon.ts";
 import { enqueuePoolEntry, loadPoolState } from "../src/runtime/pool.ts";
 import { type AgendaEvent, agendaDir, agendaIdForRef, saveAgendaState } from "../src/runtime/store.ts";
-import { check, child, contract, issueData, node, parked, prSnap, ref, saveArranged, standaloneGraph, treeGraph } from "./fixtures.ts";
+import {
+	check,
+	child,
+	contract,
+	issueData,
+	node,
+	parked,
+	prSnap,
+	ref,
+	repo,
+	saveArranged,
+	standaloneGraph,
+	treeGraph,
+} from "./fixtures.ts";
 
 setDefaultTimeout(20_000);
 
@@ -417,12 +430,23 @@ describe("after a bug fix has landed", () => {
 	): Promise<{ readonly status: string; readonly notices: readonly string[]; readonly left: number }> => {
 		const notices: string[] = [];
 		let leads = 0;
+		let landed = false;
 		const result = await run(
 			name,
 			contract({
-				loadGraph: async () => ({ ...graph, rootBody: body }),
+				loadGraph: async () => ({
+					...graph,
+					rootBody: body,
+					rootState: landed ? "CLOSED" : "OPEN",
+					nodes: [node(7, { state: landed ? "CLOSED" : "OPEN" })],
+				}),
 				assessItem: async () => merged,
-				assessTransit: async () => ({ kind: "closed" }),
+				assessTransit: async () =>
+					landed ? { kind: "closed" } : { kind: "ready_to_land", treePrs: [{ repo, pr: ref(30) }], repos: [repo] },
+				landTree: async () => {
+					landed = true;
+					return { kind: "merged", landedPrs: [ref(30)] };
+				},
 				leaveTransitQueue: async () => {
 					expect(leads).toBe(notices.length);
 				},

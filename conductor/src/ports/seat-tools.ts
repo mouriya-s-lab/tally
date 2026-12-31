@@ -351,15 +351,7 @@ const ALL_DEFINITIONS: Readonly<Record<SeatToolName, SeatToolDefinition>> = {
 };
 
 const ROLE_TOOLS: Readonly<Record<SeatRole, readonly SeatToolName[]>> = {
-	lead: [
-		"tally_seat",
-		"tally_direct",
-		"tally_order",
-		"tally_file_issue",
-		"tally_file_upstream_issue",
-		"tally_share",
-		"tally_submit",
-	],
+	lead: ["tally_seat", "tally_direct", "tally_order", "tally_file_issue", "tally_file_upstream_issue", "tally_share", "tally_submit"],
 	deliver: [
 		"tally_seat",
 		"tally_open_pr",

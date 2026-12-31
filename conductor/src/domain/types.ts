@@ -262,11 +262,7 @@ export type ActiveSeat = {
 };
 
 export type AgendaEventKind =
-	| "dynamic_findings_warning"
-	| "repeated_repo_rework_warning"
-	| "seat_displaced"
-	| "evidence_outdated"
-	| "acceptance_circuit_broken";
+	"dynamic_findings_warning" | "repeated_repo_rework_warning" | "seat_displaced" | "evidence_outdated" | "acceptance_circuit_broken";
 
 export type AgendaStatus = "running" | "paused" | "completed" | "stopped" | "waiting_external_deps";
 

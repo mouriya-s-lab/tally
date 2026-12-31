@@ -377,12 +377,7 @@ export function recordWaits(state: AgendaState, added: readonly KnownWait[]): Ag
 	return { ...state, order: { ...state.order, waits: [...state.order.waits.filter((wait) => !keys.has(keyOf(wait))), ...added] } };
 }
 
-export function takeQueuedWaits(
-	state: AgendaState,
-	after: readonly string[],
-	changes: readonly QueuedChange[],
-	now: Millis,
-): AgendaState {
+export function takeQueuedWaits(state: AgendaState, after: readonly string[], changes: readonly QueuedChange[], now: Millis): AgendaState {
 	const taken = new Set(
 		state.order.waits
 			.filter(({ source, issue }) => source.kind === "queue" || (source.kind === "issue" && sameKey(issue, state.rootKey)))
@@ -390,9 +385,7 @@ export function takeQueuedWaits(
 	);
 	const queued = recordWaits(
 		state,
-		after
-			.filter((on) => !taken.has(lower(on)))
-			.map((on) => ({ issue: state.rootKey, on, root: on, source: { kind: "queue" }, at: now })),
+		after.filter((on) => !taken.has(lower(on))).map((on) => ({ issue: state.rootKey, on, root: on, source: { kind: "queue" }, at: now })),
 	);
 	return changes.reduce(takeQueuedChange, queued);
 }

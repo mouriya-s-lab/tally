@@ -144,4 +144,3 @@ export function describeNotices(rootKey: string, notices: readonly LeadNotice[],
 		.map((notice) => `- [${notice.id}] ${new Date(notice.at).toISOString()} ${describeNotice(rootKey, notice, reports)}`)
 		.join("\n");
 }
-

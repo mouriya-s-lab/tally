@@ -26,12 +26,7 @@ import { describeReport, describeUnpublished, discardAgendaFolders, reclaimAgend
 import { createSeatHost } from "../ports/seat-host.ts";
 import { createLiveTallyContractPort, type TallyContractPort } from "../ports/tally-contract.ts";
 import { createWorktreeManager } from "../ports/worktrees.ts";
-import {
-	applyWorkspaceConfigToLaunch,
-	expandPath,
-	loadConductorConfig,
-	loadWorkspaceConductorConfig,
-} from "./config.ts";
+import { applyWorkspaceConfigToLaunch, expandPath, loadConductorConfig, loadWorkspaceConductorConfig } from "./config.ts";
 import { runAgendaDaemon } from "./daemon.ts";
 import {
 	formatConductorStatsText,
@@ -114,16 +109,7 @@ function parseArgs(argv: readonly string[]): ParsedArgs {
 		"--repo",
 	]);
 	const repeatable = new Set(["--after"]);
-	const bools = new Set([
-		"--once",
-		"--json",
-		"--all",
-		"--force",
-		"--auto-replay-evidence",
-		"--no-auto-replay-evidence",
-		"--help",
-		"-h",
-	]);
+	const bools = new Set(["--once", "--json", "--all", "--force", "--auto-replay-evidence", "--no-auto-replay-evidence", "--help", "-h"]);
 	const out: ParsedArgs = { positional: [], values: new Map(), multi: new Map(), env: {}, bools: new Set() };
 	for (let i = 0; i < argv.length; i += 1) {
 		const arg = argv[i]!;

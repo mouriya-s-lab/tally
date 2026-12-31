@@ -128,12 +128,7 @@ import type {
 import { type DirectInput, type OrderInput, seatToolDefinitions } from "../ports/seat-tools.ts";
 import type { TallyContractPort } from "../ports/tally-contract.ts";
 import { type BranchCheckout, type PreparedWorktree, repoLower, type WorktreeManager, type WorktreeSpec } from "../ports/worktrees.ts";
-import {
-	applyWorkspaceConfigToLaunch,
-	expandPath,
-	loadWorkspaceConductorConfig,
-	type WorkspaceConductorConfig,
-} from "./config.ts";
+import { applyWorkspaceConfigToLaunch, expandPath, loadWorkspaceConductorConfig, type WorkspaceConductorConfig } from "./config.ts";
 import { type AgendaHistoryOutcome, recordAgendaHistory } from "./history.ts";
 import {
 	describeNotices,
@@ -1317,13 +1312,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 				liveEnv?: Readonly<Record<string, string>>,
 			): Promise<Result<string, string>> => {
 				const env: Readonly<Record<string, string>> =
-					liveEnv !== undefined
-						? { ...baseEnv, ...liveEnv }
-						: {
-								...baseEnv,
-								TALLY_AGENDA_ROOT: rootKey,
-								TALLY_HELD_RESOURCES: [...currentlyHeldResourceNames].join(","),
-							};
+					liveEnv !== undefined ? { ...baseEnv, ...liveEnv } : { ...baseEnv, TALLY_AGENDA_ROOT: rootKey };
 				try {
 					const code = await contract.recordRunEvidence({
 						issue,
@@ -1410,11 +1399,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 
 		const fileUpstreamIssueFor =
 			(seatTargetKey: string, role: SeatRole, seatRepo: Repo, g: TallyGraph) =>
-			async (input: {
-				readonly repo: Repo;
-				readonly title: string;
-				readonly body: string;
-			}): Promise<Result<string, string>> => {
+			async (input: { readonly repo: Repo; readonly title: string; readonly body: string }): Promise<Result<string, string>> => {
 				const currentGraph = graph ?? g;
 				const plannedRepos = currentGraph.plannedRepos;
 				if (sameRepo(input.repo, seatRepo)) {
@@ -1669,10 +1654,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 
 		const waitUpstreamFor =
 			(targetKey: string, g: TallyGraph) =>
-			async (input: {
-				readonly issues: readonly Ref[];
-				readonly reason: string;
-			}): Promise<Result<WaitUpstreamCallbackResult, string>> => {
+			async (input: { readonly issues: readonly Ref[]; readonly reason: string }): Promise<Result<WaitUpstreamCallbackResult, string>> => {
 				const admitted = await admitUpstream(g)({ waiter: waitingIssue(state, targetKey), issues: input.issues });
 				if (!admitted.ok) return admitted;
 				const roots = new Map(admitted.value.map((item) => [item.resolvedKey.toLowerCase(), item.resolvedRef]));
@@ -1796,6 +1778,13 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 				}
 				const drop: WaitPair[] = [];
 				for (const entry of input.drop) {
+					const key = refKey(entry.issue);
+					const tree = treeKeys.has(key.toLowerCase()) ? null : await otherTreeOf(entry.issue);
+					if (tree !== null && !tree.ok) return tree;
+					const other = tree === null ? null : tree.value;
+					const waiting = other === null ? current : snapshot.stateFor(other.rootKey);
+					const known =
+						waiting === null ? [] : waitsOf(other === null ? waiting : takeQueuedWaits(waiting, other.after, other.changes, at));
 					for (const on of entry.waitsFor.map(refKey)) {
 						if (other !== null && waiting === null && other.after.some((after) => sameKey(after, on)) && sameKey(key, other.rootKey)) {
 							queueChange(other.rootKey, { kind: "drop", issue: key, on });
@@ -2690,11 +2679,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 			},
 		});
 
-		const dispatch = async (
-			g: TallyGraph,
-			effect: ConductorEffect,
-			activePolicy: ConductorPolicy,
-		): Promise<void> => {
+		const dispatch = async (g: TallyGraph, effect: ConductorEffect, activePolicy: ConductorPolicy): Promise<void> => {
 			if (stopMode !== "none") return;
 			inflight.set(effect.targetKey, effect.kind);
 			if (effect.kind !== "launch_seat") {
@@ -2747,14 +2732,9 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 			const failed = (error: string): void =>
 				notLaunched({ kind: "launch_failed", targetKey: effect.targetKey, role: effect.role, mark: effect.mark, error });
 			const takeover = effect.takeover === true;
-			const built = await buildLaunchRequest(
-				g,
-				effect.targetKey,
-				effect.role,
-				effect.revision,
-				effect.reason,
-				takeover,
-			).catch((error): Result<SeatLaunchRequest, string> => ({ ok: false, error: message(error) }));
+			const built = await buildLaunchRequest(g, effect.targetKey, effect.role, effect.revision, effect.reason, takeover).catch(
+				(error): Result<SeatLaunchRequest, string> => ({ ok: false, error: message(error) }),
+			);
 			if (!built.ok) {
 				await emit("seat_launch_failed", built.error, effect.targetKey, { role: effect.role });
 				failed(built.error);

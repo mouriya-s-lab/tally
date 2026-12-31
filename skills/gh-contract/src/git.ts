@@ -115,6 +115,6 @@ export async function pushWithLease(path: string, headRef: string, expected: str
   await runOk(["git", "-C", path, "push", `--force-with-lease=refs/heads/${headRef}:${expected}`, "origin", `HEAD:refs/heads/${headRef}`]);
 }
 
-export async function cloneRepo(repo: Repo, dir: string): Promise<void> {
-  await runOk(["gh", "repo", "clone", `${repo.owner}/${repo.name}`, dir, "--", "--no-tags"]);
+export async function cloneRepo(repo: Repo, dir: string, flags: readonly string[] = []): Promise<void> {
+  await runOk(["gh", "repo", "clone", `${repo.owner}/${repo.name}`, dir, "--", "--no-tags", ...flags]);
 }

@@ -6,7 +6,6 @@ import { latestPack, type PackHead, packComplete } from "./evidence/render.ts";
 import { evidenceReview, evidenceReviewProblem, gateEntries, latestValid, verdictText } from "./gate.ts";
 import {
   branchHead,
-  compareDiff,
   getIssue,
   getPr,
   hasGhcLabel,
@@ -24,7 +23,7 @@ import { formatDiagnostic, isDynamicFindingChild, plannedReposOfTree } from "./l
 import { parseDoc } from "./markdown.ts";
 import { type Diagnostic, err } from "./model.ts";
 import { type CommandStatus, type JsonEnvelope, writeJson } from "./output.ts";
-import { type PatchId, type PatchIds, patchIdsOfDiff, prPatchIds } from "./patch.ts";
+import { compareDiff, type PatchId, type PatchIds, patchIdsOfDiff, prPatchIds } from "./patch.ts";
 import { checkBody, checkIdentity, checkNoCode, checkPlacement, checkTreePr } from "./pr.ts";
 import { UsageError } from "./proc.ts";
 import { type Ref, type Repo, refKey, repoKey, sameRef, sameRepo, treeBranch } from "./ref.ts";

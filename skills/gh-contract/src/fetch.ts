@@ -8,6 +8,7 @@ import { type Checkout, checkoutAt, checkoutDetached, cloneRepo, fetchRefs, head
 import { type Comment, getIssue, getPr, hasGhcLabel, type IssueData, objectKind, type PrData } from "./github.ts";
 import { type Harness, type IssueMeta, parseIssue, parseMeta, type SceneBundle, type SessionRef } from "./issue.ts";
 import { arr, bool, field, obj, str } from "./json.ts";
+import { prDiff } from "./patch.ts";
 import { EnvError, graphql, run, UsageError } from "./proc.ts";
 import { type Ref, refKey, type Repo, repoKey, sameRepo } from "./ref.ts";
 import { type Claim, claimRoot, readClaim } from "./claim.ts";
@@ -431,7 +432,7 @@ export async function fetchWithReport(ref: Ref, outDir: string | null, checkoutP
     core = pr;
     ghcManaged = hasGhcLabel(pr.labels);
     extras = await prExtras(ref);
-    const diffRes = await run(["gh", "pr", "diff", String(ref.number), "--repo", repoKey(ref.repo), "--color", "never"]);
+    const diffRes = await prDiff(ref);
     if (diffRes.code === 0) {
       diffFile = join(dir, "diff.patch");
       await Bun.write(diffFile, diffRes.stdout);

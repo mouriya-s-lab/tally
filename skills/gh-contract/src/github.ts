@@ -512,8 +512,15 @@ export async function branchHead(repo: Repo, branch: string): Promise<string | n
   throw new EnvError(`branch ${branch}: ${detail}`);
 }
 
-export async function compareDiff(repo: Repo, base: string, head: string): Promise<string> {
-  return runOk(["gh", "api", `repos/${repoKey(repo)}/compare/${base}...${head}`, "-H", "Accept: application/vnd.github.diff"]);
+export async function prCommitRange(ref: Ref): Promise<{ readonly base: string; readonly head: string }> {
+  const pr = node(
+    await graphql(
+      `query($o:String!,$n:String!,$num:Int!){repository(owner:$o,name:$n){pullRequest(number:$num){baseRefOid headRefOid}}}`,
+      { o: ref.repo.owner, n: ref.repo.name, num: ref.number },
+    ),
+    "pullRequest",
+  );
+  return { base: str(field(pr, "baseRefOid"), "baseRefOid"), head: str(field(pr, "headRefOid"), "headRefOid") };
 }
 
 export async function compareCommitSubjects(repo: Repo, head: string): Promise<readonly string[]> {

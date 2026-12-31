@@ -20,12 +20,12 @@ const git = (dir: string, ...args: string[]): Promise<string> =>
 const rev = async (dir: string, r = "HEAD"): Promise<string> => (await git(dir, "rev-parse", r)).trim();
 const page = (nodes: readonly unknown[]) => ({ pageInfo: { hasNextPage: false, endCursor: null }, nodes });
 
-function fakeGh(name: string, data: unknown, opts: { readonly diffOutput?: string; readonly diffExit?: number } = {}): string {
+function fakeGh(name: string, data: unknown, opts: { readonly diffOutput?: string; readonly diffExit?: number; readonly diffError?: string } = {}): string {
   const bin = join(root, name);
   mkdirSync(bin, { recursive: true });
   const diffBranch =
     opts.diffExit !== undefined && opts.diffExit !== 0
-      ? `if [ "$1" = pr ] && [ "$2" = diff ]; then echo "diff failed" >&2; exit ${opts.diffExit}; fi`
+      ? `if [ "$1" = pr ] && [ "$2" = diff ]; then echo "${opts.diffError ?? "diff failed"}" >&2; exit ${opts.diffExit}; fi`
       : [
           `if [ "$1" = pr ] && [ "$2" = diff ]; then`,
           "cat <<'DIFF_EOF'",
@@ -251,6 +251,52 @@ describe("ghc fetch --checkout", () => {
     expect(typeof diffFile).toBe("string");
     expect(readFileSync(diffFile as string, "utf8")).toContain("+feature");
     expect(await snapshot(dir)).toEqual(before);
+  });
+
+  test("PR fetch computes the diff from a clone when GitHub refuses to render it for its size", () => {
+    const pullRequest = {
+      id: "PR_7",
+      title: "feature",
+      state: "OPEN",
+      isDraft: false,
+      body: "feature",
+      url: "https://github.com/acme/app/pull/7",
+      headRefOid: prHead,
+      headRefName: "feature",
+      baseRefName: "main",
+      baseRefOid: Bun.spawnSync(["git", "-C", upstream, "rev-parse", "main"]).stdout.toString().trim(),
+      mergeable: "MERGEABLE",
+      isMergeQueueEnabled: false,
+      isInMergeQueue: false,
+      mergeQueueEntry: null,
+      autoMergeRequest: null,
+      headRepository: { name: "app", owner: { login: "acme" } },
+      repository: { defaultBranchRef: { name: "main" } },
+      author: { login: "t" },
+      labels: page([]),
+      assignees: page([]),
+      reviewRequests: page([]),
+      commits: page([{ commit: { oid: prHead, tree: { oid: "0".repeat(40) }, statusCheckRollup: null } }]),
+      closingIssuesReferences: page([]),
+      files: page([{ path: "feature.txt" }]),
+      comments: page([]),
+      reviews: page([]),
+      reviewThreads: page([]),
+      timelineItems: page([]),
+    };
+    const bin = fakeGh(
+      "gh-pr-diff-too-large",
+      { repository: { issueOrPullRequest: { __typename: "PullRequest" }, pullRequest } },
+      { diffExit: 1, diffError: "HTTP 406: Sorry, the diff exceeded the maximum number of lines (20000) PullRequest.diff too_large" },
+    );
+
+    const r = ghcFetch(bin, root, "acme/app#7", "--json");
+    expect(r.code).toBe(0);
+    const data = obj(field(obj(JSON.parse(r.stdout), "fetch --json"), "data"), "data");
+    expect(field(data, "notes")).toEqual([]);
+    const patch = readFileSync(field(data, "diffFile") as string, "utf8");
+    expect(patch).toContain("+++ b/feature.txt");
+    expect(patch).not.toContain("base.txt");
   });
 
   test("PR fetch saves diff.patch and gracefully records a note when gh pr diff fails", () => {

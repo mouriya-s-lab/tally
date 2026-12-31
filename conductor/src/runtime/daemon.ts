@@ -3518,6 +3518,15 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 								if (nextTransit.stage.kind !== "waiting_merge_queue" && nextTransit.stage.kind !== "beginning_queue_transaction") {
 									queueAcquisitionStep = null;
 								}
+								if (
+									s.transit.stage.kind === "waiting_merge_queue" &&
+									nextTransit.stage.kind !== "waiting_merge_queue" &&
+									nextTransit.stage.kind !== "done"
+								) {
+									graphUnverified = true;
+									reloadGraphNextTick = true;
+									triggerWake();
+								}
 								s = withTransit(s, nextTransit, graph, now());
 								if (
 									breakReason !== null &&

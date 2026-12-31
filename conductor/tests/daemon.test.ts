@@ -5165,11 +5165,11 @@ describe("issue DAG displacement and cross-tree order", () => {
 		60_000,
 	);
 
-	test("an acceptance seat is ended when a conflicting PR gets ahead, waits, and goes on in the same conversation", async () => {
+	test("an acceptance seat is ended when a conflicting PR gets ahead, waits, and goes on in the same conversation with the amended issue", async () => {
 		const r = rig("verification-paused", "submit");
 		r.pushBranch("tree/acme-app-1", "transit.txt");
-		const acceptance = child(4, { kind: "integration", composed: [ref(2)] });
-		const tree = treeGraph([child(2)], acceptance);
+		const acceptance = child(4, { kind: "integration", composed: [ref(2)], body: "结果 1：修订前的正文" });
+		let tree = treeGraph([child(2)], acceptance);
 		const target = `transit:${tree.rootKey}`;
 		const again = Promise.withResolvers<void>();
 		const events: AgendaEvent[] = [];
@@ -5187,6 +5187,7 @@ describe("issue DAG displacement and cross-tree order", () => {
 			},
 			onDisplace: () => {
 				setTimeout(() => {
+					tree = treeGraph([child(2)], { ...acceptance, body: "结果 1：修订后的正文" });
 					ahead = [];
 				}, 60);
 			},
@@ -5221,6 +5222,10 @@ describe("issue DAG displacement and cross-tree order", () => {
 		const acceptances = host.launched.filter((entry) => entry.req.role === "acceptance");
 		expect(acceptances).toHaveLength(2);
 		expect(acceptances[1]?.req.priorConversation?.sessionId).toBe(acceptances[0]?.seat.sessionId ?? "");
+		const briefs = await Promise.all(acceptances.map((entry) => entry.req.brief("/seat", {})));
+		expect(briefs[0]).toContain("修订前的正文");
+		expect(briefs[1]).toContain("修订后的正文");
+		expect(briefs[1]).not.toContain("修订前的正文");
 	}, 60_000);
 
 	test("a displacement requested while the launch is still in progress takes effect right after the launch", async () => {

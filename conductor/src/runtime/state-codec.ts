@@ -241,7 +241,7 @@ function transitStage(v: unknown, path: string): TransitStage {
 		case "landing":
 			return { kind, treePrs: strings(r.treePrs, `${path}.treePrs`) };
 		case "waiting_merge_queue":
-			return { kind, prs: strings(r.prs, `${path}.prs`) };
+			return { kind, prs: strings(r.prs, `${path}.prs`), ...(r.submitted === true ? { submitted: true as const } : {}) };
 		case "waiting_external_deps":
 			return {
 				kind,
@@ -466,7 +466,8 @@ function order(v: unknown, path: string): OrderRecord {
 
 function orderFromStages(state: Raw): OrderRecord {
 	const items = Object.values(keyed(state.items, "state.items", item));
-	const { key: transitKey, stage: transitNow } = transit(state.transit, "state.transit");
+	const { stage: transitNow } = transit(state.transit, "state.transit");
+	const rootKey = str(state.rootKey, "state.rootKey");
 	const at = int(state.updatedAt, "state.updatedAt");
 	const waitOf = (issue: string, on: string, step: WaitStep): KnownWait => ({ issue, on, root: on, step, source: { kind: "queue" }, at });
 	const held = items.flatMap(({ key, stage }) =>
@@ -477,7 +478,7 @@ function orderFromStages(state: Raw): OrderRecord {
 		...(transitNow.kind === "waiting_external_deps" ? transitNow.waitingOn : []),
 		...(state.waitingOn === undefined ? [] : strings(state.waitingOn, "state.waitingOn")),
 	].filter((on) => !seen.has(on));
-	return { ...EMPTY_ORDER, waits: [...held, ...[...new Set(rest)].map((on) => waitOf(transitKey, on, "evidence"))] };
+	return { ...EMPTY_ORDER, waits: [...held, ...[...new Set(rest)].map((on) => waitOf(rootKey, on, "evidence"))] };
 }
 
 function claimWait(v: unknown, path: string): ClaimWait {

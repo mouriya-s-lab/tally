@@ -1343,11 +1343,7 @@ for (;;) {
 		]);
 	});
 
-	test.each([
-		["one item has no prerequisite", [], undefined],
-		["one item's only prerequisite is closed", [makeRef(51, "ext", "repo")], undefined],
-		["every item still waits", [makeRef(50, "ext", "repo")], ["ext/repo#50", "ext/repo#52"]],
-	] as const)("a tree is not held back by the prerequisites of its other items when %s", async (_name, firstDeps, expected) => {
+	test("the prerequisites of single items are warned about and never queued for the whole tree", async () => {
 		const node = (num: number, dependsOn: readonly Ref[]): TallyGraph["nodes"][number] => ({
 			ref: makeRef(num),
 			key: `acme/app#${num}`,
@@ -1373,18 +1369,22 @@ for (;;) {
 			transitBranch: "tree/acme-app-10",
 			repos: [{ owner: "acme", name: "app" }],
 			plannedRepos: [{ owner: "acme", name: "app" }],
-			nodes: [node(11, firstDeps), node(12, [makeRef(11), makeRef(52, "ext", "repo")])],
+			nodes: [node(11, [makeRef(50, "ext", "repo")]), node(12, [makeRef(11), makeRef(52, "ext", "repo")])],
 			integrationNode: null,
 			lintErrors: [],
 		};
 		const added = await preflightQueueAdd({
-			dataDir: dir(`preflight-startable-${firstDeps[0]?.number ?? "none"}`),
+			dataDir: dir("preflight-item-prerequisites"),
 			reference: "acme/app#10",
 			cliLaunch: EMPTY_LAUNCH,
-			deps: { loadGraph: async () => graph, getIssueState: async (r) => (r.number === 51 ? "CLOSED" : "OPEN") },
+			deps: { loadGraph: async () => graph, getIssueState: async () => "OPEN" },
 		});
 		if (!added.ok) throw new Error(added.error);
-		expect(added.value.after).toEqual(expected as string[] | undefined);
+		expect(added.value.after).toBeUndefined();
+		expect(added.value.warnings).toEqual([
+			"WARN: external prerequisite ext/repo#50 is OPEN and not queued in pool",
+			"WARN: external prerequisite ext/repo#52 is OPEN and not queued in pool",
+		]);
 	});
 
 	test("a waiting tree starts again as soon as one item's prerequisites are closed, and keeps the other waits", async () => {
@@ -2841,6 +2841,170 @@ describe("pool dependency cycle detection and read-only resource peek", () => {
 			await leave(1);
 			await removePoolEntry({ dataDir, reference: "acme/app#1" });
 			expect((await tick()).get("acme/app#2")?.status).toBe("running");
+		} finally {
+			await rig.cleanup();
+		}
+	});
+
+	test.each(["lab:transit", "lab"])(
+		"a tree that starts only to tell its lead of a prerequisite takes no turn for %s and holds nobody up",
+		async (resource) => {
+			const dataDir = dir(`notice-needs-no-resource-${resource.replace(":", "-")}`);
+			const rig = createFakeDaemonRig(dataDir);
+			const tick = async () => {
+				const result = await reconcilePool({
+					dataDir,
+					isIssueClosed: async () => false,
+					spawn: rig.spawn,
+					pause: rig.pause,
+					checkClosedRoots: false,
+				});
+				if (!result.ok) throw new Error(result.error);
+				return new Map(result.value.state.entries.map((e) => [e.rootKey, e]));
+			};
+			const merged = (num: number) => ({
+				[`acme/app#${num}`]: {
+					...newItem(`acme/app#${num}`, 100),
+					stage: { kind: "merged_to_transit" as const, mergeCommit: "abc1234", prNumber: 55 },
+				},
+			});
+			try {
+				await setPoolMaxParallel({ dataDir, maxParallel: 4 });
+				for (const num of [1, 2, 3]) await enqueuePoolEntry({ dataDir, reference: `acme/app#${num}`, resources: [resource] });
+				const using = withTransit(
+					makeState(1, { resources: [resource], items: merged(1) }),
+					{ kind: "waiting_ci", reasons: ["test"] },
+					150,
+				);
+				await saveAgendaState(dataDir, {
+					...pauseAgenda({ ...using, transit: { ...using.transit, heldResources: ["lab"] } }, 150),
+					pausedForResource: resource,
+				});
+				await saveAgendaState(dataDir, { ...pauseAgenda(makeState(3, { resources: [resource] }), 300), pausedForResource: resource });
+				const waits = parked(makeState(2, { resources: [resource], items: merged(2) }), ["ext/repo#1"], 200);
+				await saveAgendaState(dataDir, { ...waits, order: { ...waits.order, told: {} } });
+
+				const first = await tick();
+				expect([...rig.spawned].sort()).toEqual(["acme/app#1", "acme/app#2"]);
+				expect(first.get("acme/app#3")).toMatchObject({ status: "paused_for_resource", overtaken: 0 });
+
+				await rig.completeAndPurge(1);
+				const second = await tick();
+				expect(rig.paused).toEqual([]);
+				expect(second.get("acme/app#2")?.status).toBe("running");
+				expect(second.get("acme/app#3")?.status).toBe("running");
+			} finally {
+				await rig.cleanup();
+			}
+		},
+	);
+
+	test("a prerequisite that has closed neither closes a ring nor starts the trees on it again", async () => {
+		const dataDir = dir("closed-prerequisite-ring");
+		const rig = createFakeDaemonRig(dataDir);
+		const checked: string[] = [];
+		try {
+			await setPoolMaxParallel({ dataDir, maxParallel: 4 });
+			await parkOn(dataDir, 2, ["acme/app#11", "ext/repo#9"]);
+			await enqueuePoolEntry({ dataDir, reference: "acme/app#1" });
+			const waits = parked(
+				makeState(1, {
+					items: {
+						"acme/app#11": { ...newItem("acme/app#11", 100), stage: { kind: "done" } },
+						"acme/app#12": newItem("acme/app#12", 100),
+					},
+				}),
+				["acme/app#2"],
+				100,
+				"acme/app#12",
+			);
+			await saveAgendaState(dataDir, {
+				...waits,
+				order: { ...waits.order, told: Object.fromEntries(Object.keys(waits.order.told).map((key) => [key, "attended"])) },
+			});
+
+			const result = await reconcilePool({
+				dataDir,
+				isIssueClosed: async (r) => {
+					checked.push(refKey(r));
+					return refKey(r) === "acme/app#11";
+				},
+				spawn: rig.spawn,
+				pause: rig.pause,
+				checkClosedRoots: false,
+			});
+			if (!result.ok) throw new Error(result.error);
+			expect(result.value.actions).toEqual([]);
+			expect(result.value.state.entries.map((e) => e.status)).toEqual(["waiting_external_deps", "waiting_external_deps"]);
+			expect([...checked].sort()).toEqual(["acme/app#11", "ext/repo#9"]);
+		} finally {
+			await rig.cleanup();
+		}
+	});
+
+	test("a prerequisite that has closed gives the tree it belonged to no priority", async () => {
+		const dataDir = dir("closed-prerequisite-rank");
+		const rig = createFakeDaemonRig(dataDir);
+		try {
+			await setPoolMaxParallel({ dataDir, maxParallel: 1 });
+			await enqueuePoolEntry({ dataDir, reference: "acme/app#5", now: () => 1 });
+			await enqueuePoolEntry({ dataDir, reference: "acme/app#1", now: () => 2 });
+			await saveAgendaState(
+				dataDir,
+				makeState(1, {
+					items: {
+						"acme/app#11": { ...newItem("acme/app#11", 100), stage: { kind: "done" } },
+						"acme/app#12": newItem("acme/app#12", 100),
+					},
+				}),
+			);
+			await parkOn(dataDir, 2, ["acme/app#11", "ext/repo#9"]);
+			const result = await reconcilePool({
+				dataDir,
+				isIssueClosed: async (r) => refKey(r) === "acme/app#11",
+				spawn: rig.spawn,
+				pause: rig.pause,
+				checkClosedRoots: false,
+			});
+			if (!result.ok) throw new Error(result.error);
+			expect(rig.spawned).toEqual(["acme/app#5"]);
+		} finally {
+			await rig.cleanup();
+		}
+	});
+
+	test("a parked tree with an undelivered notice waits for the next round of its lead and then starts with it", async () => {
+		const dataDir = dir("notice-after-backoff");
+		const rig = createFakeDaemonRig(dataDir);
+		const tick = async (at: number) => {
+			const result = await reconcilePool({
+				dataDir,
+				isIssueClosed: async () => false,
+				spawn: rig.spawn,
+				pause: rig.pause,
+				checkClosedRoots: false,
+				now: () => at,
+			});
+			if (!result.ok) throw new Error(result.error);
+		};
+		try {
+			await setPoolMaxParallel({ dataDir, maxParallel: 1 });
+			await enqueuePoolEntry({ dataDir, reference: "acme/app#1" });
+			const waits = parked(makeState(1), ["ext/repo#1"], 100);
+			const notices = [
+				{ id: "n1", at: 100, kind: "must_wait" as const, waits: [{ issue: "acme/app#1", on: "ext/repo#1", step: "implement" as const }] },
+			];
+			await saveAgendaState(dataDir, {
+				...waits,
+				order: { ...waits.order, notices },
+				lead: { ...waits.lead, rounds: 2, retryAt: 1_000 },
+			});
+			await tick(500);
+			expect(rig.spawned).toEqual([]);
+			await tick(1_000);
+			expect(rig.spawned).toEqual(["acme/app#1"]);
+			const started = await loadAgendaState(dataDir, agendaIdForRef(makeRef(1)));
+			expect(started.ok && started.value?.order.notices).toEqual(notices);
 		} finally {
 			await rig.cleanup();
 		}

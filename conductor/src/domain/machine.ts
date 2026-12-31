@@ -8,7 +8,7 @@ import {
 	type TransitAssessment,
 } from "../../../skills/gh-contract/src/contract/index.ts";
 import { harnessOf } from "../harness/index.ts";
-import { currentStep, dropNotices, EMPTY_ORDER, inSequence, isSettled, recordWaits, reopenWaits } from "./order.ts";
+import { currentStep, dropNotices, EMPTY_ORDER, inSequence, isParked, isSettled, recordWaits, reopenWaits, waitingIssue } from "./order.ts";
 import { parseResourceSpec } from "./resources.ts";
 import { addStuck, clearStuck, leadTakesOver, STUCK_BEFORE_TAKEOVER, stepOf, stuckCount, takeoverFailed } from "./takeover.ts";
 import {
@@ -555,6 +555,10 @@ function completedTransitSteps(kind: TransitAssessment["kind"]): readonly SeatRo
 	return CI_PASSED.includes(kind) ? ["conflict_fix", "ci_fix"] : [];
 }
 
+function isCommitted({ mode, state }: Extract<TransitAssessment, { readonly kind: "waiting_merge_queue" }>["prs"][number]): boolean {
+	return mode === "native" || state === "ready" || state === "processing";
+}
+
 export function reconcileTransit(
 	rec: TransitRecord,
 	assessment: TransitAssessment,
@@ -622,7 +626,11 @@ export function reconcileTransit(
 			next = { kind: "waiting_ci", reasons: assessment.reasons };
 			break;
 		case "waiting_merge_queue":
-			next = { kind: "waiting_merge_queue", prs: assessment.prs.map((p) => `${refKey(p.pr)} (${p.mode}:${p.state})`) };
+			next = {
+				kind: "waiting_merge_queue",
+				prs: assessment.prs.map((p) => `${refKey(p.pr)} (${p.mode}:${p.state})`),
+				...(assessment.prs.some(isCommitted) ? { submitted: true as const } : {}),
+			};
 			break;
 		case "ci_failed":
 			if (assessment.head !== lastFailedHead) {
@@ -955,7 +963,7 @@ function applySeatResult(state: AgendaState, result: Extract<EffectResult, { rea
 			const nextBase = recordWaits(
 				base,
 				(seat.filedUpstream ?? []).map((on) => ({
-					issue: state.transit.key,
+					issue: state.rootKey,
 					on,
 					root: on,
 					step: "evidence",
@@ -979,6 +987,7 @@ function applySeatResult(state: AgendaState, result: Extract<EffectResult, { rea
 		case "waiting_external_deps": {
 			const waitingOn = [...new Set(seat.waitingOn)];
 			const step = currentStep(base, result.targetKey);
+			const issue = waitingIssue(base, result.targetKey);
 			const stage = { kind: "waiting_external_deps" as const, waitingOn, reason: seat.reason, step };
 			const source = { kind: "seat", role: result.role, reason: seat.reason } as const;
 			return updateTarget(
@@ -986,9 +995,9 @@ function applySeatResult(state: AgendaState, result: Extract<EffectResult, { rea
 					...recordWaits(
 						reopenWaits(
 							base,
-							waitingOn.map((on) => ({ issue: result.targetKey, on })),
+							waitingOn.map((on) => ({ issue, on })),
 						),
-						waitingOn.map((on) => ({ issue: result.targetKey, on, root: on, step, source, at: now })),
+						waitingOn.map((on) => ({ issue, on, root: on, step, source, at: now })),
 					),
 					activeSeats: withoutActiveSeat(base.activeSeats, result.seatId),
 				},
@@ -1355,6 +1364,16 @@ export function planEffects(
 	return effects;
 }
 
+function awaitsLeadRound(state: AgendaState, inflight: InflightEffects): boolean {
+	return (
+		state.lead.retryAt !== null &&
+		isParked(state) &&
+		inflight.size === 0 &&
+		Object.keys(state.activeSeats).length === 0 &&
+		openProblems(state).every(({ targetKey }) => targetKey === orderKey(state.rootKey))
+	);
+}
+
 export function deriveAgendaStatus(
 	state: AgendaState,
 	graph: TallyGraph,
@@ -1362,6 +1381,7 @@ export function deriveAgendaStatus(
 	inflight: InflightEffects,
 ): AgendaStatus | "idle" {
 	if (state.status === "stopped" || state.status === "paused") return state.status;
+	if (awaitsLeadRound(state, inflight)) return "waiting_external_deps";
 	if (openProblems(state).length > 0) return "running";
 	if (Object.values(state.items).every(isSettled) && state.transit.stage.kind === "done") return "completed";
 	if (state.order.notices.length > 0) return "running";

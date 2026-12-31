@@ -69,7 +69,11 @@ const TRANSIT_STAGES: Record<TransitStage["kind"], TransitStage> = {
 		cycle: 2,
 	},
 	landing: { kind: "landing", treePrs: ["acme/app#30"] },
-	waiting_merge_queue: { kind: "waiting_merge_queue", prs: ["acme/app#30 (native:QUEUED)", "acme/lib#31 (label:processing)"] },
+	waiting_merge_queue: {
+		kind: "waiting_merge_queue",
+		prs: ["acme/app#30 (native:QUEUED)", "acme/lib#31 (label:processing)"],
+		submitted: true,
+	},
 	waiting_external_deps: {
 		kind: "waiting_external_deps",
 		waitingOn: ["acme/upstream#9", "acme/lib#4"],

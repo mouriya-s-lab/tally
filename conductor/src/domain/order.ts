@@ -160,8 +160,9 @@ function transitPosition(stage: TransitStage): WaitStep | null {
 		case "resolving_conflicts":
 		case "waiting_ci":
 		case "fixing_ci":
-		case "waiting_merge_queue":
 			return "merge";
+		case "waiting_merge_queue":
+			return stage.submitted === true ? null : "merge";
 		case "beginning_queue_transaction":
 		case "preparing_environment":
 		case "replaying_evidence":
@@ -178,6 +179,14 @@ function transitPosition(stage: TransitStage): WaitStep | null {
 		case "blocked":
 			return null;
 	}
+}
+
+export function isSubmitted({ transit: { stage } }: AgendaState): boolean {
+	return stage.kind === "waiting_merge_queue" && stage.submitted === true;
+}
+
+export function waitingIssue(state: AgendaState, targetKey: string): string {
+	return targetKey === state.transit.key ? state.rootKey : targetKey;
 }
 
 export function currentStep(state: AgendaState, targetKey: string): WaitStep {
@@ -383,21 +392,25 @@ export function recordWaits(state: AgendaState, added: readonly KnownWait[]): Ag
 }
 
 export function takeQueuedWaits(state: AgendaState, after: readonly string[], now: Millis): AgendaState {
-	const known = new Set(waitsOf(state).map((wait) => lower(wait.on)));
+	const taken = new Set(
+		state.order.waits
+			.filter(({ source, issue }) => source.kind === "queue" || (source.kind === "issue" && sameKey(issue, state.rootKey)))
+			.map((wait) => lower(wait.on)),
+	);
 	return recordWaits(
 		state,
 		after
-			.filter((on) => !known.has(lower(on)))
+			.filter((on) => !taken.has(lower(on)))
 			.map((on) => ({ issue: state.rootKey, on, root: on, step: "implement", source: { kind: "queue" }, at: now })),
 	);
 }
 
 export function declareWaits(state: AgendaState, declared: readonly KnownWait[], treeKeys: ReadonlySet<string>): AgendaState {
 	const { order } = state;
-	const belongs = (issue: string): boolean => treeKeys.has(lower(issue)) || issue === state.transit.key;
-	const inBody = new Set(declared.map((wait) => lower(wait.on)));
+	const belongs = (issue: string): boolean => treeKeys.has(lower(issue));
+	const inBody = new Set(declared.map(pairKey));
 	const kept = order.waits.filter(
-		({ source, issue, on }) => source.kind !== "issue" && belongs(issue) && !(source.kind === "queue" && inBody.has(lower(on))),
+		(wait) => wait.source.kind !== "issue" && belongs(wait.issue) && !(wait.source.kind === "queue" && inBody.has(pairKey(wait))),
 	);
 	const waits = [...kept, ...declared];
 	const plan = order.plan.filter((wait) => belongs(wait.issue));
@@ -464,7 +477,7 @@ export type OrderTree = {
 	readonly waits: readonly (WaitPair & { readonly root: string })[];
 };
 
-export function treeOf(state: AgendaState, urgent: boolean, after: readonly string[], closed: ReadonlySet<string> = new Set()): OrderTree {
+export function treeOf(state: AgendaState, urgent: boolean, after: readonly string[], closed: ReadonlySet<string>): OrderTree {
 	return {
 		rootKey: state.rootKey,
 		urgent,
@@ -540,6 +553,18 @@ export function buildOrderGraph(trees: readonly OrderTree[], outside: ReadonlyMa
 		for (const on of dependsOn) link(edges, outsideNode(key), completionOf(on, on));
 	}
 	return { trees: byRoot, edges, labels, owners };
+}
+
+export function childPrerequisites(
+	{ trees, owners }: Pick<OrderGraph, "trees" | "owners">,
+	outside: ReadonlyMap<string, readonly string[]> = new Map(),
+): readonly string[] {
+	const across = [...trees.values()].flatMap((tree) => tree.waits.filter((wait) => !sameKey(wait.root, tree.rootKey)));
+	const beyond = [...outside.values()].flat().map((on) => ({ on, root: on }));
+	const children = [...across, ...beyond].filter(
+		({ on, root }) => !trees.has(lower(on)) && (owners.has(lower(on)) || owners.has(lower(root))),
+	);
+	return [...new Set(children.map(({ on }) => on))];
 }
 
 function components(edges: ReadonlyMap<string, ReadonlySet<string>>): readonly (readonly string[])[] {

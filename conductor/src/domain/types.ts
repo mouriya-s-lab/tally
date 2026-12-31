@@ -154,7 +154,7 @@ export type TransitStage =
 	| { readonly kind: "publishing_evidence"; readonly target: string; readonly reason: string }
 	| { readonly kind: "reviewing_evidence"; readonly target: string; readonly packUrl: string; readonly cycle: number }
 	| { readonly kind: "landing"; readonly treePrs: readonly string[] }
-	| { readonly kind: "waiting_merge_queue"; readonly prs: readonly string[] }
+	| { readonly kind: "waiting_merge_queue"; readonly prs: readonly string[]; readonly submitted?: true }
 	| {
 			readonly kind: "waiting_external_deps";
 			readonly waitingOn: readonly string[];

@@ -499,6 +499,7 @@ describe("transit closure", () => {
 		expect(state.transit.stage).toEqual({
 			kind: "waiting_merge_queue",
 			prs: ["acme/app#30 (native:QUEUED)", "acme/lib#31 (label:processing)"],
+			submitted: true,
 		});
 		expect(state.transit.runs).toEqual({ mark: land!.mark, count: 1 });
 		expect(state.transit.lastError).toBeNull();

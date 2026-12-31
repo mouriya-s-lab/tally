@@ -565,22 +565,6 @@ export type QueueAddPreflightOutput = {
 	readonly warnings: readonly string[];
 };
 
-async function hasStartableItem(graph: TallyGraph, getIssueState: (ref: Ref) => Promise<"OPEN" | "CLOSED">): Promise<boolean> {
-	if (!graph.isTree || (graph.rootDependsOn ?? []).length > 0) return false;
-	const nodeByKey = new Map(graph.nodes.map((node) => [node.key.toLowerCase(), node]));
-	for (const node of graph.nodes) {
-		if (node.key === graph.rootKey || node.kind === "integration" || node.state === "CLOSED") continue;
-		const met = await Promise.all(
-			node.dependsOn.map(async (dep) => {
-				const inTree = nodeByKey.get(refKey(dep).toLowerCase());
-				return (inTree !== undefined ? inTree.state : await getIssueState(dep).catch(() => "OPEN" as const)) === "CLOSED";
-			}),
-		);
-		if (met.every(Boolean)) return true;
-	}
-	return false;
-}
-
 export async function preflightQueueAdd(input: QueueAddPreflightInput): Promise<Result<QueueAddPreflightOutput, string>> {
 	const ref = parseRef(input.reference);
 	if (ref === null) return { ok: false, error: `Invalid issue reference: ${input.reference}` };
@@ -661,7 +645,9 @@ export async function preflightQueueAdd(input: QueueAddPreflightInput): Promise<
 	}
 
 	const getIssueState = input.deps?.getIssueState ?? issueState;
-	const graphExternalAfter = (await hasStartableItem(graph, getIssueState)) ? [] : collectExternalDependencies(graph).map(refKey);
+	const external = collectExternalDependencies(graph).map(refKey);
+	const ofRoot = new Set((graph.nodes.find((n) => n.key === graph.rootKey)?.dependsOn ?? graph.rootDependsOn ?? []).map(refKey));
+	const graphExternalAfter = external.filter((key) => ofRoot.has(key));
 	const hasAfter = graphExternalAfter.length > 0 || input.cliAfter !== undefined;
 	let after: readonly string[] | undefined;
 	if (hasAfter) {
@@ -681,20 +667,18 @@ export async function preflightQueueAdd(input: QueueAddPreflightInput): Promise<
 	}
 
 	const warnings: string[] = [];
-	if (after !== undefined && after.length > 0) {
-		const queuedKeys = new Set(poolLoaded.ok ? poolLoaded.value.entries.map((e) => e.rootKey) : []);
-		for (const depKey of after) {
-			if (queuedKeys.has(depKey)) continue;
-			const depRef = parseRef(depKey);
-			if (depRef === null) continue;
-			try {
-				const st = await getIssueState(depRef);
-				if (st === "OPEN") {
-					warnings.push(`WARN: external prerequisite ${depKey} is OPEN and not queued in pool`);
-				}
-			} catch (error) {
-				warnings.push(`WARN: failed to check external prerequisite ${depKey}: ${error instanceof Error ? error.message : String(error)}`);
+	const queuedKeys = new Set(poolLoaded.ok ? poolLoaded.value.entries.map((e) => e.rootKey) : []);
+	for (const depKey of new Set([...external, ...(after ?? [])])) {
+		if (queuedKeys.has(depKey)) continue;
+		const depRef = parseRef(depKey);
+		if (depRef === null) continue;
+		try {
+			const st = await getIssueState(depRef);
+			if (st === "OPEN") {
+				warnings.push(`WARN: external prerequisite ${depKey} is OPEN and not queued in pool`);
 			}
+		} catch (error) {
+			warnings.push(`WARN: failed to check external prerequisite ${depKey}: ${error instanceof Error ? error.message : String(error)}`);
 		}
 	}
 

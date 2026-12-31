@@ -4,6 +4,7 @@ import {
 	externalWaits,
 	isInTree,
 	isSettled,
+	isSubmitted,
 	type OrderGraph,
 	openWaits,
 	rankTrees,
@@ -30,7 +31,7 @@ export function sightOrder(
 	outside: ReadonlyMap<string, readonly string[]>,
 ): OrderSight {
 	const own = snapshot.entries.find((entry) => sameKey(entry.rootKey, state.rootKey));
-	const others = orderTrees({ ...snapshot, entries: snapshot.entries.filter((entry) => entry !== own) });
+	const others = orderTrees({ ...snapshot, entries: snapshot.entries.filter((entry) => entry !== own) }, closed);
 	const graph = buildOrderGraph([treeOf(state, own?.priority ?? false, own?.after ?? [], closed), ...others], outside);
 	return { snapshot, graph, cycles: cyclesThrough(graph, state.rootKey) };
 }
@@ -84,6 +85,7 @@ export type WaitReport = {
 	readonly issue: string;
 	readonly waitsFor: string;
 	readonly fromStep: WaitStep;
+	readonly tooLate: boolean;
 	readonly decidedByLead: boolean;
 	readonly note: string | null;
 	readonly sources: readonly string[];
@@ -96,10 +98,12 @@ export function reportWaits(
 	closed: ReadonlySet<string>,
 	readings: ReadonlyMap<string, IssueReading>,
 ): readonly WaitReport[] {
+	const tooLate = isSubmitted(state);
 	return openWaits(state, closed).map((wait) => ({
 		issue: wait.issue,
 		waitsFor: wait.on,
 		fromStep: wait.step,
+		tooLate,
 		decidedByLead: wait.planned !== null,
 		note: wait.planned?.note ?? null,
 		sources: wait.sources.map(describeSource),
@@ -109,12 +113,14 @@ export function reportWaits(
 	}));
 }
 
+const TOO_LATE = "中转 PR 已提交合并队列，这条等待拦不住落盘";
+
 export function describeWaits(reports: readonly WaitReport[]): string {
 	if (reports.length === 0) return "none";
 	return reports
 		.map(
 			(report) =>
-				`- \`${report.issue}\` 等 \`${report.waitsFor}\`，从 ${STEP_NAMES[report.fromStep]} 起（${report.decidedByLead ? `主席位决定：${report.note}` : "默认，主席位还没有决定"}）\n  - 依据：${report.sources.join("；") || "主席位"}\n  - 对方：${report.prerequisite}`,
+				`- \`${report.issue}\` 等 \`${report.waitsFor}\`，从 ${STEP_NAMES[report.fromStep]} 起（${report.decidedByLead ? `主席位决定：${report.note}` : "默认，主席位还没有决定"}）${report.tooLate ? `；${TOO_LATE}` : ""}\n  - 依据：${report.sources.join("；") || "主席位"}\n  - 对方：${report.prerequisite}`,
 		)
 		.join("\n");
 }
@@ -126,7 +132,8 @@ function describeNotice(rootKey: string, notice: LeadNotice, reports: readonly W
 		case "must_wait": {
 			const waits = notice.waits.map(({ issue, on, step }) => {
 				const report = reports.find((candidate) => sameKey(candidate.issue, issue) && sameKey(candidate.waitsFor, on));
-				return `\`${issue}\` 等 \`${on}\`（现在从 ${step} 起等；对方：${report?.prerequisite ?? "状态未知"}）`;
+				const effect = report?.tooLate === true ? TOO_LATE : `现在从 ${step} 起等`;
+				return `\`${issue}\` 等 \`${on}\`（${effect}；对方：${report?.prerequisite ?? "状态未知"}）`;
 			});
 			return `这些 issue 必须等待，尚未由你决定在哪一步等：${waits.join("；")}`;
 		}

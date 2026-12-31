@@ -4722,7 +4722,7 @@ for await (const chunk of Bun.stdin.stream()) {
 		expect(entry91).toBeUndefined();
 	}, 60_000);
 
-	test("soft warnings (dynamic_findings_warning, repeated_repo_rework_warning) and hard circuit breaker release 2PL locks, open a problem, and recover cleanly on retry", async () => {
+	test("soft warnings (dynamic_findings_warning, repeated_repo_rework_warning) and hard circuit breaker leave the queue, open a problem, and recover cleanly on retry", async () => {
 		const writeAccFindingOmp = (dir: string, fileName: string, counterFile: string): string => {
 			const bin = join(dir, fileName);
 			writeFileSync(

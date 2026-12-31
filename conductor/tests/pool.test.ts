@@ -3,31 +3,24 @@ import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync
 import { join } from "node:path";
 import { type Ref, refKey, type TallyGraph } from "../../skills/gh-contract/src/contract/index.ts";
 import { initPendingAgenda, newItem, pauseAgenda } from "../src/domain/machine.ts";
-import { isAcceptanceScoped, normalizeResources } from "../src/domain/resources.ts";
-import { AGENDA_STATE_VERSION, type AgendaState, EMPTY_LAUNCH, type TransitStage } from "../src/domain/types.ts";
+import { AGENDA_STATE_VERSION, type AgendaState, EMPTY_LAUNCH, type QueuedChange, type TransitStage } from "../src/domain/types.ts";
 import { serveLauncher } from "../src/launcher/server.ts";
 import { haltAgenda, preflightQueueAdd } from "../src/runtime/cli.ts";
 import {
 	enqueuePoolEntry,
-	hasResourceWaiters,
-	isHoldingResource,
 	loadPoolState,
 	POOL_STATE_VERSION,
 	type PoolAction,
-	type PoolEntry,
 	type PoolReconcileOptions,
 	type PoolSpawnOptions,
 	parsePoolState,
-	parseResourceSpec,
-	peekActiveResourceHolder,
 	poolFilePath,
+	queueOrderChanges,
 	reconcilePool,
 	removePoolEntry,
 	savePoolState,
 	setPoolMaxParallel,
 	startPoolScheduler,
-	tryAcquireDynamicResources,
-	tryClaimOrDeferResources,
 } from "../src/runtime/pool.ts";
 import {
 	type AgendaLock,
@@ -110,9 +103,7 @@ async function runCli(
 type FakeDaemonRig = {
 	readonly active: Map<string, { readonly lock: AgendaLock; readonly spawnOpts: PoolSpawnOptions }>;
 	readonly spawned: string[];
-	readonly paused: string[];
 	readonly spawn: PoolReconcileOptions["spawn"];
-	readonly pause: PoolReconcileOptions["pause"];
 	completeAndPurge(num: number): Promise<void>;
 	markStoppedAndExit(num: number): Promise<void>;
 	markPausedAndExit(num: number): Promise<void>;
@@ -122,7 +113,6 @@ type FakeDaemonRig = {
 function createFakeDaemonRig(dataDir: string): FakeDaemonRig {
 	const active = new Map<string, { readonly lock: AgendaLock; readonly spawnOpts: PoolSpawnOptions }>();
 	const spawned: string[] = [];
-	const paused: string[] = [];
 
 	const spawn: PoolReconcileOptions["spawn"] = async (opts) => {
 		const m = /^([^/]+)\/([^#]+)#(\d+)$/.exec(opts.reference);
@@ -138,28 +128,12 @@ function createFakeDaemonRig(dataDir: string): FakeDaemonRig {
 		const loaded = await loadAgendaState(dataDir, id);
 		const state: AgendaState =
 			loaded.ok && loaded.value !== null
-				? { ...loaded.value, status: "running", pausedAt: null, pausedForResource: null, updatedAt: Date.now() }
+				? { ...loaded.value, status: "running", pausedAt: null, updatedAt: Date.now() }
 				: initPendingAgenda(id, opts.reference, Date.now());
 		await saveAgendaState(dataDir, state);
 		active.set(opts.reference, { lock: lock.value, spawnOpts: opts });
 		spawned.push(opts.reference);
 		return { kind: "started", pid: process.pid, logPath: lock.value.info.logPath };
-	};
-
-	const pause: PoolReconcileOptions["pause"] = async (ref) => {
-		const key = refKey(ref);
-		const id = agendaIdForRef(ref);
-		paused.push(key);
-		const running = active.get(key);
-		if (running !== undefined) {
-			await running.lock.release();
-			active.delete(key);
-		}
-		const loaded = await loadAgendaState(dataDir, id);
-		if (loaded.ok && loaded.value !== null) {
-			await saveAgendaState(dataDir, pauseAgenda(loaded.value, Date.now()));
-		}
-		return { kind: "paused", rootKey: key, pid: process.pid, forced: false };
 	};
 
 	const completeAndPurge = async (num: number): Promise<void> => {
@@ -211,7 +185,7 @@ function createFakeDaemonRig(dataDir: string): FakeDaemonRig {
 		active.clear();
 	};
 
-	return { active, spawned, paused, spawn, pause, completeAndPurge, markStoppedAndExit, markPausedAndExit, cleanup };
+	return { active, spawned, spawn, completeAndPurge, markStoppedAndExit, markPausedAndExit, cleanup };
 }
 
 describe("pool state codec and persistence", () => {
@@ -222,7 +196,6 @@ describe("pool state codec and persistence", () => {
 			dataDir,
 			reference: "acme/app#11",
 			after: ["acme/app#10", "acme/app#10"],
-			resources: ["testbed:acceptance", "gpu-0"],
 			launch: {
 				configPath: "/tmp/c.yml",
 				harness: { kind: "omp", profile: "tally" },
@@ -241,7 +214,6 @@ describe("pool state codec and persistence", () => {
 		expect(reloaded.value.maxParallel).toBe(3);
 		expect(reloaded.value.entries).toHaveLength(1);
 		expect(reloaded.value.entries[0]?.after).toEqual(["acme/app#10"]);
-		expect(reloaded.value.entries[0]?.resources).toEqual(["testbed:acceptance", "gpu-0"]);
 		expect(reloaded.value.entries[0]?.launch.env).toEqual({ FOO: "bar" });
 
 		expect(parsePoolState({ version: 99, maxParallel: 2, entries: [], updatedAt: 1 }).ok).toBe(false);
@@ -258,14 +230,19 @@ describe("pool state codec and persistence", () => {
 		expect(dup.ok).toBe(false);
 		if (!dup.ok) expect(dup.error).toContain("pool.entries[1].rootKey");
 
-		const badRes = parsePoolState({
+		const badChange = parsePoolState({
 			version: 1,
 			maxParallel: 2,
-			entries: [{ ...reloaded.value.entries[0], resources: ["testbed:unknown_stage"] }],
+			entries: [
+				{
+					...reloaded.value.entries[0],
+					changes: [{ kind: "wait", issue: "not-a-ref", on: "acme/app#10" }],
+				},
+			],
 			updatedAt: 1,
 		});
-		expect(badRes.ok).toBe(false);
-		if (!badRes.ok) expect(badRes.error).toContain("pool.entries[0].resources[0]");
+		expect(badChange.ok).toBe(false);
+		if (!badChange.ok) expect(badChange.error).toContain("pool.entries[0].changes[0].issue");
 
 		const selfDep = parsePoolState({
 			version: 1,
@@ -281,54 +258,26 @@ describe("pool state codec and persistence", () => {
 		expect(corrupt.ok).toBe(false);
 	});
 
-	test("resource spec parsing and stage matching support whole, acceptance, transit, and explicit stages", () => {
-		const whole = parseResourceSpec("testbed");
-		expect(whole).toEqual({ ok: true, value: { raw: "testbed", name: "testbed", mode: "whole" } });
-		const acc = parseResourceSpec("testbed:acceptance");
-		expect(acc).toEqual({ ok: true, value: { raw: "testbed:acceptance", name: "testbed", mode: "acceptance" } });
-		expect(parseResourceSpec("testbed:acceptance-shared")).toEqual({
-			ok: true,
-			value: { raw: "testbed:acceptance-shared", name: "testbed", mode: "acceptance", shared: true },
-		});
-		expect(normalizeResources(["testbed:acceptance-shared", "gpu:acceptance-shared", "testbed:acceptance"])).toEqual({
-			ok: true,
-			value: ["gpu:acceptance-shared", "testbed:acceptance"],
-		});
-		const transit = parseResourceSpec("testbed:transit");
-		expect(transit).toEqual({ ok: true, value: { raw: "testbed:transit", name: "testbed", mode: "transit" } });
-		const explicit = parseResourceSpec("testbed:landing");
-		expect(explicit).toEqual({ ok: true, value: { raw: "testbed:landing", name: "testbed", mode: "stage", stage: "landing" } });
-		expect(parseResourceSpec("").ok).toBe(false);
-		expect(parseResourceSpec("testbed:nope").ok).toBe(false);
-		expect(parseResourceSpec("bad tag").ok).toBe(false);
-
-		const waiting = makeState(1);
-		const collecting = withTransit(waiting, { kind: "collecting_evidence", target: "acme/app#1", reasons: [], nextActions: [] }, 500);
-		const publishing = withTransit(waiting, { kind: "publishing_evidence", target: "acme/app#1", reason: "ok" }, 600);
-		const withSeat: AgendaState = {
-			...waiting,
-			activeSeats: {
-				s1: {
-					seatId: "s1",
-					targetKey: "acme/app#1",
-					role: "acceptance",
-					harness: { kind: "omp", profile: "tally" },
-					repo: "acme/app",
-					folder: "/tmp",
-					worktree: "/tmp/wt",
-					sessionId: null,
-					pid: 123,
-					revision: 1,
-					startedAt: 400,
-				},
-			},
+	test("a QueuedChange survives a write and read of pool.json", async () => {
+		const dataDir = dir("queued-change-roundtrip");
+		const added = await enqueuePoolEntry({ dataDir, reference: "acme/app#1", now: () => 10 });
+		expect(added.ok).toBe(true);
+		const waitChange: QueuedChange = {
+			kind: "wait",
+			issue: "acme/app#1",
+			on: "acme/app#9",
+			root: "acme/app#9",
+			by: "acme/app#1",
+			note: "hold until upstream closes",
+			at: 20,
 		};
-		if (!whole.ok || !acc.ok) throw new Error("unexpected");
-		expect(isHoldingResource(whole.value, null)).toBe(true);
-		expect(isHoldingResource(acc.value, waiting)).toBe(false);
-		expect(isHoldingResource(acc.value, collecting)).toBe(true);
-		expect(isHoldingResource(acc.value, withSeat)).toBe(true);
-		expect(isHoldingResource(acc.value, publishing)).toBe(false);
+		const dropChange: QueuedChange = { kind: "drop", issue: "acme/app#1", on: "acme/app#8" };
+		const queued = await queueOrderChanges(dataDir, new Map([["acme/app#1", [waitChange, dropChange]]]), 30);
+		expect(queued.ok).toBe(true);
+		const reloaded = await loadPoolState(dataDir);
+		expect(reloaded.ok).toBe(true);
+		if (!reloaded.ok) throw new Error(reloaded.error);
+		expect(reloaded.value.entries[0]?.changes).toEqual([waitChange, dropChange]);
 	});
 });
 
@@ -345,7 +294,7 @@ describe("pool scheduling semantics", () => {
 				await enqueuePoolEntry({ dataDir, reference: `acme/app#${n}` });
 			}
 
-			const r1 = await reconcilePool({ dataDir, spawn: rig.spawn, pause: rig.pause, isIssueClosed });
+			const r1 = await reconcilePool({ dataDir, spawn: rig.spawn, isIssueClosed });
 			expect(r1.ok).toBe(true);
 			if (!r1.ok) throw new Error(r1.error);
 			expect(rig.spawned).toEqual(["acme/app#1"]);
@@ -354,7 +303,7 @@ describe("pool scheduling semantics", () => {
 			expect(r1.value.actions.some((a) => a.kind === "removed" && a.rootKey === "acme/app#5" && a.reason === "issue_closed")).toBe(true);
 
 			await setPoolMaxParallel({ dataDir, maxParallel: 3 });
-			const r2 = await reconcilePool({ dataDir, spawn: rig.spawn, pause: rig.pause, isIssueClosed });
+			const r2 = await reconcilePool({ dataDir, spawn: rig.spawn, isIssueClosed });
 			expect(r2.ok).toBe(true);
 			if (!r2.ok) throw new Error(r2.error);
 			expect(rig.spawned).toEqual(["acme/app#1", "acme/app#2", "acme/app#3"]);
@@ -362,7 +311,7 @@ describe("pool scheduling semantics", () => {
 
 			await setPoolMaxParallel({ dataDir, maxParallel: 1 });
 			await rig.completeAndPurge(1);
-			const r3 = await reconcilePool({ dataDir, spawn: rig.spawn, pause: rig.pause, isIssueClosed });
+			const r3 = await reconcilePool({ dataDir, spawn: rig.spawn, isIssueClosed });
 			expect(r3.ok).toBe(true);
 			if (!r3.ok) throw new Error(r3.error);
 			expect(r3.value.state.entries.map((e) => e.rootKey)).toEqual(["acme/app#2", "acme/app#3", "acme/app#4"]);
@@ -373,14 +322,14 @@ describe("pool scheduling semantics", () => {
 			expect(r3.value.activeCount).toBe(2);
 
 			await rig.markStoppedAndExit(2);
-			const r4 = await reconcilePool({ dataDir, spawn: rig.spawn, pause: rig.pause, isIssueClosed });
+			const r4 = await reconcilePool({ dataDir, spawn: rig.spawn, isIssueClosed });
 			expect(r4.ok).toBe(true);
 			if (!r4.ok) throw new Error(r4.error);
 			expect(r4.value.state.entries.find((e) => e.rootKey === "acme/app#2")?.status).toBe("stopped");
 			expect(rig.spawned).toEqual(["acme/app#1", "acme/app#2", "acme/app#3"]);
 
 			await rig.markPausedAndExit(3);
-			const r5 = await reconcilePool({ dataDir, spawn: rig.spawn, pause: rig.pause, isIssueClosed });
+			const r5 = await reconcilePool({ dataDir, spawn: rig.spawn, isIssueClosed });
 			expect(r5.ok).toBe(true);
 			if (!r5.ok) throw new Error(r5.error);
 			expect(r5.value.state.entries.find((e) => e.rootKey === "acme/app#3")?.status).toBe("paused");
@@ -404,7 +353,7 @@ describe("pool scheduling semantics", () => {
 			await enqueuePoolEntry({ dataDir, reference: "acme/app#3" });
 			await parkOn(dataDir, 4, ["acme/app#1", "acme/app#3"]);
 
-			const r1 = await reconcilePool({ dataDir, spawn: rig.spawn, pause: rig.pause, isIssueClosed });
+			const r1 = await reconcilePool({ dataDir, spawn: rig.spawn, isIssueClosed });
 			expect(r1.ok).toBe(true);
 			if (!r1.ok) throw new Error(r1.error);
 			expect(rig.spawned).toEqual(["acme/app#1", "acme/app#3"]);
@@ -412,13 +361,13 @@ describe("pool scheduling semantics", () => {
 
 			await rig.completeAndPurge(1);
 			closedIssues.add("acme/app#1");
-			const r2 = await reconcilePool({ dataDir, spawn: rig.spawn, pause: rig.pause, isIssueClosed });
+			const r2 = await reconcilePool({ dataDir, spawn: rig.spawn, isIssueClosed });
 			expect(r2.ok).toBe(true);
 			expect(rig.spawned).toEqual(["acme/app#1", "acme/app#3", "acme/app#2"]);
 
 			await rig.completeAndPurge(3);
 			closedIssues.add("acme/app#3");
-			const r3 = await reconcilePool({ dataDir, spawn: rig.spawn, pause: rig.pause, isIssueClosed });
+			const r3 = await reconcilePool({ dataDir, spawn: rig.spawn, isIssueClosed });
 			expect(r3.ok).toBe(true);
 			expect(rig.spawned).toEqual(["acme/app#1", "acme/app#3", "acme/app#2", "acme/app#4"]);
 		} finally {
@@ -426,93 +375,30 @@ describe("pool scheduling semantics", () => {
 		}
 	});
 
-	test("whole-lifecycle --resource <tag> enforces single active tree and unblocks next on finish", async () => {
-		const dataDir = dir("resource-whole");
+	test("queued trees start by enqueuedAt and then rootKey within maxParallel", async () => {
+		const dataDir = dir("start-order");
 		const rig = createFakeDaemonRig(dataDir);
 		const isIssueClosed = async (): Promise<boolean> => false;
-
 		try {
-			await setPoolMaxParallel({ dataDir, maxParallel: 3 });
-			await enqueuePoolEntry({ dataDir, reference: "acme/app#1", resources: ["testbed"] });
-			await enqueuePoolEntry({ dataDir, reference: "acme/app#2", resources: ["testbed"] });
-			await enqueuePoolEntry({ dataDir, reference: "acme/app#3" });
+			await setPoolMaxParallel({ dataDir, maxParallel: 2, now: () => 1 });
+			await enqueuePoolEntry({ dataDir, reference: "acme/app#1", now: () => 40 });
+			await enqueuePoolEntry({ dataDir, reference: "acme/app#3", now: () => 20 });
+			await enqueuePoolEntry({ dataDir, reference: "acme/app#2", now: () => 20 });
+			await enqueuePoolEntry({ dataDir, reference: "acme/app#4", now: () => 10 });
 
-			const r1 = await reconcilePool({ dataDir, spawn: rig.spawn, pause: rig.pause, isIssueClosed });
-			expect(r1.ok).toBe(true);
-			if (!r1.ok) throw new Error(r1.error);
-			expect(rig.spawned).toEqual(["acme/app#1", "acme/app#3"]);
-			expect(r1.value.state.entries.find((e) => e.rootKey === "acme/app#2")?.lastReason).toContain("testbed");
+			const first = await reconcilePool({ dataDir, spawn: rig.spawn, isIssueClosed });
+			expect(first.ok).toBe(true);
+			expect(rig.spawned).toEqual(["acme/app#4", "acme/app#2"]);
 
-			await rig.completeAndPurge(1);
-			const r2 = await reconcilePool({ dataDir, spawn: rig.spawn, pause: rig.pause, isIssueClosed });
-			expect(r2.ok).toBe(true);
-			expect(rig.spawned).toEqual(["acme/app#1", "acme/app#3", "acme/app#2"]);
-		} finally {
-			await rig.cleanup();
-		}
-	});
+			await rig.completeAndPurge(4);
+			const second = await reconcilePool({ dataDir, spawn: rig.spawn, isIssueClosed });
+			expect(second.ok).toBe(true);
+			expect(rig.spawned).toEqual(["acme/app#4", "acme/app#2", "acme/app#3"]);
 
-	test("stage-level --resource <tag>:acceptance runs deliver/review in parallel, pauses second entrant on conflict, and auto-resumes when first exits acceptance", async () => {
-		const dataDir = dir("resource-acceptance");
-		const rig = createFakeDaemonRig(dataDir);
-		const isIssueClosed = async (): Promise<boolean> => false;
-
-		try {
-			await setPoolMaxParallel({ dataDir, maxParallel: 2 });
-			await enqueuePoolEntry({ dataDir, reference: "acme/app#1", resources: ["testbed:acceptance"], now: () => 10 });
-			await enqueuePoolEntry({ dataDir, reference: "acme/app#2", resources: ["testbed:acceptance"], now: () => 20 });
-
-			const r1 = await reconcilePool({ dataDir, spawn: rig.spawn, pause: rig.pause, isIssueClosed, now: () => 30 });
-			expect(r1.ok).toBe(true);
-			expect(rig.spawned).toEqual(["acme/app#1", "acme/app#2"]);
-			expect(rig.paused).toEqual([]);
-
-			const s1 = await loadAgendaState(dataDir, agendaIdForRef(makeRef(1)));
-			const s2 = await loadAgendaState(dataDir, agendaIdForRef(makeRef(2)));
-			if (!s1.ok || !s1.value || !s2.ok || !s2.value) throw new Error("missing state");
-
-			await saveAgendaState(
-				dataDir,
-				withTransit(s1.value, { kind: "collecting_evidence", target: "acme/app#1", reasons: ["need"], nextActions: [] }, 1_000),
-			);
-			const r2 = await reconcilePool({ dataDir, spawn: rig.spawn, pause: rig.pause, isIssueClosed, now: () => 1_100 });
-			expect(r2.ok).toBe(true);
-			expect(rig.paused).toEqual([]);
-
-			await saveAgendaState(
-				dataDir,
-				withTransit(s2.value, { kind: "collecting_evidence", target: "acme/app#2", reasons: ["need"], nextActions: [] }, 2_000),
-			);
-			const r3 = await reconcilePool({ dataDir, spawn: rig.spawn, pause: rig.pause, isIssueClosed, now: () => 2_100 });
-			expect(r3.ok).toBe(true);
-			if (!r3.ok) throw new Error(r3.error);
-			expect(rig.paused).toEqual(["acme/app#2"]);
-			const entry2Paused = r3.value.state.entries.find((e) => e.rootKey === "acme/app#2");
-			expect(entry2Paused?.status).toBe("paused_for_resource");
-			expect(entry2Paused?.pausedForResource).toBe("testbed:acceptance");
-			expect(r3.value.actions).toContainEqual({
-				kind: "paused_for_resource",
-				rootKey: "acme/app#2",
-				resource: "testbed:acceptance",
-				heldBy: "acme/app#1",
-			});
-
-			const r4 = await reconcilePool({ dataDir, spawn: rig.spawn, pause: rig.pause, isIssueClosed, now: () => 2_200 });
-			expect(r4.ok).toBe(true);
-			expect(rig.spawned).toEqual(["acme/app#1", "acme/app#2"]);
-
-			const s1Latest = await loadAgendaState(dataDir, agendaIdForRef(makeRef(1)));
-			if (!s1Latest.ok || !s1Latest.value) throw new Error("missing s1");
-			await saveAgendaState(dataDir, withTransit(s1Latest.value, { kind: "landing", treePrs: ["acme/app#10"] }, 3_000));
-
-			const r5 = await reconcilePool({ dataDir, spawn: rig.spawn, pause: rig.pause, isIssueClosed, now: () => 3_100 });
-			expect(r5.ok).toBe(true);
-			if (!r5.ok) throw new Error(r5.error);
-			expect(rig.spawned).toEqual(["acme/app#1", "acme/app#2", "acme/app#2"]);
-			const entry2Resumed = r5.value.state.entries.find((e) => e.rootKey === "acme/app#2");
-			expect(entry2Resumed?.status).toBe("running");
-			expect(entry2Resumed?.pausedForResource).toBeNull();
-			expect(r5.value.actions.some((a) => a.kind === "resumed_from_resource" && a.rootKey === "acme/app#2")).toBe(true);
+			await rig.completeAndPurge(2);
+			const third = await reconcilePool({ dataDir, spawn: rig.spawn, isIssueClosed });
+			expect(third.ok).toBe(true);
+			expect(rig.spawned).toEqual(["acme/app#4", "acme/app#2", "acme/app#3", "acme/app#1"]);
 		} finally {
 			await rig.cleanup();
 		}
@@ -585,7 +471,6 @@ for (;;) {
 			log: () => {},
 			pool: {
 				spawn: spawnReal,
-				pause: async () => {},
 				isIssueClosed: async () => false,
 				pidWatchIntervalMs: 50,
 				debounceMs: 25,
@@ -621,7 +506,6 @@ for (;;) {
 			log: () => {},
 			pool: {
 				spawn: spawnReal,
-				pause: async () => {},
 				isIssueClosed: async () => false,
 				pidWatchIntervalMs: 50,
 				debounceMs: 25,
@@ -675,7 +559,6 @@ for (;;) {
 			},
 			pool: {
 				spawn: rig.spawn,
-				pause: rig.pause,
 				isIssueClosed: async () => false,
 				pidWatchIntervalMs: 100,
 				debounceMs: 30,
@@ -704,8 +587,6 @@ for (;;) {
 				"queue",
 				"add",
 				"acme/app#1",
-				"--resource",
-				"testbed:acceptance",
 				"--harness",
 				"omp:tally",
 				"--workspace",
@@ -721,7 +602,6 @@ for (;;) {
 			expect(add1Json.launcherNotified).toBe(true);
 			expect(add1Json.entry.rootKey).toBe("acme/app#1");
 			expect(add1Json.entry.status).toBe("running");
-			expect(add1Json.entry.resources).toEqual(["testbed:acceptance"]);
 			expect(add1Json.entry.launch.env).toEqual({ TEST_FLAG: "yes" });
 
 			const add2 = await runCli([
@@ -730,8 +610,6 @@ for (;;) {
 				"acme/app#2",
 				"--after",
 				"acme/app#1",
-				"--resource",
-				"testbed:acceptance",
 				"--config",
 				configPath,
 				"--json",
@@ -809,63 +687,6 @@ for (;;) {
 		expect(removedOffline.ok).toBe(true);
 	});
 
-	test("launcher event loop automatically pauses second tree entering shared acceptance stage and resumes it on exit", async () => {
-		const dataDir = dir("e2e-resource-stage-watch");
-		const rig = createFakeDaemonRig(dataDir);
-		await setPoolMaxParallel({ dataDir, maxParallel: 2 });
-		await enqueuePoolEntry({ dataDir, reference: "acme/app#1", resources: ["testbed:acceptance"], now: () => 10 });
-		await enqueuePoolEntry({ dataDir, reference: "acme/app#2", resources: ["testbed:acceptance"], now: () => 20 });
-
-		const server = await serveLauncher({
-			port: 0,
-			dataDir,
-			log: () => {},
-			pool: {
-				spawn: rig.spawn,
-				pause: rig.pause,
-				isIssueClosed: async () => false,
-				pidWatchIntervalMs: 50,
-				debounceMs: 25,
-				fallbackIntervalMs: 60_000,
-			},
-		});
-
-		try {
-			await waitFor(() => rig.spawned.length === 2, 3_000);
-			const s1 = await loadAgendaState(dataDir, agendaIdForRef(makeRef(1)));
-			const s2 = await loadAgendaState(dataDir, agendaIdForRef(makeRef(2)));
-			if (!s1.ok || !s1.value || !s2.ok || !s2.value) throw new Error("missing state");
-
-			await saveAgendaState(
-				dataDir,
-				withTransit(s1.value, { kind: "collecting_evidence", target: "acme/app#1", reasons: [], nextActions: [] }, 1_000),
-			);
-			await saveAgendaState(
-				dataDir,
-				withTransit(s2.value, { kind: "collecting_evidence", target: "acme/app#2", reasons: [], nextActions: [] }, 2_000),
-			);
-
-			await waitFor(async () => {
-				const st = await loadPoolState(dataDir);
-				return st.ok && st.value.entries.find((e) => e.rootKey === "acme/app#2")?.status === "paused_for_resource";
-			}, 3_000);
-			expect(rig.paused).toEqual(["acme/app#2"]);
-
-			const s1Cur = await loadAgendaState(dataDir, agendaIdForRef(makeRef(1)));
-			if (!s1Cur.ok || !s1Cur.value) throw new Error("missing s1");
-			await saveAgendaState(dataDir, withTransit(s1Cur.value, { kind: "landing", treePrs: ["acme/app#10"] }, 3_000));
-
-			await waitFor(async () => {
-				const st = await loadPoolState(dataDir);
-				return st.ok && st.value.entries.find((e) => e.rootKey === "acme/app#2")?.status === "running";
-			}, 3_000);
-			expect(rig.spawned).toEqual(["acme/app#1", "acme/app#2", "acme/app#2"]);
-		} finally {
-			await server.close();
-			await rig.cleanup();
-		}
-	});
-
 	test("reconcilePool prefetches isIssueClosed outside pool.lock so concurrent enqueuePoolEntry never blocks", async () => {
 		const dataDir = dir("prefetch-lock-free");
 		const rig = createFakeDaemonRig(dataDir);
@@ -884,7 +705,6 @@ for (;;) {
 		const reconcilePromise = reconcilePool({
 			dataDir,
 			spawn: rig.spawn,
-			pause: rig.pause,
 			isIssueClosed: async () => {
 				checkStarted();
 				await gate;
@@ -918,13 +738,13 @@ for (;;) {
 		};
 
 		try {
-			await setPoolMaxParallel({ dataDir, maxParallel: 3 });
-			await enqueuePoolEntry({ dataDir, reference: "acme/app#10", resources: ["gpu"] });
-			await reconcilePool({ dataDir, spawn: rig.spawn, pause: rig.pause, isIssueClosed, checkClosedRoots: false });
-			await enqueuePoolEntry({ dataDir, reference: "acme/app#1", resources: ["gpu"] });
+			await setPoolMaxParallel({ dataDir, maxParallel: 1 });
+			await enqueuePoolEntry({ dataDir, reference: "acme/app#10" });
+			await reconcilePool({ dataDir, spawn: rig.spawn, isIssueClosed, checkClosedRoots: false });
+			await enqueuePoolEntry({ dataDir, reference: "acme/app#1" });
 			await parkOn(dataDir, 2, ["acme/app#1"]);
 
-			const rQueued = await reconcilePool({ dataDir, spawn: rig.spawn, pause: rig.pause, isIssueClosed, checkClosedRoots: false });
+			const rQueued = await reconcilePool({ dataDir, spawn: rig.spawn, isIssueClosed, checkClosedRoots: false });
 			expect(rQueued.ok).toBe(true);
 			if (!rQueued.ok) throw new Error(rQueued.error);
 			expect(rQueued.value.state.entries.find((e) => e.rootKey === "acme/app#1")?.status).toBe("queued");
@@ -932,7 +752,7 @@ for (;;) {
 			expect(checked).toEqual([]);
 
 			await rig.completeAndPurge(10);
-			const rRunning = await reconcilePool({ dataDir, spawn: rig.spawn, pause: rig.pause, isIssueClosed, checkClosedRoots: false });
+			const rRunning = await reconcilePool({ dataDir, spawn: rig.spawn, isIssueClosed, checkClosedRoots: false });
 			expect(rRunning.ok).toBe(true);
 			if (!rRunning.ok) throw new Error(rRunning.error);
 			expect(rRunning.value.state.entries.find((e) => e.rootKey === "acme/app#1")?.status).toBe("running");
@@ -942,7 +762,6 @@ for (;;) {
 			const rRunningWithRootCheck = await reconcilePool({
 				dataDir,
 				spawn: rig.spawn,
-				pause: rig.pause,
 				isIssueClosed,
 				checkClosedRoots: true,
 			});
@@ -951,7 +770,7 @@ for (;;) {
 
 			checked.length = 0;
 			await rig.markStoppedAndExit(1);
-			const rBlocked = await reconcilePool({ dataDir, spawn: rig.spawn, pause: rig.pause, isIssueClosed, checkClosedRoots: false });
+			const rBlocked = await reconcilePool({ dataDir, spawn: rig.spawn, isIssueClosed, checkClosedRoots: false });
 			expect(rBlocked.ok).toBe(true);
 			if (!rBlocked.ok) throw new Error(rBlocked.error);
 			expect(rBlocked.value.state.entries.find((e) => e.rootKey === "acme/app#1")?.status).toBe("stopped");
@@ -959,7 +778,7 @@ for (;;) {
 			expect(checked).toEqual(["acme/app#1"]);
 
 			checked.length = 0;
-			const rBlockedSteady = await reconcilePool({ dataDir, spawn: rig.spawn, pause: rig.pause, isIssueClosed, checkClosedRoots: false });
+			const rBlockedSteady = await reconcilePool({ dataDir, spawn: rig.spawn, isIssueClosed, checkClosedRoots: false });
 			expect(rBlockedSteady.ok).toBe(true);
 			expect(checked).toEqual([]);
 		} finally {
@@ -981,7 +800,6 @@ for (;;) {
 				spawned.push(opts.extraArgs);
 				return { kind: "started", pid: process.pid, logPath: "/tmp/log" };
 			},
-			pause: async () => {},
 		});
 		expect(spawned).toHaveLength(1);
 		expect(spawned[0]?.[0]).toBe("--harness");
@@ -1007,7 +825,6 @@ for (;;) {
 		const scheduler = startPoolScheduler({
 			dataDir,
 			spawn: rig.spawn,
-			pause: rig.pause,
 			isIssueClosed,
 			now: () => clock,
 			fallbackIntervalMs: 30_000,
@@ -1064,7 +881,6 @@ for (;;) {
 		const scheduler = startPoolScheduler({
 			dataDir,
 			spawn: rig.spawn,
-			pause: rig.pause,
 			isIssueClosed,
 			fallbackIntervalMs: 25,
 			pidWatchIntervalMs: 25,
@@ -1118,7 +934,6 @@ for (;;) {
 		const scheduler = startPoolScheduler({
 			dataDir,
 			spawn: rig.spawn,
-			pause: rig.pause,
 			isIssueClosed,
 			now: () => clock,
 			fallbackIntervalMs: 25,
@@ -1174,7 +989,6 @@ for (;;) {
 			const result = await reconcilePool({
 				dataDir,
 				spawn: rig.spawn,
-				pause: rig.pause,
 				isIssueClosed: async (r) => closedIssues.has(refKey(r)),
 				now: () => at,
 			});
@@ -1196,6 +1010,8 @@ for (;;) {
 			});
 			const waiting = parked(base, ["ext/repo#1", "ext/repo#2"], 200);
 			await saveAgendaState(dataDir, waiting);
+			const saved = await loadAgendaState(dataDir, agendaIdForRef(makeRef(10)));
+			if (!saved.ok || saved.value === null) throw new Error("missing state");
 
 			expect((await tick(500))?.status).toBe("waiting_external_deps");
 			closedIssues.add("ext/repo#1");
@@ -1207,8 +1023,8 @@ for (;;) {
 			expect(rig.spawned).toEqual(["acme/app#10"]);
 			const after = await loadAgendaState(dataDir, agendaIdForRef(makeRef(10)));
 			if (!after.ok || after.value === null) throw new Error("missing state");
-			expect(after.value.order).toEqual(waiting.order);
-			expect(after.value.items).toEqual(waiting.items);
+			expect(after.value.order).toEqual(saved.value.order);
+			expect(after.value.items).toEqual(saved.value.items);
 		} finally {
 			await rig.cleanup();
 		}
@@ -1245,7 +1061,6 @@ for (;;) {
 		const scheduler = startPoolScheduler({
 			dataDir,
 			spawn: rig.spawn,
-			pause: rig.pause,
 			isIssueClosed,
 			now: () => clock,
 			fallbackIntervalMs: 30_000,
@@ -1282,7 +1097,7 @@ for (;;) {
 		}
 	});
 
-	test("preflightQueueAdd enforces graph lintErrors, merges meta resources/launch/external deps, and warns on unqueued OPEN deps", async () => {
+	test("preflightQueueAdd enforces graph lintErrors, merges meta launch/external deps, and warns on unqueued OPEN deps", async () => {
 		const dataDir = dir("preflight-queue-add");
 		await enqueuePoolEntry({ dataDir, reference: "acme/app#1" });
 
@@ -1291,7 +1106,7 @@ for (;;) {
 			rootKey: "acme/app#10",
 			rootTitle: "Root",
 			rootState: "OPEN",
-			rootBody: `<!-- tally-conductor\nworkspace: /ws/meta\nresources:\n  - testbed:acceptance\nenv:\n  META_VAR: from-meta\n  SHARED: meta\n-->`,
+			rootBody: `<!-- tally-conductor\nworkspace: /ws/meta\nenv:\n  META_VAR: from-meta\n  SHARED: meta\n-->`,
 			rootDependsOn: [makeRef(1), makeRef(50, "ext", "repo"), makeRef(51, "ext", "repo")],
 			isTree: false,
 			transitBranch: "tree/acme-app-10",
@@ -1319,7 +1134,6 @@ for (;;) {
 			dataDir,
 			reference: "acme/app#10",
 			cliAfter: ["ext/repo#52"],
-			cliResources: ["gpu-0"],
 			cliLaunch: { ...EMPTY_LAUNCH, env: { SHARED: "cli", CLI_VAR: "yes" } },
 			deps: {
 				loadGraph: async () => makeGraph(),
@@ -1333,7 +1147,6 @@ for (;;) {
 		expect(ok.ok).toBe(true);
 		if (!ok.ok) throw new Error(ok.error);
 		expect(ok.value.after).toEqual(["acme/app#1", "ext/repo#50", "ext/repo#51", "ext/repo#52"]);
-		expect(ok.value.resources).toEqual(["testbed:acceptance", "gpu-0"]);
 		expect(ok.value.launch.workspace).toBe("/ws/meta");
 		expect(ok.value.launch.env).toEqual({ META_VAR: "from-meta", SHARED: "cli", CLI_VAR: "yes" });
 		expect(checkedStates).toEqual(["ext/repo#50", "ext/repo#51", "ext/repo#52"]);
@@ -1402,7 +1215,6 @@ for (;;) {
 			const res = await reconcilePool({
 				dataDir,
 				spawn: rig.spawn,
-				pause: rig.pause,
 				isIssueClosed,
 				checkClosedRoots: false,
 				now: () => at,
@@ -1498,8 +1310,8 @@ for (;;) {
 			const st2Text = await runCli(["status", "acme/app#2", "--config", configPath]);
 			expect(st2Text.code).toBe(0);
 			expect(st2Text.stdout).toContain("acme/app#2 (waiting_external_deps)");
-			expect(st2Text.stdout).toContain("order: acme/app#2 waits for ext/repo#99 from implement");
-			expect(st2Text.stdout).toContain("waiting_external_deps [ext/repo#99]: 从 implement 开始等待前置 issue 关闭：ext/repo#99");
+			expect(st2Text.stdout).toContain("order: acme/app#2 waits for ext/repo#99");
+			expect(st2Text.stdout).toContain("waiting_external_deps [ext/repo#99]: 等待前置 issue 关闭：ext/repo#99");
 		} finally {
 			await lock1.value.release();
 		}
@@ -1524,7 +1336,6 @@ for (;;) {
 		const scheduler = startPoolScheduler({
 			dataDir,
 			spawn: rig.spawn,
-			pause: rig.pause,
 			isIssueClosed,
 			fallbackIntervalMs: 30_000,
 			pidWatchIntervalMs: 25,
@@ -1610,7 +1421,6 @@ for (;;) {
 			await enqueuePoolEntry({
 				dataDir,
 				reference: discovererKey,
-				resources: ["testbed:acceptance"],
 				launch: discovererLaunch,
 				now: () => 210,
 			});
@@ -1628,7 +1438,6 @@ for (;;) {
 			const tick1 = await reconcilePool({
 				dataDir,
 				spawn: rig.spawn,
-				pause: rig.pause,
 				isIssueClosed,
 				now: () => 300,
 			});
@@ -1636,20 +1445,16 @@ for (;;) {
 			if (!tick1.ok) throw new Error(tick1.error);
 			const discEntry1 = tick1.value.state.entries.find((e) => e.rootKey === discovererKey);
 			expect(discEntry1?.status).toBe("waiting_external_deps");
-			expect(discEntry1?.resources).toEqual(["testbed:acceptance"]);
 			const up1Entry1 = tick1.value.state.entries.find((e) => e.rootKey === up1Key);
 			const up2Entry1 = tick1.value.state.entries.find((e) => e.rootKey === up2Key);
 			expect(up1Entry1?.status).toBe("running");
-			expect(up1Entry1?.resources).toEqual([]);
 			expect(up2Entry1?.status).toBe("running");
-			expect(up2Entry1?.resources).toEqual([]);
 			expect(rig.spawned).toEqual([up1Key, up2Key]);
 
 			await completeExternal(up1Ref);
 			const tick2 = await reconcilePool({
 				dataDir,
 				spawn: rig.spawn,
-				pause: rig.pause,
 				isIssueClosed,
 				now: () => 400,
 			});
@@ -1663,7 +1468,6 @@ for (;;) {
 			const tick3 = await reconcilePool({
 				dataDir,
 				spawn: rig.spawn,
-				pause: rig.pause,
 				isIssueClosed,
 				now: () => 500,
 			});
@@ -1678,484 +1482,10 @@ for (;;) {
 		}
 	});
 
-	test("priority entries parse backward-compatibly, upgrade monotonically, auto-detect bug label in preflight, and show in CLI queue ls", async () => {
-		const dataDir = dir("priority-codec-cli");
-		const legacyParsed = parsePoolState({
-			version: POOL_STATE_VERSION,
-			maxParallel: 2,
-			updatedAt: 100,
-			entries: [
-				{
-					rootKey: "acme/app#1",
-					after: [],
-					resources: [],
-					launch: EMPTY_LAUNCH,
-					enqueuedAt: 100,
-					status: "queued",
-					startedAt: null,
-					pausedForResource: null,
-					pausedForResourceAt: null,
-					lastReason: null,
-					updatedAt: 100,
-				},
-			],
-		});
-		expect(legacyParsed.ok).toBe(true);
-		if (!legacyParsed.ok) throw new Error(legacyParsed.error);
-		expect(legacyParsed.value.entries[0]?.priority).toBe(false);
-
-		const badPriority = parsePoolState({
-			version: POOL_STATE_VERSION,
-			maxParallel: 2,
-			updatedAt: 100,
-			entries: [
-				{
-					rootKey: "acme/app#1",
-					priority: "yes",
-					after: [],
-					resources: [],
-					launch: EMPTY_LAUNCH,
-					enqueuedAt: 100,
-					status: "queued",
-					startedAt: null,
-					pausedForResource: null,
-					pausedForResourceAt: null,
-					lastReason: null,
-					updatedAt: 100,
-				},
-			],
-		});
-		expect(badPriority.ok).toBe(false);
-
-		const first = await enqueuePoolEntry({ dataDir, reference: "acme/app#10", now: () => 100 });
-		expect(first.ok && first.value.entry.priority).toBe(false);
-		const upgraded = await enqueuePoolEntry({ dataDir, reference: "acme/app#10", priority: true, now: () => 200 });
-		expect(upgraded.ok && upgraded.value.entry.priority).toBe(true);
-		const kept = await enqueuePoolEntry({ dataDir, reference: "acme/app#10", now: () => 300 });
-		expect(kept.ok && kept.value.entry.priority).toBe(true);
-
-		const bugGraph: TallyGraph = {
-			root: makeRef(20),
-			rootKey: "acme/app#20",
-			rootTitle: "Urgent bug",
-			rootState: "OPEN",
-			rootLabels: ["ghc", "BUG"],
-			rootBody: "",
-			rootDependsOn: [],
-			isTree: false,
-			transitBranch: "tree/acme-app-20",
-			repos: [{ owner: "acme", name: "app" }],
-			plannedRepos: [{ owner: "acme", name: "app" }],
-			nodes: [],
-			integrationNode: null,
-			lintErrors: [],
-		};
-		const preflightBug = await preflightQueueAdd({
-			dataDir,
-			reference: "acme/app#20",
-			cliLaunch: EMPTY_LAUNCH,
-			deps: { loadGraph: async () => bugGraph },
-		});
-		expect(preflightBug.ok).toBe(true);
-		if (!preflightBug.ok) throw new Error(preflightBug.error);
-		expect(preflightBug.value.priority).toBe(true);
-
-		const preflightFlag = await preflightQueueAdd({
-			dataDir,
-			reference: "acme/app#21",
-			cliPriority: true,
-			cliLaunch: EMPTY_LAUNCH,
-			skipPreflight: true,
-		});
-		expect(preflightFlag.ok).toBe(true);
-		if (!preflightFlag.ok) throw new Error(preflightFlag.error);
-		expect(preflightFlag.value.priority).toBe(true);
-
-		const configPath = join(dataDir, "conductor.yml");
-		writeFileSync(configPath, `dataDir: ${JSON.stringify(dataDir)}\nlauncher:\n  linkPort: 1\n`);
-		const cliAdd = await runCli(["queue", "add", "acme/app#30", "--priority", "--config", configPath, "--json"]);
-		expect(cliAdd.code).toBe(0);
-		expect(JSON.parse(cliAdd.stdout).entry.priority).toBe(true);
-
-		const cliLs = await runCli(["queue", "ls", "--config", configPath]);
-		expect(cliLs.code).toBe(0);
-		expect(cliLs.stdout).toContain("acme/app#30\tstatus=queued\tpriority=true");
-	});
-
-	test("priority bug entry uses express slot headroom while maxParallel is full of waiting_merge_queue tasks, wakes discoverer, and wins resource contention over non-priority entries", async () => {
-		const dataDir = dir("priority-headroom-and-resource");
-		const rig = createFakeDaemonRig(dataDir);
-		const closedIssues = new Set<string>();
-		const isIssueClosed = async (r: Ref): Promise<boolean> => closedIssues.has(refKey(r));
-		const completeRef = async (r: Ref): Promise<void> => {
-			const key = refKey(r);
-			const id = agendaIdForRef(r);
-			const running = rig.active.get(key);
-			if (running !== undefined) {
-				await running.lock.release();
-				rig.active.delete(key);
-			}
-			await purgeAgenda(dataDir, id);
-			closedIssues.add(key);
-		};
-
-		try {
-			await setPoolMaxParallel({ dataDir, maxParallel: 2, now: () => 10 });
-
-			const reg1Ref = makeRef(1);
-			const reg2Ref = makeRef(2);
-			const discovererRef = makeRef(3);
-			const regQueuedRef = makeRef(4);
-			const bugRef = makeRef(99, "acme", "other");
-
-			await enqueuePoolEntry({ dataDir, reference: refKey(reg1Ref), now: () => 20 });
-			await enqueuePoolEntry({ dataDir, reference: refKey(reg2Ref), now: () => 30 });
-
-			const boot = await reconcilePool({
-				dataDir,
-				spawn: rig.spawn,
-				pause: rig.pause,
-				isIssueClosed,
-				now: () => 40,
-			});
-			expect(boot.ok).toBe(true);
-			expect(rig.spawned).toEqual(["acme/app#1", "acme/app#2"]);
-
-			for (const r of [reg1Ref, reg2Ref]) {
-				const st = makeState(r.number);
-				await saveAgendaState(dataDir, {
-					...st,
-					transit: {
-						...st.transit,
-						stage: { kind: "waiting_merge_queue", prs: [`acme/app#${r.number + 100} (label:queued_for_turn)`] },
-						updatedAt: 45,
-					},
-				});
-			}
-
-			const discState = parked(makeState(3), [refKey(bugRef)], 50);
-			await saveAgendaState(dataDir, discState);
-			await enqueuePoolEntry({ dataDir, reference: refKey(discovererRef), now: () => 50 });
-			await enqueuePoolEntry({ dataDir, reference: refKey(regQueuedRef), now: () => 55 });
-			await enqueuePoolEntry({ dataDir, reference: refKey(bugRef), priority: true, now: () => 60 });
-
-			const expressTick = await reconcilePool({
-				dataDir,
-				spawn: rig.spawn,
-				pause: rig.pause,
-				isIssueClosed,
-				now: () => 70,
-			});
-			expect(expressTick.ok).toBe(true);
-			if (!expressTick.ok) throw new Error(expressTick.error);
-			expect(expressTick.value.activeCount).toBe(3);
-			expect(rig.spawned).toEqual(["acme/app#1", "acme/app#2", "acme/other#99"]);
-			expect(expressTick.value.state.entries.find((e) => e.rootKey === "acme/other#99")?.status).toBe("running");
-			expect(expressTick.value.state.entries.find((e) => e.rootKey === "acme/app#4")?.status).toBe("queued");
-			expect(expressTick.value.state.entries.find((e) => e.rootKey === "acme/app#4")?.lastReason).toContain("waiting for slot");
-			expect(expressTick.value.state.entries.find((e) => e.rootKey === "acme/app#3")?.status).toBe("waiting_external_deps");
-
-			await completeRef(bugRef);
-			await completeRef(reg2Ref);
-
-			const wakeTick = await reconcilePool({
-				dataDir,
-				spawn: rig.spawn,
-				pause: rig.pause,
-				isIssueClosed,
-				now: () => 100,
-			});
-			expect(wakeTick.ok).toBe(true);
-			if (!wakeTick.ok) throw new Error(wakeTick.error);
-			expect(wakeTick.value.actions.some((a) => a.kind === "removed" && a.rootKey === "acme/other#99")).toBe(true);
-			expect(wakeTick.value.actions.some((a) => a.kind === "started" && a.rootKey === "acme/app#3")).toBe(true);
-			expect(wakeTick.value.state.entries.find((e) => e.rootKey === "acme/app#3")?.status).toBe("running");
-
-			const resDir = dir("priority-resource-contention");
-			const resRig = createFakeDaemonRig(resDir);
-			try {
-				await setPoolMaxParallel({ dataDir: resDir, maxParallel: 2, now: () => 10 });
-				expect((await enqueuePoolEntry({ dataDir: resDir, reference: "acme/app#50", resources: ["testbed"], now: () => 20 })).ok).toBe(
-					true,
-				);
-				expect((await enqueuePoolEntry({ dataDir: resDir, reference: "acme/app#51", resources: ["testbed"], now: () => 30 })).ok).toBe(
-					true,
-				);
-				const holderTick = await reconcilePool({
-					dataDir: resDir,
-					spawn: resRig.spawn,
-					pause: resRig.pause,
-					isIssueClosed: async () => false,
-					now: () => 40,
-				});
-				expect(holderTick.ok).toBe(true);
-				expect(resRig.spawned).toEqual(["acme/app#50"]);
-
-				expect(
-					(
-						await enqueuePoolEntry({
-							dataDir: resDir,
-							reference: "acme/other#52",
-							resources: ["testbed"],
-							priority: true,
-							now: () => 50,
-						})
-					).ok,
-				).toBe(true);
-
-				const blockedWhileHeld = await reconcilePool({
-					dataDir: resDir,
-					spawn: resRig.spawn,
-					pause: resRig.pause,
-					isIssueClosed: async () => false,
-					now: () => 60,
-				});
-				expect(blockedWhileHeld.ok).toBe(true);
-				if (!blockedWhileHeld.ok) throw new Error(blockedWhileHeld.error);
-				expect(resRig.spawned).toEqual(["acme/app#50"]);
-				expect(blockedWhileHeld.value.state.entries.find((e) => e.rootKey === "acme/other#52")?.lastReason).toContain(
-					"waiting on resource testbed (held by acme/app#50)",
-				);
-
-				await resRig.completeAndPurge(50);
-				const raceTick = await reconcilePool({
-					dataDir: resDir,
-					spawn: resRig.spawn,
-					pause: resRig.pause,
-					isIssueClosed: async () => false,
-					now: () => 80,
-				});
-				expect(raceTick.ok).toBe(true);
-				if (!raceTick.ok) throw new Error(raceTick.error);
-				expect(resRig.spawned).toEqual(["acme/app#50", "acme/other#52"]);
-				expect(raceTick.value.state.entries.find((e) => e.rootKey === "acme/other#52")?.status).toBe("running");
-				expect(raceTick.value.state.entries.find((e) => e.rootKey === "acme/app#51")?.status).toBe("queued");
-				expect(raceTick.value.state.entries.find((e) => e.rootKey === "acme/app#51")?.lastReason).toContain(
-					"waiting on resource testbed (held by acme/other#52)",
-				);
-			} finally {
-				await resRig.cleanup();
-			}
-		} finally {
-			await rig.cleanup();
-		}
-	});
-
-	test("soft reservations protect woken paused_for_resource trees during 2PL reacquisition, expire on TTL, and clear on removal/block", async () => {
-		const dataDir = dir("reservations-lifecycle");
-		const rig = createFakeDaemonRig(dataDir);
-		try {
-			const legacyNoRes = parsePoolState({
-				version: POOL_STATE_VERSION,
-				maxParallel: 2,
-				entries: [],
-				updatedAt: 1,
-			});
-			expect(legacyNoRes.ok).toBe(true);
-			if (!legacyNoRes.ok) throw new Error(legacyNoRes.error);
-			expect(legacyNoRes.value.reservations).toEqual({});
-
-			const badRes = parsePoolState({
-				version: POOL_STATE_VERSION,
-				maxParallel: 2,
-				entries: [],
-				reservations: { "testbed:acceptance": { rootKey: "acme/app#1", reservedAt: 10 } },
-				updatedAt: 1,
-			});
-			expect(badRes.ok).toBe(false);
-
-			await setPoolMaxParallel({ dataDir, maxParallel: 4, now: () => 10 });
-			expect((await enqueuePoolEntry({ dataDir, reference: "acme/app#1", resources: ["testbed:acceptance"], now: () => 20 })).ok).toBe(
-				true,
-			);
-			expect((await enqueuePoolEntry({ dataDir, reference: "acme/app#2", resources: ["testbed:acceptance"], now: () => 30 })).ok).toBe(
-				true,
-			);
-			expect((await enqueuePoolEntry({ dataDir, reference: "acme/app#3", resources: ["testbed:acceptance"], now: () => 40 })).ok).toBe(
-				true,
-			);
-
-			const boot = await reconcilePool({
-				dataDir,
-				spawn: rig.spawn,
-				pause: rig.pause,
-				isIssueClosed: async () => false,
-				now: () => 50,
-			});
-			expect(boot.ok).toBe(true);
-			expect(rig.spawned).toEqual(["acme/app#1", "acme/app#2", "acme/app#3"]);
-
-			await saveAgendaState(
-				dataDir,
-				withTransit(makeState(1), { kind: "collecting_evidence", target: "acme/app#1", reasons: ["need"], nextActions: [] }, 60),
-			);
-			await saveAgendaState(
-				dataDir,
-				withTransit(makeState(2), { kind: "collecting_evidence", target: "acme/app#2", reasons: ["need"], nextActions: [] }, 70),
-			);
-			await saveAgendaState(dataDir, withTransit(makeState(3), { kind: "waiting_ci", reasons: ["ci"] }, 75));
-
-			const contend = await reconcilePool({
-				dataDir,
-				spawn: rig.spawn,
-				pause: rig.pause,
-				isIssueClosed: async () => false,
-				now: () => 80,
-			});
-			expect(contend.ok).toBe(true);
-			expect(rig.paused).toEqual(["acme/app#2"]);
-			expect(await hasResourceWaiters(dataDir, ["testbed"], "acme/app#1")).toBe(true);
-			expect(await hasResourceWaiters(dataDir, ["gpu"], "acme/app#1")).toBe(false);
-
-			await saveAgendaState(dataDir, withTransit(makeState(1), { kind: "publishing_evidence", target: "acme/app#1", reason: "ok" }, 100));
-
-			const wake2 = await reconcilePool({
-				dataDir,
-				spawn: rig.spawn,
-				pause: rig.pause,
-				isIssueClosed: async () => false,
-				now: () => 110,
-			});
-			expect(wake2.ok).toBe(true);
-			if (!wake2.ok) throw new Error(wake2.error);
-			expect(wake2.value.actions.some((a) => a.kind === "resumed_from_resource" && a.rootKey === "acme/app#2")).toBe(true);
-			expect(wake2.value.state.reservations?.testbed).toEqual([{ rootKey: "acme/app#2", reservedAt: 110 }]);
-
-			await saveAgendaState(dataDir, withTransit(makeState(2), { kind: "beginning_queue_transaction", prs: [makeRef(20)] }, 120));
-
-			const hijackAttempt = await tryClaimOrDeferResources(dataDir, "acme/app#3", ["testbed:acceptance"], 130);
-			expect(hijackAttempt.ok).toBe(true);
-			if (!hijackAttempt.ok) throw new Error(hijackAttempt.error);
-			expect(hijackAttempt.value).toEqual({
-				kind: "deferred",
-				resourceName: "testbed",
-				resourceRaw: "testbed:acceptance",
-				holder: "acme/app#2",
-			});
-
-			const ownerClaim = await tryClaimOrDeferResources(dataDir, "acme/app#2", ["testbed:acceptance"], 140);
-			expect(ownerClaim.ok).toBe(true);
-			if (!ownerClaim.ok) throw new Error(ownerClaim.error);
-			expect(ownerClaim.value).toEqual({ kind: "claimed", heldResourceNames: ["testbed"] });
-			const afterConsume = await loadPoolState(dataDir);
-			expect(afterConsume.ok && afterConsume.value.reservations?.testbed).toBeUndefined();
-
-			const poolBeforeTtl = await loadPoolState(dataDir);
-			if (!poolBeforeTtl.ok) throw new Error(poolBeforeTtl.error);
-			await savePoolState(dataDir, {
-				...poolBeforeTtl.value,
-				reservations: { testbed: [{ rootKey: "acme/app#2", reservedAt: 1_000 }] },
-			});
-			const expiredTick = await reconcilePool({
-				dataDir,
-				spawn: rig.spawn,
-				pause: rig.pause,
-				isIssueClosed: async () => false,
-				reservationTtlMs: 500,
-				now: () => 2_000,
-			});
-			expect(expiredTick.ok).toBe(true);
-			if (!expiredTick.ok) throw new Error(expiredTick.error);
-			expect(expiredTick.value.state.reservations?.testbed).toBeUndefined();
-
-			const poolBeforeRm = await loadPoolState(dataDir);
-			if (!poolBeforeRm.ok) throw new Error(poolBeforeRm.error);
-			await savePoolState(dataDir, {
-				...poolBeforeRm.value,
-				reservations: { testbed: [{ rootKey: "acme/app#2", reservedAt: 2_100 }] },
-			});
-			const removed = await removePoolEntry({ dataDir, reference: "acme/app#2", now: () => 2_200 });
-			expect(removed.ok && removed.value.removed).toBe(true);
-			expect(removed.ok && removed.value.state.reservations?.testbed).toBeUndefined();
-		} finally {
-			await rig.cleanup();
-		}
-	});
-
-	test("enqueuePoolEntry, preflightQueueAdd, and tryAcquireDynamicResources enforce cross-pool resource scopes, repoResources defaults, and monotonic union", async () => {
-		const dataDir = dir("scope-and-defaults");
-		const repoResources = { "acme/e2e": ["testbed:acceptance"] };
-
-		const added1 = await enqueuePoolEntry({
-			dataDir,
-			reference: "acme/e2e#10",
-			repoResources,
-			now: () => 100,
-		});
-		expect(added1.ok).toBe(true);
-		if (!added1.ok) throw new Error(added1.error);
-		expect(added1.value.entry.resources).toEqual(["testbed:acceptance"]);
-
-		const unioned = await enqueuePoolEntry({
-			dataDir,
-			reference: "acme/e2e#10",
-			resources: ["gpu-0:acceptance"],
-			now: () => 110,
-		});
-		expect(unioned.ok).toBe(true);
-		if (!unioned.ok) throw new Error(unioned.error);
-		expect(unioned.value.entry.resources).toEqual(["testbed:acceptance", "gpu-0:acceptance"]);
-
-		const conflictTransit = await enqueuePoolEntry({
-			dataDir,
-			reference: "acme/app#11",
-			resources: ["testbed:transit"],
-			now: () => 120,
-		});
-		expect(conflictTransit.ok).toBe(false);
-		if (conflictTransit.ok) throw new Error("expected scope conflict");
-		expect(conflictTransit.error).toContain("conflicting resource scopes");
-
-		const conflictWhole = await preflightQueueAdd({
-			dataDir,
-			reference: "acme/app#12",
-			cliResources: ["testbed"],
-			cliLaunch: EMPTY_LAUNCH,
-			skipPreflight: true,
-		});
-		expect(conflictWhole.ok).toBe(false);
-
-		const preflightWithDefaults = await preflightQueueAdd({
-			dataDir,
-			reference: "acme/e2e#13",
-			repoResources,
-			cliLaunch: EMPTY_LAUNCH,
-			skipPreflight: true,
-		});
-		expect(preflightWithDefaults.ok).toBe(true);
-		if (!preflightWithDefaults.ok) throw new Error(preflightWithDefaults.error);
-		expect(preflightWithDefaults.value.resources).toEqual(["testbed:acceptance"]);
-
-		const dynConflict = await tryAcquireDynamicResources(dataDir, "acme/app#14", ["testbed:transit"], EMPTY_LAUNCH, 130);
-		expect(dynConflict.ok).toBe(false);
-		if (dynConflict.ok) throw new Error("expected dynamic scope conflict");
-		expect(dynConflict.error).toContain("conflicting resource scopes");
-	});
-
-	test("a held resource is reported without parking the agenda or changing the pool when deferring is not allowed", async () => {
-		const dataDir = dir("would-defer");
-		await saveAgendaState(dataDir, { ...makeState(21, { resources: ["testbed"] }), status: "running" });
-		await enqueuePoolEntry({ dataDir, reference: "acme/app#21", resources: ["testbed"] });
-		const holder = await acquireAgendaLock(dataDir, "acme__app__21", "acme/app#21");
-		if (!holder.ok) throw new Error("lock is held");
-		try {
-			const before = await loadPoolState(dataDir);
-			const ask = (mayDefer: boolean) => tryAcquireDynamicResources(dataDir, "acme/app#22", ["testbed"], EMPTY_LAUNCH, 200, { mayDefer });
-			expect(await ask(false)).toEqual({ ok: true, value: { kind: "would_defer" } });
-			expect(await loadPoolState(dataDir)).toEqual(before);
-			expect(await ask(true)).toMatchObject({ ok: true, value: { kind: "deferred", holder: "acme/app#21" } });
-			expect(await loadPoolState(dataDir)).not.toEqual(before);
-		} finally {
-			await holder.value.release();
-		}
-	});
-
-	test("haltAgenda releaseLocks releases uncommitted 2PL locks on resource pause while preserving default pause, and CLI ls/queue ls --json expose observability metrics", async () => {
+	test("haltAgenda releases uncommitted transit locks unless opted out, and CLI ls/queue ls --json expose observability metrics", async () => {
 		const dataDir = dir("halt-release-and-cli-metrics");
 		const r = makeRef(42);
-		const stBase = makeState(42, {
-			resources: ["testbed:acceptance"],
-		});
+		const stBase = makeState(42);
 		const stWithMetrics: AgendaState = {
 			...stBase,
 			status: "running",
@@ -2166,11 +1496,10 @@ for (;;) {
 				dynamicFindings: 3,
 				dynamicFindingsByRepo: { "acme/app": 2, "acme/lib": 1 },
 				upstreamIssuesFiled: 1,
-				resourceHeldSince: 1_700_000_000_000,
 			},
 		};
 		await saveAgendaState(dataDir, stWithMetrics);
-		await enqueuePoolEntry({ dataDir, reference: refKey(r), resources: ["testbed:acceptance"], now: () => 100 });
+		await enqueuePoolEntry({ dataDir, reference: refKey(r), now: () => 100 });
 
 		const configPath = join(dataDir, "conductor.yml");
 		writeFileSync(configPath, `dataDir: ${JSON.stringify(dataDir)}\nlauncher:\n  linkPort: 1\n`);
@@ -2179,17 +1508,13 @@ for (;;) {
 		expect(lsJson.code).toBe(0);
 		const lsRows = JSON.parse(lsJson.stdout) as Array<{
 			rootKey: string;
-			resources: string[];
 			acceptanceCycles: number;
 			dynamicFindings: number;
-			resourceHeldSince: number | null;
 		}>;
 		expect(lsRows[0]).toMatchObject({
 			rootKey: "acme/app#42",
-			resources: ["testbed:acceptance"],
 			acceptanceCycles: 2,
 			dynamicFindings: 3,
-			resourceHeldSince: 1_700_000_000_000,
 		});
 
 		const queueLsJson = await runCli(["queue", "ls", "--config", configPath, "--json"]);
@@ -2199,14 +1524,12 @@ for (;;) {
 				rootKey: string;
 				acceptanceCycles: number;
 				dynamicFindings: number;
-				resourceHeldSince: number | null;
 			}>;
 		};
 		expect(queueParsed.entries[0]).toMatchObject({
 			rootKey: "acme/app#42",
 			acceptanceCycles: 2,
 			dynamicFindings: 3,
-			resourceHeldSince: 1_700_000_000_000,
 		});
 
 		const released: string[] = [];
@@ -2259,7 +1582,7 @@ for (;;) {
 		expect(defaultPause.kind).toBe("paused");
 		expect(released).toEqual(["acme/app#900"]);
 
-		const forcedResourcePause = await haltAgenda({
+		const forcedLockPause = await haltAgenda({
 			dataDir,
 			ref: r,
 			mode: "pause",
@@ -2268,250 +1591,8 @@ for (;;) {
 			releaseLocks: true,
 			contract: fakeContract,
 		});
-		expect(forcedResourcePause.kind).toBe("paused");
+		expect(forcedLockPause.kind).toBe("paused");
 		expect(released).toEqual(["acme/app#900", "acme/app#900"]);
-	});
-
-	test("regression #1: reconcilePool preserves paused_for_resource while deferring daemon is alive and auto-resumes via state.pausedForResource after exit", async () => {
-		const dataDir = dir("reg1-defer-race");
-		const rig = createFakeDaemonRig(dataDir);
-		try {
-			await setPoolMaxParallel({ dataDir, maxParallel: 4, now: () => 10 });
-			await enqueuePoolEntry({ dataDir, reference: "acme/app#1", resources: ["testbed:acceptance"], now: () => 20 });
-			await enqueuePoolEntry({ dataDir, reference: "acme/app#2", resources: ["testbed:acceptance"], now: () => 30 });
-			await enqueuePoolEntry({ dataDir, reference: "acme/app#3", resources: ["testbed:acceptance"], now: () => 35 });
-
-			const boot = await reconcilePool({
-				dataDir,
-				spawn: rig.spawn,
-				pause: rig.pause,
-				isIssueClosed: async () => false,
-				now: () => 40,
-			});
-			expect(boot.ok).toBe(true);
-			expect(rig.spawned).toEqual(["acme/app#1", "acme/app#2", "acme/app#3"]);
-
-			await saveAgendaState(
-				dataDir,
-				withTransit(makeState(1), { kind: "collecting_evidence", target: "acme/app#1", reasons: ["need"], nextActions: [] }, 50),
-			);
-			await saveAgendaState(dataDir, withTransit(makeState(2), { kind: "waiting_ci", reasons: ["ci"] }, 55));
-			await saveAgendaState(dataDir, withTransit(makeState(3), { kind: "waiting_ci", reasons: ["ci"] }, 56));
-
-			const defer2 = await tryClaimOrDeferResources(dataDir, "acme/app#2", ["testbed:acceptance"], 60);
-			expect(defer2.ok && defer2.value.kind === "deferred").toBe(true);
-
-			const tickWhileAlive = await reconcilePool({
-				dataDir,
-				spawn: rig.spawn,
-				pause: rig.pause,
-				isIssueClosed: async () => false,
-				now: () => 70,
-			});
-			expect(tickWhileAlive.ok).toBe(true);
-			if (!tickWhileAlive.ok) throw new Error(tickWhileAlive.error);
-			const entry2Alive = tickWhileAlive.value.state.entries.find((e) => e.rootKey === "acme/app#2");
-			expect(entry2Alive?.status).toBe("paused_for_resource");
-			expect(entry2Alive?.pausedForResource).toBe("testbed:acceptance");
-
-			await saveAgendaState(dataDir, withTransit(makeState(1), { kind: "publishing_evidence", target: "acme/app#1", reason: "ok" }, 75));
-			const tickFreeWhileStillExiting = await reconcilePool({
-				dataDir,
-				spawn: rig.spawn,
-				pause: rig.pause,
-				isIssueClosed: async () => false,
-				now: () => 80,
-			});
-			expect(tickFreeWhileStillExiting.ok).toBe(true);
-			if (!tickFreeWhileStillExiting.ok) throw new Error(tickFreeWhileStillExiting.error);
-			expect(tickFreeWhileStillExiting.value.actions.some((a) => a.kind === "resumed_from_resource")).toBe(false);
-			expect(rig.spawned).toEqual(["acme/app#1", "acme/app#2", "acme/app#3"]);
-
-			const bLock = rig.active.get("acme/app#2");
-			if (bLock !== undefined) {
-				await bLock.lock.release();
-				rig.active.delete("acme/app#2");
-			}
-			await saveAgendaState(dataDir, pauseAgenda(makeState(2), 85, "testbed:acceptance"));
-
-			await saveAgendaState(
-				dataDir,
-				withTransit(makeState(1), { kind: "collecting_evidence", target: "acme/app#1", reasons: ["still"], nextActions: [] }, 86),
-			);
-			const poolStale = await loadPoolState(dataDir);
-			if (!poolStale.ok) throw new Error(poolStale.error);
-			await savePoolState(dataDir, {
-				...poolStale.value,
-				entries: poolStale.value.entries.map((e) =>
-					e.rootKey === "acme/app#2" ? { ...e, status: "running", pausedForResource: null, pausedForResourceAt: null } : e,
-				),
-			});
-
-			const manualLock = rig.active.get("acme/app#3");
-			if (manualLock !== undefined) {
-				await manualLock.lock.release();
-				rig.active.delete("acme/app#3");
-			}
-			await saveAgendaState(dataDir, pauseAgenda(makeState(3), 87));
-
-			const reconcileAfterExit = await reconcilePool({
-				dataDir,
-				spawn: rig.spawn,
-				pause: rig.pause,
-				isIssueClosed: async () => false,
-				now: () => 90,
-			});
-			expect(reconcileAfterExit.ok).toBe(true);
-			if (!reconcileAfterExit.ok) throw new Error(reconcileAfterExit.error);
-			const entry2Recovered = reconcileAfterExit.value.state.entries.find((e) => e.rootKey === "acme/app#2");
-			expect(entry2Recovered?.status).toBe("paused_for_resource");
-			expect(entry2Recovered?.pausedForResource).toBe("testbed:acceptance");
-			const entry3Manual = reconcileAfterExit.value.state.entries.find((e) => e.rootKey === "acme/app#3");
-			expect(entry3Manual?.status).toBe("paused");
-
-			await saveAgendaState(dataDir, withTransit(makeState(1), { kind: "publishing_evidence", target: "acme/app#1", reason: "ok" }, 100));
-			const wakeTick = await reconcilePool({
-				dataDir,
-				spawn: rig.spawn,
-				pause: rig.pause,
-				isIssueClosed: async () => false,
-				now: () => 110,
-			});
-			expect(wakeTick.ok).toBe(true);
-			if (!wakeTick.ok) throw new Error(wakeTick.error);
-			expect(wakeTick.value.actions.some((a) => a.kind === "resumed_from_resource" && a.rootKey === "acme/app#2")).toBe(true);
-			expect(wakeTick.value.state.entries.find((e) => e.rootKey === "acme/app#3")?.status).toBe("paused");
-		} finally {
-			await rig.cleanup();
-		}
-	});
-
-	test("regression #2: pruneReservations preserves soft reservation during paused-to-running startup window while agenda.lock is held and drops it on death", async () => {
-		const dataDir = dir("reg2-startup-window");
-		const rig = createFakeDaemonRig(dataDir);
-		try {
-			await setPoolMaxParallel({ dataDir, maxParallel: 4, now: () => 10 });
-			await enqueuePoolEntry({ dataDir, reference: "acme/app#1", resources: ["testbed:acceptance"], now: () => 20 });
-			await enqueuePoolEntry({ dataDir, reference: "acme/app#2", resources: ["testbed:acceptance"], now: () => 30 });
-			await enqueuePoolEntry({ dataDir, reference: "acme/app#3", resources: ["testbed:acceptance"], now: () => 40 });
-
-			const boot = await reconcilePool({
-				dataDir,
-				spawn: rig.spawn,
-				pause: rig.pause,
-				isIssueClosed: async () => false,
-				now: () => 50,
-			});
-			expect(boot.ok).toBe(true);
-
-			await saveAgendaState(
-				dataDir,
-				withTransit(makeState(1), { kind: "collecting_evidence", target: "acme/app#1", reasons: ["need"], nextActions: [] }, 60),
-			);
-			await saveAgendaState(
-				dataDir,
-				withTransit(makeState(2), { kind: "collecting_evidence", target: "acme/app#2", reasons: ["need"], nextActions: [] }, 70),
-			);
-			await saveAgendaState(dataDir, withTransit(makeState(3), { kind: "waiting_ci", reasons: ["ci"] }, 75));
-
-			const contend = await reconcilePool({
-				dataDir,
-				spawn: rig.spawn,
-				pause: rig.pause,
-				isIssueClosed: async () => false,
-				now: () => 80,
-			});
-			expect(contend.ok).toBe(true);
-			await saveAgendaState(dataDir, pauseAgenda(makeState(2), 90, "testbed:acceptance"));
-			await saveAgendaState(dataDir, withTransit(makeState(1), { kind: "publishing_evidence", target: "acme/app#1", reason: "ok" }, 100));
-
-			const spawnKeepingPausedState: PoolReconcileOptions["spawn"] = async (opts) => {
-				if (opts.reference !== "acme/app#2") return rig.spawn(opts);
-				const r2 = makeRef(2);
-				const id2 = agendaIdForRef(r2);
-				const lock = await acquireAgendaLock(dataDir, id2, opts.reference);
-				if (!lock.ok) throw new Error("failed to acquire lock for #2");
-				rig.active.set(opts.reference, { lock: lock.value, spawnOpts: opts });
-				rig.spawned.push(opts.reference);
-				return { kind: "started", pid: process.pid, logPath: lock.value.info.logPath };
-			};
-
-			const wake = await reconcilePool({
-				dataDir,
-				spawn: spawnKeepingPausedState,
-				pause: rig.pause,
-				isIssueClosed: async () => false,
-				now: () => 110,
-			});
-			expect(wake.ok).toBe(true);
-			if (!wake.ok) throw new Error(wake.error);
-			expect(wake.value.state.reservations?.testbed).toEqual([{ rootKey: "acme/app#2", reservedAt: 110 }]);
-
-			const state2BeforeRewrite = await loadAgendaState(dataDir, agendaIdForRef(makeRef(2)));
-			expect(state2BeforeRewrite.ok && state2BeforeRewrite.value?.status).toBe("paused");
-			expect(state2BeforeRewrite.ok && state2BeforeRewrite.value?.pausedForResource).toBe("testbed:acceptance");
-
-			const tickDuringBootWindow = await reconcilePool({
-				dataDir,
-				spawn: spawnKeepingPausedState,
-				pause: rig.pause,
-				isIssueClosed: async () => false,
-				now: () => 120,
-			});
-			expect(tickDuringBootWindow.ok).toBe(true);
-			if (!tickDuringBootWindow.ok) throw new Error(tickDuringBootWindow.error);
-			expect(tickDuringBootWindow.value.state.reservations?.testbed).toEqual([{ rootKey: "acme/app#2", reservedAt: 110 }]);
-
-			const hijack = await tryClaimOrDeferResources(dataDir, "acme/app#3", ["testbed:acceptance"], 125);
-			expect(hijack.ok).toBe(true);
-			if (!hijack.ok) throw new Error(hijack.error);
-			expect(hijack.value).toEqual({
-				kind: "deferred",
-				resourceName: "testbed",
-				resourceRaw: "testbed:acceptance",
-				holder: "acme/app#2",
-			});
-
-			const bLock = rig.active.get("acme/app#2");
-			if (bLock !== undefined) {
-				await bLock.lock.release();
-				rig.active.delete("acme/app#2");
-			}
-			const claimAfterDeath = await tryClaimOrDeferResources(dataDir, "acme/app#3", ["testbed:acceptance"], 130);
-			expect(claimAfterDeath.ok).toBe(true);
-			if (!claimAfterDeath.ok) throw new Error(claimAfterDeath.error);
-			expect(claimAfterDeath.value).toEqual({ kind: "claimed", heldResourceNames: ["testbed"] });
-		} finally {
-			await rig.cleanup();
-		}
-	});
-
-	test("regression #3: isHoldingResource recognizes ActiveSeat.heldResources on non-acceptance seats", () => {
-		const spec = parseResourceSpec("testbed:acceptance");
-		expect(spec.ok).toBe(true);
-		if (!spec.ok) return;
-		const deliverState: AgendaState = {
-			...makeState(1),
-			activeSeats: {
-				s1: {
-					seatId: "s1",
-					targetKey: "acme/app#1",
-					role: "deliver",
-					harness: { kind: "omp", profile: "tally" },
-					repo: "acme/app",
-					folder: "/tmp",
-					worktree: "/tmp/wt",
-					sessionId: null,
-					pid: 123,
-					revision: 1,
-					startedAt: 50,
-					heldResources: ["testbed"],
-				},
-			},
-		};
-		expect(isHoldingResource(spec.value, deliverState)).toBe(true);
-		const releasedState: AgendaState = { ...deliverState, activeSeats: {} };
-		expect(isHoldingResource(spec.value, releasedState)).toBe(false);
 	});
 
 	test("pool.json preserves optional launch.autoReplayEvidence and preflightQueueAdd/enqueuePoolEntry apply workspace conductor.yml precedence", async () => {
@@ -2526,9 +1607,6 @@ for (;;) {
 				"env:",
 				"  WS_VAR: from-ws",
 				"  SHARED: from-ws",
-				"repoResources:",
-				"  acme/app:",
-				"    - testbed:acceptance",
 			].join("\n"),
 		);
 
@@ -2551,13 +1629,11 @@ for (;;) {
 		const fromWorkspace = await preflightQueueAdd({
 			dataDir,
 			reference: "acme/app#1",
-			repoResources: { "acme/app": ["legacy:acceptance"] },
 			cliLaunch: EMPTY_LAUNCH,
 			deps: { loadGraph: async () => makeGraph(`<!-- tally-conductor\nworkspace: ${wsDir}\n-->`) },
 		});
 		expect(fromWorkspace.ok).toBe(true);
 		if (!fromWorkspace.ok) throw new Error(fromWorkspace.error);
-		expect(fromWorkspace.value.resources).toEqual(["testbed:acceptance"]);
 		expect(fromWorkspace.value.launch.autoReplayEvidence).toBe(false);
 		expect(fromWorkspace.value.launch.harness).toEqual({ kind: "omp", profile: "ws-profile" });
 		expect(fromWorkspace.value.launch.env).toEqual({ WS_VAR: "from-ws", SHARED: "from-ws" });
@@ -2598,7 +1674,6 @@ for (;;) {
 		});
 		expect(added.ok).toBe(true);
 		if (!added.ok) throw new Error(added.error);
-		expect(added.value.entry.resources).toEqual(["testbed:acceptance"]);
 		expect(added.value.entry.launch.autoReplayEvidence).toBe(false);
 
 		const reloaded = await loadPoolState(dataDir);
@@ -2618,7 +1693,6 @@ for (;;) {
 				spawnedArgs.push(opts.extraArgs);
 				return { kind: "started", pid: 4321, logPath: "/tmp/l.log" };
 			},
-			pause: async () => {},
 		});
 		expect(tick.ok).toBe(true);
 		expect(spawnedArgs[0]).toEqual(["--workspace", wsDir]);
@@ -2745,7 +1819,6 @@ for (;;) {
 				spawnedByRef.set(opts.reference, opts.extraArgs);
 				return { kind: "started", pid: 5000 + spawnedByRef.size, logPath: "/tmp/l.log" };
 			},
-			pause: async () => {},
 		});
 		expect(tick.ok).toBe(true);
 		expect(spawnedByRef.get("acme/app#1")).toEqual([]);
@@ -2753,7 +1826,7 @@ for (;;) {
 	});
 });
 
-describe("pool dependency cycle detection and read-only resource peek", () => {
+describe("pool dependency cycle detection", () => {
 	test("reconcilePool emits dependency_cycle once per unchanged cycle, names it in lastReason, and wakes every member so that each lead learns of it", async () => {
 		const dataDir = dir("dependency-cycle-reconcile");
 		const rig = createFakeDaemonRig(dataDir);
@@ -2773,7 +1846,6 @@ describe("pool dependency cycle detection and read-only resource peek", () => {
 				now: () => 30,
 				isIssueClosed,
 				spawn: rig.spawn,
-				pause: rig.pause,
 			});
 			expect(tick1.ok).toBe(true);
 			if (!tick1.ok) throw new Error(tick1.error);
@@ -2793,7 +1865,6 @@ describe("pool dependency cycle detection and read-only resource peek", () => {
 				now: () => 60,
 				isIssueClosed,
 				spawn: rig.spawn,
-				pause: rig.pause,
 			});
 			expect(tick2.ok).toBe(true);
 			if (!tick2.ok) throw new Error(tick2.error);
@@ -2812,7 +1883,6 @@ describe("pool dependency cycle detection and read-only resource peek", () => {
 				dataDir,
 				isIssueClosed: async () => false,
 				spawn: rig.spawn,
-				pause: rig.pause,
 				checkClosedRoots: false,
 			});
 			if (!result.ok) throw new Error(result.error);
@@ -2846,59 +1916,6 @@ describe("pool dependency cycle detection and read-only resource peek", () => {
 		}
 	});
 
-	test.each(["lab:transit", "lab"])(
-		"a tree that starts only to tell its lead of a prerequisite takes no turn for %s and holds nobody up",
-		async (resource) => {
-			const dataDir = dir(`notice-needs-no-resource-${resource.replace(":", "-")}`);
-			const rig = createFakeDaemonRig(dataDir);
-			const tick = async () => {
-				const result = await reconcilePool({
-					dataDir,
-					isIssueClosed: async () => false,
-					spawn: rig.spawn,
-					pause: rig.pause,
-					checkClosedRoots: false,
-				});
-				if (!result.ok) throw new Error(result.error);
-				return new Map(result.value.state.entries.map((e) => [e.rootKey, e]));
-			};
-			const merged = (num: number) => ({
-				[`acme/app#${num}`]: {
-					...newItem(`acme/app#${num}`, 100),
-					stage: { kind: "merged_to_transit" as const, mergeCommit: "abc1234", prNumber: 55 },
-				},
-			});
-			try {
-				await setPoolMaxParallel({ dataDir, maxParallel: 4 });
-				for (const num of [1, 2, 3]) await enqueuePoolEntry({ dataDir, reference: `acme/app#${num}`, resources: [resource] });
-				const using = withTransit(
-					makeState(1, { resources: [resource], items: merged(1) }),
-					{ kind: "waiting_ci", reasons: ["test"] },
-					150,
-				);
-				await saveAgendaState(dataDir, {
-					...pauseAgenda({ ...using, transit: { ...using.transit, heldResources: ["lab"] } }, 150),
-					pausedForResource: resource,
-				});
-				await saveAgendaState(dataDir, { ...pauseAgenda(makeState(3, { resources: [resource] }), 300), pausedForResource: resource });
-				const waits = parked(makeState(2, { resources: [resource], items: merged(2) }), ["ext/repo#1"], 200);
-				await saveAgendaState(dataDir, { ...waits, order: { ...waits.order, told: {} } });
-
-				const first = await tick();
-				expect([...rig.spawned].sort()).toEqual(["acme/app#1", "acme/app#2"]);
-				expect(first.get("acme/app#3")).toMatchObject({ status: "paused_for_resource", overtaken: 0 });
-
-				await rig.completeAndPurge(1);
-				const second = await tick();
-				expect(rig.paused).toEqual([]);
-				expect(second.get("acme/app#2")?.status).toBe("running");
-				expect(second.get("acme/app#3")?.status).toBe("running");
-			} finally {
-				await rig.cleanup();
-			}
-		},
-	);
-
 	test("a prerequisite that has closed neither closes a ring nor starts the trees on it again", async () => {
 		const dataDir = dir("closed-prerequisite-ring");
 		const rig = createFakeDaemonRig(dataDir);
@@ -2930,44 +1947,12 @@ describe("pool dependency cycle detection and read-only resource peek", () => {
 					return refKey(r) === "acme/app#11";
 				},
 				spawn: rig.spawn,
-				pause: rig.pause,
 				checkClosedRoots: false,
 			});
 			if (!result.ok) throw new Error(result.error);
 			expect(result.value.actions).toEqual([]);
 			expect(result.value.state.entries.map((e) => e.status)).toEqual(["waiting_external_deps", "waiting_external_deps"]);
 			expect([...checked].sort()).toEqual(["acme/app#11", "ext/repo#9"]);
-		} finally {
-			await rig.cleanup();
-		}
-	});
-
-	test("a prerequisite that has closed gives the tree it belonged to no priority", async () => {
-		const dataDir = dir("closed-prerequisite-rank");
-		const rig = createFakeDaemonRig(dataDir);
-		try {
-			await setPoolMaxParallel({ dataDir, maxParallel: 1 });
-			await enqueuePoolEntry({ dataDir, reference: "acme/app#5", now: () => 1 });
-			await enqueuePoolEntry({ dataDir, reference: "acme/app#1", now: () => 2 });
-			await saveAgendaState(
-				dataDir,
-				makeState(1, {
-					items: {
-						"acme/app#11": { ...newItem("acme/app#11", 100), stage: { kind: "done" } },
-						"acme/app#12": newItem("acme/app#12", 100),
-					},
-				}),
-			);
-			await parkOn(dataDir, 2, ["acme/app#11", "ext/repo#9"]);
-			const result = await reconcilePool({
-				dataDir,
-				isIssueClosed: async (r) => refKey(r) === "acme/app#11",
-				spawn: rig.spawn,
-				pause: rig.pause,
-				checkClosedRoots: false,
-			});
-			if (!result.ok) throw new Error(result.error);
-			expect(rig.spawned).toEqual(["acme/app#5"]);
 		} finally {
 			await rig.cleanup();
 		}
@@ -2981,7 +1966,6 @@ describe("pool dependency cycle detection and read-only resource peek", () => {
 				dataDir,
 				isIssueClosed: async () => false,
 				spawn: rig.spawn,
-				pause: rig.pause,
 				checkClosedRoots: false,
 				now: () => at,
 			});
@@ -3010,499 +1994,15 @@ describe("pool dependency cycle detection and read-only resource peek", () => {
 		}
 	});
 
-	test("a tree reaching acceptance yields a free resource to a tree that has waited longer, unless it holds it or outranks the waiter", async () => {
-		const dataDir = dir("resource-queue-order");
-		const testbed = ["testbed:acceptance"];
-		await setPoolMaxParallel({ dataDir, maxParallel: 4 });
-		for (const num of [1, 2, 3]) await enqueuePoolEntry({ dataDir, reference: `acme/app#${num}`, resources: testbed });
-		const loaded = await loadPoolState(dataDir);
-		if (!loaded.ok) throw new Error(loaded.error);
-		const waitingSince: Record<string, number> = { "acme/app#1": 200, "acme/app#2": 100 };
-		await savePoolState(dataDir, {
-			...loaded.value,
-			entries: loaded.value.entries.map((e): PoolEntry => {
-				const at = waitingSince[e.rootKey];
-				return at === undefined
-					? { ...e, status: "running", startedAt: 50 }
-					: { ...e, status: "paused_for_resource", pausedForResource: "testbed:acceptance", pausedForResourceAt: at };
-			}),
-		});
-
-		const holding = await tryClaimOrDeferResources(dataDir, "acme/app#3", testbed, 300, { heldNames: ["testbed"] });
-		expect(holding.ok && holding.value.kind).toBe("claimed");
-		const holdingAnother = await tryClaimOrDeferResources(dataDir, "acme/app#4", [...testbed, "lab-migration:transit"], 305, {
-			heldNames: ["lab-migration"],
-		});
-		expect(holdingAnother.ok && holdingAnother.value).toMatchObject({ kind: "deferred", resourceName: "testbed", holder: "acme/app#2" });
-		await removePoolEntry({ dataDir, reference: "acme/app#4" });
-		const outranking = await tryClaimOrDeferResources(dataDir, "acme/app#3", testbed, 310, { priority: true });
-		expect(outranking.ok && outranking.value.kind).toBe("claimed");
-		const newcomer = await tryClaimOrDeferResources(dataDir, "acme/app#3", testbed, 320);
-		expect(newcomer.ok && newcomer.value).toMatchObject({ kind: "deferred", holder: "acme/app#2" });
-	});
-
-	test("a freed resource goes to the waiting tree that blocks the most other trees, within its priority tier", async () => {
-		const dataDir = dir("resource-queue-blocked-count");
-		const rig = createFakeDaemonRig(dataDir);
-		const testbed = ["testbed:acceptance"];
-		try {
-			await setPoolMaxParallel({ dataDir, maxParallel: 4 });
-			for (const num of [1, 2, 3, 9]) await enqueuePoolEntry({ dataDir, reference: `acme/app#${num}`, resources: testbed });
-			await enqueuePoolEntry({ dataDir, reference: "acme/app#4", after: ["acme/app#2"] });
-			await enqueuePoolEntry({ dataDir, reference: "acme/app#5", after: ["acme/app#4"] });
-			await enqueuePoolEntry({ dataDir, reference: "acme/app#6", after: ["acme/app#3"] });
-			const loaded = await loadPoolState(dataDir);
-			if (!loaded.ok) throw new Error(loaded.error);
-			const waitingSince: Record<string, number> = { "acme/app#1": 100, "acme/app#3": 200, "acme/app#2": 300 };
-			await savePoolState(dataDir, {
-				...loaded.value,
-				entries: loaded.value.entries.map((e): PoolEntry => {
-					const at = waitingSince[e.rootKey];
-					return at === undefined
-						? e
-						: { ...e, status: "paused_for_resource", pausedForResource: "testbed:acceptance", pausedForResourceAt: at };
-				}),
-			});
-			for (const num of [1, 2, 3]) {
-				await saveAgendaState(dataDir, {
-					...pauseAgenda(makeState(num, { resources: testbed }), waitingSince[`acme/app#${num}`]!),
-					pausedForResource: "testbed:acceptance",
-				});
-			}
-
-			const claim = await tryClaimOrDeferResources(dataDir, "acme/app#9", testbed, 400);
-			expect(claim.ok && claim.value).toMatchObject({ kind: "deferred", holder: "acme/app#2" });
-
-			const tick = await reconcilePool({
-				dataDir,
-				isIssueClosed: async () => false,
-				spawn: rig.spawn,
-				pause: rig.pause,
-				checkClosedRoots: false,
-			});
-			if (!tick.ok) throw new Error(tick.error);
-			expect(tick.value.actions.filter((a) => a.kind === "resumed_from_resource").map((a) => a.rootKey)).toEqual(["acme/app#2"]);
-		} finally {
-			await rig.cleanup();
-		}
-	});
-
-	test("a woken tree that must repair its transit branch first gives its reservation to the next waiting tree and keeps running", async () => {
-		const dataDir = dir("reservation-released-for-repair");
-		const rig = createFakeDaemonRig(dataDir);
-		const testbed = ["testbed:acceptance"];
-		const tick = async () => {
-			const result = await reconcilePool({
-				dataDir,
-				isIssueClosed: async () => false,
-				spawn: rig.spawn,
-				pause: rig.pause,
-				checkClosedRoots: false,
-			});
-			if (!result.ok) throw new Error(result.error);
-			return result.value.state;
-		};
-		const merged = {
-			...newItem("acme/app#1", 100),
-			stage: { kind: "merged_to_transit" as const, mergeCommit: "abc1234", prNumber: 55 },
-		};
-		const running = makeState(1, { status: "running", resources: testbed, items: { "acme/app#1": merged } });
-		const reserve = async () => {
-			const pool = await loadPoolState(dataDir);
-			if (!pool.ok) throw new Error(pool.error);
-			await savePoolState(dataDir, { ...pool.value, reservations: { testbed: [{ rootKey: "acme/app#1", reservedAt: Date.now() }] } });
-		};
-		try {
-			await setPoolMaxParallel({ dataDir, maxParallel: 4 });
-			await enqueuePoolEntry({ dataDir, reference: "acme/app#1", resources: testbed });
-			await tick();
-			await enqueuePoolEntry({ dataDir, reference: "acme/app#2", resources: testbed });
-			await saveAgendaState(dataDir, {
-				...pauseAgenda(makeState(2, { resources: testbed }), 200),
-				pausedForResource: "testbed:acceptance",
-			});
-
-			await saveAgendaState(dataDir, withTransit(running, { kind: "waiting_ci", reasons: ["mergeable = UNKNOWN"] }, 300));
-			await reserve();
-			expect((await tick()).reservations?.testbed?.map((r) => r.rootKey)).toEqual(["acme/app#1"]);
-			expect(rig.spawned).toEqual(["acme/app#1"]);
-
-			await saveAgendaState(
-				dataDir,
-				withTransit(running, { kind: "waiting_merge_queue", prs: ["acme/app#20 (label:queued_for_turn)"] }, 350),
-			);
-			expect((await tick()).reservations?.testbed?.map((r) => r.rootKey)).toEqual(["acme/app#1"]);
-			expect(rig.spawned).toEqual(["acme/app#1"]);
-
-			await saveAgendaState(
-				dataDir,
-				withTransit(
-					running,
-					{
-						kind: "resolving_conflicts",
-						pr: makeRef(20),
-						repo: { owner: "acme", name: "app" },
-						baseBranch: "main",
-						headRefName: "tree/acme-app-1",
-						head: "abc1234",
-						detail: "Conflicting files: README.md",
-						remainingCount: 1,
-						cycle: 1,
-					},
-					400,
-				),
-			);
-			expect((await tick()).reservations?.testbed?.map((r) => r.rootKey)).toEqual(["acme/app#2"]);
-			expect(rig.spawned).toEqual(["acme/app#1", "acme/app#2"]);
-			expect(rig.paused).toEqual([]);
-		} finally {
-			await rig.cleanup();
-		}
-	});
-
-	test("an exclusive tree is passed by at most three later sharers; then the door closes and it goes next", async () => {
-		const dataDir = dir("resource-shared-use");
-		const rig = createFakeDaemonRig(dataDir);
-		const shared = ["testbed:acceptance-shared"];
-		const exclusive = ["testbed:acceptance"];
-		const collecting = (num: number, resources: readonly string[]) =>
-			withTransit(
-				makeState(num, { resources }),
-				{ kind: "collecting_evidence", target: `acme/app#${num}`, reasons: ["need"], nextActions: [] },
-				Date.now(),
-			);
-		const wait = async (num: number, resources: readonly string[], since = num * 100) => {
-			await enqueuePoolEntry({ dataDir, reference: `acme/app#${num}`, resources });
-			await saveAgendaState(dataDir, { ...pauseAgenda(collecting(num, resources), since), pausedForResource: resources[0]! });
-		};
-		const tick = async () => {
-			const result = await reconcilePool({
-				dataDir,
-				isIssueClosed: async () => false,
-				spawn: rig.spawn,
-				pause: rig.pause,
-				checkClosedRoots: false,
-			});
-			if (!result.ok) throw new Error(result.error);
-			return result.value.state;
-		};
-		const finish = async (num: number, resources: readonly string[]) =>
-			saveAgendaState(
-				dataDir,
-				withTransit(makeState(num, { resources }), { kind: "publishing_evidence", target: `acme/app#${num}`, reason: "ok" }, Date.now()),
-			);
-		const claims = async (num: number) => {
-			await saveAgendaState(dataDir, collecting(num, shared));
-			const claim = await tryClaimOrDeferResources(dataDir, `acme/app#${num}`, shared, Date.now());
-			expect(claim.ok && claim.value.kind).toBe("claimed");
-		};
-		try {
-			await setPoolMaxParallel({ dataDir, maxParallel: 8 });
-			await wait(1, shared);
-			await wait(3, exclusive, 150);
-			await wait(2, shared);
-			const woken = await tick();
-			expect(rig.spawned).toEqual(["acme/app#1", "acme/app#2"]);
-			expect(woken.reservations?.testbed?.map((r) => r.rootKey)).toEqual(["acme/app#1", "acme/app#2"]);
-			for (const num of [1, 2]) await claims(num);
-
-			await wait(4, shared);
-			await tick();
-			expect(rig.spawned).toEqual(["acme/app#1", "acme/app#2", "acme/app#4"]);
-			await claims(4);
-			await enqueuePoolEntry({ dataDir, reference: "acme/app#5", resources: shared });
-			await claims(5);
-
-			const late = await tryClaimOrDeferResources(dataDir, "acme/app#6", shared, Date.now());
-			expect(late.ok && late.value).toMatchObject({ kind: "deferred", holder: "acme/app#3" });
-			await removePoolEntry({ dataDir, reference: "acme/app#6" });
-			await wait(7, shared);
-			await tick();
-			expect(rig.spawned).not.toContain("acme/app#7");
-			expect(rig.paused).toEqual([]);
-
-			for (const num of [1, 4, 5]) await finish(num, shared);
-			await tick();
-			expect(rig.spawned).not.toContain("acme/app#3");
-			const upgrade = await tryAcquireDynamicResources(dataDir, "acme/app#2", exclusive, undefined, Date.now(), { mayDefer: false });
-			expect(upgrade.ok && upgrade.value.kind).toBe("granted");
-
-			await finish(2, exclusive);
-			await tick();
-			expect(rig.spawned).toContain("acme/app#3");
-			expect(rig.spawned).not.toContain("acme/app#7");
-			await saveAgendaState(dataDir, collecting(3, exclusive));
-			await tick();
-			expect(rig.spawned).not.toContain("acme/app#7");
-
-			await finish(3, exclusive);
-			await tick();
-			expect(rig.spawned.at(-1)).toBe("acme/app#7");
-		} finally {
-			await rig.cleanup();
-		}
-	});
-
-	test("a running tree whose pool registration becomes shared lets sharers in at once, while its own record still says exclusive", async () => {
-		const dataDir = dir("resource-registration-shared");
-		const rig = createFakeDaemonRig(dataDir);
-		const shared = ["testbed:acceptance-shared"];
-		const exclusive = ["testbed:acceptance"];
-		const collecting = (num: number, resources: readonly string[]) =>
-			withTransit(
-				makeState(num, { resources }),
-				{ kind: "collecting_evidence", target: `acme/app#${num}`, reasons: ["need"], nextActions: [] },
-				Date.now(),
-			);
-		const claim = async () => {
-			const result = await tryClaimOrDeferResources(dataDir, "acme/app#2", shared, Date.now());
-			return result.ok ? result.value.kind : result.error;
-		};
-		try {
-			await enqueuePoolEntry({ dataDir, reference: "acme/app#1", resources: exclusive });
-			const started = await reconcilePool({
-				dataDir,
-				isIssueClosed: async () => false,
-				spawn: rig.spawn,
-				pause: rig.pause,
-				checkClosedRoots: false,
-			});
-			expect(started.ok).toBe(true);
-			await saveAgendaState(dataDir, collecting(1, exclusive));
-			await enqueuePoolEntry({ dataDir, reference: "acme/app#2", resources: shared });
-			expect(await claim()).toBe("deferred");
-
-			const pool = await loadPoolState(dataDir);
-			if (!pool.ok) throw new Error(pool.error);
-			await savePoolState(dataDir, {
-				...pool.value,
-				entries: pool.value.entries.map((entry) => (entry.rootKey === "acme/app#1" ? { ...entry, resources: shared } : entry)),
-			});
-			expect(await claim()).toBe("claimed");
-		} finally {
-			await rig.cleanup();
-		}
-	});
-
-	test("a tree that nobody may pass any more starts beyond the ordinary slots, so that it does not leave a free resource idle", async () => {
-		const dataDir = dir("overtaken-tree-gets-slot");
-		const rig = createFakeDaemonRig(dataDir);
-		const shared = ["testbed:acceptance-shared"];
-		const exclusive = ["testbed:acceptance"];
-		const wait = async (num: number, resources: readonly string[], priority: boolean) => {
-			await enqueuePoolEntry({ dataDir, reference: `acme/app#${num}`, resources, priority });
-			await saveAgendaState(dataDir, {
-				...pauseAgenda(
-					withTransit(
-						makeState(num, { resources }),
-						{ kind: "collecting_evidence", target: `acme/app#${num}`, reasons: ["need"], nextActions: [] },
-						Date.now(),
-					),
-					num * 100,
-				),
-				pausedForResource: resources[0]!,
-			});
-		};
-		const tick = async () => {
-			const result = await reconcilePool({
-				dataDir,
-				isIssueClosed: async () => false,
-				spawn: rig.spawn,
-				pause: rig.pause,
-				checkClosedRoots: false,
-			});
-			if (!result.ok) throw new Error(result.error);
-			return result.value.state;
-		};
-		try {
-			await setPoolMaxParallel({ dataDir, maxParallel: 2 });
-			for (const num of [1, 2]) await enqueuePoolEntry({ dataDir, reference: `acme/app#${num}` });
-			await tick();
-			expect(rig.spawned).toEqual(["acme/app#1", "acme/app#2"]);
-
-			await wait(3, shared, false);
-			await wait(4, exclusive, true);
-			const pool = await loadPoolState(dataDir);
-			if (!pool.ok) throw new Error(pool.error);
-			await savePoolState(dataDir, {
-				...pool.value,
-				entries: pool.value.entries.map((entry) => (entry.rootKey === "acme/app#3" ? { ...entry, overtaken: 3 } : entry)),
-			});
-
-			await tick();
-			expect(rig.spawned).toEqual(["acme/app#1", "acme/app#2", "acme/app#3"]);
-			expect(rig.paused).toEqual([]);
-		} finally {
-			await rig.cleanup();
-		}
-	});
-
-	test("a resource registered on a running tree does not take it from the tree that claimed it", async () => {
-		const dataDir = dir("resource-late-registration");
-		const rig = createFakeDaemonRig(dataDir);
-		const resources = ["lab-migration:transit"];
-		const tick = async () => {
-			const result = await reconcilePool({
-				dataDir,
-				isIssueClosed: async () => false,
-				spawn: rig.spawn,
-				pause: rig.pause,
-				checkClosedRoots: false,
-			});
-			if (!result.ok) throw new Error(result.error);
-			return result.value;
-		};
-		const ciWait = { kind: "waiting_ci" as const, reasons: ["ci"] };
-		try {
-			await setPoolMaxParallel({ dataDir, maxParallel: 4 });
-			for (const num of [1, 2]) await enqueuePoolEntry({ dataDir, reference: `acme/app#${num}` });
-			await tick();
-			const claimed = withTransit(makeState(1, { resources }), ciWait, 200);
-			await saveAgendaState(dataDir, {
-				...claimed,
-				transit: { ...claimed.transit, resourceHeldSince: 200, heldResources: ["lab-migration"] },
-			});
-			await saveAgendaState(dataDir, withTransit(makeState(2), ciWait, 100));
-			for (const num of [1, 2]) await enqueuePoolEntry({ dataDir, reference: `acme/app#${num}`, resources });
-
-			const { actions } = await tick();
-			expect(actions.filter((a) => a.kind === "paused_for_resource")).toEqual([
-				{ kind: "paused_for_resource", rootKey: "acme/app#2", resource: "lab-migration:transit", heldBy: "acme/app#1" },
-			]);
-		} finally {
-			await rig.cleanup();
-		}
-	});
-
-	test("a tree waiting for a short resource keeps the transit-wide resource it already claimed", async () => {
-		const dataDir = dir("resource-kept-while-waiting");
-		const rig = createFakeDaemonRig(dataDir);
-		const migration = "lab-migration:transit";
-		const refs = "build-refs:preparing_environment";
-		const tick = async () => {
-			const result = await reconcilePool({
-				dataDir,
-				isIssueClosed: async () => false,
-				spawn: rig.spawn,
-				pause: rig.pause,
-				checkClosedRoots: false,
-			});
-			if (!result.ok) throw new Error(result.error);
-		};
-		const preparing = (num: number, resources: readonly string[]) =>
-			withTransit(makeState(num, { resources }), { kind: "preparing_environment", target: `acme/app#${num}` }, 100);
-		try {
-			await setPoolMaxParallel({ dataDir, maxParallel: 8 });
-			await enqueuePoolEntry({ dataDir, reference: "acme/app#1", resources: [refs] });
-			await tick();
-			await saveAgendaState(dataDir, preparing(1, [refs]));
-
-			const holder = preparing(2, [migration, refs]);
-			await enqueuePoolEntry({ dataDir, reference: "acme/app#2", resources: [migration, refs] });
-			await saveAgendaState(
-				dataDir,
-				pauseAgenda({ ...holder, transit: { ...holder.transit, resourceHeldSince: 100, heldResources: ["lab-migration"] } }, 200, refs),
-			);
-			await enqueuePoolEntry({ dataDir, reference: "acme/app#3", resources: [migration] });
-			await saveAgendaState(
-				dataDir,
-				pauseAgenda(withTransit(makeState(3, { resources: [migration] }), { kind: "waiting_ci", reasons: ["ci"] }, 100), 150, migration),
-			);
-			await tick();
-			expect(rig.spawned).toEqual(["acme/app#1"]);
-			const other = await tryClaimOrDeferResources(dataDir, "acme/app#4", [migration], 300);
-			expect(other.ok && other.value).toMatchObject({ kind: "deferred", holder: "acme/app#2" });
-			await removePoolEntry({ dataDir, reference: "acme/app#4" });
-
-			await saveAgendaState(
-				dataDir,
-				withTransit(
-					makeState(1, { resources: [refs] }),
-					{ kind: "collecting_evidence", target: "acme/app#1", reasons: ["need"], nextActions: [] },
-					300,
-				),
-			);
-			await tick();
-			expect(rig.spawned).toEqual(["acme/app#1", "acme/app#2"]);
-		} finally {
-			await rig.cleanup();
-		}
-	});
-
-	test("trees sharing an environment prepare it one at a time and collect evidence together", async () => {
-		const dataDir = dir("resource-preparing-stage");
-		const rig = createFakeDaemonRig(dataDir);
-		const resources = ["testbed:acceptance-shared", "build-refs:preparing_environment"];
-		const at = (num: number, stage: "preparing_environment" | "collecting_evidence" | "waiting_ci") => {
-			const key = `acme/app#${num}`;
-			const merged = {
-				...newItem(key, 100),
-				stage: { kind: "merged_to_transit" as const, mergeCommit: "abc1234", prNumber: 55 },
-			};
-			return withTransit(
-				makeState(num, { resources, items: { [key]: merged } }),
-				stage === "preparing_environment"
-					? { kind: stage, target: key }
-					: stage === "waiting_ci"
-						? { kind: stage, reasons: ["ci"] }
-						: { kind: stage, target: key, reasons: ["need"], nextActions: [] },
-				Date.now(),
-			);
-		};
-		const tick = async () => {
-			const result = await reconcilePool({
-				dataDir,
-				isIssueClosed: async () => false,
-				spawn: rig.spawn,
-				pause: rig.pause,
-				checkClosedRoots: false,
-			});
-			if (!result.ok) throw new Error(result.error);
-		};
-		try {
-			await setPoolMaxParallel({ dataDir, maxParallel: 8 });
-			for (const num of [1, 2]) {
-				await enqueuePoolEntry({ dataDir, reference: `acme/app#${num}`, resources });
-				await saveAgendaState(dataDir, {
-					...pauseAgenda(at(num, "preparing_environment"), num * 100),
-					pausedForResource: "testbed:acceptance-shared",
-				});
-			}
-			await tick();
-			expect(rig.spawned).toEqual(["acme/app#1"]);
-
-			await saveAgendaState(dataDir, at(1, "preparing_environment"));
-			const claim = await tryClaimOrDeferResources(dataDir, "acme/app#1", resources, Date.now());
-			expect(claim.ok && claim.value.kind).toBe("claimed");
-			await enqueuePoolEntry({ dataDir, reference: "acme/app#3", resources: [...resources, "lab-migration:transit"] });
-			await saveAgendaState(dataDir, { ...pauseAgenda(at(3, "waiting_ci"), 300), pausedForResource: "lab-migration:transit" });
-			await tick();
-			expect(rig.spawned).toEqual(["acme/app#1", "acme/app#3"]);
-
-			await saveAgendaState(dataDir, at(1, "collecting_evidence"));
-			await tick();
-			expect(rig.spawned).toEqual(["acme/app#1", "acme/app#3", "acme/app#2"]);
-			await saveAgendaState(dataDir, at(2, "preparing_environment"));
-			const second = await tryClaimOrDeferResources(dataDir, "acme/app#2", resources, Date.now());
-			expect(second.ok && second.value.kind).toBe("claimed");
-			await tick();
-			expect(rig.paused).toEqual([]);
-		} finally {
-			await rig.cleanup();
-		}
-	});
-
 	test("a tree parked in transit restarts once its prerequisite closes, while a running tree is still repairing", async () => {
-		const dataDir = dir("resource-restart-after-external-wait");
+		const dataDir = dir("restart-after-external-wait");
 		const rig = createFakeDaemonRig(dataDir);
-		const testbed = ["testbed:acceptance"];
 		const closed = new Set<string>();
 		const tick = async () => {
 			const result = await reconcilePool({
 				dataDir,
 				isIssueClosed: async (ref) => closed.has(refKey(ref)),
 				spawn: rig.spawn,
-				pause: rig.pause,
 				checkClosedRoots: false,
 			});
 			if (!result.ok) throw new Error(result.error);
@@ -3515,14 +2015,11 @@ describe("pool dependency cycle detection and read-only resource peek", () => {
 		});
 		try {
 			await setPoolMaxParallel({ dataDir, maxParallel: 4 });
-			await enqueuePoolEntry({ dataDir, reference: "acme/app#1", resources: testbed });
+			await enqueuePoolEntry({ dataDir, reference: "acme/app#1" });
 			await tick();
-			await saveAgendaState(
-				dataDir,
-				withTransit(makeState(1, { resources: testbed, items: merged(1) }), { kind: "waiting_ci", reasons: ["ci"] }, 200),
-			);
-			await enqueuePoolEntry({ dataDir, reference: "acme/app#2", resources: testbed });
-			await saveAgendaState(dataDir, parked(makeState(2, { resources: testbed, items: merged(2) }), ["ext/repo#9"], 150));
+			await saveAgendaState(dataDir, withTransit(makeState(1, { items: merged(1) }), { kind: "waiting_ci", reasons: ["ci"] }, 200));
+			await enqueuePoolEntry({ dataDir, reference: "acme/app#2" });
+			await saveAgendaState(dataDir, parked(makeState(2, { items: merged(2) }), ["ext/repo#9"], 150));
 			await tick();
 			expect(rig.spawned).toEqual(["acme/app#1"]);
 
@@ -3534,212 +2031,4 @@ describe("pool dependency cycle detection and read-only resource peek", () => {
 		}
 	});
 
-	test("a tree whose last prerequisite closed starts while its resource is busy, so that it queues for it, and takes nothing from the holder", async () => {
-		const dataDir = dir("released-tree-queues-for-busy-resource");
-		const rig = createFakeDaemonRig(dataDir);
-		const testbed = ["testbed:acceptance"];
-		const closed = new Set<string>();
-		const tick = async () => {
-			const result = await reconcilePool({
-				dataDir,
-				isIssueClosed: async (ref) => closed.has(refKey(ref)),
-				spawn: rig.spawn,
-				pause: rig.pause,
-				checkClosedRoots: false,
-			});
-			if (!result.ok) throw new Error(result.error);
-			return result.value.state;
-		};
-		const merged = (num: number) => ({
-			[`acme/app#${num}`]: {
-				...newItem(`acme/app#${num}`, 100),
-				stage: { kind: "merged_to_transit" as const, mergeCommit: "abc1234", prNumber: 50 + num },
-			},
-		});
-		try {
-			await setPoolMaxParallel({ dataDir, maxParallel: 4 });
-			await enqueuePoolEntry({ dataDir, reference: "acme/app#1", resources: testbed });
-			await tick();
-			await saveAgendaState(
-				dataDir,
-				withTransit(
-					makeState(1, { resources: testbed, items: merged(1) }),
-					{ kind: "collecting_evidence", target: "acme/app#30", reasons: [], nextActions: [] },
-					200,
-				),
-			);
-			await enqueuePoolEntry({ dataDir, reference: "acme/app#2", resources: testbed });
-			await saveAgendaState(dataDir, parked(makeState(2, { resources: testbed, items: merged(2) }), ["ext/repo#9"], 150));
-			await tick();
-			expect(rig.spawned).toEqual(["acme/app#1"]);
-
-			closed.add("ext/repo#9");
-			const state = await tick();
-			expect(rig.spawned).toEqual(["acme/app#1", "acme/app#2"]);
-			expect(rig.paused).toEqual([]);
-			expect(state.reservations?.testbed ?? []).toEqual([]);
-
-			const claim = await tryClaimOrDeferResources(dataDir, "acme/app#2", testbed);
-			expect(claim).toMatchObject({ ok: true, value: { kind: "deferred", holder: "acme/app#1" } });
-			const waiting = (await tick()).entries.find((entry) => entry.rootKey === "acme/app#2");
-			expect(waiting?.pausedForResource).toBe("testbed:acceptance");
-		} finally {
-			await rig.cleanup();
-		}
-	});
-
-	test("a tree that wakes only so that its lead learns of a wait neither needs the busy resource nor passes the trees queued for it", async () => {
-		const dataDir = dir("notice-needs-no-resource");
-		const rig = createFakeDaemonRig(dataDir);
-		const testbed = ["testbed:acceptance"];
-		const merged = (num: number) => ({
-			[`acme/app#${num}`]: {
-				...newItem(`acme/app#${num}`, 100),
-				stage: { kind: "merged_to_transit" as const, mergeCommit: "abc1234", prNumber: 50 + num },
-			},
-		});
-		const tick = async () => {
-			const result = await reconcilePool({
-				dataDir,
-				isIssueClosed: async () => false,
-				spawn: rig.spawn,
-				pause: rig.pause,
-				checkClosedRoots: false,
-			});
-			if (!result.ok) throw new Error(result.error);
-			return new Map(result.value.state.entries.map((entry) => [entry.rootKey, entry]));
-		};
-		try {
-			await setPoolMaxParallel({ dataDir, maxParallel: 4 });
-			await enqueuePoolEntry({ dataDir, reference: "acme/app#1", resources: testbed });
-			await tick();
-			const holding = withTransit(
-				makeState(1, { resources: testbed, items: merged(1) }),
-				{ kind: "collecting_evidence", target: "acme/app#1", reasons: ["need"], nextActions: [] },
-				150,
-			);
-			await saveAgendaState(dataDir, holding);
-			await enqueuePoolEntry({ dataDir, reference: "acme/app#2", resources: testbed });
-			await saveAgendaState(dataDir, {
-				...pauseAgenda(makeState(2, { resources: testbed, items: merged(2) }), 160),
-				pausedForResource: "testbed:acceptance",
-			});
-			await enqueuePoolEntry({ dataDir, reference: "acme/app#3", resources: testbed });
-			const told = parked(makeState(3, { resources: testbed, items: merged(3) }), ["ext/repo#9"], 170);
-			await saveAgendaState(dataDir, { ...told, order: { ...told.order, told: {} } });
-
-			const after = await tick();
-			expect(rig.spawned).toEqual(["acme/app#1", "acme/app#3"]);
-			expect(after.get("acme/app#2")).toMatchObject({ status: "paused_for_resource", overtaken: 0 });
-		} finally {
-			await rig.cleanup();
-		}
-	});
-
-	test("a running tree that still has steps before acceptance does not keep a waiting tree from the free resource", async () => {
-		const dataDir = dir("no-early-resource-gate");
-		const rig = createFakeDaemonRig(dataDir);
-		const tick = () =>
-			reconcilePool({ dataDir, isIssueClosed: async () => false, spawn: rig.spawn, pause: rig.pause, checkClosedRoots: false });
-		const merged = {
-			...newItem("acme/app#1", 100),
-			stage: { kind: "merged_to_transit" as const, mergeCommit: "abc1234", prNumber: 55 },
-		};
-		const running = makeState(1, { status: "running", resources: ["testbed:acceptance"], items: { "acme/app#1": merged } });
-		try {
-			await setPoolMaxParallel({ dataDir, maxParallel: 4 });
-			await enqueuePoolEntry({ dataDir, reference: "acme/app#1", resources: ["testbed:acceptance"] });
-			await tick();
-			await enqueuePoolEntry({ dataDir, reference: "acme/app#2", resources: ["testbed:acceptance"] });
-			await saveAgendaState(dataDir, {
-				...pauseAgenda(makeState(2, { resources: ["testbed:acceptance"] }), 200),
-				pausedForResource: "testbed:acceptance",
-			});
-
-			const implementing = makeState(1, { status: "running", resources: ["testbed:acceptance"] });
-			await saveAgendaState(dataDir, {
-				...implementing,
-				transit: { ...implementing.transit, resourceHeldSince: 250, heldResources: ["testbed"] },
-			});
-			await tick();
-			expect(rig.spawned).toEqual(["acme/app#1"]);
-
-			await saveAgendaState(dataDir, withTransit(running, { kind: "opening_transit_prs", missingRepos: [] }, 300));
-			await tick();
-			expect(rig.spawned).toEqual(["acme/app#1"]);
-
-			const waitingCi = withTransit(running, { kind: "waiting_ci", reasons: ["mergeable = UNKNOWN"] }, 400);
-			await saveAgendaState(dataDir, {
-				...waitingCi,
-				transit: { ...waitingCi.transit, resourceHeldSince: 350, heldResources: ["testbed"] },
-			});
-			await tick();
-			expect(rig.spawned).toEqual(["acme/app#1"]);
-
-			await saveAgendaState(dataDir, {
-				...waitingCi,
-				transit: { ...waitingCi.transit, resourceHeldSince: 350, heldResources: ["lab-migration"] },
-			});
-			await tick();
-			expect(rig.spawned).toEqual(["acme/app#1", "acme/app#2"]);
-		} finally {
-			await rig.cleanup();
-		}
-	});
-
-	test("peekActiveResourceHolder reports active holders and reservations without mutating pool.json", async () => {
-		const dataDir = dir("peek-active-resource");
-		await setPoolMaxParallel({ dataDir, maxParallel: 3, now: () => 10 });
-		await enqueuePoolEntry({ dataDir, reference: "acme/app#10", resources: ["testbed:acceptance", "gpu"], now: () => 20 });
-		await enqueuePoolEntry({ dataDir, reference: "acme/app#11", resources: ["testbed:acceptance", "gpu"], now: () => 25 });
-
-		const holderRef = makeRef(10);
-		const holderId = agendaIdForRef(holderRef);
-		const holderLock = await acquireAgendaLock(dataDir, holderId, "acme/app#10");
-		expect(holderLock.ok).toBe(true);
-		if (!holderLock.ok) throw new Error("lock failed");
-		try {
-			await saveAgendaState(
-				dataDir,
-				withTransit(
-					makeState(10, { resources: ["testbed:acceptance", "gpu"] }),
-					{ kind: "collecting_evidence", target: "acme/app#10", reasons: ["busy"], nextActions: [] },
-					30,
-				),
-			);
-
-			const beforeRaw = await Bun.file(poolFilePath(dataDir)).text();
-
-			const peekAcc = await peekActiveResourceHolder(dataDir, "acme/app#11", ["gpu", "testbed:acceptance"], isAcceptanceScoped, 40);
-			expect(peekAcc).toEqual({
-				ok: true,
-				value: { resourceRaw: "testbed:acceptance", resourceName: "testbed", holder: "acme/app#10" },
-			});
-
-			const peekSelf = await peekActiveResourceHolder(dataDir, "acme/app#10", ["testbed:acceptance"], isAcceptanceScoped, 40);
-			expect(peekSelf).toEqual({ ok: true, value: null });
-
-			const afterRaw = await Bun.file(poolFilePath(dataDir)).text();
-			expect(afterRaw).toBe(beforeRaw);
-
-			await saveAgendaState(
-				dataDir,
-				withTransit(
-					makeState(10, { resources: ["testbed:acceptance", "gpu"] }),
-					{ kind: "publishing_evidence", target: "acme/app#10", reason: "done" },
-					50,
-				),
-			);
-			const peekPostAcc = await peekActiveResourceHolder(dataDir, "acme/app#11", ["testbed:acceptance"], isAcceptanceScoped, 60);
-			expect(peekPostAcc).toEqual({ ok: true, value: null });
-
-			const peekWhole = await peekActiveResourceHolder(dataDir, "acme/app#11", ["gpu"], undefined, 60);
-			expect(peekWhole).toEqual({
-				ok: true,
-				value: { resourceRaw: "gpu", resourceName: "gpu", holder: "acme/app#10" },
-			});
-		} finally {
-			await holderLock.value.release();
-		}
-	});
 });

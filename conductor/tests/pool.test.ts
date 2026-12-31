@@ -604,16 +604,7 @@ for (;;) {
 			expect(add1Json.entry.status).toBe("running");
 			expect(add1Json.entry.launch.env).toEqual({ TEST_FLAG: "yes" });
 
-			const add2 = await runCli([
-				"queue",
-				"add",
-				"acme/app#2",
-				"--after",
-				"acme/app#1",
-				"--config",
-				configPath,
-				"--json",
-			]);
+			const add2 = await runCli(["queue", "add", "acme/app#2", "--after", "acme/app#1", "--config", configPath, "--json"]);
 			expect(add2.code).toBe(0);
 			const add2Json = JSON.parse(add2.stdout);
 			expect(add2Json.entry.after).toEqual(["acme/app#1"]);
@@ -1601,13 +1592,7 @@ for (;;) {
 		mkdirSync(join(wsDir, ".tally"), { recursive: true });
 		writeFileSync(
 			join(wsDir, ".tally", "conductor.yml"),
-			[
-				"autoReplayEvidence: false",
-				"harness: omp:ws-profile",
-				"env:",
-				"  WS_VAR: from-ws",
-				"  SHARED: from-ws",
-			].join("\n"),
+			["autoReplayEvidence: false", "harness: omp:ws-profile", "env:", "  WS_VAR: from-ws", "  SHARED: from-ws"].join("\n"),
 		);
 
 		const makeGraph = (rootBody: string): TallyGraph => ({
@@ -1975,9 +1960,7 @@ describe("pool dependency cycle detection", () => {
 			await setPoolMaxParallel({ dataDir, maxParallel: 1 });
 			await enqueuePoolEntry({ dataDir, reference: "acme/app#1" });
 			const waits = parked(makeState(1), ["ext/repo#1"], 100);
-			const notices = [
-				{ id: "n1", at: 100, kind: "must_wait" as const, waits: [{ issue: "acme/app#1", on: "ext/repo#1", step: "implement" as const }] },
-			];
+			const notices = [{ id: "n1", at: 100, kind: "must_wait" as const, waits: [{ issue: "acme/app#1", on: "ext/repo#1" }] }];
 			await saveAgendaState(dataDir, {
 				...waits,
 				order: { ...waits.order, notices },
@@ -2030,5 +2013,4 @@ describe("pool dependency cycle detection", () => {
 			await rig.cleanup();
 		}
 	});
-
 });

@@ -2847,6 +2847,32 @@ describe("pool dependency cycle detection and read-only resource peek", () => {
 		}
 	});
 
+	test("a tree reaching acceptance yields a free resource to a tree that has waited longer, unless it holds it or outranks the waiter", async () => {
+		const dataDir = dir("resource-queue-order");
+		const testbed = ["testbed:acceptance"];
+		await setPoolMaxParallel({ dataDir, maxParallel: 4 });
+		for (const num of [1, 2, 3]) await enqueuePoolEntry({ dataDir, reference: `acme/app#${num}`, resources: testbed });
+		const loaded = await loadPoolState(dataDir);
+		if (!loaded.ok) throw new Error(loaded.error);
+		const waitingSince: Record<string, number> = { "acme/app#1": 200, "acme/app#2": 100 };
+		await savePoolState(dataDir, {
+			...loaded.value,
+			entries: loaded.value.entries.map((e): PoolEntry => {
+				const at = waitingSince[e.rootKey];
+				return at === undefined
+					? { ...e, status: "running", startedAt: 50 }
+					: { ...e, status: "paused_for_resource", pausedForResource: "testbed:acceptance", pausedForResourceAt: at };
+			}),
+		});
+
+		const holding = await tryClaimOrDeferResources(dataDir, "acme/app#3", testbed, 300, { alreadyHeld: true });
+		expect(holding.ok && holding.value.kind).toBe("claimed");
+		const outranking = await tryClaimOrDeferResources(dataDir, "acme/app#3", testbed, 310, { priority: true });
+		expect(outranking.ok && outranking.value.kind).toBe("claimed");
+		const newcomer = await tryClaimOrDeferResources(dataDir, "acme/app#3", testbed, 320);
+		expect(newcomer.ok && newcomer.value).toMatchObject({ kind: "deferred", holder: "acme/app#2" });
+	});
+
 	test("a running tree that still has steps before acceptance does not keep a waiting tree from the free resource", async () => {
 		const dataDir = dir("no-early-resource-gate");
 		const rig = createFakeDaemonRig(dataDir);

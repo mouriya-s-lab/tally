@@ -4362,6 +4362,7 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 							launch: rootEffectiveLaunch,
 							cliLaunch: effectiveCliLaunch,
 							priority: hasBugLabel(graph.rootLabels),
+							alreadyHeld: s.transit.resourceHeldSince !== null,
 							onClaimed: async () => {
 								s = {
 									...s,

@@ -1138,6 +1138,18 @@ export type ResourceClaimOutcome =
 	| { readonly kind: "claimed"; readonly heldResourceNames: readonly string[] }
 	| { readonly kind: "deferred"; readonly resourceName: string; readonly resourceRaw: string; readonly holder: string };
 
+function earliestWaiter(pool: PoolState, resourceName: string, claimantKey: string, claimantPriority: boolean): PoolEntry | undefined {
+	return pool.entries
+		.filter((e) => {
+			if (e.status !== "paused_for_resource" || e.pausedForResource === null || e.rootKey.toLowerCase() === claimantKey.toLowerCase()) {
+				return false;
+			}
+			const waited = parseResourceSpec(e.pausedForResource);
+			return waited.ok && waited.value.name === resourceName && (e.priority || !claimantPriority);
+		})
+		.sort((a, b) => (a.pausedForResourceAt ?? a.enqueuedAt) - (b.pausedForResourceAt ?? b.enqueuedAt))[0];
+}
+
 export async function tryClaimOrDeferResources(
 	dataDir: string,
 	rootKey: string,
@@ -1147,6 +1159,7 @@ export async function tryClaimOrDeferResources(
 		readonly launch?: AgendaLaunch;
 		readonly cliLaunch?: AgendaLaunch;
 		readonly priority?: boolean;
+		readonly alreadyHeld?: boolean;
 		readonly reservationTtlMs?: number;
 		readonly onClaimed?: () => Promise<void>;
 	},
@@ -1178,6 +1191,8 @@ export async function tryClaimOrDeferResources(
 		const prevPool = loaded.value;
 		const activeHolders = await collectActiveHolders(dataDir, prevPool, normalizedRootKey);
 		const reservations = await pruneReservations(dataDir, prevPool.reservations, prevPool.entries, null, now, ttlMs);
+		const existingIdx = prevPool.entries.findIndex((e) => e.rootKey.toLowerCase() === normalizedRootKey.toLowerCase());
+		const claimantPriority = Boolean(opts?.priority) || prevPool.entries[existingIdx]?.priority === true;
 
 		let blocker: { readonly spec: ResourceSpec; readonly holder: string } | null = null;
 		for (const spec of specs) {
@@ -1191,9 +1206,14 @@ export async function tryClaimOrDeferResources(
 				blocker = { spec, holder: reserved.rootKey };
 				break;
 			}
+			if (reserved !== undefined || opts?.alreadyHeld === true) continue;
+			const waiter = earliestWaiter(prevPool, spec.name, normalizedRootKey, claimantPriority);
+			if (waiter !== undefined) {
+				blocker = { spec, holder: waiter.rootKey };
+				break;
+			}
 		}
 
-		const existingIdx = prevPool.entries.findIndex((e) => e.rootKey.toLowerCase() === normalizedRootKey.toLowerCase());
 		if (blocker !== null) {
 			const entries = [...prevPool.entries];
 			const reason = `paused for resource ${blocker.spec.raw} (held by ${blocker.holder})`;

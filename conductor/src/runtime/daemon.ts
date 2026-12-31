@@ -646,7 +646,6 @@ function projectStateForEffect(currentState: AgendaState, effect: ConductorEffec
 	return {
 		...currentState,
 		activeSeats: {
-			...currentState.activeSeats,
 			__projected__: {
 				seatId: "__projected__",
 				targetKey: effect.targetKey,

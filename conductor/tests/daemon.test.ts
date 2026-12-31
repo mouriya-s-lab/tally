@@ -5580,6 +5580,111 @@ for await (const chunk of Bun.stdin.stream()) {
 		expect(result.ok && result.value.state.status).toBe("completed");
 	}, 60_000);
 
+	test("a deliver seat for a defect found during environment preparation does not inherit the environment", async () => {
+		const r = rig("finding-without-environment", "submit");
+		const acceptance = child(4, { kind: "integration", composed: [ref(2)] });
+		const tree = treeGraph([child(2)], acceptance);
+		r.pushBranch(tree.transitBranch, "transit.txt");
+		const filedChild = child(21, { title: "Defect", body: "child body" });
+		const resources = ["testbed:acceptance"];
+		await enqueuePoolEntry({ dataDir: r.dataDir, reference: tree.rootKey, resources, now: () => 100 });
+		const pool = await loadPoolState(r.dataDir);
+		if (!pool.ok) throw new Error(pool.error);
+		await savePoolState(r.dataDir, {
+			...pool.value,
+			entries: pool.value.entries.map((e) => ({ ...e, status: "running", startedAt: 100 })),
+		});
+		const holder = async () => {
+			const peek = await peekActiveResourceHolder(r.dataDir, "acme/app#99", resources);
+			if (!peek.ok) throw new Error(peek.error);
+			return peek.value?.holder ?? null;
+		};
+
+		const held: Record<string, readonly string[]> = {};
+		const stops: Record<string, () => void> = {};
+		let fileDefect: () => void = () => {};
+		let delivered = false;
+		const deliverLaunched = Promise.withResolvers<void>();
+		const seatHost: SeatHost = {
+			launch: async (req, onDone) => {
+				const seat: ActiveSeat = {
+					seatId: `seat-${req.role}`,
+					targetKey: req.targetKey,
+					role: req.role,
+					harness: req.harness,
+					repo: repoKey(req.worktreeSpec.repo),
+					folder: `/kept/${req.role}`,
+					worktree: `/kept/${req.role}/app`,
+					sessionId: null,
+					pid: null,
+					revision: req.revision,
+					startedAt: Date.now(),
+					heldResources: req.heldResources,
+				};
+				held[req.role] = req.heldResources ?? [];
+				stops[req.role] = () => onDone(seat, { kind: "aborted", reason: "", sessionId: null });
+				if (req.role === "env_prep") fileDefect = () => void req.onFileIssue?.({ repo: null, title: "Defect", body: "child body" });
+				return { ok: true, value: seat };
+			},
+			reclaim: async () => ({ unpublished: [], failures: [] }),
+			discardAgenda: async () => ({ unpublished: [], failures: [] }),
+			cancelAll: async () => {},
+			dispose: async () => {},
+		};
+		const running = runAgendaDaemon({
+			rootRef: tree.root,
+			dataDir: r.dataDir,
+			policy,
+			contract: contract({
+				loadGraph: async () => tree,
+				createChildIssue: async (input) => ({
+					issue: {
+						ref: filedChild.ref,
+						nodeId: "I_21",
+						title: input.title,
+						state: "OPEN",
+						stateReason: null,
+						body: input.body,
+						createdAt: "2026-12-01T00:00:00Z",
+						bodyRev: "2026-12-01T00:00:00Z",
+						url: filedChild.url,
+						parent: input.parent,
+						subIssues: [],
+						comments: [],
+						labels: [GHC_LABEL],
+					},
+					node: filedChild,
+				}),
+				assessItem: async (item): Promise<ItemAssessment> =>
+					item.key === filedChild.key && !delivered ? { kind: "needs_implementation", pr: null, reason: "none" } : merged(r),
+				assessTransit: async (): Promise<TransitAssessment> =>
+					delivered
+						? { kind: "closed" }
+						: { kind: "needs_evidence", target: acceptance.ref, reasons: ["need"], nextActions: [], check: check(false) },
+			}),
+			seatHost,
+			log: () => {},
+			onEvent: (ev) => {
+				if (ev.kind !== "seat_launched") return;
+				if (ev.data?.role === "env_prep") fileDefect();
+				if (ev.data?.role === "deliver") deliverLaunched.resolve();
+			},
+		});
+		await deliverLaunched.promise;
+		expect(held).toEqual({ env_prep: ["testbed"], deliver: [] });
+		expect(await holder()).toBe(tree.rootKey);
+
+		stops.env_prep?.();
+		const deadline = Date.now() + 5_000;
+		while ((await holder()) !== null && Date.now() < deadline) await Bun.sleep(20);
+		expect(await holder()).toBeNull();
+
+		delivered = true;
+		stops.deliver?.();
+		const result = await running;
+		expect(result.ok && result.value.state.status).toBe("completed");
+	}, 60_000);
+
 	test("regression #3: deliver dynamic acquire exposes ActiveSeat.heldResources to competitors, reclaims own reservation, and recordEvidence/replay_evidence get live TALLY_HELD_RESOURCES", async () => {
 		const rDeliver = rig("reg3-deliver-dynamic", "submit");
 		rDeliver.pushBranch("tree/acme-app-81", "t.txt");

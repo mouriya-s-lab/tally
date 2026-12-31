@@ -835,7 +835,7 @@ async function main(argv: readonly string[], json: boolean): Promise<number> {
       return 0;
     }
     case "amend": {
-      const f = parseFlags(rest, ["--because", "--body-file"], []);
+      const f = parseFlags(tailArgs(sub, rest), ["--because", "--body-file"], []);
       ensureMaxPositional(f, 1, "amend");
       const affected = parseRefArg(f.positional[0], "受影响的 issue");
       const becauseRaw = one(f, "--because");

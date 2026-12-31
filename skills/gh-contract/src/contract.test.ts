@@ -3399,6 +3399,16 @@ describe("ghc cli", () => {
     expect(run("land", "acme/app#1", "--tree", "--checkout", ".").code).toBe(2);
   });
 
+  test("amend and queue take their issue from the command line", () => {
+    const amend = run("amend", "acme/app#1");
+    expect(amend.code).toBe(2);
+    expect(amend.stderr).toContain("amend 缺少 --because");
+    expect(run("amend", "acme/app#1", "--because", "acme/app#2").stderr).toContain("amend 缺少 --body-file");
+    expect(run("amend", "--because", "acme/app#2").stderr).toContain("受影响的 issue");
+    expect(run("queue", "show").stderr).toContain("中转根");
+    expect(run("queue", "show", "acme/app#1", "acme/app#2").stderr).toContain("queue 不接受多余参数：acme/app#2");
+  });
+
   test("repoFromRemote rejects URLs missing a repo name", () => {
     expect(repoFromRemote("https://github.com/owner/")).toBeNull();
     expect(repoFromRemote("https://github.com/owner/repo.git")).toEqual({ owner: "owner", name: "repo" });

@@ -894,7 +894,7 @@ describe("seat conversations", () => {
 		expect(state.transit.conversations).toEqual({});
 	});
 
-	test("an omp seat in between leaves the record of a kept folder, so the role continues there afterwards", () => {
+	test("an omp seat keeps its folder, so the role continues there afterwards like any other harness", () => {
 		const kept = conversation("sess-dim", { harness: dim });
 		const seat = { seatId: "s", targetKey: spec.key, role: "deliver" as const, pid: null, revision: 1, startedAt: 3 };
 		const omp: ActiveSeat = { ...seat, ...conversation("sess-omp", { folder: "/data/worktrees/a/seat-2" }) };
@@ -913,8 +913,9 @@ describe("seat conversations", () => {
 			4,
 		);
 		const { conversations } = after.items[spec.key]!;
-		expect(continuableConversation(conversations, "deliver", omp.harness, "acme/app")).toBeNull();
-		expect(continuableConversation(conversations, "deliver", dim, "acme/app")).toEqual(kept);
+		expect(continuableConversation({ deliver: kept }, "deliver", dim, "acme/app")).toEqual(kept);
+		expect(continuableConversation(conversations, "deliver", omp.harness, "acme/app")).toEqual(seatConversation(omp, "sess-omp"));
+		expect(continuableConversation(conversations, "deliver", dim, "acme/app")).toBeNull();
 	});
 
 	test("retry and a stopped daemon keep the conversations, forgetConversations drops them", () => {
@@ -1270,7 +1271,6 @@ describe("fail-closed dependency partitioning and waiting_external_deps transiti
 			kind: "waiting_external_deps",
 			waitingOn: [extKey],
 			reason: "upstream API still open",
-			step: "implement",
 		});
 		expect(afterItemWait.items[c2.key]!.revision).toBe(prevRev + 1);
 		expect(afterItemWait.items[c2.key]!.conversations).toEqual({ deliver: conversation("sess-1-new") });
@@ -1280,7 +1280,7 @@ describe("fail-closed dependency partitioning and waiting_external_deps transiti
 		expect(deriveAgendaStatus(afterItemWait, tree, DEFAULT_POLICY, none)).toBe("running");
 
 		const held = applyHolds(afterItemWait, new Set(), new Set(), 21);
-		expect(held.items[c2.key]!.stage).toMatchObject({ kind: "waiting_external_deps", waitingOn: [extKey], step: "implement" });
+		expect(held.items[c2.key]!.stage).toMatchObject({ kind: "waiting_external_deps", waitingOn: [extKey] });
 		expect(applyHolds(held, new Set(), new Set(), 22)).toBe(held);
 		expect(reconcileItem(afterItemWait.items[c2.key]!, { kind: "closed" }, DEFAULT_POLICY, 21).stage.kind).toBe("done");
 
@@ -1323,7 +1323,6 @@ describe("fail-closed dependency partitioning and waiting_external_deps transiti
 			kind: "waiting_external_deps",
 			waitingOn: [extKey, "acme/lib#4"],
 			reason: "cluster fix pending",
-			step: "evidence",
 		});
 		expect(afterTransitWait.transit.revision).toBe(transitRev + 1);
 		expect(afterTransitWait.transit.conversations).toEqual({ acceptance: conversation("sess-acc") });
@@ -1359,7 +1358,6 @@ describe("fail-closed dependency partitioning and waiting_external_deps transiti
 		expect(waiting.items[c3.key]!.stage).toMatchObject({
 			kind: "waiting_external_deps",
 			waitingOn: [extKey, "acme/lib#4"],
-			step: "implement",
 		});
 		expect(waiting.items[c3.key]!.conversations).toEqual({ deliver: conversation("sess-c3") });
 		expect(deriveAgendaStatus({ ...waiting, status: "running" }, tree, DEFAULT_POLICY, none)).toBe("waiting_external_deps");
@@ -1396,7 +1394,7 @@ describe("fail-closed dependency partitioning and waiting_external_deps transiti
 		expect(retried.items[c3.key]!.stage).toEqual({ kind: "pending_deps", waitingOn: [] });
 	});
 
-	test("upstream defects filed by a finished seat hold the tree at evidence, not the seat's own issue", () => {
+	test("upstream defects filed by a finished seat hold the whole tree until they close", () => {
 		const state = applyResult(
 			initAgenda("t", tree, 10),
 			{
@@ -1406,13 +1404,24 @@ describe("fail-closed dependency partitioning and waiting_external_deps transiti
 				mark: "m1",
 				role: "deliver",
 				conversation: null,
-				result: { kind: "handed_off", submittedPr: ref(20), filedUpstream: [extKey, "acme/lib#4"] },
+				result: {
+					kind: "handed_off",
+					submittedPr: ref(20),
+					filedUpstream: [
+						{ issue: tree.rootKey, on: extKey },
+						{ issue: tree.rootKey, on: "acme/lib#4" },
+					],
+				},
 			},
 			20,
 		);
 		expect(state.items[c2.key]?.prRef).toEqual(ref(20));
+		expect(state.order.waits.map((wait) => wait.issue)).toEqual([tree.rootKey, tree.rootKey]);
 		const early = applyHolds(state, new Set(), new Set(), 30);
-		expect(early.items[c2.key]!.stage.kind).not.toBe("waiting_external_deps");
+		expect(early.items[c2.key]!.stage).toMatchObject({
+			kind: "waiting_external_deps",
+			waitingOn: [extKey, "acme/lib#4"],
+		});
 
 		const atEvidence = step(
 			settleItems(state),
@@ -1422,7 +1431,6 @@ describe("fail-closed dependency partitioning and waiting_external_deps transiti
 		expect(applyHolds(atEvidence, new Set([extKey]), new Set(), 41).transit.stage).toMatchObject({
 			kind: "waiting_external_deps",
 			waitingOn: ["acme/lib#4"],
-			step: "evidence",
 		});
 		expect(applyHolds(atEvidence, new Set([extKey, "acme/lib#4"]), new Set(), 42).transit).toBe(atEvidence.transit);
 	});
@@ -1449,13 +1457,11 @@ describe("dynamic findings observability and acceptance circuit breaker", () => 
 	};
 
 	test("recordDynamicFinding normalizes repo keys, tracks per-repo rework, and recordUpstreamFiled tracks upstream count", () => {
-		let state = initAgenda("t", tree, 10, undefined, ["testbed:acceptance"]);
-		expect(state.resources).toEqual(["testbed:acceptance"]);
+		let state = initAgenda("t", tree, 10);
 		expect(state.transit.acceptanceCycles).toBe(0);
 		expect(state.transit.dynamicFindings).toBe(0);
 		expect(state.transit.dynamicFindingsByRepo).toEqual({});
 		expect(state.transit.upstreamIssuesFiled).toBe(0);
-		expect(state.transit.resourceHeldSince).toBeNull();
 
 		const first = recordDynamicFinding(state, "Acme/App", true, 20);
 		expect(first.repoCount).toBe(1);
@@ -1564,7 +1570,7 @@ describe("dynamic findings observability and acceptance circuit breaker", () => 
 
 		const heldBrokenState: AgendaState = {
 			...repoState,
-			transit: { ...repoBroken, upstreamIssuesFiled: 2, resourceHeldSince: 999 },
+			transit: { ...repoBroken, upstreamIssuesFiled: 2 },
 		};
 		const retried = retryAgenda(heldBrokenState, 20);
 		expect(retried.transit.stage).toEqual({ kind: "waiting_items", unmerged: [] });
@@ -1572,105 +1578,8 @@ describe("dynamic findings observability and acceptance circuit breaker", () => 
 		expect(retried.transit.dynamicFindings).toBe(0);
 		expect(retried.transit.dynamicFindingsByRepo).toEqual({});
 		expect(retried.transit.upstreamIssuesFiled).toBe(0);
-		expect(retried.transit.resourceHeldSince).toBeNull();
 		expect(reconcileTransit(retried.transit, needsEvidence, policy, 21, { isStandaloneBug: true }).stage.kind).toBe(
 			"preparing_environment",
 		);
-	});
-});
-
-describe("resource deferral pause resets runs without relaxing real no-progress blocking", () => {
-	test("pauseAgenda clears transit.runs and items[*].runs only when pausedForResource is non-null", () => {
-		const policy: ConductorPolicy = { ...DEFAULT_POLICY, maxRunsWithoutProgress: 3 };
-		let state = fresh();
-		state = withItem(
-			state,
-			reconcileItem(state.items[spec.key]!, { kind: "needs_implementation", pr: prSnap(12, H1), reason: "fix" }, policy, 1),
-		);
-		const itemMark = stageMark(state.items[spec.key]!.stage, H1);
-		state = applyResult(state, { kind: "action_finished", targetKey: spec.key, mark: itemMark, note: "retry", action: "land_pr" }, 2);
-		const beginAssessment: TransitAssessment = { kind: "needs_queue_begin", prs: [ref(30)], openPrHeads: H1 };
-		state = step(state, beginAssessment, 3, policy);
-		const transitMark = stageMark(state.transit.stage, H1);
-		state = applyResult(
-			state,
-			{ kind: "action_finished", targetKey: state.transit.key, mark: transitMark, note: null, action: "begin_queue_transaction" },
-			4,
-		);
-		state = {
-			...state,
-			resources: ["testbed:acceptance", "lab-migration:transit"],
-			transit: { ...state.transit, resourceHeldSince: 4, heldResources: ["testbed", "lab-migration"] },
-		};
-		expect(state.items[spec.key]!.runs).toEqual({ mark: itemMark, count: 1 });
-		expect(state.transit.runs).toEqual({ mark: transitMark, count: 1 });
-
-		const manualPause = pauseAgenda(state, 5);
-		expect(manualPause.status).toBe("paused");
-		expect(manualPause.pausedForResource).toBeNull();
-		expect(manualPause.transit.resourceHeldSince).toBeNull();
-		expect(manualPause.transit.heldResources).toEqual([]);
-		expect(manualPause.items[spec.key]!.runs).toEqual({ mark: itemMark, count: 1 });
-		expect(manualPause.transit.runs).toEqual({ mark: transitMark, count: 1 });
-
-		const resourcePause = pauseAgenda(state, 6, "testbed:acceptance");
-		expect(resourcePause.status).toBe("paused");
-		expect(resourcePause.pausedForResource).toBe("testbed:acceptance");
-		expect(resourcePause.transit.resourceHeldSince).toBeNull();
-		expect(resourcePause.transit.heldResources).toEqual(["lab-migration"]);
-		expect(pauseAgenda(resourcePause, 7).transit.heldResources).toEqual([]);
-		expect(resourcePause.items[spec.key]!.runs).toBeNull();
-		expect(resourcePause.transit.runs).toBeNull();
-	});
-
-	test("repeated pausedForResource deferrals on unchanged HEAD never hit maxRunsWithoutProgress while true no-progress still blocks", () => {
-		const policy: ConductorPolicy = { ...DEFAULT_POLICY, maxRunsWithoutProgress: 3 };
-		const beginAssessment: TransitAssessment = { kind: "needs_queue_begin", prs: [ref(30)], openPrHeads: H1 };
-		let deferredState = settleItems(fresh());
-
-		for (let round = 1; round <= 5; round += 1) {
-			deferredState = step(deferredState, beginAssessment, round * 10, policy);
-			expect(deferredState.transit.stage.kind).toBe("beginning_queue_transaction");
-			const [effect] = planEffects(deferredState, graph, policy, none);
-			expect(effect?.kind).toBe("begin_queue_transaction");
-			deferredState = applyResult(
-				deferredState,
-				{
-					kind: "action_finished",
-					targetKey: deferredState.transit.key,
-					mark: effect!.mark,
-					note: null,
-					action: "begin_queue_transaction",
-				},
-				round * 10 + 1,
-			);
-			expect(deferredState.transit.runs?.count).toBe(1);
-			deferredState = pauseAgenda(deferredState, round * 10 + 2, "testbed:acceptance");
-			expect(deferredState.transit.runs).toBeNull();
-			deferredState = { ...deferredState, status: "running", pausedAt: null, pausedForResource: null };
-		}
-		deferredState = step(deferredState, beginAssessment, 100, policy);
-		expect(deferredState.transit.stage.kind).toBe("beginning_queue_transaction");
-
-		let stuckState = settleItems(fresh());
-		for (let round = 1; round <= 3; round += 1) {
-			stuckState = step(stuckState, beginAssessment, round * 10, policy);
-			expect(stuckState.transit.stage.kind).toBe("beginning_queue_transaction");
-			const [effect] = planEffects(stuckState, graph, policy, none);
-			stuckState = applyResult(
-				stuckState,
-				{
-					kind: "action_finished",
-					targetKey: stuckState.transit.key,
-					mark: effect!.mark,
-					note: null,
-					action: "begin_queue_transaction",
-				},
-				round * 10 + 1,
-			);
-		}
-		stuckState = step(stuckState, beginAssessment, 50, policy);
-		expect(stuckState.transit.stage.kind).toBe("blocked");
-		expect(deriveAgendaStatus(stuckState, graph, policy, none)).toBe("running");
 	});
 });

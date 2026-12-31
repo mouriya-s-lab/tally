@@ -130,6 +130,7 @@ export type Parsed<T> = { readonly value: T | null; readonly diagnostics: readon
 const at = (line: number): string => `body:${line}`;
 
 const KIND_MARKERS: Record<string, IssueKind> = { 无代码变更: "no-code", 总体验收: "integration" };
+const BUG_TYPE = "bug";
 
 const DEPENDENCY_SECTION = "依赖关系";
 const DEPLOY_SECTION = "部署";
@@ -192,8 +193,8 @@ const beforeDeps = (sections: readonly string[], extra: readonly string[]): stri
   ...sections.filter((s) => s === DEPENDENCY_SECTION),
 ];
 
-export function layoutOf(kind: IssueKind, hasParent: boolean, role: Role | null, scene: Scene | null): Layout {
-  const base = baseLayout(kind, hasParent, role);
+export function layoutOf(kind: IssueKind, hasParent: boolean, role: Role | null, scene: Scene | null, bug = false): Layout {
+  const base = baseLayout(kind, hasParent, role, bug);
   switch (kind) {
     case "standard": {
       const extra = scene !== "基础设施" ? [] : hasParent ? [DEPLOY_SECTION] : [DEPLOY_SECTION, ACCEPTANCE_SECTION];
@@ -206,10 +207,18 @@ export function layoutOf(kind: IssueKind, hasParent: boolean, role: Role | null,
   }
 }
 
-function baseLayout(kind: IssueKind, hasParent: boolean, role: Role | null): BaseLayout {
+function baseLayout(kind: IssueKind, hasParent: boolean, role: Role | null, bug = false): BaseLayout {
   switch (kind) {
     case "standard":
       if (!hasParent) {
+        if (bug) {
+          return {
+            sections: [...STANDALONE_SECTIONS],
+            requiredSections: STANDALONE_SECTIONS,
+            fields: ["类型", "场景", "Session", "现场包"],
+            requiredFields: ["类型", "场景", "Session"],
+          };
+        }
         return {
           sections: [...STANDALONE_SECTIONS, DEPENDENCY_SECTION],
           requiredSections: STANDALONE_SECTIONS,
@@ -317,6 +326,11 @@ export function isRootText(text: string): boolean {
   return preambleField(parseDoc(text), "树形") !== null;
 }
 
+export function isBugText(text: string): boolean {
+  const field = preambleField(parseDoc(text), "类型");
+  return field !== null && field.value === BUG_TYPE;
+}
+
 const VERBATIM = (t: string): boolean => /^\s*(```|~~~)/.test(t) || /^\s*>/.test(t) || /!\[[^\]]*\]\(|<img\s/.test(t) || /`[^`]+`/.test(t);
 const IMAGE = (t: string): boolean => /!\[[^\]]*\]\(|<img\s/.test(t);
 
@@ -400,6 +414,7 @@ export function issueKindOf(doc: Doc): { kind: IssueKind; diagnostics: Diagnosti
   const typeLine = doc.preamble.find((l) => /^类型\s*[：:]/.test(l.text.trim()));
   if (typeLine === undefined) return { kind: "standard", diagnostics: [] };
   const value = typeLine.text.trim().replace(/^类型\s*[：:]\s*/, "");
+  if (value === BUG_TYPE) return { kind: "standard", diagnostics: [] };
   const kind = KIND_MARKERS[value];
   if (kind === undefined) {
     return {
@@ -619,13 +634,24 @@ export function parseIssue(text: string, ctx: IssueContext): Parsed<IssueBody> {
   const doc = parseDoc(text);
   const k = issueKindOf(doc);
   const d: Diagnostic[] = [...k.diagnostics];
+  const bug = isBugText(text);
+  const asChild = ctx.hasParent && !bug;
   if (preambleField(doc, "树形") !== null) d.push(err("body", "写了「树形：」的是树根，按树根模板检查"));
-  const role = k.kind === "standard" && ctx.hasParent ? enumField(doc, "角色", ROLES, d) : null;
+  if (bug && ctx.hasParent) d.push(err("body", "bug issue 只能是独立顶层 issue：不能挂为 sub-issue"));
+  if (bug && preambleField(doc, "树形") !== null) {
+    d.push(err("body", "bug issue 只能是独立顶层 issue：不能与树根头部（树形：）同时使用"));
+  }
+  const role = k.kind === "standard" && asChild ? enumField(doc, "角色", ROLES, d) : null;
   const draft = ctx.draft === true;
   const scene = k.kind === "standard" ? enumField(doc, "场景", SCENES, d) : null;
-  const layout = layoutOf(k.kind, ctx.hasParent, role, scene);
+  const layout = layoutOf(k.kind, asChild, role, scene, bug);
   checkPreamble(doc, layout.fields, layout.requiredFields, d);
-  checkSections(doc, layout.sections, layout.requiredSections, d);
+  const depSec = findSection(doc, DEPENDENCY_SECTION);
+  if (bug && depSec !== undefined) {
+    d.push(err(at(depSec.line), "bug issue 必须独立解决，不能依赖其他 issue：删除「## 依赖关系」段"));
+  }
+  const sectionsDoc = bug && depSec !== undefined ? { ...doc, sections: doc.sections.filter((s) => s.title !== DEPENDENCY_SECTION) } : doc;
+  checkSections(sectionsDoc, layout.sections, layout.requiredSections, d);
   for (const title of layout.draftSections) if (findSection(doc, title) === undefined) d.push(missingDraftSection(title, draft));
   checkMeta(doc, d);
   if (k.kind === "integration" && !ctx.hasParent) d.push(err("body", "总体验收 issue 只在树里：挂到树根下"));
@@ -641,7 +667,7 @@ export function parseIssue(text: string, ctx: IssueContext): Parsed<IssueBody> {
   const acceptances = acceptSec === undefined ? [] : parseAcceptances(acceptSec, d);
   const allLines = [...doc.preamble, ...doc.sections.flatMap((s) => [{ n: s.line, text: s.title }, ...s.lines])];
   const contractRefs = parseContractRefs(allLines, ctx.repo);
-  const deps = parseDeps(findSection(doc, "依赖关系"), ctx.repo, d);
+  const deps = bug ? { dependsOn: [] } : parseDeps(findSection(doc, "依赖关系"), ctx.repo, d);
   const outSec = findSection(doc, "预期结果");
   const raw = outSec === undefined ? [] : parseOutcomes(outSec, d);
 
@@ -662,8 +688,8 @@ export function parseIssue(text: string, ctx: IssueContext): Parsed<IssueBody> {
       const form = formSec === undefined ? null : parseForm(formSec, d);
       const outcomes = typed(raw, ctx.repo, "standard", d);
       if (form !== null) {
-        if (!ctx.hasParent && form !== "e2e") d.push(err("测试形态", `不在 issue 树里的 issue 只能是 e2e（当前 ${form}）：没有总体验收接手`));
-        if (ctx.hasParent && form === "e2e") d.push(err("测试形态", "树内 child 不做 e2e：选 集成 或 最薄入口，功能 e2e 由总体验收 issue 在中转分支上做"));
+        if (!asChild && form !== "e2e") d.push(err("测试形态", `不在 issue 树里的 issue 只能是 e2e（当前 ${form}）：没有总体验收接手`));
+        if (asChild && form === "e2e") d.push(err("测试形态", "树内 child 不做 e2e：选 集成 或 最薄入口，功能 e2e 由总体验收 issue 在中转分支上做"));
         if (role !== null && role !== "owner" && form !== "集成") d.push(err("测试形态", `角色 ${role} 的测试形态是 集成（当前 ${form}）`));
         for (const f of scope.faces) {
           if (!formsFor(f).includes(form)) d.push(err("测试形态", `面 ${f} 不允许测试形态 ${form}，可选：${formsFor(f).join("、")}`));
@@ -707,6 +733,7 @@ export type RootBody = { readonly shape: Shape; readonly meta: IssueMeta; readon
 export function parseRoot(text: string, repo: Repo): Parsed<RootBody> {
   const doc = parseDoc(text);
   const d: Diagnostic[] = [];
+  if (isBugText(text)) d.push(err("body", "bug issue 只能是独立顶层 issue：不能与树根头部（树形：）同时使用"));
   checkPreamble(doc, ["树形", "Session", "现场包"], ["树形", "Session"], d);
   const shape = enumField(doc, "树形", SHAPES, d);
   const meta = checkMeta(doc, d);

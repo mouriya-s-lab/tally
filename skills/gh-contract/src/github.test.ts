@@ -16,14 +16,12 @@ import {
   hasBugLabel,
   isAncestorRemote,
   issueState,
-  KEEPALIVE_MARKER,
   latestRateLimit,
   latestRateLimitState,
   parseHttpResponse,
   parseRateLimitHeaders,
   parseRestCheckRuns,
   parseRestCommitStatus,
-  postQueueKeepalive,
   prBehindBy,
   prLabelsRest,
   prLightProbeRest,
@@ -374,15 +372,6 @@ describe("github lean GraphQL reads, REST helpers, and mutations", () => {
       ["api", "/repos/acme/app/compare/main...tree%2Facme-app-7"],
       ["api", `/repos/acme/app/compare/main...${"a".repeat(40)}`],
     ]);
-
-    const posted: { ref: typeof prRef; body: string }[] = [];
-    await postQueueKeepalive(prRef, {
-      postComment: async (r, body) => {
-        posted.push({ ref: r, body });
-        return "https://github.com/acme/app/pull/12#issuecomment-1";
-      },
-    });
-    expect(posted).toEqual([{ ref: prRef, body: KEEPALIVE_MARKER }]);
   });
 
   test("mutation helpers create managed issues, attach sub-issues, and create or update PRs", async () => {
@@ -659,9 +648,8 @@ describe("github lean GraphQL reads, REST helpers, and mutations", () => {
       chmodSync(join(fakeBin, "gh"), 0o755);
 
       const standaloneFile = join(tmp, "standalone.md");
-      writeFileSync(
-        standaloneFile,
-        [
+      const standaloneBody = [
+          "类型：bug",
           "场景：工具行为",
           "Session：omp 01a2426c-b9b9-732e-a936-0f577e60011f",
           "",
@@ -697,8 +685,10 @@ describe("github lean GraphQL reads, REST helpers, and mutations", () => {
           "## 测试形态",
           "e2e",
           "",
-        ].join("\n"),
-      );
+        ].join("\n");
+      writeFileSync(standaloneFile, standaloneBody);
+      const nonBugFile = join(tmp, "non-bug.md");
+      writeFileSync(nonBugFile, standaloneBody.replace("类型：bug\n", ""));
       const rootFile = join(tmp, "root.md");
       writeFileSync(rootFile, "树形：发现成组\nSession：omp 01a2426c-b9b9-732e-a936-0f577e60011f\n\n## 目标\nx\n");
       const env = { ...process.env, PATH: `${fakeBin}:${process.env.PATH}` };
@@ -744,6 +734,49 @@ describe("github lean GraphQL reads, REST helpers, and mutations", () => {
       );
       expect(withRoot.exitCode).toBe(2);
       expect(JSON.parse(withRoot.stdout.toString())).toMatchObject({ ok: false, command: "issue create" });
+
+      const missingBugTemplate = Bun.spawnSync(
+        [
+          process.execPath,
+          join(import.meta.dir, "main.ts"),
+          "issue",
+          "create",
+          "--repo",
+          "acme/app",
+          "--title",
+          "Not a bug body",
+          "--body-file",
+          nonBugFile,
+          "--bug",
+          "--json",
+        ],
+        { env },
+      );
+      expect(missingBugTemplate.exitCode).toBe(2);
+      const missingBugTemplateJson = JSON.parse(missingBugTemplate.stdout.toString());
+      expect(missingBugTemplateJson).toMatchObject({ ok: false, command: "issue create" });
+      expect(missingBugTemplateJson.summary).toContain("ghc template --bug --scene");
+
+      const missingBugFlag = Bun.spawnSync(
+        [
+          process.execPath,
+          join(import.meta.dir, "main.ts"),
+          "issue",
+          "create",
+          "--repo",
+          "acme/app",
+          "--title",
+          "Missing --bug flag",
+          "--body-file",
+          standaloneFile,
+          "--json",
+        ],
+        { env },
+      );
+      expect(missingBugFlag.exitCode).toBe(2);
+      const missingBugFlagJson = JSON.parse(missingBugFlag.stdout.toString());
+      expect(missingBugFlagJson).toMatchObject({ ok: false, command: "issue create" });
+      expect(missingBugFlagJson.summary).toContain("--bug");
 
       const created = Bun.spawnSync(
         [

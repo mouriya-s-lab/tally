@@ -1602,18 +1602,9 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 					}
 				}
 				const roots = new Map(resolvedList.map((item) => [item.resolvedKey.toLowerCase(), item]));
-				let promotedAny = false;
-				for (const { resolvedRef: depRef, resolvedKey: key, issue } of roots.values()) {
+				let enqueuedAny = false;
+				for (const { resolvedKey: key, issue } of roots.values()) {
 					if (!hasGhcLabel(issue.labels) || issue.parent !== null) continue;
-					const isTreeRoot = isRootText(issue.body);
-					let promoted = false;
-					if (!isTreeRoot) {
-						try {
-							promoted = await contract.promoteStandaloneBug(depRef);
-						} catch (error) {
-							await emit("upstream_promote_error", message(error), key);
-						}
-					}
 					const depAfter = extractIssueDependsOnKeys(issue).filter((k) => k.toLowerCase() !== key.toLowerCase());
 					const parsedDepMeta = parseIssueConductorMeta(issue.body);
 					const depMeta = parsedDepMeta.ok ? parsedDepMeta.value : null;
@@ -1654,13 +1645,12 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 						...(existingEntry === undefined ? { launch: depLaunch, cliLaunch: EMPTY_LAUNCH } : {}),
 						now,
 					});
-					promotedAny = true;
+					enqueuedAny = true;
 					await emit("upstream_issue_promoted", key, undefined, {
-						promoted,
 						enqueued: enqueuedRes.ok,
 					});
 				}
-				if (promotedAny) {
+				if (enqueuedAny) {
 					await triggerLauncherPoolTick();
 				}
 				return { ok: true, value: resolvedList };

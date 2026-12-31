@@ -84,7 +84,7 @@ export {
   resetRateLimitState,
   type RestResponse,
 } from "../github.ts";
-export { codeRepo, isRootText, parseIssue, parseRoot } from "../issue.ts";
+export { codeRepo, isBugText, isRootText, parseIssue, parseRoot } from "../issue.ts";
 export type { LandOutcome, TreeLandOutcome } from "../land.ts";
 export { isDynamicFindingChild, plannedReposOfTree } from "../lint.ts";
 export {
@@ -148,8 +148,6 @@ export {
   type PrLightProbeDelta,
   prMergeQueueState,
   probePrLight,
-  type PromoteStandaloneBugDeps,
-  promoteStandaloneIssueToBug,
   publishTargetEvidence,
   releaseTransitTransaction,
   renewTransitLeases,

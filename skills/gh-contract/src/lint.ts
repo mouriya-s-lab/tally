@@ -307,6 +307,10 @@ export async function summarizeTree(umbrella: Ref, deps: TreeLintDeps = LIVE): P
 const DRAFT_OWNER = "ghc-draft";
 const draftRef = (n: number): Ref => ({ repo: { owner: DRAFT_OWNER, name: "draft" }, number: n });
 
+export function lintDraftText(text: string, repo: Repo, child: boolean): readonly Diagnostic[] {
+  return summarizeText({ ref: draftRef(0), repo, label: "body.md", text, draft: true }, child, isRootText(text)).diagnostics;
+}
+
 function withPlaceholders(texts: readonly string[], names: readonly string[]): { texts: string[]; restore: (s: string) => string; name: (r: Ref) => string } {
   const index = new Map<string, number>(names.map((n, i) => [n, i + 1]));
   const replaced = texts.map((t) =>

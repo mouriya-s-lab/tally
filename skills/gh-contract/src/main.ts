@@ -2,6 +2,7 @@
 // `ghc ev run` exits with the observed command's status instead.
 
 import { join } from "node:path";
+import { amendCommand } from "./amend.ts";
 import { type ClaimAction, claimCommand, describeClaim } from "./claim.ts";
 import { evAttach, evRun } from "./evidence/capture.ts";
 import { evPlan } from "./evidence/plan.ts";
@@ -30,6 +31,7 @@ import { EnvError, UsageError } from "./proc.ts";
 import { createManagedIssue } from "./contract/probe.ts";
 import { parseRefArg, parseRepo, refKey } from "./ref.ts";
 import { ROLES, type Role, SCENES, type Scene, SHAPES, type Shape } from "./model.ts";
+import { type QueueAction, queueCommand } from "./queue-command.ts";
 import { DEFAULT_LEASE_MINUTES, DEFAULT_STALE_MINUTES, type RadarReport, scanInFlightRadar } from "./radar.ts";
 import { commitCommand, createCommand, publishCommand, sessionFromEnv } from "./scene.ts";
 import { collectDeliveryStats, DEFAULT_STATS_SINCE, type DeliveryStatsReport } from "./stats.ts";
@@ -46,10 +48,12 @@ const HELP = `ghc — GitHub issue/PR 内容契约
                                               新建现场包暂存区（调查时用）
   ghc scene commit <name> <path>... [--json]  把调查用到的文件/目录存入暂存区（同仓库同路径后者覆盖）
   ghc scene publish <name> [--json]           发布到公开 Silo bucket，输出要写进 issue 头部的 现场包/Session 行
-  ghc template --scene <场景> | --role <角色> --scene <场景> | --shape <树形> | --no-code [--child] | --integration [--scene 基础设施] | --pr
+  ghc template --scene <场景> | --bug --scene <场景> | --role <角色> --scene <场景> | --shape <树形> | --no-code [--child] | --integration [--scene 基础设施] | --pr
                                               输出 issue 空模板，或普通 PR 正文模板（--pr，无证据要求）
   ghc issue create --repo <owner/repo> --title <t> --body-file <f> [--parent <owner/repo#N>] [--bug] [--json]
-                                              校验草稿并通过 ghc 创建带 ghc 标签的 issue（指定 --parent 时挂载为 sub-issue；--bug 仅用于独立单仓 issue 并同时打 bug 标签）
+                                              校验草稿并通过 ghc 创建带 ghc 标签的 issue（指定 --parent 时挂载为 sub-issue；--bug 用于独立单仓 bug issue，正文须用 bug 模板并同时打 bug 标签）
+  ghc amend <issue> --because <bug issue> --body-file <f> [--json]
+                                              按已完成的 bug issue 修订受影响 issue 的正文，并在该 issue 上发布带统一 diff 的修订 comment
   ghc lint <ref> [--tree] [--json]            检查 issue / PR / 整棵 issue 树
   ghc lint --file <草稿.md> [--child] [--repo owner/repo] [--json]
                                               发布前离线检查一份 issue 草稿（--child：树内 child）
@@ -172,6 +176,14 @@ function templateSpec(f: Flags): TemplateSpec {
   const integration = f.bools.has("--integration");
   const plainPr = f.bools.has("--pr");
   const child = f.bools.has("--child");
+  const bug = f.bools.has("--bug");
+  if (bug) {
+    if (scene === null) throw new UsageError("template --bug 需要 --scene <场景>");
+    if (role !== null || shape !== null || noCode || integration || plainPr || child) {
+      throw new UsageError("template --bug 只能与 --scene 组合：不能同时使用 --role、--shape、--no-code、--integration、--pr 或 --child");
+    }
+    return { kind: "bug", scene };
+  }
   const infraIntegration = integration && role === null && scene === "基础设施";
   const routes = [(scene !== null || role !== null) && !infraIntegration, shape !== null, noCode, integration, plainPr].filter(Boolean).length;
   if (routes !== 1) throw new UsageError("template 只选一条路由：--scene [--role]、--shape、--no-code [--child]、--integration [--scene 基础设施] 或 --pr");
@@ -203,6 +215,7 @@ issue 的 --checkout 是现场包对比用的已有检出（可多个）；PR �
 上传暂存区到公开 Silo bucket，输出写入 issue 头部的 现场包/Session 行。`,
   template: `用法：
   ghc template --scene <界面|工具行为|契约与状态|规则与配置|基础设施> [--json]
+  ghc template --bug --scene <场景> [--json]
   ghc template --role <owner|跟随|迁移|发现> --scene <场景> [--json]
   ghc template --shape <根因扩散|外部变更|新能力|发现成组|追溯> [--json]
   ghc template --no-code [--child] [--json]
@@ -211,7 +224,9 @@ issue 的 --checkout 是现场包对比用的已有检出（可多个）；PR �
   issue: `用法：
   ghc issue create --repo <owner/repo> --title <标题> --body-file <文件|-> [--parent <owner/repo#N>] [--bug] [--json]`,
   "issue create": `用法：ghc issue create --repo <owner/repo> --title <标题> --body-file <文件|-> [--parent <owner/repo#N>] [--bug] [--json]
-先离线运行 ghc lint 校验正文，通过后在目标仓库确保 ghc 标签、创建 issue，并在指定 --parent 时通过 addSubIssue 挂载为子 issue；--bug 仅用于独立单仓 issue（与 --parent 和树根模板互斥），同时打上 bug 标签。`,
+先离线运行 ghc lint 校验正文，通过后在目标仓库确保 ghc 标签、创建 issue，并在指定 --parent 时通过 addSubIssue 挂载为子 issue；--bug 用于独立单仓 bug issue，正文须用 ghc template --bug --scene <场景> 生成（头部写「类型：bug」，不写「## 依赖关系」），创建时同时打上 bug 标签。`,
+  amend: `用法：ghc amend <issue> --because <bug issue> --body-file <文件|-> [--json]
+按已完成的 bug issue（头部「类型：bug」且 CLOSED as completed）修订受影响 issue 的正文，校验新正文与 ghc lint --file 一致后在受影响 issue 上发布带统一 diff 的修订 comment；相同修订已存在时不重复发布。`,
   lint: `用法：
   ghc lint <ref> [--tree] [--json]
   ghc lint --file <草稿.md> [--child] [--repo owner/repo] [--json]
@@ -261,6 +276,10 @@ issue 的 --checkout 是现场包对比用的已有检出（可多个）；PR �
 带 ghc 标签的交付 PR：需要 --issue <ref>，rebase 到中转分支、不等检查、squash 合入中转分支，读回 MERGED。
 未打 ghc 标签的 PR：不需要 --issue，跳过全部契约检查，仅托管合并（指向默认分支时按仓库 merge queue 或 rebase+等检查+squash 落盘；非默认分支直接 rebase+squash）。
 --tree：核对合并前提与验收证据后，交由仓库 merge queue（原生 merge queue / merge-queue 标签队列）入队等待合入，无队列时执行末步 rebase（u0 不变时不重采证据）、等检查与 squash 合入默认分支，最后读回中转根与全部 sub-issue CLOSED。`,
+  queue: `用法：ghc queue <enter|leave|show> <中转根> [--json]
+enter：给中转根在标签合并队列仓库的全部 open 中转 PR 排队，多仓共用一个号；曾让出的沿用原来的号。
+leave：让出尚未提交落盘的排队，号保留。
+show：列出每个 PR 是否轮到、在等哪些 PR、是否与默认分支冲突；全部轮到时退出 0，否则退出 1。`,
   radar: `用法：
   ghc radar [--owner <o>]... [--repo <o/r>]... [--stale-minutes <N>] [--lease-minutes <N>] [--conductor-dir <DIR>] [--fail-on-stall] [--json]
 跨指定 --owner / --repo（均省略时默认当前 git 仓库 origin）扫描开放的 ghc issue 与 ghc / tree/* PR，识别 7 类停滞/悬空异常：orphan_transit_pr、conflicting_pr、failed_or_cancelled_checks、queued_check_stalled、queue_action_required、queue_lease_expiring、dangling_open_issue。
@@ -498,7 +517,7 @@ async function main(argv: readonly string[], json: boolean): Promise<number> {
       }
     }
     case "template": {
-      const f = parseFlags(tailArgs(sub, rest), ["--scene", "--role", "--shape"], ["--no-code", "--child", "--integration", "--pr"]);
+      const f = parseFlags(tailArgs(sub, rest), ["--scene", "--role", "--shape"], ["--no-code", "--child", "--integration", "--pr", "--bug"]);
       ensureMaxPositional(f, 0, "template");
       const detected = sessionFromEnv();
       const session = detected === null ? "<omp|agy|claude|codex> <会话 id>" : `${detected.harness} ${detected.id}`;
@@ -813,6 +832,18 @@ async function main(argv: readonly string[], json: boolean): Promise<number> {
       process.stdout.write(`${summary}\n`);
       return 0;
     }
+    case "amend": {
+      const f = parseFlags(rest, ["--because", "--body-file"], []);
+      ensureMaxPositional(f, 1, "amend");
+      const affected = parseRefArg(f.positional[0], "受影响的 issue");
+      const becauseRaw = one(f, "--because");
+      if (becauseRaw === null) throw new UsageError("amend 缺少 --because <bug issue>");
+      const bug = parseRefArg(becauseRaw, "--because");
+      const bodyFile = one(f, "--body-file");
+      if (bodyFile === null || bodyFile.trim() === "") throw new UsageError("amend 缺少 --body-file");
+      const body = bodyFile === "-" ? await new Response(Bun.stdin.stream()).text() : await Bun.file(bodyFile).text();
+      return amendCommand(affected, bug, body, json);
+    }
     case "merge-ready": {
       const f = parseFlags(tailArgs(sub, rest), ["--issue", "--head"], ["--tree"]);
       ensureMaxPositional(f, 1, "merge-ready");
@@ -849,6 +880,14 @@ async function main(argv: readonly string[], json: boolean): Promise<number> {
         timeoutSeconds,
         json,
       });
+    }
+    case "queue": {
+      const actions: Readonly<Record<string, QueueAction>> = { enter: "enter", leave: "leave", show: "show" };
+      const action = sub === undefined ? undefined : actions[sub];
+      if (action === undefined) throw new UsageError("queue 需要一个动作：enter、leave 或 show");
+      const f = parseFlags(tailArgs(sub, rest), [], []);
+      ensureMaxPositional(f, 1, "queue");
+      return queueCommand(parseRefArg(f.positional[0], "中转根"), action, json);
     }
     case "radar": {
       const f = parseFlags(

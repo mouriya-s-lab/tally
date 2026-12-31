@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { parseIssue, parseRoot } from "./issue.ts";
+import { isBugText, parseIssue, parseRoot } from "./issue.ts";
 import { ROLES, SCENES, SHAPES } from "./model.ts";
 import { parseRepo } from "./ref.ts";
 import { PLAIN_PR_TEMPLATE, renderTemplate, type TemplateSpec } from "./template.ts";
@@ -18,6 +18,7 @@ function layoutErrors(spec: TemplateSpec): string[] {
 describe("ghc template", () => {
   const specs: TemplateSpec[] = [
     ...SCENES.map((scene): TemplateSpec => ({ kind: "standalone", scene })),
+    ...SCENES.map((scene): TemplateSpec => ({ kind: "bug", scene })),
     ...ROLES.flatMap((role) => SCENES.map((scene): TemplateSpec => ({ kind: "child", role, scene }))),
     ...SHAPES.map((shape): TemplateSpec => ({ kind: "root", shape })),
     { kind: "no-code", child: false },
@@ -57,6 +58,46 @@ describe("ghc template", () => {
     const text = renderTemplate({ kind: "child", role: "发现", scene: "界面" }, SESSION);
     expect(text).toContain("![<画面说明>](<截图链接>)");
     expect(renderTemplate({ kind: "standalone", scene: "工具行为" }, SESSION)).not.toContain("![");
+  });
+
+  test("bug template carries 类型：bug without 依赖关系 and round-trips through the parser", () => {
+    for (const scene of SCENES) {
+      const text = renderTemplate({ kind: "bug", scene }, SESSION);
+      expect(text.split("\n")[0]).toBe("类型：bug");
+      expect(text).toContain(`场景：${scene}`);
+      expect(text).not.toContain("## 依赖关系");
+      expect(isBugText(text)).toBe(true);
+      const parsed = parseIssue(text, { repo, hasParent: false, draft: true });
+      const layout = parsed.diagnostics
+        .filter((d) => d.severity === "error" && LAYOUT.test(d.message))
+        .map((d) => d.message);
+      expect(layout).toEqual([]);
+    }
+  });
+
+  test("bug body rejects 依赖关系, sub-issue placement and the tree-root head line", () => {
+    const bug = renderTemplate({ kind: "bug", scene: "工具行为" }, SESSION);
+    const withDeps = `${bug}\n## 依赖关系\n- Depends on: acme/app#1\n`;
+    const depErrors = parseIssue(withDeps, { repo, hasParent: false }).diagnostics
+      .filter((d) => d.severity === "error")
+      .map((d) => d.message);
+    expect(depErrors).toContain("bug issue 必须独立解决，不能依赖其他 issue：删除「## 依赖关系」段");
+    expect(depErrors.some((message) => message.includes("不在这份模板里"))).toBe(false);
+
+    const childErrors = parseIssue(bug, { repo, hasParent: true }).diagnostics
+      .filter((d) => d.severity === "error")
+      .map((d) => d.message);
+    expect(childErrors).toContain("bug issue 只能是独立顶层 issue：不能挂为 sub-issue");
+
+    const combined = `树形：发现成组\n${bug}`;
+    const issueErrors = parseIssue(combined, { repo, hasParent: false }).diagnostics
+      .filter((d) => d.severity === "error")
+      .map((d) => d.message);
+    expect(issueErrors).toContain("bug issue 只能是独立顶层 issue：不能与树根头部（树形：）同时使用");
+    const rootErrors = parseRoot(combined, repo).diagnostics
+      .filter((d) => d.severity === "error")
+      .map((d) => d.message);
+    expect(rootErrors).toContain("bug issue 只能是独立顶层 issue：不能与树根头部（树形：）同时使用");
   });
 
   test("plain-pr renders a concise evidence-free PR template", () => {

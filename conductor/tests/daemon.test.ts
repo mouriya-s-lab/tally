@@ -535,7 +535,7 @@ describe("agenda daemon with real git, store, seat host and an omp rpc peer", ()
 						return { kind: "closed" };
 				}
 			},
-			beginTransitTransaction: async (prs) => {
+			beginTransitTransaction: async (_root, prs) => {
 				begun.push(...prs.map(refKey));
 				phase = "queued";
 			},
@@ -568,7 +568,7 @@ describe("agenda daemon with real git, store, seat host and an omp rpc peer", ()
 				problems: [{ severity: "error", where: "acme/app#30", message: "mergeable = CONFLICTING" }],
 				...(locksHeld ? { releaseQueuePrs: [ref(30), libPr] } : {}),
 			}),
-			releaseTransitTransaction: async (prs) => {
+			releaseTransitTransaction: async (_root, prs) => {
 				released.push(...prs.map(refKey));
 				locksHeld = false;
 			},
@@ -633,7 +633,7 @@ describe("agenda daemon with real git, store, seat host and an omp rpc peer", ()
 					const set = labels.get(refKey(pr));
 					return set !== undefined && lockLabels.some((l) => set.has(l));
 				}),
-			releaseTransitTransaction: async (prs) => {
+			releaseTransitTransaction: async (_root, prs) => {
 				for (const pr of prs) {
 					released.push(refKey(pr));
 					const set = labels.get(refKey(pr));
@@ -685,7 +685,7 @@ describe("agenda daemon with real git, store, seat host and an omp rpc peer", ()
 				return { kind: "waiting_merge_queue", prs: [{ pr: ref(30), mode: "label", state: "queued_for_turn" }] };
 			},
 			openHeldTransitPrs: async () => (lockLabels.some((l) => prLabels.has(l)) ? [ref(30)] : []),
-			releaseTransitTransaction: async (prs) => {
+			releaseTransitTransaction: async (_root, prs) => {
 				for (const pr of prs) {
 					released.push(refKey(pr));
 					for (const l of lockLabels) prLabels.delete(l);
@@ -731,7 +731,7 @@ describe("agenda daemon with real git, store, seat host and an omp rpc peer", ()
 			loadGraph: async () => tree,
 			assessItem: async () => ({ kind: "needs_implementation", pr: null, reason: "还没有 PR" }),
 			openHeldTransitPrs: async () => (released.length === 0 ? [ref(30)] : []),
-			releaseTransitTransaction: async (prs) => {
+			releaseTransitTransaction: async (_root, prs) => {
 				released.push(...prs.map(refKey));
 			},
 		});
@@ -765,7 +765,7 @@ describe("agenda daemon with real git, store, seat host and an omp rpc peer", ()
 				check: check(false),
 			}),
 			openHeldTransitPrs: async () => (lockLabels.some((l) => prLabels.has(l)) ? [ref(30)] : []),
-			releaseTransitTransaction: async (prs) => {
+			releaseTransitTransaction: async (_root, prs) => {
 				for (const pr of prs) {
 					released.push(refKey(pr));
 					for (const l of lockLabels) prLabels.delete(l);
@@ -800,7 +800,7 @@ describe("agenda daemon with real git, store, seat host and an omp rpc peer", ()
 				}
 				return { kind: "closed" };
 			},
-			beginTransitTransaction: async (prs) => {
+			beginTransitTransaction: async (_root, prs) => {
 				for (const pr of prs) {
 					begun.push(refKey(pr));
 					prLabels.add(MERGE_QUEUE_LABELS.preparing);
@@ -2816,7 +2816,7 @@ describe("seat supervision", () => {
 		const port = contract({
 			loadGraph: async () => tree,
 			assessItem: async () => merged(r),
-			releaseTransitTransaction: async (prs) => {
+			releaseTransitTransaction: async (_root, prs) => {
 				released.push(...prs.map(refKey));
 			},
 			assessTransit: async (): Promise<TransitAssessment> => {
@@ -2896,7 +2896,7 @@ describe("seat supervision", () => {
 			loadGraph: async () => tree,
 			assessItem: async () => merged(r),
 			openHeldTransitPrs: async () => [ref(30)],
-			releaseTransitTransaction: async (prs) => {
+			releaseTransitTransaction: async (_root, prs) => {
 				released.push(...prs.map(refKey));
 			},
 			assessTransit: async (): Promise<TransitAssessment> => {
@@ -2952,7 +2952,7 @@ describe("seat supervision", () => {
 					return { kind: "none" };
 				},
 				openHeldTransitPrs: async () => [ref(30)],
-				releaseTransitTransaction: async (prs) => {
+				releaseTransitTransaction: async (_root, prs) => {
 					cliReleased.push(...prs.map(refKey));
 				},
 			},
@@ -3418,7 +3418,7 @@ describe("seat supervision", () => {
 					return { kind: "closed" };
 				},
 				openHeldTransitPrs: async () => [ref(30)],
-				releaseTransitTransaction: async (prs) => {
+				releaseTransitTransaction: async (_root, prs) => {
 					rootReleased.push(...prs.map(refKey));
 				},
 			}),
@@ -3642,7 +3642,7 @@ for await (const chunk of Bun.stdin.stream()) {
 				throw new Error(`unexpected getIssue ${k}`);
 			},
 			openHeldTransitPrs: async () => [ref(30)],
-			releaseTransitTransaction: async (prs) => {
+			releaseTransitTransaction: async (_root, prs) => {
 				released.push(...prs.map(refKey));
 			},
 		});
@@ -4118,7 +4118,7 @@ for await (const chunk of Bun.stdin.stream()) {
 				};
 			},
 			openHeldTransitPrs: async () => [ref(30)],
-			releaseTransitTransaction: async (prs) => {
+			releaseTransitTransaction: async (_root, prs) => {
 				accReleased.push(...prs.map(refKey));
 			},
 		});
@@ -4537,7 +4537,7 @@ for await (const chunk of Bun.stdin.stream()) {
 		expect(parkedOn(itemRes.state)).toEqual([]);
 	}, 60_000);
 
-	test("tally_wait_upstream auto-promotes eligible open standalone managed issues to bug and enqueues them", async () => {
+	test("tally_wait_upstream enqueues eligible open standalone managed issues without promoting labels", async () => {
 		const r = rig("wait-upstream-promote-bug", "submit");
 		const discovererSpec = node(7);
 		const discovererGraph: TallyGraph = standaloneGraph(discovererSpec);
@@ -4609,7 +4609,6 @@ for await (const chunk of Bun.stdin.stream()) {
 		);
 		chmodSync(bin, 0o755);
 
-		const promotedRefs: string[] = [];
 		const standalone88Body = [
 			"场景：工具行为",
 			"Session：omp sess-88",
@@ -4677,10 +4676,6 @@ for await (const chunk of Bun.stdin.stream()) {
 				}
 				throw new Error(`unexpected getIssue ${k}`);
 			},
-			promoteStandaloneBug: async (target) => {
-				promotedRefs.push(refKey(target));
-				return true;
-			},
 		});
 
 		const events: AgendaEvent[] = [];
@@ -4701,15 +4696,12 @@ for await (const chunk of Bun.stdin.stream()) {
 		if (!res.ok) throw new Error(res.error);
 		expect(res.value.exitCode).toBe(0);
 		expect(events.filter((e) => e.kind === "lead_notice").map((e) => e.detail)).toEqual([expect.stringContaining("acme/unmanaged#91")]);
-		expect(promotedRefs).toEqual(["acme/other#88", "acme/other#89"]);
 		expect(
-			events
-				.filter((e) => e.kind === "upstream_issue_promoted")
-				.map((e) => ({ detail: e.detail, promoted: e.data?.promoted, enqueued: e.data?.enqueued })),
+			events.filter((e) => e.kind === "upstream_issue_promoted").map((e) => ({ detail: e.detail, enqueued: e.data?.enqueued })),
 		).toEqual([
-			{ detail: "acme/other#88", promoted: true, enqueued: true },
-			{ detail: "acme/other#89", promoted: true, enqueued: true },
-			{ detail: "acme/tree#90", promoted: false, enqueued: true },
+			{ detail: "acme/other#88", enqueued: true },
+			{ detail: "acme/other#89", enqueued: true },
+			{ detail: "acme/tree#90", enqueued: true },
 		]);
 
 		const poolLoaded = await loadPoolState(r.dataDir);
@@ -4879,7 +4871,7 @@ for await (const chunk of Bun.stdin.stream()) {
 				};
 			},
 			openHeldTransitPrs: async () => (heldTransitLock ? [ref(700)] : []),
-			releaseTransitTransaction: async (prs) => {
+			releaseTransitTransaction: async (_root, prs) => {
 				heldTransitLock = false;
 				releasedLocks.push(...prs.map(refKey));
 			},
@@ -5172,6 +5164,59 @@ describe("issue DAG displacement and cross-tree order", () => {
 		},
 		60_000,
 	);
+
+	test("an acceptance seat is ended when a conflicting PR gets ahead, waits, and goes on in the same conversation", async () => {
+		const r = rig("verification-paused", "submit");
+		r.pushBranch("tree/acme-app-1", "transit.txt");
+		const tree = treeGraph([child(2)], null);
+		const target = `transit:${tree.rootKey}`;
+		const again = Promise.withResolvers<void>();
+		const events: AgendaEvent[] = [];
+		let ahead: readonly number[] = [];
+		const seats: string[] = [];
+		const host = controlledHost({
+			afterReady: ({ req, seat, done }) => {
+				seats.push(req.role);
+				if (req.role === "env_prep") {
+					setImmediate(() => done({ kind: "handed_off", handoff: { kind: "submit", prRef: null, summary: "ready" }, sessionId: seat.sessionId }));
+				} else if (seats.filter((role) => role === "acceptance").length === 1) ahead = [77];
+				else setImmediate(() => again.resolve());
+			},
+			onDisplace: () => {
+				setTimeout(() => {
+					ahead = [];
+				}, 60);
+			},
+		});
+		const daemon = runAgendaDaemon({
+			rootRef: tree.root,
+			dataDir: r.dataDir,
+			policy,
+			contract: contract({
+				loadGraph: async () => tree,
+				assessItem: async () => merged(r),
+				transitWaits: async () => (ahead.length === 0 ? [] : [{ pr: ref(30), waitingFor: ahead }]),
+				assessTransit: async (): Promise<TransitAssessment> =>
+					ahead.length === 0
+						? { kind: "needs_evidence", target: ref(30), reasons: ["结果 1 缺少证据"], nextActions: [], check: check(false) }
+						: { kind: "waiting_merge_queue", prs: [{ pr: ref(30), mode: "label", state: "queued_for_turn", waitingFor: ahead }] },
+			}),
+			seatHost: host.host,
+			log: () => {},
+			onEvent: (event) => events.push(event),
+		});
+		try {
+			await within(again.promise, "the resumed acceptance seat");
+		} finally {
+			process.emit("SIGTERM");
+		}
+		expect((await daemon).ok).toBe(true);
+		expect(host.displaced.filter((call) => call.running)).toEqual([{ targetKey: target, reason: expect.stringContaining("#77"), running: true }]);
+		expect(events.some((e) => e.kind === "verification_paused" && e.detail.includes("#77"))).toBe(true);
+		const acceptances = host.launched.filter((entry) => entry.req.role === "acceptance");
+		expect(acceptances).toHaveLength(2);
+		expect(acceptances[1]?.req.priorConversation?.sessionId).toBe(acceptances[0]?.seat.sessionId ?? "");
+	}, 60_000);
 
 	test("a displacement requested while the launch is still in progress takes effect right after the launch", async () => {
 		const r = rig("displace-during-launch", "submit");

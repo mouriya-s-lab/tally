@@ -45,7 +45,6 @@ import {
 	prLabelsRest,
 	prMergeableRest,
 	probePrLight,
-	promoteStandaloneIssueToBug,
 	prQueueWatchRest,
 	publishTargetEvidence,
 	type Ref,
@@ -90,7 +89,6 @@ export type TallyContractPort = {
 		readonly forbidDependsOn?: ReadonlySet<string>;
 		readonly bug?: boolean;
 	}): Promise<{ readonly issue: IssueData; readonly node: TallyNodeSpec | null }>;
-	promoteStandaloneBug(ref: Ref): Promise<boolean>;
 	openDeliveryPr(input: OpenDeliveryPrInput): Promise<{ readonly ref: Ref; readonly url: string }>;
 	prLabels(ref: Ref): Promise<readonly string[]>;
 	prQueueWatch?(ref: Ref): Promise<PrQueueWatch>;
@@ -140,7 +138,6 @@ export function createLiveTallyContractPort(): TallyContractPort {
 		assessTransit: (graph, cache) => assessTransit(graph, undefined, cache),
 		createChildIssue: (input) => createChildIssue(input),
 		createStandaloneIssue: (input) => createManagedIssue({ ...input, parent: null }),
-		promoteStandaloneBug: (ref) => promoteStandaloneIssueToBug(ref),
 		openDeliveryPr: (input) => openDeliveryPr(input),
 		prLabels: (ref) => prLabelsRest(ref),
 		prQueueWatch: (ref) => prQueueWatchRest(ref),

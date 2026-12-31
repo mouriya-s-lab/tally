@@ -23,7 +23,6 @@ import {
   verdictText,
 } from "../gate.ts";
 import {
-  addLabel,
   addLabels,
   attachSubIssueOnGitHub,
   branchHead,
@@ -36,7 +35,6 @@ import {
   GHC_LABEL,
   getIssue,
   getPr,
-  hasBugLabel,
   hasGhcLabel,
   type IssueData,
   MERGE_QUEUE_LABELS,
@@ -1433,6 +1431,17 @@ export async function createManagedIssue(
   if (input.bug === true && isRoot) {
     throw new UsageError("bug 标签仅用于独立单仓 issue，不能用于树根模板（树形：）");
   }
+  const isBug = isBugText(input.body);
+  if (input.bug === true && !isBug) {
+    throw new UsageError("bug issue 正文必须使用 bug 模板：用 ghc template --bug --scene <场景> 生成正文后重试", {
+      nextSteps: ["ghc template --bug --scene <场景>"],
+    });
+  }
+  if (input.bug !== true && isBug) {
+    throw new UsageError("正文头部写了「类型：bug」：创建 bug issue 要加 --bug（ghc issue create --bug）", {
+      nextSteps: ["ghc issue create --bug --repo <owner/repo> --title <标题> --body-file <文件>"],
+    });
+  }
   const parsedRoot = isRoot ? parseRoot(input.body, input.repo) : null;
   const parsedIssue = isRoot ? null : parseIssue(input.body, { repo: input.repo, hasParent: false, draft: true });
   const diags = parsedRoot !== null ? parsedRoot.diagnostics : (parsedIssue?.diagnostics ?? []);
@@ -1491,58 +1500,6 @@ export async function createManagedIssue(
     labels,
   };
   return { issue, node: isRoot ? null : nodeSpecOf(issue) };
-}
-
-export type PromoteStandaloneBugDeps = {
-  readonly getIssue: (ref: Ref) => Promise<IssueData>;
-  readonly prsFrom: (repo: Repo, head: string, state: "open" | "merged") => Promise<Ref[]>;
-  readonly getPr: (ref: Ref) => Promise<PrData>;
-  readonly ensureLabel: (repo: Repo, name: string, color?: string, description?: string) => Promise<void>;
-  readonly addLabel: (ref: Ref, label: string) => Promise<void>;
-};
-
-const PROMOTE_STANDALONE_BUG_DEPS: PromoteStandaloneBugDeps = {
-  getIssue,
-  prsFrom,
-  getPr,
-  ensureLabel,
-  addLabel,
-};
-
-export async function promoteStandaloneIssueToBug(
-  ref: Ref,
-  deps: PromoteStandaloneBugDeps = PROMOTE_STANDALONE_BUG_DEPS,
-): Promise<boolean> {
-  const issue = await deps.getIssue(ref);
-  if (issue.state !== "OPEN" || issue.parent !== null || isRootText(issue.body) || !hasGhcLabel(issue.labels)) {
-    return false;
-  }
-  let changed = false;
-  const ensuredRepos = new Set<string>();
-  const ensureBug = async (repo: Repo): Promise<void> => {
-    const key = repoKey(repo);
-    if (ensuredRepos.has(key)) return;
-    await deps.ensureLabel(repo, BUG_LABEL, "d73a4a", "Something isn't working");
-    ensuredRepos.add(key);
-  };
-  if (!hasBugLabel(issue.labels)) {
-    await ensureBug(issue.ref.repo);
-    await deps.addLabel(issue.ref, BUG_LABEL);
-    changed = true;
-  }
-  const targetRepo = codeRepo(issue.body, issue.ref.repo);
-  const transit = treeBranch(issue.ref);
-  const openPrRefs = await deps.prsFrom(targetRepo, transit, "open");
-  for (const prRef of openPrRefs) {
-    const pr = await deps.getPr(prRef);
-    if (pr.state !== "OPEN" || pr.headRefName !== transit) continue;
-    if (!hasBugLabel(pr.labels)) {
-      await ensureBug(pr.ref.repo);
-      await deps.addLabel(pr.ref, BUG_LABEL);
-      changed = true;
-    }
-  }
-  return changed;
 }
 
 export type OpenDeliveryPrInput = {

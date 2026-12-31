@@ -320,7 +320,7 @@ describe("P0-2a: SIGUSR1 pause and default haltAgenda pause release held transit
 			loadGraph: async () => graph,
 			assessItem: async () => ({ kind: "merged_to_transit", mergeCommit: "abc", prNumber: 211, mergedAt: "2026-12-01T00:00:00Z" }),
 			openHeldTransitPrs: async () => [ref(220)],
-			releaseTransitTransaction: async (prs) => {
+			releaseTransitTransaction: async (_root, prs) => {
 				released.push(...prs.map(refKey));
 			},
 			assessTransit: async (): Promise<TransitAssessment> => {
@@ -378,7 +378,7 @@ describe("P0-2a: SIGUSR1 pause and default haltAgenda pause release held transit
 				readClaim: async () => null,
 				releaseClaim: async () => ({ kind: "none" }),
 				openHeldTransitPrs: async () => [ref(221)],
-				releaseTransitTransaction: async (prs) => {
+				releaseTransitTransaction: async (_root, prs) => {
 					released.push(...prs.map(refKey));
 				},
 			},
@@ -444,13 +444,12 @@ describe("P0-3: waitUpstreamFor resolves child issues to rootOwner and rejects c
 		if (!sameTreeGrandchild.ok) expect(sameTreeGrandchild.error).toContain("belongs to the current tree");
 	});
 
-	test("daemon waitUpstreamFor waits for the root that owns a child issue and promotes standalone rootOwner", async () => {
+	test("daemon waitUpstreamFor waits for the root that owns a child issue and enqueues standalone rootOwner", async () => {
 		const dataDir = makeDir("p0-3-daemon-root-norm");
 		const spec = makeNode(301);
 		const graph = makeStandaloneGraph(spec);
 		await enqueuePoolEntry({ dataDir, reference: spec.key, now: () => 10 });
 
-		const promoted: string[] = [];
 		const events: AgendaEvent[] = [];
 		const closedRootErrors: string[] = [];
 		const seatHost = answersNotices({
@@ -499,10 +498,6 @@ describe("P0-3: waitUpstreamFor resolves child issues to rootOwner and rejects c
 				if (k === "acme/ext#2") return makeIssue(r, { state: "CLOSED", parent: null });
 				throw new Error(`unexpected getIssue ${k}`);
 			},
-			promoteStandaloneBug: async (r) => {
-				promoted.push(refKey(r));
-				return true;
-			},
 		});
 
 		const res = await runAgendaDaemon({
@@ -528,7 +523,6 @@ describe("P0-3: waitUpstreamFor resolves child issues to rootOwner and rejects c
 			waitingOn: ["acme/ext#1"],
 			reason: "等待前置 issue 关闭：acme/ext#1；blocked on child",
 		});
-		expect(promoted).toEqual(["acme/ext#1"]);
 		expect(events.some((e) => e.kind === "upstream_resolved_to_root" && e.data?.resolvedToRoot === "acme/ext#1")).toBe(true);
 
 		const pool = await loadPoolState(dataDir);
@@ -673,137 +667,44 @@ describe("P1-2b: rate-limit backoff in actions, low remaining throttling, and li
 	});
 });
 
-describe("P2-2a/b: wait_stalled active-holder awareness and multi-repo 2PL fast acquisition step", () => {
-	test("waiting_merge_queue defers wait_stalled and resets timer when an active local agenda holds merge-queue: processing in same repo", async () => {
-		const dataDir = makeDir("p2-2a-active-holder");
-		const holderSpec = makeNode(500);
-		const holderGraph = makeStandaloneGraph(holderSpec);
-		const waiterSpec = makeNode(501);
-		const waiterGraph = makeStandaloneGraph(waiterSpec);
+describe("waiting for a turn in the merge queue", () => {
+	const idleSeatHost: SeatHost = {
+		launch: async () => ({ ok: false, error: "unused" }),
+		reclaim: async () => ({ unpublished: [], failures: [] }),
+		discardAgenda: async () => ({ unpublished: [], failures: [] }),
+		cancelAll: async () => {},
+		displace: () => {},
+		dispose: async () => {},
+	};
 
-		await enqueuePoolEntry({ dataDir, reference: holderSpec.key, now: () => 10 });
-		const poolLoaded = await loadPoolState(dataDir, () => 10);
-		expect(poolLoaded.ok).toBe(true);
-		if (!poolLoaded.ok) return;
-		await savePoolState(dataDir, {
-			...poolLoaded.value,
-			entries: poolLoaded.value.entries.map((e) => (e.rootKey === holderSpec.key ? { ...e, status: "running", startedAt: 10 } : e)),
-		});
-		const holderLock = await acquireAgendaLock(dataDir, agendaIdForRef(holderSpec.ref), holderSpec.key);
-		expect(holderLock.ok).toBe(true);
-		if (!holderLock.ok) return;
-		try {
-			const holderState = initAgenda(agendaIdForRef(holderSpec.ref), holderGraph, 10);
-			await saveAgendaState(dataDir, {
-				...holderState,
-				transit: {
-					...holderState.transit,
-					stage: { kind: "collecting_evidence", target: holderSpec.key, reasons: ["testing"], nextActions: [] },
-				},
-			});
-
-			let clock = 1_000_000;
-			let watchCalls = 0;
-			let holderDone = false;
-			const events: AgendaEvent[] = [];
-			const noopSeatHost: SeatHost = {
-				launch: async () => ({ ok: false, error: "unused" }),
-				reclaim: async () => ({ unpublished: [], failures: [] }),
-				discardAgenda: async () => ({ unpublished: [], failures: [] }),
-				cancelAll: async () => {},
-				displace: () => {},
-				dispose: async () => {},
-			};
-			const port = makeContractPort({
-				loadGraph: async (r) => (r.number === 500 ? holderGraph : waiterGraph),
-				assessItem: async () => ({ kind: "merged_to_transit", mergeCommit: "abc", prNumber: 511, mergedAt: "2026-12-01T00:00:00Z" }),
-				openHeldTransitPrs: async (g) => (g.root.number === 500 ? [ref(550)] : [ref(551)]),
-				prQueueWatch: async (pr) => {
-					if (pr.number === 550) {
-						return { open: true, labels: [GHC_LABEL, MERGE_QUEUE_LABELS.preparing, MERGE_QUEUE_LABELS.processing] };
-					}
-					watchCalls += 1;
-					if (watchCalls === 1) {
-						clock += 80_000;
-						return { open: true, labels: [GHC_LABEL, MERGE_QUEUE_LABELS.preparing, MERGE_QUEUE_LABELS.ready] };
-					}
-					holderDone = true;
-					return { open: true, labels: [GHC_LABEL, MERGE_QUEUE_LABELS.preparing, MERGE_QUEUE_LABELS.processing] };
-				},
-				assessTransit: async (): Promise<TransitAssessment> => {
-					if (holderDone) return { kind: "closed" };
-					return { kind: "waiting_merge_queue", prs: [{ pr: ref(551), mode: "label", state: "queued_for_turn" }] };
-				},
-			});
-
-			const res = await runAgendaDaemon({
-				rootRef: waiterGraph.root,
-				dataDir,
-				policy: { ...fastPolicy, queueWaitStallTimeoutSeconds: 60 },
-				contract: port,
-				seatHost: noopSeatHost,
-				now: () => clock,
-				log: () => {},
-				onEvent: (ev) => {
-					events.push(ev);
-					pauseAtProblem(ev);
-				},
-			});
-			expect(res.ok).toBe(true);
-			if (!res.ok) return;
-			expect(res.value.exitCode).toBe(0);
-			expect(res.value.state.status).toBe("completed");
-			expect(events.some((e) => e.kind === "wait_stalled")).toBe(false);
-			expect(
-				events.some(
-					(e) => e.kind === "wait_stall_deferred" && e.data?.holderAgenda === holderSpec.key && e.data?.holderPr === "acme/app#550",
-				),
-			).toBe(true);
-		} finally {
-			await holderLock.value.release();
-		}
-	});
-
-	test("waiting_merge_queue still fires wait_stalled when peer agenda in pool.json is paused or dead", async () => {
-		const dataDir = makeDir("p2-2a-paused-holder");
-		const holderSpec = makeNode(502);
-		const holderGraph = makeStandaloneGraph(holderSpec);
-		const waiterSpec = makeNode(503);
-		const waiterGraph = makeStandaloneGraph(waiterSpec);
-
-		await enqueuePoolEntry({ dataDir, reference: holderSpec.key, now: () => 10 });
-		await saveAgendaState(dataDir, pauseAgenda(initAgenda(agendaIdForRef(holderSpec.ref), holderGraph, 10), 20));
-
-		let clock = 2_000_000;
+	test.each([
+		{ name: "a named PR ahead is a normal wait", ahead: [550], status: "completed" },
+		{ name: "a queue that never compares the branch is a stall", ahead: [], status: "paused" },
+	])("$name", async ({ ahead, status }) => {
+		const dataDir = makeDir(`queue-turn-${status}`);
+		const graph = makeStandaloneGraph(makeNode(501));
+		let clock = 1_000_000;
+		let polls = 0;
 		const events: AgendaEvent[] = [];
-		const noopSeatHost: SeatHost = {
-			launch: async () => ({ ok: false, error: "unused" }),
-			reclaim: async () => ({ unpublished: [], failures: [] }),
-			discardAgenda: async () => ({ unpublished: [], failures: [] }),
-			cancelAll: async () => {},
-			displace: () => {},
-			dispose: async () => {},
-		};
-		const port = makeContractPort({
-			loadGraph: async (r) => (r.number === 502 ? holderGraph : waiterGraph),
-			assessItem: async () => ({ kind: "merged_to_transit", mergeCommit: "abc", prNumber: 513, mergedAt: "2026-12-01T00:00:00Z" }),
-			openHeldTransitPrs: async () => [],
-			prQueueWatch: async () => {
-				clock += 80_000;
-				return { open: true, labels: [GHC_LABEL, MERGE_QUEUE_LABELS.preparing, MERGE_QUEUE_LABELS.ready] };
-			},
-			assessTransit: async (): Promise<TransitAssessment> => ({
-				kind: "waiting_merge_queue",
-				prs: [{ pr: ref(553), mode: "label", state: "queued_for_turn" }],
-			}),
-		});
-
 		const res = await runAgendaDaemon({
-			rootRef: waiterGraph.root,
+			rootRef: graph.root,
 			dataDir,
 			policy: { ...fastPolicy, queueWaitStallTimeoutSeconds: 60 },
-			contract: port,
-			seatHost: noopSeatHost,
+			contract: makeContractPort({
+				loadGraph: async () => graph,
+				assessItem: async () => ({ kind: "merged_to_transit", mergeCommit: "abc", prNumber: 511, mergedAt: "2026-12-01T00:00:00Z" }),
+				openHeldTransitPrs: async () => [],
+				transitWaits: async () => {
+					polls += 1;
+					clock += 80_000;
+					return polls < 3 ? [{ pr: ref(551), waitingFor: ahead }] : [];
+				},
+				assessTransit: async (): Promise<TransitAssessment> =>
+					polls >= 3
+						? { kind: "closed" }
+						: { kind: "waiting_merge_queue", prs: [{ pr: ref(551), mode: "label", state: "queued_for_turn", waitingFor: ahead }] },
+			}),
+			seatHost: idleSeatHost,
 			now: () => clock,
 			log: () => {},
 			onEvent: (ev) => {
@@ -813,14 +714,13 @@ describe("P2-2a/b: wait_stalled active-holder awareness and multi-repo 2PL fast 
 		});
 		expect(res.ok).toBe(true);
 		if (!res.ok) return;
-		expect(res.value.exitCode).toBe(0);
-		expect(res.value.state.status).toBe("paused");
-		expect(events.some((e) => e.kind === "wait_stall_deferred")).toBe(false);
-		expect(events.some((e) => e.kind === "wait_stalled")).toBe(true);
+		expect(res.value.state.status).toBe(status as AgendaState["status"]);
+		expect(events.some((e) => e.kind === "wait_stalled")).toBe(ahead.length === 0);
+		expect(events.some((e) => e.kind === "wait_stall_deferred" && e.detail.includes("#550"))).toBe(ahead.length > 0);
 	});
 
-	test("multi-repo beginning_queue_transaction acquires 3 repos in strict lexicographical 2PL order without waiting 60s per repo", async () => {
-		const dataDir = makeDir("p2-2b-multi-repo-2pl");
+	test("a tree over three repos enters them in one step and goes on as soon as its turn comes", async () => {
+		const dataDir = makeDir("queue-turn-multi-repo");
 		const prA = ref(10, "alpha");
 		const prB = ref(20, "beta");
 		const prC = ref(30, "gamma");
@@ -830,39 +730,23 @@ describe("P2-2a/b: wait_stalled active-holder awareness and multi-repo 2PL fast 
 			plannedRepos: [repo("alpha"), repo("beta"), repo("gamma")],
 		});
 
-		const begunOrder: string[] = [];
-		const promoted = new Set<string>();
-		const noopSeatHost: SeatHost = {
-			launch: async () => ({ ok: false, error: "unused" }),
-			reclaim: async () => ({ unpublished: [], failures: [] }),
-			discardAgenda: async () => ({ unpublished: [], failures: [] }),
-			cancelAll: async () => {},
-			displace: () => {},
-			dispose: async () => {},
-		};
-		const ordered = [prA, prB, prC] as const;
+		const begun: string[][] = [];
+		let turned = false;
+		const all = [prA, prB, prC];
 		const port = makeContractPort({
 			loadGraph: async () => graph,
 			assessItem: async () => ({ kind: "merged_to_transit", mergeCommit: "abc", prNumber: 601, mergedAt: "2026-12-01T00:00:00Z" }),
-			beginTransitTransaction: async (prs) => {
-				for (const pr of prs) begunOrder.push(refKey(pr));
+			beginTransitTransaction: async (_root, prs) => {
+				begun.push(prs.map(refKey));
 			},
-			prQueueWatch: async (pr) => {
-				const k = refKey(pr);
-				promoted.add(k);
-				return { open: true, labels: [GHC_LABEL, MERGE_QUEUE_LABELS.preparing, MERGE_QUEUE_LABELS.processing] };
+			transitWaits: async () => {
+				turned = true;
+				return [];
 			},
 			assessTransit: async (): Promise<TransitAssessment> => {
-				for (const pr of ordered) {
-					const k = refKey(pr);
-					if (!begunOrder.includes(k)) {
-						return { kind: "needs_queue_begin", prs: [pr] };
-					}
-					if (!promoted.has(k)) {
-						return { kind: "waiting_merge_queue", prs: [{ pr, mode: "label", state: "queued_for_turn" }] };
-					}
-				}
-				return { kind: "closed" };
+				if (begun.length === 0) return { kind: "needs_queue_begin", prs: all };
+				if (turned) return { kind: "closed" };
+				return { kind: "waiting_merge_queue", prs: all.map((pr) => ({ pr, mode: "label" as const, state: "queued_for_turn", waitingFor: [] })) };
 			},
 		});
 
@@ -872,7 +756,7 @@ describe("P2-2a/b: wait_stalled active-holder awareness and multi-repo 2PL fast 
 			dataDir,
 			policy: { ...fastPolicy, recomputeIntervalSeconds: 60, ciPollSeconds: 20 },
 			contract: port,
-			seatHost: noopSeatHost,
+			seatHost: idleSeatHost,
 			queueAcquisitionPollScheduleMs: [10, 20, 40],
 			log: () => {},
 		});
@@ -881,7 +765,7 @@ describe("P2-2a/b: wait_stalled active-holder awareness and multi-repo 2PL fast 
 		if (!res.ok) return;
 		expect(res.value.exitCode).toBe(0);
 		expect(res.value.state.status).toBe("completed");
-		expect(begunOrder).toEqual(["acme/alpha#10", "acme/beta#20", "acme/gamma#30"]);
+		expect(begun).toEqual([["acme/alpha#10", "acme/beta#20", "acme/gamma#30"]]);
 		expect(elapsedMs).toBeLessThan(2_000);
 	});
 });
@@ -1061,7 +945,7 @@ describe("R2 hardening regressions (P0 #1-#2, P1 #3-#4, P2 path safety)", () => 
 		expect(mixedAssess).toBe(2);
 	});
 
-	test("P1 #3: waitUpstreamFor blocks pool transitive and body Depends on cycles, promotes tree rootOwner in pool without bug label, and normalizes on SIGUSR1 pause", async () => {
+	test("P1 #3: waitUpstreamFor blocks pool transitive and body Depends on cycles, enqueues tree rootOwner in pool without bug label, and normalizes on SIGUSR1 pause", async () => {
 		const dataDir = makeDir("r2-p1-3-cycle-and-root-promote");
 		const spec = makeNode(4, { ref: ref(4, "e2e") });
 		const graph = makeStandaloneGraph(spec);
@@ -1070,7 +954,6 @@ describe("R2 hardening regressions (P0 #1-#2, P1 #3-#4, P2 path safety)", () => 
 		await enqueuePoolEntry({ dataDir, reference: "acme/mid#50", after: ["acme/e2e#4"], now: () => 12 });
 		await enqueuePoolEntry({ dataDir, reference: "acme/tree#800", now: () => 13 });
 
-		const promotedBugCalls: string[] = [];
 		const callbackResults: { readonly label: string; readonly ok: boolean; readonly detail: string }[] = [];
 		const seatHost = answersNotices({
 			launch: async (req, onDone) => {
@@ -1153,10 +1036,6 @@ describe("R2 hardening regressions (P0 #1-#2, P1 #3-#4, P2 path safety)", () => 
 				}
 				throw new Error(`unexpected getIssue ${k}`);
 			},
-			promoteStandaloneBug: async (r) => {
-				promotedBugCalls.push(refKey(r));
-				return true;
-			},
 		});
 
 		const res = await runAgendaDaemon({
@@ -1186,7 +1065,6 @@ describe("R2 hardening regressions (P0 #1-#2, P1 #3-#4, P2 path safety)", () => 
 				detail: "acme/tree#800",
 			},
 		]);
-		expect(promotedBugCalls).toEqual([]);
 		expect(parkedOn(res.value.state)).toEqual(["acme/tree#800"]);
 		expect(res.value.state.items[spec.key]?.stage).toMatchObject({
 			kind: "waiting_external_deps",
@@ -2252,7 +2130,6 @@ describe("workspace .tally/conductor.yml config, host-key rejection, and precede
 				}
 				return issueData(target, { state: "OPEN", parent: null, labels: [GHC_LABEL], body: "plain" });
 			},
-			promoteStandaloneBug: async () => true,
 		});
 
 		const res = await runAgendaDaemon({

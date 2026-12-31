@@ -3,6 +3,7 @@ import { FACES, type Role, type Scene, type Shape } from "./model.ts";
 
 export type TemplateSpec =
   | { readonly kind: "standalone"; readonly scene: Scene }
+  | { readonly kind: "bug"; readonly scene: Scene }
   | { readonly kind: "child"; readonly role: Role; readonly scene: Scene }
   | { readonly kind: "root"; readonly shape: Shape }
   | { readonly kind: "no-code"; readonly child: boolean }
@@ -43,6 +44,8 @@ function headLines(spec: IssueTemplateSpec, session: string): string[] {
   switch (spec.kind) {
     case "standalone":
       return [`场景：${spec.scene}`, s, bundle];
+    case "bug":
+      return ["类型：bug", `场景：${spec.scene}`, s, bundle];
     case "child":
       return [`角色：${spec.role}`, `场景：${spec.scene}`, s];
     case "root":
@@ -79,7 +82,7 @@ function sectionBody(title: string, spec: IssueTemplateSpec): string[] {
       return OBSERVATION(
         "谁在哪个入口、基准提交 owner/repo@<sha> 与环境下做了什么；语义描述，不写命令",
         SEEN,
-        spec.kind === "standalone" && spec.scene === "界面",
+        (spec.kind === "standalone" || spec.kind === "bug") && spec.scene === "界面",
       );
     case "目标":
       if (noCode) return ["<读者读完文档后能做出什么正确判断或操作>"];
@@ -117,7 +120,7 @@ function sectionBody(title: string, spec: IssueTemplateSpec): string[] {
     case "预期结果":
       if (noCode) return ["- 结果 1：<改完后文档明确陈述的一条语义>"];
       if (spec.kind === "integration") return ["- 结果 1 [新]；经由 <本树 child 引用…>：<一项用户功能：谁从哪个真实入口做什么，在部署后的组合系统上观察到什么>"];
-      if (spec.kind === "standalone" && spec.scene === "基础设施") {
+      if ((spec.kind === "standalone" || spec.kind === "bug") && spec.scene === "基础设施") {
         return ["- 结果 1 [改|新|删|保持]：<哪项资源或控制面状态之后变成什么样；能被证伪；服务能否使用写在「## 服务验收」>"];
       }
       return ["- 结果 1 [改|新|删|保持]：<现场里的哪一幕之后变成什么样；能被证伪>"];
@@ -153,6 +156,8 @@ function sectionsOf(spec: IssueTemplateSpec): readonly string[] {
   switch (spec.kind) {
     case "standalone":
       return draftSectionsOf(layoutOf("standard", false, null, spec.scene));
+    case "bug":
+      return draftSectionsOf(layoutOf("standard", false, null, spec.scene, true));
     case "child":
       return draftSectionsOf(layoutOf("standard", true, spec.role, spec.scene));
     case "root":

@@ -410,6 +410,42 @@ describe("the lead settles the approach before an issue starts", () => {
 	});
 });
 
+describe("after a bug fix has landed", () => {
+	const rounds = async (name: string, body: string): Promise<{ readonly status: string; readonly notices: readonly string[]; readonly left: number }> => {
+		const notices: string[] = [];
+		let leads = 0;
+		const result = await run(
+			name,
+			contract({
+				loadGraph: async () => ({ ...graph, rootBody: body }),
+				assessItem: async () => merged,
+				assessTransit: async () => ({ kind: "closed" }),
+				leaveTransitQueue: async () => {
+					expect(leads).toBe(notices.length);
+				},
+			}),
+			host(async (req) => {
+				leads += 1;
+				notices.push(JSON.parse(await req.seatContext()).notices);
+				return handedOff;
+			}),
+		);
+		return { status: result.state.status, notices, left: result.state.order.notices.length };
+	};
+
+	test("the tree stays open until the lead has been told to amend the issues the fix made wrong", async () => {
+		const { status, notices, left } = await rounds("bug-landed", "类型：bug\n场景：工具行为\n");
+		expect(status).toBe("completed");
+		expect(notices).toHaveLength(1);
+		expect(notices[0]).toContain("ghc amend <issue> --because acme/app#7");
+		expect(left).toBe(0);
+	});
+
+	test("an ordinary issue completes without that round", async () => {
+		expect(await rounds("ordinary-landed", "场景：工具行为\n")).toEqual({ status: "completed", notices: [], left: 0 });
+	});
+});
+
 describe("waiting for other trees", () => {
 	const upstream = ref(90);
 	const waiting = node(7, { dependsOn: [upstream] });

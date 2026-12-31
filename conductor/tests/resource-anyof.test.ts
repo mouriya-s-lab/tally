@@ -489,7 +489,11 @@ describe("any-of resource environments", () => {
 			},
 		});
 		try {
-			await waitFor(() => spawned.length > 0, 3_000);
+			await waitFor(async () => {
+				if (spawned.length === 0) return false;
+				const current = await loadPoolState(dataDir);
+				return current.ok && current.value.entries.find((entry) => entry.rootKey === "acme/app#1")?.grants?.[group] === "env-b";
+			}, 3_000);
 			expect(spawned).toEqual(["acme/app#1"]);
 			const after = await loadPoolState(dataDir);
 			expect(after.ok).toBe(true);

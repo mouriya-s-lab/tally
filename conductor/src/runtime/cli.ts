@@ -1246,6 +1246,20 @@ async function main(): Promise<number> {
 							...(e.priority ? ["priority=true"] : []),
 							...(e.after.length > 0 ? [`after=${e.after.join(",")}`] : []),
 							...(e.resources.length > 0 ? [`resources=${e.resources.join(",")}`] : []),
+							...(e.grants !== undefined && Object.keys(e.grants).length > 0
+								? [
+										`granted=${Object.entries(e.grants)
+											.map(([raw, granted]) => `${raw}=>${granted}`)
+											.join(",")}`,
+									]
+								: []),
+							...(e.unavailableEnvironments !== undefined && Object.keys(e.unavailableEnvironments).length > 0
+								? [
+										`unavailable=${Object.entries(e.unavailableEnvironments)
+											.map(([candidate, reason]) => `${candidate}: ${reason}`)
+											.join("; ")}`,
+									]
+								: []),
 							...(e.pausedForResource !== null ? [`pausedFor=${e.pausedForResource}`] : []),
 							...(summary !== undefined && summary.acceptanceCycles > 0 ? [`acceptanceCycles=${summary.acceptanceCycles}`] : []),
 							...(summary !== undefined && summary.dynamicFindings > 0 ? [`dynamicFindings=${summary.dynamicFindings}`] : []),

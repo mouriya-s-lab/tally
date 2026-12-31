@@ -61,6 +61,10 @@ describe("structural gates", () => {
 				[join(CONDUCTOR, "src/launcher/launch-agent.ts"), { kind: "reviewed", purpose: "LaunchAgent install and the bun probe" }],
 				[join(CONDUCTOR, "src/ports/dim-app-server.ts"), { kind: "reviewed", purpose: "starting and stopping a seat's dim App Server" }],
 				[join(CONDUCTOR, "src/runtime/cli.ts"), { kind: "reviewed", purpose: "detached daemon start" }],
+				[
+					join(CONDUCTOR, "src/runtime/environments.ts"),
+					{ kind: "reviewed", purpose: "configured environment load and health probe command" },
+				],
 			]),
 			harnessNeutral: {
 				files: [

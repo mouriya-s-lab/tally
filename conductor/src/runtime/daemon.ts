@@ -3668,6 +3668,44 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 					}
 					if (result.kind === "seat_finished") {
 						const filedViaTool = seatFiledIssue.delete(result.targetKey);
+						if (result.result.kind === "environment_rejected") {
+							const rejectedReason = result.result.reason;
+							for (const candidate of [...currentlyHeldResourceNames]) {
+								const groups = parseResourcesSilent(s.resources).filter(
+									(spec) => isAnyOfSpec(spec) && specCandidates(spec).includes(candidate) && activeGrants[spec.raw] === candidate,
+								);
+								if (groups.length === 0) continue;
+								const released = await releaseUnavailableEnvironment(
+									options.dataDir,
+									rootKey,
+									candidate,
+									`rejected: ${rejectedReason}`,
+									now(),
+								);
+								if (!released.ok) await emit("resource_claim_error", released.error, s.transit.key, { candidate });
+								activeGrants = Object.fromEntries(
+									Object.entries(activeGrants).filter(([raw, value]) => value !== candidate || !groups.some((g) => g.raw === raw)),
+								);
+								currentlyHeldResourceNames.delete(candidate);
+								for (const [sid, seat] of seats) {
+									if (seat.heldResources?.includes(candidate) !== true) continue;
+									seats.set(sid, {
+										...seat,
+										heldResources: seat.heldResources.filter((name) => name !== candidate),
+									});
+								}
+								s = {
+									...s,
+									activeSeats: Object.fromEntries(seats),
+									transit: {
+										...s.transit,
+										heldResources: s.transit.heldResources.filter((name) => name !== candidate),
+									},
+								};
+								state = s;
+							}
+							await persist(s);
+						}
 						if (result.targetKey === s.transit.key) {
 							if (result.result.kind === "handed_off") {
 								if (!filedViaTool) {
@@ -4138,7 +4176,9 @@ export async function runAgendaDaemon(options: DaemonOptions): Promise<Result<Da
 				if (s.transit.resourceHeldSince !== null && resourceHoldWarnedAt !== s.transit.resourceHeldSince) {
 					const heldMs = now() - s.transit.resourceHeldSince;
 					if (heldMs >= activePolicy.warnResourceHoldSeconds * 1000) {
-						const heldNames = [...new Set([...currentlyHeldResourceNames, ...holdingResourceSpecs(s.resources, s).map((sp) => sp.name)])];
+						const heldNames = [
+							...new Set([...currentlyHeldResourceNames, ...holdingResourceSpecs(s.resources, s, activeGrants).map((sp) => sp.name)]),
+						];
 						if (heldNames.length > 0) {
 							const waiters = await resourceWaiters(options.dataDir, heldNames, rootKey);
 							if (waiters.length > 0) {

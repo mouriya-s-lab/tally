@@ -50,7 +50,14 @@ import {
 import { isProcessAlive, lockExclusive } from "../ports/flock.ts";
 import { agendaHoldsUnpublishedWork, describeReport, discardAgendaFolders } from "../ports/kept-seats.ts";
 import { createWorktreeManager } from "../ports/worktrees.ts";
-import { applyWorkspaceConfigToLaunch, defaultResourcesForRepo, loadWorkspaceConductorConfig, mergeRepoResources } from "./config.ts";
+import {
+	applyWorkspaceConfigToLaunch,
+	defaultResourcesForRepo,
+	loadEffectiveEnvironments,
+	loadWorkspaceConductorConfig,
+	mergeRepoResources,
+} from "./config.ts";
+import { type EnvironmentAvailability, type EnvironmentConfigs, probeEnvironments } from "./environments.ts";
 import { decodeHarnessSpec } from "./harness-codec.ts";
 import { publishSharedNotes } from "./shared-notes.ts";
 import { agendaIdForRef, agendaLockHolder, listAgendas, loadAgendaState, purgeAgenda, saveAgendaState } from "./store.ts";
@@ -1899,9 +1906,27 @@ export async function tryAcquireDynamicResources(
 			...(prevEntry ?? newEntry(normalizedRootKey, effectiveResources, now)),
 			priority: Boolean(opts?.priority) || prevEntry?.priority === true,
 		};
-		const holderOf: HolderLookup = (spec, key) =>
-			conflictingHolder(spec, activeHolders.get(spec.name), key) ??
-			conflictingHolder(spec, reservationHolders(prevPool.entries, reservations, spec.name), key);
+		const reservationMap: ResourceHolders = new Map();
+		for (const [name, list] of Object.entries(reservations)) {
+			for (const res of list) {
+				const resEntry = prevPool.entries.find((entry) => sameKey(entry.rootKey, res.rootKey));
+				addHolder(reservationMap, name, {
+					rootKey: res.rootKey,
+					shared: resEntry !== undefined && usesResourceShared(resEntry.resources, name),
+				});
+			}
+		}
+		const holderOf = holderLookupFrom(
+			mergeHolders(activeHolders, entryResourceHolders(prevPool.entries, snapshot.stateFor, normalizedRootKey), reservationMap),
+		);
+		const context: CandidateContext = {
+			holderOf,
+			snapshot,
+			claimant,
+			closed: opts?.closed ?? NONE_CLOSED,
+			probes,
+			unavailable: prevEntry?.unavailableEnvironments,
+		};
 		const usedAlready = new Set(
 			(prevEntry === null ? [] : parseEntryResources(prevEntry))
 				.filter((spec) => !isAnyOfSpec(spec) && occupiesResource(spec, ownState))
@@ -1923,11 +1948,28 @@ export async function tryAcquireDynamicResources(
 		const selectedGrants: Record<string, string> = {};
 		let blocker: { readonly declared: ResourceSpec; readonly holder: string; readonly reasons?: readonly CandidateFailure[] } | null = null;
 		for (const spec of addSpecs) {
-			const holder =
-				holderOf(spec, normalizedRootKey) ??
-				(admitted.includes(spec) ? waiterAhead(snapshot, claimant, spec, holderOf, opts?.closed ?? NONE_CLOSED)?.rootKey : undefined);
-			if (holder !== undefined) {
-				blocker = { spec, holder };
+			if (!isAnyOfSpec(spec)) {
+				const admittedSingle = !usedAlready.has(spec.name);
+				const holder =
+					holderOf(spec, normalizedRootKey) ??
+					(admittedSingle ? waiterAhead(snapshot, claimant, spec, holderOf, opts?.closed ?? NONE_CLOSED)?.rootKey : undefined);
+				if (holder !== undefined) {
+					blocker = { declared: spec, holder };
+					break;
+				}
+				planned.push({ declared: spec, spec, heldName: spec.name, admitted: admittedSingle });
+				continue;
+			}
+			const existingGrant = prevEntry?.grants?.[spec.raw];
+			const recordedGrant = existingGrant !== undefined && specCandidates(spec).includes(existingGrant) ? existingGrant : undefined;
+			const heldCandidate = specCandidates(spec).find((candidate) => usedAlready.has(candidate));
+			const effectiveGrant = recordedGrant ?? heldCandidate;
+			const selection = selectGroupCandidate(spec, normalizedRootKey, context, {
+				...(effectiveGrant !== undefined ? { grant: effectiveGrant } : {}),
+				ignoreWaiterAhead: effectiveGrant !== undefined,
+			});
+			if (selection.kind === "unavailable") {
+				blocker = { declared: spec, holder: failureHolder(selection.reasons), reasons: selection.reasons };
 				break;
 			}
 			const admittedGroup = !usedAlready.has(selection.candidate);
@@ -2079,9 +2121,10 @@ export async function resourceWaiters(
 		if (entry.rootKey.toLowerCase() === holderLower) continue;
 		if (entry.status === "paused_for_resource") {
 			const pausedSpec = entry.pausedForResource !== null ? parseResourceSpec(entry.pausedForResource) : null;
-			const matchesPaused = pausedSpec?.ok && wanted.has(pausedSpec.value.name);
-			const matchesRes = parseEntryResources(entry).some((s) => wanted.has(s.name));
-			if (matchesPaused || matchesRes) waiters.push(entry.rootKey);
+			const matchesPaused = pausedSpec?.ok === true && specCandidates(pausedSpec.value).some((name) => wanted.has(name));
+			const matchesRes = parseEntryResources(entry).some((s) => specCandidates(s).some((name) => wanted.has(name)));
+			const matchesGrant = Object.values(entry.grants ?? {}).some((name) => wanted.has(name));
+			if (matchesPaused || matchesRes || matchesGrant) waiters.push(entry.rootKey);
 			continue;
 		}
 		if (entry.status === "queued" || entry.status === "waiting_external_deps") {
@@ -2423,6 +2466,58 @@ export async function reconcilePool(options: PoolReconcileOptions): Promise<Resu
 		const selectHolderOf = holderLookupFrom(selectHolders);
 		const pausedIndices = new Set<number>();
 
+		for (let i = 0; i < entries.length; i += 1) {
+			const entry = entries[i]!;
+			if (entry.status !== "running") continue;
+			const agendaState = stateLookup(entry.rootKey);
+			if (agendaState === null) continue;
+			for (const resolved of resolveEntryResources(entry)) {
+				const declared = resolved.declared;
+				if (!isAnyOfSpec(declared) || resolved.granted !== undefined) continue;
+				if (!occupiesResource(declared, agendaState) && !entryNeedsResourceNow(declared, entry, agendaState)) continue;
+				const ref = parseRef(entry.rootKey);
+				if (ref === null) continue;
+				const selection = selectGroupCandidate(declared, refKey(ref), {
+					holderOf: selectHolderOf,
+					snapshot: selectSnapshot,
+					claimant: entry,
+					closed: selectClosed,
+					probes,
+					unavailable: entry.unavailableEnvironments,
+				});
+				if (selection.kind === "selected") {
+					entries[i] = updateEntry(entry, { grants: { ...(entry.grants ?? {}), [declared.raw]: selection.candidate } }, ts);
+					addHolder(selectHolders, selection.candidate, { rootKey: entry.rootKey, shared: isSharedUse(declared) });
+					continue;
+				}
+				const reason = `paused for resource ${declared.raw} (${formatCandidateFailures(selection.reasons)})`;
+				try {
+					await options.pause(ref);
+					pausedIndices.add(i);
+					liveAgendaIds.delete(agendaIdForRef(ref));
+					nextReservations = dropReservationsForRoot(nextReservations, entry.rootKey);
+					entries[i] = updateEntry(
+						entry,
+						{
+							status: "paused_for_resource",
+							pausedForResource: declared.raw,
+							pausedForResourceAt: ts,
+							lastReason: reason,
+						},
+						ts,
+					);
+					emit({
+						kind: "paused_for_resource",
+						rootKey: entry.rootKey,
+						resource: declared.raw,
+						heldBy: failureHolder(selection.reasons),
+					});
+				} catch (error) {
+					emit({ kind: "error", rootKey: entry.rootKey, detail: `pause failed: ${errMsg(error)}` });
+				}
+			}
+		}
+
 		const claimsByResource = new Map<
 			string,
 			{
@@ -2568,16 +2663,15 @@ export async function reconcilePool(options: PoolReconcileOptions): Promise<Resu
 			}
 		}
 
-		const committedHolder = (spec: ResourceSpec, rootKey: string): string | undefined =>
-			conflictingHolder(spec, heldResources.get(spec.name), rootKey) ??
-			conflictingHolder(spec, reservationHolders(entries, nextReservations, spec.name), rootKey);
-
-		const effectiveHolder = (spec: ResourceSpec, rootKey: string): string | undefined =>
-			committedHolder(spec, rootKey) ?? conflictingHolder(spec, inFlightResourceGates.get(spec.name), rootKey);
-
-		const resumeBlocker = (spec: ResourceSpec, rootKey: string): string | undefined => {
-			const nearing = inFlightResourceGates.get(spec.name)?.filter((h) => {
-				const ref = parseRef(h.rootKey);
+		const committedHoldersFor = (name: string): readonly ResourceHolder[] => [
+			...(heldResources.get(name) ?? []),
+			...reservationHolders(entries, nextReservations, name),
+		];
+		const committedHolder = holderLookupFromGetter(committedHoldersFor);
+		const effectiveHolder = holderLookupFromGetter((name) => [...committedHoldersFor(name), ...(inFlightResourceGates.get(name) ?? [])]);
+		const resumeBlocker = holderLookupFromGetter((name) => {
+			const nearing = (inFlightResourceGates.get(name) ?? []).filter((holder) => {
+				const ref = parseRef(holder.rootKey);
 				const state = ref === null ? null : (agendaStates.get(agendaIdForRef(ref)) ?? null);
 				return state === null || !hasStepsBeforeAcceptance(state);
 			});
@@ -2656,8 +2750,27 @@ export async function reconcilePool(options: PoolReconcileOptions): Promise<Resu
 			const needs = neededSpecs(entry, woken);
 			let effectiveNeeds: ResourceSpec[] = [...needs];
 			const holderOf = resumed || agendaState?.transit.stage.kind === "waiting_external_deps" ? resumeBlocker : effectiveHolder;
-			let blocker: { readonly spec: ResourceSpec; readonly holder: string } | null = null;
+			let blocker: { readonly declared: ResourceSpec; readonly holder: string; readonly reasons?: readonly CandidateFailure[] } | null =
+				null;
 			for (const spec of needs) {
+				if (isAnyOfSpec(spec)) {
+					const selection = selectGroupCandidate(spec, rootKey, {
+						holderOf,
+						snapshot: queued,
+						claimant: entry,
+						closed: knownClosed,
+						probes,
+						unavailable: entry.unavailableEnvironments,
+					});
+					if (selection.kind === "selected") {
+						entry = updateEntry(entry, { grants: { ...(entry.grants ?? {}), [spec.raw]: selection.candidate } }, ts);
+						entries[idx] = entry;
+						effectiveNeeds = effectiveNeeds.map((need) => (need === spec ? selection.spec : need));
+						continue;
+					}
+					blocker = { declared: spec, holder: failureHolder(selection.reasons), reasons: selection.reasons };
+					break;
+				}
 				const holder = holderOf(spec, rootKey) ?? passedOver.find((waiter) => waiter.needs.some((need) => clashes(need, spec)))?.rootKey;
 				if (holder !== undefined) {
 					blocker = { declared: spec, holder };
@@ -2724,7 +2837,13 @@ export async function reconcilePool(options: PoolReconcileOptions): Promise<Resu
 				const { pid, logPath } = launched;
 				emit(
 					resumed
-						? { kind: "resumed_from_resource", rootKey, resource: entry.pausedForResource ?? needs[0]?.raw ?? "resource", pid, logPath }
+						? {
+								kind: "resumed_from_resource",
+								rootKey,
+								resource: entry.pausedForResource ?? effectiveNeeds[0]?.raw ?? "resource",
+								pid,
+								logPath,
+							}
 						: { kind: "started", rootKey, pid, logPath },
 				);
 			} catch (error) {

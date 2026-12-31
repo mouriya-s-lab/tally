@@ -64,6 +64,65 @@ export function usesResourceShared(resources: readonly string[], name: string): 
 	return shared;
 }
 
+function stageSuffix(spec: ResourceSpec): string {
+	if (spec.mode === "whole") return "";
+	if (spec.mode === "acceptance") return spec.shared === true ? ":acceptance-shared" : ":acceptance";
+	if (spec.mode === "transit") return ":transit";
+	return `:${spec.stage}`;
+}
+
+export function singleSpecForCandidate(spec: ResourceSpec, candidate: string): ResourceSpec {
+	const raw = `${candidate}${stageSuffix(spec)}`;
+	if (spec.mode === "whole") return { raw, name: candidate, mode: "whole" };
+	if (spec.mode === "acceptance") {
+		return spec.shared === true ? { raw, name: candidate, mode: "acceptance", shared: true } : { raw, name: candidate, mode: "acceptance" };
+	}
+	if (spec.mode === "transit") return { raw, name: candidate, mode: "transit" };
+	return { raw, name: candidate, mode: "stage", stage: spec.stage };
+}
+
+function parseScope(scope: string): { readonly rawSuffix: string; readonly fields: ResourceScopeFields } | null {
+	if (scope === "acceptance") return { rawSuffix: ":acceptance", fields: { mode: "acceptance" } };
+	if (scope === "acceptance-shared") {
+		return { rawSuffix: ":acceptance-shared", fields: { mode: "acceptance", shared: true } };
+	}
+	if (scope === "transit") return { rawSuffix: ":transit", fields: { mode: "transit" } };
+	const stage = TRANSIT_STAGE_KINDS.find((k) => k === scope);
+	if (stage !== undefined) return { rawSuffix: `:${stage}`, fields: { mode: "stage", stage } };
+	return null;
+}
+
+function specFromParts(names: readonly string[], scope: string | null, rawInput: string): Result<ResourceSpec, string> {
+	let parsedScope: { readonly rawSuffix: string; readonly fields: ResourceScopeFields } | null = null;
+	if (scope !== null) {
+		parsedScope = parseScope(scope);
+		if (parsedScope === null) {
+			return {
+				ok: false,
+				error: `invalid resource stage "${scope}" in "${rawInput}": expected acceptance, acceptance-shared, transit, or a valid transit stage`,
+			};
+		}
+	}
+	const unique: string[] = [];
+	for (const name of names) {
+		if (!RESOURCE_NAME.test(name)) {
+			return { ok: false, error: `invalid resource tag "${rawInput}": expected <name> or <name>:<stage>` };
+		}
+		if (!unique.includes(name)) unique.push(name);
+	}
+	const suffix = parsedScope?.rawSuffix ?? "";
+	if (unique.length === 1) {
+		const name = unique[0]!;
+		const fields = parsedScope?.fields ?? { mode: "whole" as const };
+		return { ok: true, value: { raw: `${name}${suffix}`, name, ...fields } };
+	}
+	const fields = parsedScope?.fields ?? { mode: "whole" as const };
+	return {
+		ok: true,
+		value: { raw: `${unique.join("|")}${suffix}`, name: unique.join("|"), candidates: unique, ...fields },
+	};
+}
+
 export function parseResourceSpec(raw: string): Result<ResourceSpec, string> {
 	const trimmed = raw.trim();
 	if (trimmed === "") return { ok: false, error: "resource tag must be non-empty" };
@@ -97,10 +156,21 @@ export function normalizeResources(resources: readonly string[]): Result<readonl
 			specs.push(parsed.value);
 		}
 	}
-	return {
-		ok: true,
-		value: [...specs.values()].filter((spec) => !isSharedUse(spec) || !exclusiveNames.has(spec.name)).map((spec) => spec.raw),
-	};
+	const singles = specs.filter((spec) => !isAnyOfSpec(spec));
+	const pinned = (group: ResourceSpec): boolean =>
+		singles.some((single) => sameModeFamily(single, group) && specCandidates(group).includes(single.name));
+	const keptAfterPin = specs.filter((spec) => !isAnyOfSpec(spec) || !pinned(spec));
+	const exclusiveNames = new Set<string>();
+	for (const spec of keptAfterPin) {
+		if (isSharedUse(spec)) continue;
+		for (const name of specCandidates(spec)) exclusiveNames.add(name);
+	}
+	const out: string[] = [];
+	for (const spec of keptAfterPin) {
+		if (isSharedUse(spec) && specCandidates(spec).some((name) => exclusiveNames.has(name))) continue;
+		if (!out.includes(spec.raw)) out.push(spec.raw);
+	}
+	return { ok: true, value: out };
 }
 
 export function validateResourceScopesAcrossPool(allResources: readonly string[]): Result<void, string> {

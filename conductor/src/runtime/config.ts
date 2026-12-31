@@ -14,6 +14,7 @@ import {
 	type Result,
 } from "../domain/types.ts";
 import { parseHarnessSpec } from "../harness/index.ts";
+import { type EnvironmentConfigs, mergeEnvironments, parseEnvironments } from "./environments.ts";
 
 export type LauncherConfig = {
 	readonly linkPort: number;

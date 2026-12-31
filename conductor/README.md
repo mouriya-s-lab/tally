@@ -114,19 +114,19 @@ notifications:
     - acme
   radarRepos:
     - acme/app
- radarStaleMinutes: 60
- environments:
-   env-a:
-     probe: ./scripts/env-load.sh env-a
-     maxLoad: 8
-     minMemoryFreeMb: 4096
-     minDiskFreeMb: 20480
-     timeoutMs: 5000
- ```
- 
- `environments` 为每个候选环境配置探针：`probe` 是在 `sh -c` 下执行的只读命令，标准输出返回 JSON `{ "online": true, "load": 1.2, "memoryFreeMb": 6000, "diskFreeMb": 30000 }`；`online: false`、非零退出、超时或缺少配置都视为不可用。`load`、`memoryFreeMb`、`diskFreeMb` 分别与 `maxLoad`、`minMemoryFreeMb`、`minDiskFreeMb` 比较，通过后按余量正常化求和，选择得分最高的候选（同分按声明顺序）。`timeoutMs` 省略时为 5000。
- 
- `gateway` 供 `dim` 席位使用，只能写在这份全局配置中，只接受 `url` 与 `tokenFile`，示例中的值就是默认值；token 本身不写进配置。
+radarStaleMinutes: 60
+environments:
+  env-a:
+    probe: ./scripts/env-load.sh env-a
+    maxLoad: 8
+    minMemoryFreeMb: 4096
+    minDiskFreeMb: 20480
+    timeoutMs: 5000
+```
+
+`environments` 为每个候选环境配置探针：`probe` 是在 `sh -c` 下执行的只读命令，标准输出返回 JSON `{ "online": true, "load": 1.2, "memoryFreeMb": 6000, "diskFreeMb": 30000 }`；`online: false`、非零退出、超时或缺少配置都视为不可用。`load`、`memoryFreeMb`、`diskFreeMb` 分别与 `maxLoad`、`minMemoryFreeMb`、`minDiskFreeMb` 比较，通过后按余量正常化求和，选择得分最高的候选（同分按声明顺序）。`timeoutMs` 省略时为 5000。
+
+`gateway` 供 `dim` 席位使用，只能写在这份全局配置中，只接受 `url` 与 `tokenFile`，示例中的值就是默认值；token 本身不写进配置。
 
 harness 可以写成字符串 `omp`、`omp:<profile>`、`agy`、`dim`，或写成对象：`{kind: omp, profile, model, effort}`、`{kind: agy, model, effort}`、`{kind: dim, model, effort}`，除 `kind` 外的字段都可省略。`policy.routing.default` 与 `policy.routing.roles.<角色>`、工作区配置和 issue 隐藏元信息的 `harness`，以及 `run` / `start` / `queue add` 的 `--harness`（对象写成 JSON）都接受这些形式。工作区、issue 与命令行的设置只替换默认 harness，`routing.roles` 中单独指定的角色不受影响。
 
@@ -148,8 +148,8 @@ repoResources:
 ```
 
 多个可互换的环境用 `|` 声明为一组资源，例如 `env-a|env-b:acceptance` 或 `env-a|env-b:acceptance-shared`；候选按 `environments` 中各自的实时负载选择，只占用选中的一个，离线或超过阈值的候选不参与选择。issue 或命令行单独指定组内某一个环境时只使用该环境，覆盖工作区默认的任选组；只写一个资源名时仍是原来的独占、共享或整树资源。分到的环境记录在队列条目（`granted`）与席位环境变量 `TALLY_HELD_RESOURCES` 中，重试、恢复与重启后沿用；席位确认环境不可用时释放它并改选其他候选，全部候选不可用时排队并写明原因。
- 
- `autoReplayEvidence` 默认为 `true`（仅由显式配置控制，不会被 `resources` 资源锁静默覆写）；当某项目的采证前置步骤无法纳入 `ghc ev run` 独立重放时，可在 `<workspace>/.tally/conductor.yml` 或 issue `<!-- tally-conductor -->` 中显式设为 `false`。
+
+`autoReplayEvidence` 默认为 `true`（仅由显式配置控制，不会被 `resources` 资源锁静默覆写）；当某项目的采证前置步骤无法纳入 `ghc ev run` 独立重放时，可在 `<workspace>/.tally/conductor.yml` 或 issue `<!-- tally-conductor -->` 中显式设为 `false`。
 
 ## 常用命令
 

@@ -266,19 +266,10 @@ export async function commitPaths(
 }
 
 export type PublishDeps = {
-  readonly isPrivate: (repo: Repo) => Promise<boolean>;
   readonly upload: (tarPath: string, sha256: string) => Promise<string>;
 };
 
 export const liveDeps: PublishDeps = {
-  isPrivate: async (repo) => {
-    const r = await run(["gh", "api", `repos/${repoKey(repo)}`, "--jq", ".private"]);
-    const out = r.stdout.trim();
-    if (r.code !== 0 || (out !== "true" && out !== "false")) {
-      throw new EnvError(`无法确认 ${repoKey(repo)} 是否私有：${r.stderr.trim() || out || `exit ${r.code}`}`);
-    }
-    return out === "true";
-  },
   upload: uploadScene,
 };
 
@@ -289,6 +280,53 @@ export type PublishResult =
 const isBinary = (bytes: Uint8Array): boolean => bytes.subarray(0, 8192).includes(0);
 
 const entryLabel = (e: Entry): string => (e.kind === "repo" ? `${e.repo}:${e.relPath}` : e.name);
+
+export type QuintSceneEntry = {
+  readonly label: string;
+  readonly relOrName: string;
+  readonly stored: string;
+};
+
+export function quintEntriesOf(manifest: Manifest): QuintSceneEntry[] {
+  return manifest.entries
+    .filter((e) => (e.kind === "repo" ? e.relPath : e.name).toLowerCase().endsWith(".qnt"))
+    .map((e) => ({
+      label: entryLabel(e),
+      relOrName: e.kind === "repo" ? e.relPath : e.name,
+      stored: e.stored,
+    }));
+}
+
+export function missingQuintFiles(manifest: Manifest, declared: readonly string[]): string[] {
+  const available = quintEntriesOf(manifest);
+  return declared.filter((file) => {
+    const norm = file.replace(/^\.\/+/, "");
+    const base = basename(norm);
+    return !available.some(
+      (q) => q.relOrName === norm || q.relOrName.endsWith(`/${norm}`) || q.stored.endsWith(`/${norm}`) || basename(q.relOrName) === base,
+    );
+  });
+}
+
+export async function findPublishedManifestBySha256(sha256: string): Promise<Manifest | null> {
+  const root = scenesRoot();
+  let entries;
+  try {
+    entries = await readdir(root, { withFileTypes: true });
+  } catch {
+    return null;
+  }
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    const file = Bun.file(join(root, entry.name, "manifest.json"));
+    if (!(await file.exists())) continue;
+    try {
+      const parsed = parseManifest(JSON.parse(await file.text()));
+      if (parsed.published?.sha256 === sha256) return parsed;
+    } catch {}
+  }
+  return null;
+}
 
 export async function secretReasons(name: string, manifest: Manifest): Promise<string[]> {
   const reasons: string[] = [];
@@ -321,9 +359,7 @@ export async function publishScene(name: string, deps: PublishDeps): Promise<Pub
   if (manifest.entries.length === 0) return { kind: "refused", reasons: ["现场包没有任何条目，先 ghc scene commit"] };
   const repo = parseRepo(manifest.repo);
   if (repo === null) throw new EnvError(`manifest.repo「${manifest.repo}」不是 owner/name`);
-  const reasons: string[] = [];
-  if (await deps.isPrivate(repo)) reasons.push(`${manifest.repo} 是私有仓库，而现场包存放在公开的 Silo bucket`);
-  reasons.push(...(await secretReasons(name, manifest)));
+  const reasons = await secretReasons(name, manifest);
   if (reasons.length > 0) return { kind: "refused", reasons };
   const workDir = await mkdtemp("/tmp/ghc-scene-");
   try {

@@ -8,7 +8,7 @@
 
 本仓库统一维护这套工作流的三个部分：
 
-- **路由与场景 Skill（`skills/`）**：6 个流程路由 skill（`writing-issue`、`writing-complex-issues`、`delivering-issues`、`writing-pr`、`review-pr`、`landing-transit`）各自按交付步骤、模板路由与证明分层 1 跳导向 `references/` 下对应的单场景细则（5 种 `--scene`、4 种 `--shape`、多专题规划、4 类证明面等），避免无关规则进入上下文；另配 `gh-contract` 与 `gh-attachment` 两个工具 skill。
+- **路由与场景 Skill（`skills/`）**：6 个流程路由 skill（`writing-issue`、`writing-complex-issues`、`delivering-issues`、`writing-pr`、`review-pr`、`landing-transit`）各自按交付步骤、模板路由与证明分层 1 跳导向 `references/` 下对应的单场景细则（6 种 `--scene`、4 种 `--shape`、多专题规划、4 类证明面等），避免无关规则进入上下文；另配 `gh-contract` 与 `gh-attachment` 两个工具 skill。
 - **确定性核验 CLI（`ghc`）**：按树顶 issue 的 `ghc` 标签准入——树顶带标签时整棵树的 issue / PR 都受管，走完整程序化契约核验（模板解析、结构与依赖检查、现场包与漂移对比、中转根领取锁 `ghc claim`、合并队列排队 `ghc queue`、证据采集/回放与 L0–L2 补丁等价校验、diff 审查结论绑定补丁与证据审查结论绑定证据包、交付 PR 与中转 PR 的合并前提（含树落盘前每个已合入交付 PR 都有有效 `PASS`）与 `ghc land` 落盘），并内置跨仓在途异常巡检 `ghc radar` 与双轨交付周期/返工统计 `ghc stats`；树顶未打 `ghc` 标签时跳过全部契约检查，`ghc` 仅经 `ghc land <PR>` 托管合并，并提供无证据要求的普通 PR 模板 `ghc template --pr`。
 - **专属状态机处理器（[`conductor/`](conductor/README.md)）**：面向 `tally` 工作流的独立 daemon issue 处理器，直接 import `ghc` 契约层，无 pane 依赖、无凭据托管，席位可使用 `omp`、`agy` 或 `dim`，并可按角色指定模型。
 
@@ -16,7 +16,7 @@
 
 | Skill | 职责与 1 跳场景细则（`references/`） |
 |---|---|
-| [`writing-issue`](skills/writing-issue/SKILL.md) | 单 issue 路由 → 5 种 `--scene`（缺陷用 bug 模板）、`no-code`、`amend`（修订/comment 层/sub-issue） |
+| [`writing-issue`](skills/writing-issue/SKILL.md) | 单 issue 路由 → 6 种 `--scene`（含 Quint 先行建模的 `时序与并发`；缺陷用 bug 模板）、`no-code`、`amend`（修订/comment 层/sub-issue） |
 | [`writing-complex-issues`](skills/writing-complex-issues/SKILL.md) | Issue 树与多专题路由 → `portfolio`（多专题解耦）、4 种 `--shape`、`retroactive`（追溯） |
 | [`delivering-issues`](skills/delivering-issues/SKILL.md) | 交付路由 → `triage`（无代码关闭）、`pr`（中转分支、实现、只审 diff、合入中转分支）、`contract-gap` |
 | [`writing-pr`](skills/writing-pr/SKILL.md) | PR 路由 → `code`（受管的可执行场景代码 PR，可测试面随 PR 测试）、`no-code`（受管的无代码变更 PR）、`plain`（不受管的普通 PR，无证据要求，经 `ghc land` 托管合并） |
@@ -76,7 +76,7 @@ cd conductor && bun run e2e:omp
 
 2. 为什么会有现场包？
    
-规划issue的agent自己已经读过大部分的代码所以才能写出来任务要求，对于已经核实的部分不应该再由任务实现者重复核实，只要没有变动就直接相信前人，而绝大多数模型，特别是deepseek，对于明说了可信但是还是会核查一次，浪费时间。同时，现场包本身相当于必读线索索引，你甚至可以做到，现场包做成强制注入逼迫ai读，来达到更稳定的迭代防止漏读造成线索遗失的错误判断，现在没有这样做。整个现场包是一个锦上添花的功能，不算很重要。
+规划 issue 的 agent 已经读过相关代码并完成查证：对常规场景，现场包保存已核实的线索快照并通过漂移对比免除实现者对未改动文件的重复核查；对 `时序与并发` 场景，现场包承载立项前已完成可达状态穷举验证的 Quint（`.qnt`）模型与验证产物，使模型无需强塞进业务代码仓即可由 `ghc fetch` / `conductor` 自动解包到实现与审查席位，确保业务代码严格按已验证模型实现、审者直接对同一份模型复跑核验。
 
 3. 为什么交付 PR 的审查故意只审diff
    

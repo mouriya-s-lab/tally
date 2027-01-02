@@ -109,7 +109,6 @@ describe("drift", () => {
 
 describe("publish", () => {
   const neverUpload = (calls: string[]): PublishDeps => ({
-    isPrivate: async () => false,
     upload: async (tarPath) => {
       calls.push(tarPath);
       return "https://example.invalid/never";
@@ -127,15 +126,10 @@ describe("publish", () => {
     expect(calls).toEqual([]);
   });
 
-  test("refuses an empty scene and a private repo without uploading", async () => {
+  test("refuses an empty scene without uploading", async () => {
     await createScene("empty", acme, null);
     const calls: string[] = [];
     expect((await publishScene("empty", neverUpload(calls))).kind).toBe("refused");
-
-    await createScene("priv", acme, null);
-    await commitPaths("priv", [join(repoDir, "src", "a.txt")], null);
-    const priv = await publishScene("priv", { isPrivate: async () => true, upload: neverUpload(calls).upload });
-    expect(priv.kind).toBe("refused");
     expect(calls).toEqual([]);
   });
 
@@ -144,7 +138,6 @@ describe("publish", () => {
     await commitPaths("clean", [join(repoDir, "src", "a.txt")], null);
     let listing = "";
     const result = await publishScene("clean", {
-      isPrivate: async () => false,
       upload: async (tarPath, sha256) => {
         listing = await runOk(["tar", "-tzf", tarPath]);
         return `https://example.invalid/${sha256}.tar.gz`;

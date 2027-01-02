@@ -34,9 +34,17 @@ export type ContractRef = { readonly issue: Ref; readonly commentId: number; rea
 export type Deps = { readonly dependsOn: readonly Ref[] };
 export type Scope = { readonly faces: readonly Face[]; readonly packReason: string | null };
 
+export type QuintModelSpec = {
+  readonly files: readonly string[];
+  readonly verification: string;
+  readonly mapping: string;
+};
+
 export type IssueBody =
   | {
       readonly kind: "standard";
+      readonly scene: Scene | null;
+      readonly quintModel: QuintModelSpec | null;
       readonly outcomes: readonly TypedOutcome[];
       readonly acceptances: readonly Acceptance[];
       readonly scope: Scope;
@@ -135,6 +143,7 @@ const BUG_TYPE = "bug";
 const DEPENDENCY_SECTION = "依赖关系";
 const DEPLOY_SECTION = "部署";
 const ACCEPTANCE_SECTION = "服务验收";
+const MODEL_SECTION = "模型";
 
 function roleLayout(role: Role): { readonly sections: readonly string[]; readonly requiredSections: readonly string[] } {
   switch (role) {
@@ -193,12 +202,25 @@ const beforeDeps = (sections: readonly string[], extra: readonly string[]): stri
   ...sections.filter((s) => s === DEPENDENCY_SECTION),
 ];
 
+const beforeOutcomes = (sections: readonly string[], extra: readonly string[]): string[] => {
+  const idx = sections.indexOf("预期结果");
+  return idx < 0 ? [...sections, ...extra] : [...sections.slice(0, idx), ...extra, ...sections.slice(idx)];
+};
+
 export function layoutOf(kind: IssueKind, hasParent: boolean, role: Role | null, scene: Scene | null, bug = false): Layout {
-  const base = baseLayout(kind, hasParent, role, bug);
+  const base = baseLayout(kind, hasParent, role, scene, bug);
   switch (kind) {
     case "standard": {
-      const extra = scene !== "基础设施" ? [] : hasParent ? [DEPLOY_SECTION] : [DEPLOY_SECTION, ACCEPTANCE_SECTION];
-      return { ...base, sections: beforeDeps(base.sections, extra), draftSections: extra };
+      const modelExtra = scene === "时序与并发" ? [MODEL_SECTION] : [];
+      const sectionsWithModel = modelExtra.length === 0 ? base.sections : beforeOutcomes(base.sections, modelExtra);
+      const requiredWithModel = modelExtra.length === 0 ? base.requiredSections : beforeOutcomes(base.requiredSections, modelExtra);
+      const infraExtra = scene !== "基础设施" ? [] : hasParent ? [DEPLOY_SECTION] : [DEPLOY_SECTION, ACCEPTANCE_SECTION];
+      return {
+        ...base,
+        sections: beforeDeps(sectionsWithModel, infraExtra),
+        requiredSections: requiredWithModel,
+        draftSections: infraExtra,
+      };
     }
     case "integration":
       return { ...base, sections: beforeDeps(base.sections, [ACCEPTANCE_SECTION]), draftSections: [] };
@@ -207,7 +229,8 @@ export function layoutOf(kind: IssueKind, hasParent: boolean, role: Role | null,
   }
 }
 
-function baseLayout(kind: IssueKind, hasParent: boolean, role: Role | null, bug = false): BaseLayout {
+function baseLayout(kind: IssueKind, hasParent: boolean, role: Role | null, scene: Scene | null, bug = false): BaseLayout {
+  const requireSceneBundle = scene === "时序与并发";
   switch (kind) {
     case "standard":
       if (!hasParent) {
@@ -216,27 +239,27 @@ function baseLayout(kind: IssueKind, hasParent: boolean, role: Role | null, bug 
             sections: [...STANDALONE_SECTIONS],
             requiredSections: STANDALONE_SECTIONS,
             fields: ["类型", "场景", "Session", "现场包"],
-            requiredFields: ["类型", "场景", "Session"],
+            requiredFields: requireSceneBundle ? ["类型", "场景", "Session", "现场包"] : ["类型", "场景", "Session"],
           };
         }
         return {
           sections: [...STANDALONE_SECTIONS, DEPENDENCY_SECTION],
           requiredSections: STANDALONE_SECTIONS,
           fields: ["场景", "Session", "现场包"],
-          requiredFields: ["场景", "Session"],
+          requiredFields: requireSceneBundle ? ["场景", "Session", "现场包"] : ["场景", "Session"],
         };
       }
       if (role === null) {
         return {
           sections: [...CHILD_COMMON, DEPENDENCY_SECTION],
           requiredSections: CHILD_COMMON,
-          fields: ["角色", "场景", "Session"],
+          fields: requireSceneBundle ? ["角色", "场景", "Session", "现场包"] : ["角色", "场景", "Session"],
           requiredFields: ["角色", "场景", "Session"],
         };
       }
       return {
         ...roleLayout(role),
-        fields: ["角色", "场景", "Session"],
+        fields: requireSceneBundle ? ["角色", "场景", "Session", "现场包"] : ["角色", "场景", "Session"],
         requiredFields: ["角色", "场景", "Session"],
       };
     case "no-code":
@@ -315,6 +338,11 @@ function enumField<T extends string>(doc: Doc, name: string, values: readonly T[
 export function roleOf(text: string): Role | null {
   const f = preambleField(parseDoc(text), "角色");
   return f !== null && isRole(f.value) ? f.value : null;
+}
+
+export function sceneOf(text: string): Scene | null {
+  const f = preambleField(parseDoc(text), "场景");
+  return f !== null && (SCENES as readonly string[]).includes(f.value) ? (f.value as Scene) : null;
 }
 
 export function shapeOf(text: string): Shape | null {
@@ -398,6 +426,112 @@ function checkKeyed(sec: Section, keys: readonly string[], d: Diagnostic[]): voi
   for (const b of items) {
     if (!known.test(b.text)) d.push(err(at(b.n), `${sec.title}只写${keys.map((k) => `「- **${k}**: …」`).join("和")}${keys.length === 2 ? "两" : ` ${keys.length} `}行`));
   }
+}
+
+type KeyedBlock = { readonly key: string | null; readonly n: number; readonly inline: string; readonly tail: readonly Line[] };
+
+function keyedBlocks(lines: readonly Line[]): KeyedBlock[] {
+  const out: { key: string | null; n: number; inline: string; tail: Line[] }[] = [];
+  let fence: string | null = null;
+  for (const l of lines) {
+    const fm = /^\s*(```|~~~)/.exec(l.text);
+    if (fm !== null) {
+      const marker = fm[1] as string;
+      if (fence === null) fence = marker;
+      else if (fence === marker) fence = null;
+      out.at(-1)?.tail.push(l);
+      continue;
+    }
+    if (fence !== null) {
+      out.at(-1)?.tail.push(l);
+      continue;
+    }
+    const bm = /^[-*]\s+(.*)$/.exec(l.text);
+    if (bm !== null) {
+      const body = (bm[1] as string).trim();
+      const km = /^\*\*([^*]+)\*\*\s*[：:]\s*(.*)$/.exec(body);
+      if (km !== null) out.push({ key: (km[1] as string).trim(), n: l.n, inline: (km[2] as string).trim(), tail: [] });
+      else out.push({ key: null, n: l.n, inline: body, tail: [] });
+      continue;
+    }
+    out.at(-1)?.tail.push(l);
+  }
+  return out;
+}
+
+const isPlaceholderText = (text: string): boolean => /^<[\s\S]*>$/.test(text.trim());
+
+function extractQntPaths(text: string): string[] {
+  const cleaned = text.replace(/<[^>\n]*>/g, " ");
+  const out: string[] = [];
+  for (const m of cleaned.matchAll(/([A-Za-z0-9_./@-]+\.qnt)(?![A-Za-z0-9_.-])/g)) {
+    const p = m[1] as string;
+    if (p.startsWith("/") || p.split("/").includes("..")) continue;
+    if (!out.includes(p)) out.push(p);
+  }
+  return out;
+}
+
+const MODEL_KEYS = ["文件", "验证", "映射"] as const;
+
+function parseQuintModel(sec: Section, d: Diagnostic[]): QuintModelSpec | null {
+  const blocks = keyedBlocks(sec.lines);
+  const byKey = new Map<string, KeyedBlock>();
+  for (const b of blocks) {
+    if (b.key === null || !(MODEL_KEYS as readonly string[]).includes(b.key)) {
+      d.push(err(at(b.n), `模型只写${MODEL_KEYS.map((k) => `「- **${k}**: …」`).join("和")} 3 行`));
+      continue;
+    }
+    if (byKey.has(b.key)) {
+      d.push(err(at(b.n), `模型「- **${b.key}**: …」重复`));
+      continue;
+    }
+    const hasContent = b.inline !== "" || b.tail.some((l) => l.text.trim() !== "");
+    if (!hasContent) {
+      d.push(err(at(b.n), `模型缺少「- **${b.key}**: …」`));
+      continue;
+    }
+    byKey.set(b.key, b);
+  }
+  for (const key of MODEL_KEYS) {
+    if (!byKey.has(key) && !blocks.some((b) => b.key === key)) {
+      d.push(err(at(sec.line), `模型缺少「- **${key}**: …」`));
+    }
+  }
+  const fileBlock = byKey.get("文件");
+  const verifyBlock = byKey.get("验证");
+  const mapBlock = byKey.get("映射");
+  const blockText = (b: KeyedBlock): string => [b.inline, ...b.tail.map((l) => l.text)].join("\n").trim();
+
+  let files: string[] = [];
+  if (fileBlock !== undefined) {
+    files = extractQntPaths(blockText(fileBlock));
+    if (files.length === 0) {
+      d.push(err(at(fileBlock.n), "模型 **文件** 必须写明现场包内的 .qnt 模型路径（如 model.qnt）"));
+    }
+  }
+  let verification = "";
+  if (verifyBlock !== undefined) {
+    verification = blockText(verifyBlock);
+    const lines = [verifyBlock.inline, ...verifyBlock.tail.map((l) => l.text)];
+    if (isPlaceholderText(verification) || !/\bquint\b/i.test(verification) || !lines.some(VERBATIM)) {
+      d.push(
+        err(
+          at(verifyBlock.n),
+          "模型 **验证** 必须附上立项前实际运行的 quint 穷举验证命令、可达状态数（<= 1,000,000）与原样输出（代码块、引用块或行内代码）",
+        ),
+      );
+    }
+  }
+  let mapping = "";
+  if (mapBlock !== undefined) {
+    mapping = blockText(mapBlock);
+    if (mapping === "" || isPlaceholderText(mapping)) {
+      d.push(err(at(mapBlock.n), "模型 **映射** 必须写清模型状态变量、动作前置守卫与原子转移边界到目标责任单元的对应关系"));
+    }
+  }
+  if (files.length === 0 || verification === "" || mapping === "") return null;
+  return { files, verification, mapping };
 }
 
 function checkMeta(doc: Doc, d: Diagnostic[]): IssueMeta {
@@ -661,6 +795,8 @@ export function parseIssue(text: string, ctx: IssueContext): Parsed<IssueBody> {
   if (ctxSec !== undefined) checkContext(ctxSec, d);
   const boundSec = k.kind === "standard" ? findSection(doc, "范围边界") : undefined;
   if (boundSec !== undefined) checkKeyed(boundSec, ["不应残留", "不在范围"], d);
+  const modelSec = layout.sections.includes(MODEL_SECTION) ? findSection(doc, MODEL_SECTION) : undefined;
+  const quintModel = modelSec === undefined ? null : parseQuintModel(modelSec, d);
   const deploySec = layout.sections.includes(DEPLOY_SECTION) ? findSection(doc, DEPLOY_SECTION) : undefined;
   if (deploySec !== undefined) checkKeyed(deploySec, ["执行边界", "影响", "回滚"], d);
   const acceptSec = layout.sections.includes(ACCEPTANCE_SECTION) ? findSection(doc, ACCEPTANCE_SECTION) : undefined;
@@ -697,7 +833,7 @@ export function parseIssue(text: string, ctx: IssueContext): Parsed<IssueBody> {
       }
       if (role === "跟随" && deps.dependsOn.length === 0) d.push(err("依赖关系", "跟随的 child 要 Depends on 它所跟随的 owner child"));
       if (form === null || outcomes === null || acceptances === null) return { value: null, diagnostics: d };
-      return { value: { kind: "standard", outcomes, acceptances, scope, form, contractRefs, deps }, diagnostics: d };
+      return { value: { kind: "standard", scene, quintModel, outcomes, acceptances, scope, form, contractRefs, deps }, diagnostics: d };
     }
     case "integration": {
       const scopeSec = findSection(doc, "影响范围");

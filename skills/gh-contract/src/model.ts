@@ -30,7 +30,7 @@ export type Shape = (typeof SHAPES)[number];
 export const ROLES = ["owner", "跟随", "迁移", "发现"] as const;
 export type Role = (typeof ROLES)[number];
 
-export const SCENES = ["界面", "工具行为", "契约与状态", "规则与配置", "基础设施"] as const;
+export const SCENES = ["界面", "工具行为", "契约与状态", "时序与并发", "规则与配置", "基础设施"] as const;
 export type Scene = (typeof SCENES)[number];
 
 export const isRole = (s: string): s is Role => (ROLES as readonly string[]).includes(s);

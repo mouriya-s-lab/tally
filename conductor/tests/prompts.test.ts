@@ -195,6 +195,8 @@ describe("built-in seat prompt contracts", () => {
 		const deliverRendered = renderTemplate(await loadPromptTemplate("deliver", null), SAMPLE_VARS.deliver);
 		expect(deliverRendered).toContain("real tests and verification checks according to the repository's docs and issue contract");
 		expect(deliverRendered).toContain("never substitute `--dry-run` or mocks");
+		expect(deliverRendered).toContain("场景：时序与并发");
+		expect(deliverRendered).toContain("模型映射");
 
 		const conflictFixRendered = renderTemplate(await loadPromptTemplate("conflict_fix", null), SAMPLE_VARS.conflict_fix);
 		expect(conflictFixRendered).toContain("real verification suite according to the repository's own docs and issue contract");

@@ -633,4 +633,118 @@ describe("materializeIssueContext", () => {
       }),
     ).toBe(`a ${join(outDir, "scene")} b ${downloadedAtt}`);
   });
+
+  test("lists unpacked .qnt model paths for 时序与并发 issues and warns when declared .qnt files are missing from 现场包", async () => {
+    const co = await cloneAs("mat-quint-co", "https://github.com/acme/app.git");
+    const stage = join(root, "stage-mat-quint");
+    const extFiles = join(stage, "files", "external");
+    mkdirSync(extFiles, { recursive: true });
+    const qntBytes = new TextEncoder().encode("module cancel { var epoch: int }\n");
+    const hash = (b: Uint8Array): string => new Bun.CryptoHasher("sha256").update(b).digest("hex");
+    const qntStored = `files/external/${hash(qntBytes).slice(0, 12)}-cancel.qnt`;
+    writeFileSync(join(stage, qntStored), qntBytes);
+    writeFileSync(
+      join(stage, "manifest.json"),
+      `${JSON.stringify(
+        {
+          version: 1,
+          name: "quint-bundle",
+          repo: "acme/app",
+          createdAt: "2026-12-01T00:00:00Z",
+          sessions: [{ harness: "omp", id: "01a2426c-b9b9-732e-a936-0f577e60011f" }],
+          entries: [
+            {
+              kind: "external",
+              name: "cancel.qnt",
+              sha256: hash(qntBytes),
+              bytes: qntBytes.byteLength,
+              stored: qntStored,
+            },
+          ],
+          published: null,
+        },
+        null,
+        2,
+      )}\n`,
+    );
+    const tarPath = join(root, "quint-bundle.tar.gz");
+    await runOk(["tar", "-czf", tarPath, "-C", stage, "files", "manifest.json"], { env: { ...process.env, COPYFILE_DISABLE: "1" } });
+    const sha256 = hash(await Bun.file(tarPath).bytes());
+    const url = `https://silo.example.invalid/${sha256}.tar.gz`;
+
+    const makeBody = (declaredFiles: string): string =>
+      [
+        "场景：时序与并发",
+        "Session：omp 01a2426c-b9b9-732e-a936-0f577e60011f",
+        `现场包：${url}`,
+        "",
+        "## 原始意图",
+        "用 Quint 先行验证取消竞态",
+        "",
+        "## 现场",
+        "### 观察 1",
+        "- 入口：并发取消与预留回复",
+        "- 看到：`stale reserve accepted`",
+        "- 本该：过期代次回复被拒绝",
+        "",
+        "## 目标",
+        "过期回复不再被接受",
+        "",
+        "## 上下文",
+        "- **Repo**: acme/app",
+        "- **Anchors**: `src/order.ts` 的 `answerReserve`",
+        "",
+        "## 原因",
+        "缺少 `epoch` 守卫",
+        "",
+        "## 模型",
+        `- **文件**: ${declaredFiles}`,
+        "- **验证**: `quint verify --max-steps=20 cancel.qnt` 穷举 128 个状态 0 反例",
+        "- **映射**: `epoch` 与 `answerReserve` 一一映射",
+        "",
+        "## 预期结果",
+        "- 结果 1 [改]：过期预留回复被拒绝",
+        "",
+        "## 范围边界",
+        "- **不应残留**: 无代次校验分支",
+        "- **不在范围**: 支付结算",
+        "",
+        "## 影响范围",
+        "- service",
+        "",
+        "## 测试形态",
+        "e2e",
+      ].join("\n");
+
+    const okDir = join(root, "mat-quint-ok");
+    mkdirSync(okDir, { recursive: true });
+    writeFileSync(join(okDir, "scene.tar.gz"), readFileSync(tarPath));
+    const okRes = await materializeIssueContext({
+      issue: {
+        ref: { repo: { owner: "acme", name: "app" }, number: 20 },
+        parent: null,
+        body: makeBody("`cancel.qnt`"),
+        comments: [],
+      },
+      outDir: okDir,
+      checkouts: [co],
+    });
+    expect(okRes.warnings).toEqual([]);
+    expect(okRes.lines.join("\n")).toContain(`Quint 模型 cancel.qnt：${join(okDir, "scene", qntStored)}`);
+
+    const badDir = join(root, "mat-quint-bad");
+    mkdirSync(badDir, { recursive: true });
+    writeFileSync(join(badDir, "scene.tar.gz"), readFileSync(tarPath));
+    const badRes = await materializeIssueContext({
+      issue: {
+        ref: { repo: { owner: "acme", name: "app" }, number: 21 },
+        parent: null,
+        body: makeBody("`cancel_bug.qnt`、`cancel.qnt`"),
+        comments: [],
+      },
+      outDir: badDir,
+      checkouts: [co],
+    });
+    expect(badRes.warnings).toEqual(["现场包内缺少「## 模型」声明的 .qnt 文件：cancel_bug.qnt（现场包现有 .qnt：cancel.qnt）"]);
+  });
 });

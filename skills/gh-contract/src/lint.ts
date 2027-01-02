@@ -4,13 +4,26 @@ import { readdir } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
 import { getIssue, getPr, type IssueData, objectKind, type PrData } from "./github.ts";
 import { issueManaged, prManaged } from "./managed.ts";
-import { codeRepo, type IssueBody, type IssueKind, isRootText, issueKindOf, parseIssue, parseRoot, roleOf } from "./issue.ts";
+import {
+  codeRepo,
+  type IssueBody,
+  type IssueKind,
+  isRootText,
+  issueKindOf,
+  parseIssue,
+  parseMeta,
+  parseRoot,
+  roleOf,
+  type SceneBundle,
+  sceneOf,
+} from "./issue.ts";
 import { parseDoc } from "./markdown.ts";
 import { type Diagnostic, err, rolesFor, type Shape } from "./model.ts";
 import { type CommandStatus, type JsonEnvelope, writeJson } from "./output.ts";
 import { checkBody, checkIdentity, checkNoCode, checkPlacement, checkTreePr } from "./pr.ts";
 import { run, UsageError } from "./proc.ts";
 import { type Ref, type Repo, refKey, repoFromRemote, repoKey, sameRef, sameRepo } from "./ref.ts";
+import { findPublishedManifestBySha256, missingQuintFiles, quintEntriesOf } from "./scene.ts";
 
 export type LintSummary = {
   readonly kind: "issue" | "pr" | "tree";
@@ -51,7 +64,16 @@ function summarizeText(node: Node, hasParent: boolean, isRoot: boolean): LintSum
   const position = hasParent ? `child${role === null ? "" : ` ${role}`}` : "独立";
   const checked =
     parsed.value?.kind === "standard"
-      ? [`${position}`, "头部与段落", "现场观察", `预期结果 (${parsed.value.outcomes.length} 条)`, `影响范围 (${parsed.value.scope.faces.join(", ")})`, `测试形态 (${parsed.value.form})`, ...acceptanceNote(parsed.value)]
+      ? [
+          `${position}`,
+          "头部与段落",
+          "现场观察",
+          ...(parsed.value.scene === "时序与并发" ? ["Quint 模型与现场包"] : []),
+          `预期结果 (${parsed.value.outcomes.length} 条)`,
+          `影响范围 (${parsed.value.scope.faces.join(", ")})`,
+          `测试形态 (${parsed.value.form})`,
+          ...acceptanceNote(parsed.value),
+        ]
       : parsed.value?.kind === "no-code"
         ? [`${position}`, "头部与段落", "现场观察", `预期结果 (${parsed.value.outcomes.length} 条)`, `范围 (${parsed.value.paths.length} 个路径)`]
         : parsed.value?.kind === "integration"
@@ -160,7 +182,20 @@ export async function summarizePr(ref: Ref, deps: PrLintDeps = LIVE_PR): Promise
   if (parsed.value === null) {
     const inferredKind = issueKindOf(parseDoc(issue.body)).kind;
     if (inferredKind === "standard" || inferredKind === "no-code") {
-      d.push(...checkBody(pr, { kind: inferredKind, outcomes: [], acceptances: [], scope: { faces: [], packReason: null }, form: "e2e", contractRefs: [], deps: { dependsOn: [] }, paths: [] } as IssueBody));
+      d.push(
+        ...checkBody(pr, {
+          kind: inferredKind,
+          scene: sceneOf(issue.body),
+          quintModel: null,
+          outcomes: [],
+          acceptances: [],
+          scope: { faces: [], packReason: null },
+          form: "e2e",
+          contractRefs: [],
+          deps: { dependsOn: [] },
+          paths: [],
+        } as IssueBody),
+      );
       checked.push("PR 正文段落（issue 正文有错误，按推断类型检查）");
     }
     d.push(err(refKey(issue.ref), "交付的 issue 正文不合契约，先修 issue（ghc lint 该 issue）"));
@@ -194,6 +229,7 @@ export function checkTree(root: Node, nodes: readonly Node[], name: (r: Ref) => 
   }
   checked.push(`${children.length} 个 child 正文`);
   const allowed = rolesFor(shape);
+  const rootHasScene = parsedRoot.value?.meta.scene !== null && parsedRoot.value?.meta.scene !== undefined;
   const owners = children.filter((c) => roleOf(c.node.text) === "owner");
   const kindOf = (c: Child): IssueKind => c.body?.kind ?? issueKindOf(parseDoc(c.node.text)).kind;
   const isDynamicFinding = (c: Child): boolean => isDynamicFindingChild(shape, kindOf(c), c.node.text);
@@ -203,6 +239,12 @@ export function checkTree(root: Node, nodes: readonly Node[], name: (r: Ref) => 
     children.map((c) => ({ repo: c.node.repo, text: c.node.text, kind: kindOf(c) })),
   );
   for (const c of children) {
+    if (sceneOf(c.node.text) === "时序与并发") {
+      const childHasScene = parseMeta(c.node.text).value?.scene !== null;
+      if (!childHasScene && !rootHasScene) {
+        d.push(err(c.node.label, "场景「时序与并发」的 child 必须提交含先行验证 Quint 模型的现场包（写在树根或本 child 头部「现场包：」）"));
+      }
+    }
     const role = roleOf(c.node.text);
     if (c.body?.kind !== "standard" || role === null) continue;
     if (!allowed.includes(role) && role !== "发现") d.push(err(c.node.label, `树形 ${shape} 的 child 角色只能是 ${allowed.join("、")}（当前 ${role}）`));
@@ -345,13 +387,56 @@ export async function draftRepo(explicit: string | null): Promise<Repo> {
   return repo;
 }
 
+export async function verifyLocalQuintScene(
+  text: string,
+  repo: Repo,
+  hasParent: boolean,
+  fallbackBundle: SceneBundle | null,
+  where: string,
+): Promise<Diagnostic[]> {
+  if (sceneOf(text) !== "时序与并发") return [];
+  const bundle = parseMeta(text).value?.scene ?? fallbackBundle;
+  if (bundle === null) return [];
+  const manifest = await findPublishedManifestBySha256(bundle.sha256);
+  if (manifest === null) return [];
+  const qnts = quintEntriesOf(manifest);
+  if (qnts.length === 0) {
+    return [
+      err(
+        where,
+        `现场包（${manifest.name}）内没有任何 .qnt 模型文件；请先 ghc scene commit ${manifest.name} <.qnt 文件> 并重新 ghc scene publish ${manifest.name}`,
+      ),
+    ];
+  }
+  const parsed = parseIssue(text, { repo, hasParent, draft: true }).value;
+  if (parsed?.kind === "standard" && parsed.quintModel !== null && parsed.quintModel.files.length > 0) {
+    const missing = missingQuintFiles(manifest, parsed.quintModel.files);
+    if (missing.length > 0) {
+      return [
+        err(
+          where,
+          `现场包（${manifest.name}）内缺少「## 模型」声明的 .qnt 文件：${missing.join("、")}（现有：${qnts.map((q) => q.label).join("、")}）`,
+        ),
+      ];
+    }
+  }
+  return [];
+}
+
 export async function summarizeDraftFile(path: string, repo: Repo, child: boolean): Promise<LintSummary> {
   const abs = resolve(path);
   const label = basename(abs);
   const ph = withPlaceholders([await readDraft(abs)], []);
   const text = ph.texts[0] as string;
   const res = summarizeText({ ref: draftRef(0), repo, label, text, draft: true }, child, isRootText(text));
-  return { ...res, diagnostics: restored(res.diagnostics, ph.restore).map((x) => ({ ...x, where: x.where.startsWith(label) ? x.where : `${label} ${x.where}` })) };
+  const localSceneDiags = isRootText(text) ? [] : await verifyLocalQuintScene(text, repo, child, null, `${label} body`);
+  return {
+    ...res,
+    diagnostics: [
+      ...restored(res.diagnostics, ph.restore).map((x) => ({ ...x, where: x.where.startsWith(label) ? x.where : `${label} ${x.where}` })),
+      ...localSceneDiags,
+    ],
+  };
 }
 
 export async function summarizeDraftDir(dir: string, repo: Repo): Promise<LintSummary> {
@@ -366,7 +451,17 @@ export async function summarizeDraftDir(dir: string, repo: Repo): Promise<LintSu
   const ph = withPlaceholders(raw, names);
   const nodes: Node[] = ph.texts.map((text, i) => ({ ref: draftRef(i + 1), repo, label: i === 0 ? "root.md" : (childFiles[i - 1] as string), text, draft: true }));
   const res = checkTree(nodes[0] as Node, nodes.slice(1), ph.name);
-  return { kind: "tree", ref: `${dir}（草稿，repo ${repo.owner}/${repo.name}）`, subkind: "draft-tree", checked: res.checked, diagnostics: restored(res.diagnostics, ph.restore) };
+  const rootBundle = parseMeta((nodes[0] as Node).text).value?.scene ?? null;
+  const localSceneDiags = (
+    await Promise.all(nodes.slice(1).map((n) => verifyLocalQuintScene(n.text, repo, true, rootBundle, `${n.label} body`)))
+  ).flat();
+  return {
+    kind: "tree",
+    ref: `${dir}（草稿，repo ${repo.owner}/${repo.name}）`,
+    subkind: "draft-tree",
+    checked: res.checked,
+    diagnostics: [...restored(res.diagnostics, ph.restore), ...localSceneDiags],
+  };
 }
 
 function report(res: LintSummary, command: string, rerun: string, json: boolean): number {
@@ -433,9 +528,40 @@ export type LintDeps = {
 
 const LIVE_LINT: LintDeps = { objectKind, getIssue, getPr };
 
+async function ancestorHasSceneBundle(issue: IssueData, deps: TreeLintDeps): Promise<boolean> {
+  const seen = new Set<string>([refKey(issue.ref)]);
+  let cur: Ref | null = issue.parent;
+  for (let depth = 0; depth < 5 && cur !== null; depth++) {
+    const key = refKey(cur);
+    if (seen.has(key)) return false;
+    seen.add(key);
+    const parent = await deps.getIssue(cur);
+    if (parseMeta(parent.body).value?.scene !== null) return true;
+    cur = parent.parent;
+  }
+  return false;
+}
+
 async function lintIssue(ref: Ref, deps: TreeLintDeps): Promise<LintSummary> {
   const issue = await deps.getIssue(ref);
-  return summarizeIssue(issue, await issueManaged(issue, deps.getIssue));
+  const managed = await issueManaged(issue, deps.getIssue);
+  const summary = summarizeIssue(issue, managed);
+  if (!managed) return summary;
+  if (
+    issue.parent !== null &&
+    sceneOf(issue.body) === "时序与并发" &&
+    parseMeta(issue.body).value?.scene === null &&
+    !(await ancestorHasSceneBundle(issue, deps))
+  ) {
+    return {
+      ...summary,
+      diagnostics: [
+        ...summary.diagnostics,
+        err("body", "场景「时序与并发」的 child 必须提交含先行验证 Quint 模型的现场包（写在树根或本 child 头部「现场包：」）"),
+      ],
+    };
+  }
+  return summary;
 }
 
 export async function lint(ref: Ref, tree: boolean, opts: { readonly json?: boolean } = {}, deps: LintDeps = LIVE_LINT): Promise<number> {

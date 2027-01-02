@@ -21,7 +21,7 @@ description: 实现与交付 issue 的场景路由：先 ghc fetch 核对实时�
 ## 共用底线
 
 - **权威状态在 GitHub 与 git**：本地计划只作索引，压缩或换会话后重新按实时状态校准；接手旧分支前确认原会话已结束，再用 `ghc claim <issue> --takeover <锁 id>` 接管，推送被拒不强推；放弃处理时运行 `ghc claim <issue> --release`，落盘成功时由 `ghc land <中转根> --tree` 清除。
-- **标签准入**：本流程面向带 `ghc` 标签的受管 issue 与交付 PR（交付 PR 创建时必须带 `--label ghc`）；未打 `ghc` 标签的普通 PR 跳过全部 `ghc` 契约检查、无证据要求，直接走 `../writing-pr/references/plain.md` 并经 `ghc land <PR>` 托管合并（紧急热修 PR 打 `bug` 标签后跑 `ghc land <PR>`，在合并队列里排在其他 PR 前面）。
+- **标签准入**：本流程面向受管 issue 与交付 PR：树顶 issue 带 `ghc` 标签时，它下面的 issue 与 PR 全部受管，漏打标签也不例外（交付 PR 创建时必须带 `--label ghc`）；普通 PR（树顶未打 `ghc` 标签，或不关联 issue 且自己未打标签）跳过全部 `ghc` 契约检查、无证据要求，直接走 `../writing-pr/references/plain.md` 并经 `ghc land <PR>` 托管合并（紧急热修 PR 打 `bug` 标签后跑 `ghc land <PR>`，在合并队列里排在其他 PR 前面）。
 - **两段分工**：交付 PR 阶段只管实现与 diff 审查，不采证据、不等 CI、不发证据包；CI 转绿、采证与证据审查只在中转分支上做一次。落盘只经 `ghc land`；`PASS` 后暴露的任何新缺陷一律另开新 issue 和 PR。
 - **运行时跨仓新 bug 严禁挂 sub-issue**：`sub-issue` 随同一中转根一起排队、验收和落盘，仅在建树期由 `../writing-complex-issues/SKILL.md` 规划多仓拓扑（`owner`/`跟随`/`迁移`/`总体验收`/`发现成组`）；交付期间发现**其他仓库**（单 issue 根的非本仓，或计划树的计划仓库集合之外的仓库）的新 bug 时，**严禁跨仓挂为当前 issue/树的 sub-issue**。
   - 先查目标仓是否已有 open issue（`gh issue list -R <owner/repo> --state open`）；已有则直接等待上游（`Depends on` / `tally-conductor queue add --after`，或在 conductor 席位调 `tally_wait_upstream` 登记等待，尚未入池的受管 issue 随之入池）。

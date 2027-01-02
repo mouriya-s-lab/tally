@@ -471,7 +471,7 @@ async function main(argv: readonly string[], json: boolean): Promise<number> {
         process.stdout.write(`${report.dir}\n`);
         process.stderr.write(`ghc fetch: ${summary}\n`);
         if (!report.ghcManaged) {
-          process.stderr.write("  未打 ghc 标签：不做契约检查，ghc 仅托管合并（普通 PR 模板：ghc template --pr）\n");
+          process.stderr.write("  树顶未打 ghc 标签：不做契约检查，ghc 仅托管合并（普通 PR 模板：ghc template --pr）\n");
         }
         if (report.claim !== null) process.stderr.write(`  领取：${describeClaim(report.claim)}\n`);
         for (const l of sceneLines(report)) process.stderr.write(`  ${l}\n`);

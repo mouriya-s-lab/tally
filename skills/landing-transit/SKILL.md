@@ -51,12 +51,12 @@ Closes <owner>/<repo>#<中转根>
 - **中转分支只经交付 PR 前进**：修复按 `../delivering-issues/references/pr.md` 走 issue → 交付 PR → diff 审查 → 合入中转分支，不直接向中转分支推提交；例外只有合并队列 / `ghc land` 的自动 rebase 与解决默认分支冲突的 rebase。
 - **中转根的仓库集合不可运行时扩张（跨仓新 bug 红线）**：仓库集合在立项/建树期已固定（单 issue 根为本仓，计划树为建树期规划的计划仓库集合）。中转修 CI 或采证期间发现**其他仓库**（该集合之外的仓库）的新 bug 时，**严禁跨仓挂为当前中转根的 sub-issue**：先查目标仓是否已有 open issue，确无 open issue 且属可交付仓库时在目标仓按 `../writing-issue/SKILL.md` 用 bug 模板创建独立顶层 bug issue，随后 `ghc queue leave <中转根>`，经 `Depends on` / `tally-conductor queue add --after`（或在 conductor 席位经 `tally_file_upstream_issue` 创建并入池 + `tally_wait_upstream` 登记等待，排队由 conductor 让出）等待该上游合入默认分支后再重新排队；中转 PR 已提交合并队列或部分合并后，这类等待会被拒绝或报为过晚。**同仓（或计划树中转阶段的树内已计划仓）** 的新发现 bug 仍走 `角色：发现` child 挂入当前根，合入同一中转分支。
 - **先轮到、先绿后采，落盘不重复采证**：轮到之前不修 CI、不采证；CI 转绿之前不采证；最终步 rebase 保持零上下文补丁 `u0` 不变且检查通过即直接落盘，不重复采证与证据审查；仅当补丁实质变化（`u0` 改变）时补采 `ghc ev check` 标出的过期项，重新发布的证据包须重新经证据审查。
-- **落盘只经 `ghc land <中转根> --tree`**；落盘后暴露的缺陷另开新 issue，走新的中转分支。未打 `ghc` 标签的普通 PR 不走中转分支，见 `../writing-pr/references/plain.md`。
+- **落盘只经 `ghc land <中转根> --tree`**；落盘后暴露的缺陷另开新 issue，走新的中转分支。普通 PR 不走中转分支，见 `../writing-pr/references/plain.md`。
 
 ## 提交落盘
 
 1. 中转 PR 的 `Closes` 覆盖本 repo 内全部未关闭的中转 issue，`ghc lint <中转 PR>` 退出 0。
-2. `ghc merge-ready <中转根> --tree` 与 `ghc queue show <中转根>` 都退出 0 后运行 `ghc land <中转根> --tree`：
+2. `ghc merge-ready <中转根> --tree` 与 `ghc queue show <中转根>` 都退出 0 后运行 `ghc land <中转根> --tree`（已合入中转分支的交付 PR 缺少有效 `PASS` 时两者都拒绝，按 `../review-pr/SKILL.md` 在该 PR 上补审）：
    - **没有队列的仓库先落盘**（同组内先外仓后根仓）；任一个失败就返回阻塞，不提交任何标签队列仓。
    - **标签队列仓库**：把全部仓库的排队记录改为已提交，由队列完成最终 rebase、校验与 squash 落盘。中转根改为已提交而冲突的 bug PR 尚未合入时，它等 bug PR 先合入。
    - **GitHub 原生 Merge Queue**：此时入队等待队列落盘。

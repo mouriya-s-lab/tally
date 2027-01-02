@@ -1,8 +1,9 @@
 // `ghc ev plan`: the evidence an issue owes: per expected result the template its kind asks for, and per declared face
 // the capture steps that record it.
 
-import { getIssue, getPr, hasGhcLabel, objectKind } from "../github.ts";
+import { getIssue, getPr, objectKind } from "../github.ts";
 import { parseIssue } from "../issue.ts";
+import { issueManaged, prManaged } from "../managed.ts";
 import { templateOf } from "../model.ts";
 import { writeJson } from "../output.ts";
 import { checkIdentity } from "../pr.ts";
@@ -23,7 +24,7 @@ export async function evPlan(
 ): Promise<number> {
   if ((await deps.objectKind(ref)) === "PullRequest") {
     const pr = await deps.getPr(ref);
-    if (!hasGhcLabel(pr.labels)) return reportUnlabeledEvidenceSkip("ev plan", ref, "PullRequest", opts.json === true);
+    if (!(await prManaged(pr, deps.getIssue))) return reportUnlabeledEvidenceSkip("ev plan", ref, "PullRequest", opts.json === true);
     const target = checkIdentity(pr, null).target;
     const nextSteps =
       target?.kind === "issue"
@@ -34,7 +35,7 @@ export async function evPlan(
     throw new UsageError(`${refKey(ref)} 是 PR，ghc ev plan 需要 issue 引用`, { nextSteps });
   }
   const issue = await deps.getIssue(ref);
-  if (!hasGhcLabel(issue.labels)) return reportUnlabeledEvidenceSkip("ev plan", ref, "Issue", opts.json === true);
+  if (!(await issueManaged(issue, deps.getIssue))) return reportUnlabeledEvidenceSkip("ev plan", ref, "Issue", opts.json === true);
   const parsed = parseIssue(issue.body, { repo: ref.repo, hasParent: issue.parent !== null });
   const body = parsed.value;
   if (body === null) {

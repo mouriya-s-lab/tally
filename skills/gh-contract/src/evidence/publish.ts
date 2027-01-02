@@ -1,7 +1,8 @@
 // `ghc ev check` and `ghc ev publish`: compute completeness for a target, render, post.
 
 import { resolve as resolvePath } from "node:path";
-import { getIssue, getPr, hasGhcLabel, type IssueData, type MergedPr, mergedPrsFrom, mergedPrsInto, objectKind, type PrData, postComment } from "../github.ts";
+import { issueManaged, prManaged } from "../managed.ts";
+import { getIssue, getPr, type IssueData, type MergedPr, mergedPrsFrom, mergedPrsInto, objectKind, type PrData, postComment } from "../github.ts";
 import { checkoutAt, defaultBranchRef } from "../git.ts";
 import { codeRepo, type IssueBody, isRootText, parseIssue } from "../issue.ts";
 import { type Diagnostic, err } from "../model.ts";
@@ -59,10 +60,10 @@ export async function checkGhcManagedTarget(
   const kind = await deps.objectKind(ref);
   if (kind === "PullRequest") {
     const pr = await deps.getPr(ref);
-    return hasGhcLabel(pr.labels) ? { managed: true, kind: "PullRequest", pr } : { managed: false, kind: "PullRequest" };
+    return (await prManaged(pr, deps.getIssue)) ? { managed: true, kind: "PullRequest", pr } : { managed: false, kind: "PullRequest" };
   }
   const issue = await deps.getIssue(ref);
-  return hasGhcLabel(issue.labels) ? { managed: true, kind: "Issue", issue } : { managed: false, kind: "Issue" };
+  return (await issueManaged(issue, deps.getIssue)) ? { managed: true, kind: "Issue", issue } : { managed: false, kind: "Issue" };
 }
 
 export function reportUnlabeledEvidenceSkip(
@@ -73,7 +74,7 @@ export function reportUnlabeledEvidenceSkip(
 ): number {
   const key = refKey(ref);
   const targetKind = kind === "PullRequest" ? "pr" : "issue";
-  const summary = `SKIP ${key} (${targetKind}/unlabeled)：未打 ghc 标签，不做任何证据检查，ghc 仅托管合并`;
+  const summary = `SKIP ${key} (${targetKind}/unlabeled)：树顶未打 ghc 标签，不做任何证据检查，ghc 仅托管合并`;
   const nextSteps = [
     "普通 PR 模板（无证据要求）：ghc template --pr",
     kind === "PullRequest" ? `托管合并：ghc land ${key}` : "托管合并：ghc land <PR>",
@@ -138,20 +139,27 @@ export async function resolve(ref: Ref, deps: ResolveDeps = { objectKind, getPr,
   return resolveIssueTarget(ref, issue);
 }
 
+export async function transitPrs(
+  repo: Repo,
+  branch: string,
+  cache: Map<string, MergedPr[]>,
+  mergedInto: (repo: Repo, base: string) => Promise<MergedPr[]> = mergedPrsInto,
+): Promise<readonly MergedPr[]> {
+  const key = `${repoKey(repo)} ${branch}`;
+  const hit = cache.get(key);
+  if (hit !== undefined) return hit;
+  const prs = await mergedInto(repo, branch);
+  cache.set(key, prs);
+  return prs;
+}
+
 /** The newest PR merged into the transit branch of `issue`'s code repo that delivers `issue`, if any. */
 export async function transitMerge(
   issue: IssueData,
   cache: Map<string, MergedPr[]>,
   mergedInto: (repo: Repo, base: string) => Promise<MergedPr[]> = mergedPrsInto,
 ): Promise<MergedPr | null> {
-  const branch = treeBranch(issue.parent ?? issue.ref);
-  const repo = codeRepo(issue.body, issue.ref.repo);
-  const key = `${repoKey(repo)} ${branch}`;
-  let prs = cache.get(key);
-  if (prs === undefined) {
-    prs = await mergedInto(repo, branch);
-    cache.set(key, prs);
-  }
+  const prs = await transitPrs(codeRepo(issue.body, issue.ref.repo), treeBranch(issue.parent ?? issue.ref), cache, mergedInto);
   const mine = prs.filter((p) => {
     const t = firstLine(p.body, p.ref);
     return t?.kind === "issue" && sameRef(t.issue, issue.ref);

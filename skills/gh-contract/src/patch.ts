@@ -1,7 +1,7 @@
 import { compareDiff } from "./github.ts";
 import { field, obj, str } from "./json.ts";
 import { EnvError, run, runOk } from "./proc.ts";
-import { type Ref, repoKey } from "./ref.ts";
+import { type Ref, refKey, repoKey } from "./ref.ts";
 
 export type PatchId = string;
 
@@ -139,4 +139,16 @@ export async function prDiff(pr: Ref, exec: typeof runOk = runOk): Promise<strin
 
 export async function prPatchIds(pr: Ref): Promise<PatchIds> {
   return patchIdsOfDiff(await prDiff(pr));
+}
+
+const mergedPatchIds = new Map<string, Promise<PatchIds>>();
+
+export function mergedPrPatchIds(pr: Ref): Promise<PatchIds> {
+  const key = refKey(pr);
+  const hit = mergedPatchIds.get(key);
+  if (hit !== undefined) return hit;
+  const pending = prPatchIds(pr);
+  mergedPatchIds.set(key, pending);
+  pending.catch(() => mergedPatchIds.delete(key));
+  return pending;
 }

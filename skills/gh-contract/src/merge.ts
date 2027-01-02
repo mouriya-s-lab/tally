@@ -1,15 +1,14 @@
 // `ghc merge-ready`: the preconditions for merging a PR that delivers one issue, or for merging an issue tree into the default branch.
 
 import { type CheckResult, describe } from "./evidence/check.ts";
-import { integrationMerges, runCheck, type Target, transitMerge } from "./evidence/publish.ts";
+import { integrationMerges, runCheck, type Target, transitMerge, transitPrs } from "./evidence/publish.ts";
 import { latestPack, type PackHead, packComplete } from "./evidence/render.ts";
-import { evidenceReview, evidenceReviewProblem, gateEntries, latestValid, verdictText } from "./gate.ts";
+import { evidenceReview, evidenceReviewProblem, type GateEntry, gateEntries, latestValid, verdictText } from "./gate.ts";
 import {
   branchHead,
   compareDiff,
   getIssue,
   getPr,
-  hasGhcLabel,
   type IssueData,
   type MergeQueueMode,
   type MergedPr,
@@ -21,11 +20,12 @@ import {
 } from "./github.ts";
 import { codeRepo, type IssueBody, isRootText, issueKindOf, owedDigest, parseIssue, shapeOf } from "./issue.ts";
 import { formatDiagnostic, isDynamicFindingChild, plannedReposOfTree } from "./lint.ts";
+import { issueManaged, prManaged } from "./managed.ts";
 import { parseDoc } from "./markdown.ts";
 import { type Diagnostic, err } from "./model.ts";
 import { type CommandStatus, type JsonEnvelope, writeJson } from "./output.ts";
-import { type PatchId, type PatchIds, patchIdsOfDiff, prPatchIds } from "./patch.ts";
-import { checkBody, checkIdentity, checkNoCode, checkPlacement, checkTreePr } from "./pr.ts";
+import { mergedPrPatchIds, type PatchId, type PatchIds, patchIdsOfDiff, prPatchIds } from "./patch.ts";
+import { checkBody, checkIdentity, checkNoCode, checkPlacement, checkTreePr, firstLine } from "./pr.ts";
 import { UsageError } from "./proc.ts";
 import { type QueuePlace, readPlace } from "./queue-entry.ts";
 import { type Ref, type Repo, refKey, repoKey, sameRef, sameRepo, treeBranch } from "./ref.ts";
@@ -34,6 +34,24 @@ export type MergeDeps = {
   readonly patch: PatchId;
   readonly patchU0?: PatchId | null;
 };
+
+function assessReview(pr: PrData, issue: IssueData, deps: MergeDeps): { readonly review: GateEntry | null; readonly problem: string | null } {
+  const entries = gateEntries(pr, issue, deps.patch, deps.patchU0);
+  const review = latestValid(entries);
+  if (review !== null) {
+    const problem =
+      review.header.verdict.kind === "pass" ? null : `当前有效的 review 结论是 ${verdictText(review.header.verdict)} 而非 PASS：${review.comment.url}`;
+    return { review, problem };
+  }
+  const latest = entries.at(-1);
+  return {
+    review,
+    problem:
+      latest === undefined
+        ? `PR 上没有任何 review Gate 结论（当前 patch ${deps.patch.slice(0, 7)}）：先按 review-pr 审查并用 ghc gate header 发布`
+        : `没有对当前输入有效的 review 结论（共 ${entries.length} 条均已失效，最新 ${latest.comment.url}：${latest.stale.join("；")}）`,
+  };
+}
 
 function assessPrMergeReady(
   pr: PrData,
@@ -47,23 +65,8 @@ function assessPrMergeReady(
   else if (pr.mergeable !== "MERGEABLE") d.push(err("pr", `mergeable = ${pr.mergeable}（GitHub 正在计算可合并性，稍后重试）`));
   if (o.head !== null && pr.headRefOid !== o.head) d.push(err("pr", `HEAD 是 ${pr.headRefOid}，授权的是 ${o.head}`));
   d.push(...checkIdentity(pr, o.issue).diagnostics, ...checkPlacement(pr, issue));
-  const entries = gateEntries(pr, issue, deps.patch, deps.patchU0);
-  const review = latestValid(entries);
-  if (review === null) {
-    if (entries.length === 0) {
-      d.push(err("review", `PR 上没有任何 review Gate 结论（当前 patch ${deps.patch.slice(0, 7)}）：先按 review-pr 审查并用 ghc gate header 发布`));
-    } else {
-      const latest = entries.at(-1)!;
-      d.push(
-        err(
-          "review",
-          `没有对当前输入有效的 review 结论（共 ${entries.length} 条均已失效，最新 ${latest.comment.url}：${latest.stale.join("；")}）`,
-        ),
-      );
-    }
-  } else if (review.header.verdict.kind !== "pass") {
-    d.push(err("review", `当前有效的 review 结论是 ${verdictText(review.header.verdict)} 而非 PASS：${review.comment.url}`));
-  }
+  const { review, problem } = assessReview(pr, issue, deps);
+  if (problem !== null) d.push(err("review", problem));
   const body = parseIssue(issue.body, { repo: issue.ref.repo, hasParent: issue.parent !== null }).value;
   if (body !== null && body.kind === "no-code") d.push(...checkBody(pr, body));
   const checked = [
@@ -85,7 +88,7 @@ export function assessUnlabeledPrMergeReady(
   else if (pr.mergeable !== "MERGEABLE") d.push(err("pr", `mergeable = ${pr.mergeable}（GitHub 正在计算可合并性，稍后重试）`));
   if (o.head !== null && pr.headRefOid !== o.head) d.push(err("pr", `HEAD 是 ${pr.headRefOid}，授权的是 ${o.head}`));
   const checked = [
-    "模式=未打 ghc 标签（跳过契约检查，仅托管合并）",
+    "模式=树顶未打 ghc 标签（跳过契约检查，仅托管合并）",
     `PR 状态=${pr.state}, mergeable=${pr.mergeable}`,
     `目标分支=${pr.baseRefName}`,
   ];
@@ -93,7 +96,6 @@ export function assessUnlabeledPrMergeReady(
 }
 
 export async function checkPrMergeReady(pr: PrData, issue: IssueData, o: { readonly issue: Ref; readonly head: string | null }, deps: MergeDeps): Promise<Diagnostic[]> {
-  if (!hasGhcLabel(pr.labels)) return assessUnlabeledPrMergeReady(pr, { head: o.head }).diagnostics;
   return assessPrMergeReady(pr, issue, o, deps).diagnostics;
 }
 
@@ -137,7 +139,7 @@ export async function prMergeReadyDetail(
   deps: PrMergeReadyDeps = LIVE_PR_MERGE_READY,
 ): Promise<PrMergeReadyDetail> {
   const pr = await deps.getPr(ref);
-  if (!hasGhcLabel(pr.labels)) {
+  if (!(await prManaged(pr, deps.getIssue))) {
     const assessed = assessUnlabeledPrMergeReady(pr, { head: o.head });
     return {
       managed: false,
@@ -147,7 +149,7 @@ export async function prMergeReadyDetail(
     };
   }
   if (o.issue === null) {
-    throw new UsageError("带 ghc 标签的交付 PR 需要 --issue <ref>；中转根请使用 --tree");
+    throw new UsageError("受管交付 PR 需要 --issue <ref>；中转根请使用 --tree");
   }
   const issue = await deps.getIssue(o.issue);
   const { patchId: patch, patchIdU0: patchU0 } = await deps.prPatchIds(ref);
@@ -171,6 +173,7 @@ export type TreeStatus = {
   readonly treePrs: readonly { readonly repo: Repo; readonly pr: Ref }[];
   readonly treePrHeads?: Readonly<Record<string, string>>;
   readonly transitTips: readonly { readonly repo: Repo; readonly head: string }[];
+  readonly unreviewed: readonly Diagnostic[];
   readonly problems: readonly Diagnostic[];
   readonly missingTreePrRepos: readonly Repo[];
   readonly waiting: readonly Diagnostic[];
@@ -184,6 +187,8 @@ export type TreeDeps = {
   readonly branchHead: (repo: Repo, branch: string) => Promise<string | null>;
   readonly branchPatchIds: (repo: Repo, head: string) => Promise<PatchIds>;
   readonly transitMerge: (child: IssueData, cache: Map<string, MergedPr[]>) => Promise<MergedPr | null>;
+  readonly transitPrs: (repo: Repo, branch: string, cache: Map<string, MergedPr[]>) => Promise<readonly MergedPr[]>;
+  readonly mergedPrPatchIds: (ref: Ref) => Promise<PatchIds>;
   readonly integrationMerges: (body: Extract<IssueBody, { kind: "integration" }>) => Promise<{ readonly problems: readonly Diagnostic[] }>;
   readonly runCheck: (t: Target) => Promise<{ readonly check: CheckResult; readonly problems: readonly Diagnostic[] }>;
   readonly queueMode?: (repo: Repo, pr: PrData) => Promise<MergeQueueMode>;
@@ -198,6 +203,8 @@ export const TREE_DEPS: TreeDeps = {
   branchHead,
   branchPatchIds: async (repo, head) => patchIdsOfDiff(await compareDiff(repo, await repoDefaultBranch(repo), head)),
   transitMerge,
+  transitPrs,
+  mergedPrPatchIds,
   integrationMerges: (body) => integrationMerges(body),
   runCheck: (t) => runCheck(t),
   queueMode: repoMergeQueueMode,
@@ -285,6 +292,25 @@ async function transitAcceptanceProblems(pr: PrData, root: IssueData, body: Stan
   return d;
 }
 
+async function unreviewedDeliveries(repo: Repo, transit: string, deps: TreeDeps, cache: Map<string, MergedPr[]>): Promise<Diagnostic[]> {
+  const merged = await deps.transitPrs(repo, transit, cache);
+  const found = await Promise.all(
+    merged.map(async (m): Promise<Diagnostic[]> => {
+      const where = refKey(m.ref);
+      const target = firstLine(m.body, m.ref);
+      if (target?.kind !== "issue") return [err(where, `已合入 ${transit}，但正文第一行没有 \`Closes owner/repo#N\`：无法核对 review 结论`)];
+      const [pr, issue, { patchId: patch, patchIdU0: patchU0 }] = await Promise.all([
+        deps.getPr(m.ref),
+        deps.getIssue(target.issue),
+        deps.mergedPrPatchIds(m.ref),
+      ]);
+      const { problem } = assessReview(pr, issue, { patch, patchU0 });
+      return problem === null ? [] : [err(where, `已合入 ${transit}，但${problem}`)];
+    }),
+  );
+  return found.flat();
+}
+
 export type TreeStatusOptions = {
   readonly deferEvidence?: boolean;
 };
@@ -320,16 +346,16 @@ async function unlabeledTreeStatus(root: IssueData, deps: TreeDeps): Promise<Tre
     }
   }
   const blocking = d.filter((x) => x.severity === "error" && !waiting.includes(x) && !missingTreePr.includes(x));
-  return { root, repos: [repo], treePrs, transitTips: [], problems: d, missingTreePrRepos, waiting, blocking };
+  return { root, repos: [repo], treePrs, transitTips: [], unreviewed: [], problems: d, missingTreePrRepos, waiting, blocking };
 }
 
 export async function treeStatus(rootRef: Ref, deps: TreeDeps = TREE_DEPS, opts: TreeStatusOptions = {}): Promise<TreeStatus> {
   const root = await deps.getIssue(rootRef);
-  if (!hasGhcLabel(root.labels)) return unlabeledTreeStatus(root, deps);
+  if (!(await issueManaged(root, deps.getIssue))) return unlabeledTreeStatus(root, deps);
   const rootKey = refKey(root.ref);
   const notRoot = (message: string): TreeStatus => {
     const problem = err(rootKey, message);
-    return { root, repos: [], treePrs: [], transitTips: [], problems: [problem], missingTreePrRepos: [], waiting: [], blocking: [problem] };
+    return { root, repos: [], treePrs: [], transitTips: [], unreviewed: [], problems: [problem], missingTreePrRepos: [], waiting: [], blocking: [problem] };
   };
   if (root.parent !== null) return notRoot(`挂在 ${refKey(root.parent)} 下：只有顶层 issue 是中转根`);
   const isTree = isRootText(root.body);
@@ -437,6 +463,7 @@ export async function treeStatus(rootRef: Ref, deps: TreeDeps = TREE_DEPS, opts:
   const treePrs: { repo: Repo; pr: Ref }[] = [];
   const treePrHeads: Record<string, string> = {};
   const transitTips: { repo: Repo; head: string }[] = [];
+  const unreviewed: Diagnostic[] = [];
   const ordered = [...repos.filter((r) => !sameRepo(r, rootRepo)), ...repos.filter((r) => sameRepo(r, rootRepo))];
   for (const repo of ordered) {
     const tip = await deps.branchHead(repo, transit);
@@ -445,6 +472,7 @@ export async function treeStatus(rootRef: Ref, deps: TreeDeps = TREE_DEPS, opts:
       continue;
     }
     transitTips.push({ repo, head: tip });
+    unreviewed.push(...(await unreviewedDeliveries(repo, transit, deps, cache)));
     if (!opts.deferEvidence && integration?.heads != null) {
       const gap = packCoverageProblem(await packCoverage(integration.heads, repo, tip, deps.branchPatchIds), transit);
       if (gap !== null) d.push(gap);
@@ -487,8 +515,9 @@ export async function treeStatus(rootRef: Ref, deps: TreeDeps = TREE_DEPS, opts:
       treePrHeads[refKey(r)] = pr.headRefOid;
     }
   }
+  d.push(...unreviewed);
   const blocking = d.filter((x) => x.severity === "error" && !waiting.includes(x) && !missingTreePr.includes(x));
-  return { root, repos, treePrs, treePrHeads, transitTips, problems: d, missingTreePrRepos, waiting, blocking };
+  return { root, repos, treePrs, treePrHeads, transitTips, unreviewed, problems: d, missingTreePrRepos, waiting, blocking };
 }
 
 export async function treeMergeReady(rootRef: Ref, deps: TreeDeps = TREE_DEPS): Promise<Diagnostic[]> {
@@ -550,8 +579,8 @@ export async function mergeReadyCommand(
   const cmdStatus: CommandStatus = ok ? (warnings.length > 0 ? "warn" : "pass") : "fail";
   if (!detail.managed) {
     const summary = ok
-      ? `READY ${refKey(ref)} (未打 ghc 标签：跳过契约检查，仅托管合并)`
-      : `NOT READY ${refKey(ref)} (未打 ghc 标签：跳过契约检查，仅托管合并)：${errors.length} 个错误，${warnings.length} 条警告`;
+      ? `READY ${refKey(ref)} (树顶未打 ghc 标签：跳过契约检查，仅托管合并)`
+      : `NOT READY ${refKey(ref)} (树顶未打 ghc 标签：跳过契约检查，仅托管合并)：${errors.length} 个错误，${warnings.length} 条警告`;
     const nextSteps = ok
       ? [`运行 ghc land ${refKey(ref)} 托管合并`, "普通 PR 模板：ghc template --pr"]
       : [`解决上述阻塞项后重跑 ghc merge-ready ${refKey(ref)}`, "普通 PR 模板：ghc template --pr"];

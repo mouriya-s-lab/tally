@@ -1,4 +1,5 @@
-import { type Comment, getIssue, hasGhcLabel, type IssueData, postComment } from "./github.ts";
+import { type Comment, getIssue, type IssueData, postComment } from "./github.ts";
+import { issueManaged } from "./managed.ts";
 import { isBugText } from "./issue.ts";
 import { formatDiagnostic, lintDraftText } from "./lint.ts";
 import { type CommandStatus, writeJson } from "./output.ts";
@@ -149,7 +150,7 @@ export async function amendIssue(affected: Ref, bug: Ref, newBody: string, deps:
     reasons.push(`${bugKey} 关闭原因不是 completed（当前 ${bugIssue.stateReason}）：只有按 completed 关闭的 bug issue 才能作为修订依据`);
   }
   if (affectedIssue.state !== "OPEN") reasons.push(`${affectedKey} 状态是 ${affectedIssue.state}：只能修订 OPEN 的 issue`);
-  if (!hasGhcLabel(affectedIssue.labels)) reasons.push(`${affectedKey} 缺少 ghc 标签：只能修订受管 issue`);
+  if (!(await issueManaged(affectedIssue, deps.getIssue))) reasons.push(`${affectedKey} 的树顶缺少 ghc 标签：只能修订受管 issue`);
   if (reasons.length > 0) {
     return refused(reasons, ["确认 --because 指向已按 completed 关闭的 bug issue，且受影响的受管 issue 仍为 OPEN"]);
   }

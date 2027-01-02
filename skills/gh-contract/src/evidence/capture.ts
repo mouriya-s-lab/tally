@@ -3,7 +3,8 @@
 import { createWriteStream } from "node:fs";
 import { readdir, rm, stat } from "node:fs/promises";
 import { extname, join, resolve } from "node:path";
-import { getIssue, hasGhcLabel, type IssueData } from "../github.ts";
+import { getIssue, type IssueData } from "../github.ts";
+import { issueManaged } from "../managed.ts";
 import { type Checkout, checkoutAt, fetchRefs, hasRef, headOf, isClean, treeOf } from "../git.ts";
 import { type Acceptance, codeRepo, type IssueBody, parseIssue, type TypedOutcome } from "../issue.ts";
 import { type Face, IMAGE_TYPES, isFace, isKind, KINDS, type Kind } from "../model.ts";
@@ -436,7 +437,7 @@ export type RunOptions = CaptureOptions & {
 
 export async function evRun(o: RunOptions, deps: CaptureDeps = LIVE_CAPTURE): Promise<number> {
   const issueData = await deps.getIssue(o.issue);
-  if (!hasGhcLabel(issueData.labels)) return reportUnlabeledEvidenceSkip("ev run", o.issue, "Issue", o.json === true);
+  if (!(await issueManaged(issueData, deps.getIssue))) return reportUnlabeledEvidenceSkip("ev run", o.issue, "Issue", o.json === true);
   if (o.argv.length === 0) throw new UsageError('缺少要执行的命令：ghc ev run <issue> --result N --shows "<看点>" --operated "<真实操作自证>" --quote "<输出原文>" [--step S] -- <command>');
   if (o.quotes.length === 0) {
     throw new UsageError('缺少 --quote：从命令输出里原样引用能看出结果的那一段（可重复），ghc 会核对它确实出现在输出里', {
@@ -629,7 +630,7 @@ export type AttachOptions = CaptureOptions & {
 
 export async function evAttach(o: AttachOptions, deps: CaptureDeps = LIVE_CAPTURE): Promise<number> {
   const issueData = await deps.getIssue(o.issue);
-  if (!hasGhcLabel(issueData.labels)) return reportUnlabeledEvidenceSkip("ev attach", o.issue, "Issue", o.json === true);
+  if (!(await issueManaged(issueData, deps.getIssue))) return reportUnlabeledEvidenceSkip("ev attach", o.issue, "Issue", o.json === true);
   if (o.quotes.length > 0) throw new UsageError("ghc ev attach 登记截图，不写 --quote：图里能看出什么写在 --shows");
   const t = await resolveTarget(o, issueData);
   const attachSecrets = [...scanSecrets("shows", t.shows), ...scanSecrets("operated", t.operated)];

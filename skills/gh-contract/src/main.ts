@@ -20,7 +20,8 @@ import {
   parseEvidenceVerdict,
   verdictText,
 } from "./gate.ts";
-import { type Comment, getIssue, getPr, hasGhcLabel, objectKind } from "./github.ts";
+import { type Comment, getIssue, getPr, objectKind } from "./github.ts";
+import { prManaged } from "./managed.ts";
 import { landCommand } from "./land.ts";
 import { lint, lintDraft } from "./lint.ts";
 import { mergeReadyCommand } from "./merge.ts";
@@ -79,11 +80,11 @@ const HELP = `ghc — GitHub issue/PR 内容契约
   ghc queue <enter|leave|show> <中转根> [--json]
                                               给中转根的中转 PR 排标签合并队列、让出排队，或查看是否轮到与在等哪些 PR（show 未轮到时退出 1）
   ghc merge-ready <PR> [--issue <ref>] [--head <sha>] [--json]
-                                              带 ghc 标签的交付 PR 需要 --issue <ref> 并走完整契约检查；未打 ghc 标签的 PR 跳过契约检查，仅检查 OPEN/可合并
+                                              树顶带 ghc 标签的交付 PR 需要 --issue <ref> 并走完整契约检查；树顶未打 ghc 标签的 PR 跳过契约检查，仅检查 OPEN/可合并
   ghc merge-ready <中转根> --tree [--json]
                                               中转根合入默认分支前的检查：交付 PR 与全部 sub-issue 已合入中转分支、中转 PR 检查通过、验收证据覆盖当前补丁且最新证据包有证据审查 PASS
   ghc land <PR> [--issue <ref>] [--checkout PATH] [--timeout SEC] [--json]
-                                              带 ghc 标签的交付 PR 需要 --issue <ref> 并合入中转分支；未打 ghc 标签的 PR 跳过契约检查，仅托管合并（默认分支按队列或直合）
+                                              树顶带 ghc 标签的交付 PR 需要 --issue <ref> 并合入中转分支；树顶未打 ghc 标签的 PR 跳过契约检查，仅托管合并（默认分支按队列或直合）
   ghc land <中转根> --tree [--timeout SEC] [--json]
                                               核对中转根合并前提后，交由仓库 merge queue（原生 / 标签队列）或直接末步 rebase+等检查+squash 合入默认分支，读回中转根与全部 sub-issue CLOSED
   ghc radar [--owner <o>]... [--repo <o/r>]... [--stale-minutes N] [--lease-minutes N] [--conductor-dir DIR] [--fail-on-stall] [--json]
@@ -269,14 +270,14 @@ issue 的 --checkout 是现场包对比用的已有检出（可多个）；PR �
   "merge-ready": `用法：
   ghc merge-ready <PR> [--issue <ref>] [--head <sha>] [--json]
   ghc merge-ready <中转根> --tree [--json]
-带 ghc 标签的交付 PR：需要 --issue <ref>，检查合入中转分支前的全部契约前提（OPEN、可合并、HEAD 固定、身份与落点、当前补丁 PASS）。
-未打 ghc 标签的 PR：不需要 --issue，跳过全部契约检查，仅检查 OPEN、可合并与可选 --head，由 ghc 托管合并。
+树顶带 ghc 标签的交付 PR：需要 --issue <ref>，检查合入中转分支前的全部契约前提（OPEN、可合并、HEAD 固定、身份与落点、当前补丁 PASS）。
+树顶未打 ghc 标签的 PR：不需要 --issue，跳过全部契约检查，仅检查 OPEN、可合并与可选 --head，由 ghc 托管合并。
 --tree：中转根合入默认分支前的检查（交付 PR 与全部 sub-issue 已合入中转分支、中转 PR 检查通过、验收证据覆盖当前补丁且最新证据包有证据审查 PASS）。`,
   land: `用法：
   ghc land <PR> [--issue <ref>] [--checkout PATH] [--timeout SEC] [--json]
   ghc land <中转根> --tree [--timeout SEC] [--json]
-带 ghc 标签的交付 PR：需要 --issue <ref>，rebase 到中转分支、不等检查、squash 合入中转分支，读回 MERGED。
-未打 ghc 标签的 PR：不需要 --issue，跳过全部契约检查，仅托管合并（指向默认分支时按仓库 merge queue 或 rebase+等检查+squash 落盘；非默认分支直接 rebase+squash）。
+树顶带 ghc 标签的交付 PR：需要 --issue <ref>，rebase 到中转分支、不等检查、squash 合入中转分支，读回 MERGED。
+树顶未打 ghc 标签的 PR：不需要 --issue，跳过全部契约检查，仅托管合并（指向默认分支时按仓库 merge queue 或 rebase+等检查+squash 落盘；非默认分支直接 rebase+squash）。
 --tree：核对合并前提与验收证据后，交由仓库 merge queue（原生 merge queue / merge-queue 标签队列）入队等待合入，无队列时执行末步 rebase（u0 不变时不重采证据）、等检查与 squash 合入默认分支，最后读回中转根与全部 sub-issue CLOSED。`,
   queue: `用法：ghc queue <enter|leave|show> <中转根> [--json]
 enter：给中转根在标签合并队列仓库的全部 open 中转 PR 排队，多仓共用一个号；曾让出的沿用原来的号。
@@ -618,9 +619,9 @@ async function main(argv: readonly string[], json: boolean): Promise<number> {
         const design = one(f, "--design");
         if ((await objectKind(ref)) === "Issue") return evidenceGateHeader(await resolvePublishTarget(ref), result, design, json);
         const pr = await getPr(ref);
-        if (!hasGhcLabel(pr.labels)) {
+        if (!(await prManaged(pr, getIssue))) {
           const prKey = refKey(pr.ref);
-          const summary = `${prKey} 未打 ghc 标签，不做 review Gate 检查，ghc 仅托管合并；普通 PR 模板见 ghc template --pr`;
+          const summary = `${prKey} 的树顶未打 ghc 标签，不做 review Gate 检查，ghc 仅托管合并；普通 PR 模板见 ghc template --pr`;
           const nextSteps = ["普通 PR 模板（无证据要求）：ghc template --pr", `托管合并：ghc land ${prKey}`];
           if (json) {
             writeJson({
@@ -671,9 +672,9 @@ async function main(argv: readonly string[], json: boolean): Promise<number> {
       const listRef = parseRefArg(f.positional[0], "交付 PR、中转 PR 或总体验收 issue");
       if ((await objectKind(listRef)) === "Issue") return evidenceGateList(await resolvePublishTarget(listRef), json);
       const pr = await getPr(listRef);
-      if (!hasGhcLabel(pr.labels)) {
+      if (!(await prManaged(pr, getIssue))) {
         const prKey = refKey(pr.ref);
-        const summary = `${prKey} 未打 ghc 标签，不做 review Gate 检查，ghc 仅托管合并；普通 PR 模板见 ghc template --pr`;
+        const summary = `${prKey} 的树顶未打 ghc 标签，不做 review Gate 检查，ghc 仅托管合并；普通 PR 模板见 ghc template --pr`;
         const nextSteps = ["普通 PR 模板（无证据要求）：ghc template --pr", `托管合并：ghc land ${prKey}`];
         if (json) {
           writeJson({

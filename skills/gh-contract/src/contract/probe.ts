@@ -253,17 +253,12 @@ export async function loadTallyGraph(rootRef: Ref, deps: GraphDeps = GRAPH_DEPS,
   const isTree = isRootText(rootIssue.body);
   const lintErrors: string[] = [];
   if (rootIssue.labels !== undefined && !hasGhcLabel(rootIssue.labels)) {
-    lintErrors.push(`${rootKey} 缺少 ghc 标签：受管 issue 必须打 ghc 标签`);
+    lintErrors.push(`${rootKey} 缺少 ghc 标签：中转根必须打 ghc 标签`);
   }
   if (rootIssue.parent !== null) {
     lintErrors.push(`${rootKey} 挂在 ${refKey(rootIssue.parent)} 下：只有顶层 issue 是中转根`);
   }
   const children = await Promise.all(rootIssue.subIssues.map((s) => readIssue(s.ref)));
-  for (const child of children) {
-    if (child.labels !== undefined && !hasGhcLabel(child.labels)) {
-      lintErrors.push(`${refKey(child.ref)} 缺少 ghc 标签：受管 issue 必须打 ghc 标签`);
-    }
-  }
   const childSpecs = children.map((child) => nodeSpecOf(child));
 
   if (!isTree) {
@@ -512,6 +507,7 @@ function memoized(deps: TreeDeps, tickCache?: TickCache): TreeDeps {
     prsFrom: (repo, head, state) => once(prsLists, `${repoKey(repo)}\0${head}\0${state}`, () => deps.prsFrom(repo, head, state)),
     transitMerge: (child, cache) =>
       once(merges, refKey(child.ref), () => deps.transitMerge(child, tickCache?.mergedPrs ?? cache)),
+    transitPrs: (repo, branch, cache) => deps.transitPrs(repo, branch, tickCache?.mergedPrs ?? cache),
     branchPatchIds: (repo, head) => once(patches, `${repoKey(repo)} ${head}`, () => deps.branchPatchIds(repo, head)),
     runCheck: (t) => once(checks, t.kind === "pr" ? `pr ${refKey(t.pr.ref)}` : `issue ${refKey(t.issue.ref)}`, () => deps.runCheck(t)),
     ...(deps.queueMode !== undefined
@@ -839,6 +835,14 @@ export async function assessTransit(
   }
 
   const openUncommittedPreparingPrs = openEntries.filter((x) => x.verifying).map((x) => x.pr.ref);
+  if (status.unreviewed.length > 0) {
+    return {
+      kind: "blocked",
+      problems: status.unreviewed,
+      ...(openUncommittedPreparingPrs.length > 0 ? { releaseQueuePrs: openUncommittedPreparingPrs } : {}),
+      ...headsField,
+    };
+  }
   const openLabel = openEntries.filter((x) => x.mode === "label");
   const openDirect = openEntries.filter((x) => x.mode === "direct");
   const openNative = openEntries.filter((x) => x.mode === "native");

@@ -12,7 +12,7 @@ import {
 import { arr, bool, field, num, numOrNull, type Obj, obj, objOrNull, str, strOrNull } from "./json.ts";
 import { EnvError, graphql, UsageError } from "./proc.ts";
 import { listEntries } from "./queue-entry.ts";
-import { parseRef, parseRepo, type Ref, type Repo, refKey, repoKey, sameRef, treeBranch } from "./ref.ts";
+import { parseRef, parseRepo, type Ref, type Repo, refKey, repoKey, sameRef, transitRootOf, treeBranch } from "./ref.ts";
 
 export type RadarAnomalyKind =
   | "orphan_transit_pr"
@@ -210,32 +210,7 @@ function resolveTransitRootRef(pr: RadarPrSnapshot, knownRepos: readonly Repo[])
   for (const candidate of pr.closingIssues) {
     if (treeBranch(candidate).toLowerCase() === pr.headRefName.toLowerCase()) return candidate;
   }
-  const branchMatch = /^tree\/(.+)-(\d+)$/.exec(pr.headRefName);
-  if (branchMatch === null) return null;
-  const slug = branchMatch[1] as string;
-  const number = Number(branchMatch[2]);
-  if (!Number.isInteger(number) || number <= 0) return null;
-  const candidates: Repo[] = [pr.ref.repo, ...knownRepos];
-  for (const r of candidates) {
-    if (`${r.owner}-${r.name}`.toLowerCase() === slug.toLowerCase()) {
-      return { repo: r, number };
-    }
-  }
-  const ownerPrefix = `${pr.ref.repo.owner}-`;
-  if (slug.toLowerCase().startsWith(ownerPrefix.toLowerCase()) && slug.length > ownerPrefix.length) {
-    return {
-      repo: { owner: pr.ref.repo.owner, name: slug.slice(ownerPrefix.length) },
-      number,
-    };
-  }
-  const dash = slug.indexOf("-");
-  if (dash > 0 && dash < slug.length - 1) {
-    return {
-      repo: { owner: slug.slice(0, dash), name: slug.slice(dash + 1) },
-      number,
-    };
-  }
-  return null;
+  return transitRootOf(pr.headRefName, [pr.ref.repo, ...knownRepos]);
 }
 
 function extractRootKeyFromJson(raw: string): { readonly pid: number | null; readonly rootKey: string | null; readonly status: string | null } {

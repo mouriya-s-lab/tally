@@ -7,7 +7,6 @@ import {
   enqueueNativeMergeQueue,
   getIssue,
   getPr,
-  hasGhcLabel,
   type IssueData,
   MERGE_QUEUE_LABELS,
   type MergeQueueMode,
@@ -39,6 +38,7 @@ import {
 import { clearClosedClaim } from "./claim.ts";
 import { codeRepo, isBugText } from "./issue.ts";
 import { formatDiagnostic } from "./lint.ts";
+import { issueManaged, prManaged } from "./managed.ts";
 import { assessUnlabeledPrMergeReady, prMergeReady, TREE_DEPS, type TreeDeps, treeStatus } from "./merge.ts";
 import { type Diagnostic, err } from "./model.ts";
 import { type CommandStatus, type JsonEnvelope, writeJson } from "./output.ts";
@@ -233,6 +233,7 @@ export type Pipeline = {
 
 export type LandDeps = {
   readonly getPr?: (ref: Ref) => Promise<PrData>;
+  readonly getIssue?: (ref: Ref) => Promise<IssueData>;
   readonly workspace: (pr: PrData, checkout: string | null) => Promise<Workspace>;
   readonly fetchRefs: (path: string, remote: string, refs: readonly string[]) => Promise<void>;
   readonly revParse: (path: string, rev: string) => Promise<string>;
@@ -259,6 +260,7 @@ export type LandDeps = {
 
 const LAND_DEPS: LandDeps = {
   getPr,
+  getIssue,
   workspace: workspaceFor,
   fetchRefs,
   revParse: async (path, rev) => (await runOk(["git", "-C", path, "rev-parse", rev])).trim(),
@@ -527,8 +529,8 @@ async function landUnlabeledPr(
 export async function landPrDetailed(ref: Ref, o: LandOptions, deps: LandDeps = LAND_DEPS): Promise<LandOutcome> {
   const getPrFn = deps.getPr ?? getPr;
   const pr = await getPrFn(ref);
-  if (!hasGhcLabel(pr.labels)) {
-    deps.log("mode\t未打 ghc 标签：跳过全部契约检查，仅托管合并\n");
+  if (!(await prManaged(pr, deps.getIssue ?? getIssue))) {
+    deps.log("mode\t树顶未打 ghc 标签：跳过全部契约检查，仅托管合并\n");
     return landUnlabeledPr(
       pr,
       { checkout: o.checkout, pollSeconds: o.pollSeconds, timeoutSeconds: o.timeoutSeconds },
@@ -537,7 +539,7 @@ export async function landPrDetailed(ref: Ref, o: LandOptions, deps: LandDeps = 
     );
   }
   if (o.issue === null) {
-    throw new UsageError("带 ghc 标签的交付 PR 需要 --issue <ref>；中转根请使用 --tree");
+    throw new UsageError("受管交付 PR 需要 --issue <ref>；中转根请使用 --tree");
   }
   if (pr.state !== "OPEN") {
     const detail = `${refKey(ref)} 状态是 ${pr.state}（必须为 OPEN 才能落盘）`;
@@ -680,8 +682,8 @@ async function verifyDirectTransitPr(
 
 export async function landTreeDetailed(root: Ref, o: TreeLandOptions, deps: LandDeps = LAND_DEPS, tree: TreeDeps = TREE_DEPS): Promise<TreeLandOutcome> {
   const rootIssue = await tree.getIssue(root);
-  if (!hasGhcLabel(rootIssue.labels)) {
-    deps.log("mode\t未打 ghc 标签：跳过全部契约检查，仅托管合并\n");
+  if (!(await issueManaged(rootIssue, tree.getIssue))) {
+    deps.log("mode\t树顶未打 ghc 标签：跳过全部契约检查，仅托管合并\n");
     const openPrs = await tree.prsFrom(rootIssue.ref.repo, treeBranch(rootIssue.ref), "open");
     if (openPrs.length === 0) {
       const diagnostics = [

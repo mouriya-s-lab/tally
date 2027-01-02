@@ -2,7 +2,8 @@
 
 import { readdir } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
-import { getIssue, getPr, hasGhcLabel, type IssueData, objectKind, type PrData } from "./github.ts";
+import { getIssue, getPr, type IssueData, objectKind, type PrData } from "./github.ts";
+import { issueManaged, prManaged } from "./managed.ts";
 import { codeRepo, type IssueBody, type IssueKind, isRootText, issueKindOf, parseIssue, parseRoot, roleOf } from "./issue.ts";
 import { parseDoc } from "./markdown.ts";
 import { type Diagnostic, err, rolesFor, type Shape } from "./model.ts";
@@ -78,8 +79,8 @@ export function plannedReposOfTree(
   return repos;
 }
 
-export function summarizeIssue(issue: IssueData): LintSummary {
-  if (!hasGhcLabel(issue.labels)) {
+export function summarizeIssue(issue: IssueData, managed: boolean): LintSummary {
+  if (!managed) {
     return {
       kind: "issue",
       ref: refKey(issue.ref),
@@ -122,7 +123,7 @@ export async function lintPr(ref: Ref): Promise<Diagnostic[]> {
 export async function summarizePr(ref: Ref, deps: PrLintDeps = LIVE_PR): Promise<LintSummary> {
   const pr = await deps.getPr(ref);
   const key = refKey(ref);
-  if (!hasGhcLabel(pr.labels)) {
+  if (!(await prManaged(pr, deps.getIssue))) {
     return {
       kind: "pr",
       ref: key,
@@ -273,7 +274,7 @@ const LIVE: TreeLintDeps = { getIssue };
 export async function summarizeTree(umbrella: Ref, deps: TreeLintDeps = LIVE): Promise<LintSummary> {
   const root = await deps.getIssue(umbrella);
   const key = refKey(umbrella);
-  if (!hasGhcLabel(root.labels)) {
+  if (!(await issueManaged(root, deps.getIssue))) {
     return {
       kind: "tree",
       ref: key,
@@ -370,7 +371,7 @@ export async function summarizeDraftDir(dir: string, repo: Repo): Promise<LintSu
 
 function report(res: LintSummary, command: string, rerun: string, json: boolean): number {
   if (res.skipped === "unlabeled") {
-    const summary = `SKIP ${res.ref} (${res.kind}/unlabeled)：未打 ghc 标签，不做任何检查，ghc 仅托管合并`;
+    const summary = `SKIP ${res.ref} (${res.kind}/unlabeled)：树顶未打 ghc 标签，不做任何检查，ghc 仅托管合并`;
     const nextSteps = [
       "普通 PR 模板（无证据要求）：ghc template --pr",
       res.kind === "pr" ? `托管合并：ghc land ${res.ref}` : "托管合并：ghc land <PR>",
@@ -432,12 +433,17 @@ export type LintDeps = {
 
 const LIVE_LINT: LintDeps = { objectKind, getIssue, getPr };
 
+async function lintIssue(ref: Ref, deps: TreeLintDeps): Promise<LintSummary> {
+  const issue = await deps.getIssue(ref);
+  return summarizeIssue(issue, await issueManaged(issue, deps.getIssue));
+}
+
 export async function lint(ref: Ref, tree: boolean, opts: { readonly json?: boolean } = {}, deps: LintDeps = LIVE_LINT): Promise<number> {
   const res = tree
     ? await summarizeTree(ref, { getIssue: deps.getIssue })
     : (await deps.objectKind(ref)) === "PullRequest"
       ? await summarizePr(ref, { getPr: deps.getPr, getIssue: deps.getIssue })
-      : summarizeIssue(await deps.getIssue(ref));
+      : await lintIssue(ref, deps);
   return report(res, tree ? "lint --tree" : "lint", `ghc lint ${res.ref}${tree ? " --tree" : ""}`, opts.json === true);
 }
 

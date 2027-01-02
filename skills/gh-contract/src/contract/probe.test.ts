@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import type { CheckResult, Proof, StepStatus } from "../evidence/check.ts";
-import { transitMerge } from "../evidence/publish.ts";
+import { transitMerge, transitPrs } from "../evidence/publish.ts";
 import type { EvidenceRecord } from "../evidence/record.ts";
 import { renderPack, toPack } from "../evidence/render.ts";
 import { evidenceHeaderFor, renderHeader } from "../gate.ts";
@@ -181,6 +181,9 @@ const comment = (id: number, body: string): Comment => ({
   createdAt: "2026-11-03T00:00:00Z",
   url: `https://github.com/acme/app/pull/12#issuecomment-${id}`,
 });
+
+const passOn = (base: string): string =>
+  renderHeader({ verdict: { kind: "pass" }, patch: P1, patchU0: U1, head: H1, base, issueRev: node.bodyRev, design: null });
 
 describe("direct-import tally contract classifiers", () => {
   test("classifyChecks ignores evidence/* statuses and tracks test check presence", () => {
@@ -556,7 +559,7 @@ describe("loadTallyGraph shapes a transit around its root", () => {
     expect(graph.lintErrors.some((e) => e.startsWith("acme/app#21 "))).toBe(true);
   });
 
-  test("loadTallyGraph enforces ghc label on root and children and exposes rootDependsOn", async () => {
+  test("loadTallyGraph requires the ghc label on the root only and exposes rootDependsOn", async () => {
     const rootWithDepsBody = [
       "树形：发现成组",
       SESSION,
@@ -615,12 +618,12 @@ describe("loadTallyGraph shapes a transit around its root", () => {
 
     const unlabeledRoot = issueData(7, { body: issueText(false), labels: [] });
     const unlabeledGraph = await loadTallyGraph(ref, { getIssue: loader([unlabeledRoot]) });
-    expect(unlabeledGraph.lintErrors).toContain("acme/app#7 缺少 ghc 标签：受管 issue 必须打 ghc 标签");
+    expect(unlabeledGraph.lintErrors).toContain("acme/app#7 缺少 ghc 标签：中转根必须打 ghc 标签");
 
     const unlabeledChild = issueData(21, { body: issueText(true), parent: ref, labels: [] });
     const rootWithUnlabeledChild = issueData(7, { body: issueText(false), subIssues: [asSub(unlabeledChild)] });
-    const childErrGraph = await loadTallyGraph(ref, { getIssue: loader([rootWithUnlabeledChild, unlabeledChild]) });
-    expect(childErrGraph.lintErrors).toContain("acme/app#21 缺少 ghc 标签：受管 issue 必须打 ghc 标签");
+    const childGraph = await loadTallyGraph(ref, { getIssue: loader([rootWithUnlabeledChild, unlabeledChild]) });
+    expect(childGraph.lintErrors).toEqual([]);
 
     const singleWithDeps = issueData(7, { body: `${issueText(false)}\n## 依赖关系\n- Depends on: ext/api#11\n` });
     const singleGraph = await loadTallyGraph(ref, { getIssue: loader([singleWithDeps]) });
@@ -792,6 +795,7 @@ describe("assessTransit judges a transit from its items to the landing", () => {
     readonly root: IssueData;
     readonly subs?: readonly IssueData[];
     readonly merged?: readonly number[];
+    readonly deliveries?: readonly PrData[];
     readonly pr?: Partial<PrData> | null;
     readonly libPr?: Partial<PrData>;
     readonly mergedRepos?: readonly Repo[];
@@ -819,7 +823,7 @@ describe("assessTransit judges a transit from its items to the landing", () => {
         return found;
       },
       getPr: async (r) => {
-        const found = prs.find((p) => refKey(p.ref) === refKey(r));
+        const found = [...prs, ...(s.deliveries ?? [])].find((p) => refKey(p.ref) === refKey(r));
         if (found === undefined) throw new Error(`no PR fixture for ${refKey(r)}`);
         return found;
       },
@@ -836,6 +840,11 @@ describe("assessTransit judges a transit from its items to the landing", () => {
         s.merged?.includes(child.ref.number) === true
           ? { ref: { repo: child.ref.repo, number: 200 + child.ref.number }, body: `Closes ${refKey(child.ref)}`, headRefOid: H1, mergeCommit: H2, mergedAt: "2026-11-02T00:00:00Z" }
           : null,
+      transitPrs: async (r) =>
+        (s.deliveries ?? [])
+          .filter((p) => sameRepo(p.ref.repo, r))
+          .map((p) => ({ ref: p.ref, body: p.body, headRefOid: p.headRefOid, mergeCommit: H2, mergedAt: "2026-11-02T00:00:00Z" })),
+      mergedPrPatchIds: async () => ({ patchId: P1, patchIdU0: U1 }),
       integrationMerges: async () => ({ problems: [] }),
       runCheck: async (t) => {
         judged.push(t.kind === "pr" ? `pr ${refKey(t.pr.ref)}` : `issue ${refKey(t.issue.ref)}`);
@@ -868,6 +877,18 @@ describe("assessTransit judges a transit from its items to the landing", () => {
   };
 
   const appPr: Ref = { repo, number: 90 };
+
+  test("a delivery PR merged into the transit branch without a PASS blocks the tree before evidence is judged", async () => {
+    const delivery = (comments: readonly Comment[]): PrData => ({ ...dummyPr(comments), state: "MERGED", baseRefName: TRANSIT, closingIssues: [], labels: [] });
+    const scenario = { root: issueData(7, { body: NO_CODE }), merged: [7], pr: GREEN };
+
+    const unreviewed = await assess({ ...scenario, deliveries: [delivery([])] });
+    expect(unreviewed.judged).toEqual([]);
+    expect(unreviewed.res).toMatchObject({ kind: "blocked", problems: [{ where: "acme/app#12" }] });
+
+    const reviewed = await assess({ ...scenario, deliveries: [delivery([comment(1, passOn(TRANSIT))])] });
+    expect(reviewed.res.kind).toBe("ready_to_land");
+  });
 
   test("a root and every open sub-issue must be merged into the transit branch first; closed sub-issues and the acceptance issue are not deliveries", async () => {
     const unmergedRoot = await assess({ root: issueData(7, { body: NO_CODE }), merged: [], pr: GREEN });
@@ -2456,8 +2477,8 @@ describe("assessTransit judges a transit from its items to the landing", () => {
       g,
       {
         getIssue: getIssueMock,
-        getPr: async () => ({
-          ref: appPr,
+        getPr: async (r) => ({
+          ref: r,
           title: "Tree acme/app#7",
           state: "OPEN",
           isDraft: false,
@@ -2474,13 +2495,15 @@ describe("assessTransit judges a transit from its items to the landing", () => {
           closingIssues: [ref, sub2.ref, sub3.ref],
           files: ["a.ts"],
           commits: [H1],
-          comments: [],
+          comments: r.number === appPr.number ? [] : [comment(r.number, passOn("main"))],
           labels: [GHC_LABEL],
         }),
         prsFrom: async (_r, _h, state) => (state === "open" ? [appPr] : []),
         branchHead: async () => H1,
         branchPatchIds: async () => ({ patchId: P1, patchIdU0: U1 }),
         transitMerge: (issue, mCache) => transitMerge(issue, mCache, mergedInto),
+        transitPrs: (r, branch, mCache) => transitPrs(r, branch, mCache, mergedInto),
+        mergedPrPatchIds: async () => ({ patchId: P1, patchIdU0: U1 }),
         integrationMerges: async () => ({ problems: [] }),
         runCheck: async () => {
           throw new Error("unused");

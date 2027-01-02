@@ -542,16 +542,16 @@ describe("lint of a single issue root", () => {
 
   test("a standard or no-code issue with sub-issues lints as a standalone issue; only the tree template makes a root", () => {
     for (const [text, kind] of [[standard(), "standard"], [NO_CODE, "no-code"]] as const) {
-      const res = summarizeIssue(issueData(text, { subIssues: [sub(8), sub(9)] }));
+      const res = summarizeIssue(issueData(text, { subIssues: [sub(8), sub(9)] }), true);
       expect([res.subkind, res.checked[0], res.diagnostics]).toEqual([kind, "独立", []]);
     }
-    const tree = summarizeIssue(issueData(rootText("根因扩散")));
+    const tree = summarizeIssue(issueData(rootText("根因扩散")), true);
     expect([tree.subkind, tree.diagnostics]).toEqual(["root", []]);
   });
 
   test("summarizeIssue reports an error when a single-issue root carries cross-repo sub-issues", () => {
     const crossSub = { ref: { repo: { owner: "acme", name: "other" }, number: 19 }, state: "OPEN" as const, title: "upstream bug" };
-    const res = summarizeIssue(issueData(standard(), { subIssues: [sub(8), crossSub] }));
+    const res = summarizeIssue(issueData(standard(), { subIssues: [sub(8), crossSub] }), true);
     const errs = res.diagnostics.filter((d) => d.severity === "error");
     expect(errs).toHaveLength(1);
     expect(errs[0]?.where).toBe("acme/other#19");
@@ -559,7 +559,7 @@ describe("lint of a single issue root", () => {
   });
 
   test("a discovery child hanging under a single issue root lints as a child without looking at the parent's template", () => {
-    const res = summarizeIssue(issueData(standard({ role: "发现" }), { ref: at(8), parent: at(7) }));
+    const res = summarizeIssue(issueData(standard({ role: "发现" }), { ref: at(8), parent: at(7) }), true);
     expect([res.subkind, res.checked[0], res.diagnostics]).toEqual(["standard", "child 发现", []]);
   });
 
@@ -629,7 +629,7 @@ describe("infrastructure issues", () => {
     writeFileSync(path, standard({ scene: "基础设施", faces: ["iac"] }));
     const res = await summarizeDraftFile(path, repo, false);
     expect(res.diagnostics.filter((d) => d.severity === "error")).toHaveLength(2);
-    expect(summarizeIssue(issueData(standard({ scene: "基础设施", faces: ["iac"] }))).diagnostics.every((d) => d.severity === "warn")).toBe(true);
+    expect(summarizeIssue(issueData(standard({ scene: "基础设施", faces: ["iac"] })), true).diagnostics.every((d) => d.severity === "warn")).toBe(true);
   });
 });
 
@@ -2337,6 +2337,7 @@ describe("transit status of a single issue root", () => {
     readonly text: string;
     readonly subs?: readonly IssueData[];
     readonly merged?: readonly number[];
+    readonly deliveries?: readonly PrData[];
     readonly pr?: Partial<PrData> | null;
     readonly records?: boolean;
     readonly rootOver?: Partial<IssueData>;
@@ -2354,7 +2355,9 @@ describe("transit status of a single issue root", () => {
         if (found === undefined) throw new Error(`no issue ${ref.number}`);
         return found;
       },
-      getPr: async () => {
+      getPr: async (ref) => {
+        const delivery = s.deliveries?.find((p) => sameIssue(p.ref, ref));
+        if (delivery !== undefined) return delivery;
         if (pr === null) throw new Error("no transit PR");
         return pr;
       },
@@ -2367,6 +2370,11 @@ describe("transit status of a single issue root", () => {
         throw new Error("only a tree root compares pack heads with the branch");
       },
       transitMerge: async (child) => (s.merged?.includes(child.ref.number) ? mergedInto(child) : null),
+      transitPrs: async (r) =>
+        (s.deliveries ?? [])
+          .filter((p) => p.ref.repo.name === r.name)
+          .map((p) => ({ ref: p.ref, body: p.body, headRefOid: p.headRefOid, mergeCommit: H2, mergedAt: "2026-11-02T00:00:00Z" })),
+      mergedPrPatchIds: async () => ({ patchId: P1, patchIdU0: P1 }),
       integrationMerges: async () => {
         throw new Error("only a tree root has an integration issue");
       },
@@ -2500,6 +2508,46 @@ describe("transit status of a single issue root", () => {
     expect((await treeStatus(closed.root.ref, closed.deps)).problems).toEqual([]);
   });
 
+  const delivered = (number: number, verdicts: readonly ("pass" | "fail")[], over: Partial<PrData> = {}): PrData =>
+    prData({
+      ref: { repo, number },
+      state: "MERGED",
+      baseRefName: TRANSIT,
+      labels: [],
+      comments: verdicts.map((v, i) =>
+        comment(
+          number * 10 + i,
+          "2026-11-03T01:00:00Z",
+          renderHeader({ verdict: v === "pass" ? { kind: "pass" } : { kind: "fail", gate: null }, patch: P1, head: HEAD, base: TRANSIT, issueRev: issueData().bodyRev, design: null }),
+        ),
+      ),
+      ...over,
+    });
+
+  test("every PR merged into the transit branch needs a valid PASS, whatever its label and whether its issue is still open", async () => {
+    const closed = subIssue(8, { state: "CLOSED" });
+    const ofClosed = { body: "Closes acme/app#8" };
+    const statusOf = async (deliveries: readonly PrData[]) => {
+      const s = setup({ text: NO_CODE, subs: [closed], merged: [7], pr: GREEN, deliveries });
+      return treeStatus(s.root.ref, s.deps);
+    };
+
+    expect((await statusOf([delivered(70, ["pass"]), delivered(80, ["fail", "pass"], ofClosed)])).problems).toEqual([]);
+
+    const rejected = await statusOf([
+      delivered(70, ["pass"]),
+      delivered(71, []),
+      delivered(72, ["pass", "fail"]),
+      delivered(80, [], ofClosed),
+      delivered(81, ["pass"], { body: "no issue" }),
+    ]);
+    expect(rejected.blocking.map((p) => p.where)).toEqual(["acme/app#71", "acme/app#72", "acme/app#80", "acme/app#81"]);
+    expect(rejected.unreviewed).toEqual(rejected.blocking);
+    expect(messages(rejected.blocking)[0]).toContain("没有任何 review Gate 结论");
+    expect(messages(rejected.blocking)[1]).toContain("FAIL 而非 PASS");
+    expect(messages(rejected.blocking)[3]).toContain("没有 `Closes owner/repo#N`");
+  });
+
   test("the transit repos start from the repo the root's code lives in", async () => {
     const text = standard({ faces: ["cli"], outcomes: ["- 结果 1 [新]：输出包含新字段"], context: ["- **Repo**: acme/lib", "- **Anchors**: `src/run.ts` 的 `run`"] });
     const s = setup({ text, merged: [7], pr: { ref: { repo: lib, number: 90 }, checks: [{ name: "test", state: "success" }] } });
@@ -2521,7 +2569,9 @@ describe("transit status of a single issue root", () => {
 
   test("an issue under another issue, or a body outside the contract, is not a transit root", async () => {
     const nested = setup({ text: standard(), rootOver: { parent: { repo, number: 1 } }, pr: GREEN });
-    expect(messages((await treeStatus(nested.root.ref, nested.deps)).blocking)).toEqual(["挂在 acme/app#1 下：只有顶层 issue 是中转根"]);
+    const top = issueData("", { ref: { repo, number: 1 } });
+    const withTop = { ...nested.deps, getIssue: async (r: Ref) => (r.number === 1 ? top : nested.deps.getIssue(r)) };
+    expect(messages((await treeStatus(nested.root.ref, withTop)).blocking)).toEqual(["挂在 acme/app#1 下：只有顶层 issue 是中转根"]);
 
     const broken = setup({ text: "没有模板", pr: GREEN });
     expect(messages((await treeStatus(broken.root.ref, broken.deps)).blocking)).toEqual(["正文不合契约：先 ghc lint 修复"]);
@@ -2616,6 +2666,13 @@ describe("transit status of a single issue root", () => {
       expect(calls.merged).toEqual([`90@${HEAD}`]);
       expect(calls.reads).toEqual(["app#7", "app#7"]);
       expect(calls.sleeps).toEqual([20_000]);
+    });
+
+    test("a delivery PR merged without a review keeps the transit PR from landing", async () => {
+      const s = setup({ text: NO_CODE, merged: [7], pr: GREEN, deliveries: [delivered(70, [])] });
+      const { calls, deps } = landHarness({ 7: ["CLOSED"] });
+      expect((await landTreeDetailed(s.root.ref, options, deps, s.deps)).kind).toBe("not_merge_ready");
+      expect(calls.merged).toEqual([]);
     });
 
     test("a landed tree leaves the queue at once, except a bug issue, whose place is kept until the issues it affects are amended", async () => {
@@ -4155,7 +4212,7 @@ describe("ghc label opt-in and merge-only mode", () => {
     const unlabeledIssue = issueData("totally freeform body", { labels: [] });
     const unlabeledPr = prData({ body: "just a normal PR without Closes", labels: [], baseRefName: "main" });
 
-    expect(summarizeIssue(unlabeledIssue)).toEqual({
+    expect(summarizeIssue(unlabeledIssue, false)).toEqual({
       kind: "issue",
       ref: "acme/app#7",
       subkind: "unlabeled",
@@ -4432,7 +4489,7 @@ describe("ghc label opt-in and merge-only mode", () => {
       prsFrom: async () => [],
       branchHead: async () => null,
       branchPatchIds: async () => ({ patchId: P1, patchIdU0: P1 }),
-      transitMerge: async () => null,
+      transitMerge: async () => null, transitPrs: async () => [], mergedPrPatchIds: async () => ({ patchId: P1, patchIdU0: P1 }),
       integrationMerges: async () => ({ problems: [] }),
       runCheck: async () => {
         throw new Error("should not run evidence check");
@@ -4449,7 +4506,7 @@ describe("ghc label opt-in and merge-only mode", () => {
       prsFrom: async (_r, _h, state) => (state === "open" ? [openTransit.ref] : []),
       branchHead: async () => HEAD,
       branchPatchIds: async () => ({ patchId: P1, patchIdU0: P1 }),
-      transitMerge: async () => null,
+      transitMerge: async () => null, transitPrs: async () => [], mergedPrPatchIds: async () => ({ patchId: P1, patchIdU0: P1 }),
       integrationMerges: async () => ({ problems: [] }),
       runCheck: async () => {
         throw new Error("should not run evidence check");
@@ -4603,7 +4660,7 @@ describe("ghc label opt-in and merge-only mode", () => {
       landPrDetailed(
         labeledPr.ref,
         { issue: null, checkout: null, pollSeconds: 1, timeoutSeconds: 10 },
-        baseDeps({ getPr: async () => labeledPr }),
+        baseDeps({ getPr: async () => labeledPr, getIssue: async () => issueData() }),
       ),
     ).rejects.toThrow(UsageError);
   });
@@ -4638,7 +4695,7 @@ describe("ghc label opt-in and merge-only mode", () => {
         prsFrom: async () => [],
         branchHead: async () => null,
         branchPatchIds: async () => ({ patchId: P1, patchIdU0: P1 }),
-        transitMerge: async () => null,
+        transitMerge: async () => null, transitPrs: async () => [], mergedPrPatchIds: async () => ({ patchId: P1, patchIdU0: P1 }),
         integrationMerges: async () => ({ problems: [] }),
         runCheck: async () => {
           throw new Error("should not run evidence check");
@@ -4672,7 +4729,7 @@ describe("ghc label opt-in and merge-only mode", () => {
         prsFrom: async (_r, _h, state) => (state === "open" ? [transitPrRef] : []),
         branchHead: async () => HEAD,
         branchPatchIds: async () => ({ patchId: P1, patchIdU0: P1 }),
-        transitMerge: async () => null,
+        transitMerge: async () => null, transitPrs: async () => [], mergedPrPatchIds: async () => ({ patchId: P1, patchIdU0: P1 }),
         integrationMerges: async () => ({ problems: [] }),
         runCheck: async () => {
           throw new Error("should not run evidence check");

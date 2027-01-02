@@ -9,6 +9,24 @@ export const repoKey = (r: Repo): string => `${r.owner}/${r.name}`;
 export const refKey = (r: Ref): string => `${repoKey(r.repo)}#${r.number}`;
 /** The transit branch a tree's delivery PRs merge into, in every repo the tree touches; only the transit PR merges it into the default branch. */
 export const treeBranch = (root: Ref): string => `tree/${root.repo.owner}-${root.repo.name}-${root.number}`;
+
+export function transitRootOf(branch: string, known: readonly [Repo, ...Repo[]]): Ref | null {
+  const match = /^tree\/(.+)-(\d+)$/.exec(branch);
+  if (match === null) return null;
+  const slug = match[1] as string;
+  const number = Number(match[2]);
+  if (number <= 0) return null;
+  const exact = known.find((r) => `${r.owner}-${r.name}`.toLowerCase() === slug.toLowerCase());
+  if (exact !== undefined) return { repo: exact, number };
+  const owner = known[0].owner;
+  if (slug.toLowerCase().startsWith(`${owner.toLowerCase()}-`) && slug.length > owner.length + 1) {
+    return { repo: { owner, name: slug.slice(owner.length + 1) }, number };
+  }
+  const dash = slug.indexOf("-");
+  if (dash <= 0 || dash === slug.length - 1) return null;
+  return { repo: { owner: slug.slice(0, dash), name: slug.slice(dash + 1) }, number };
+}
+
 export const sameRef = (a: Ref, b: Ref): boolean =>
   a.number === b.number &&
   a.repo.owner.toLowerCase() === b.repo.owner.toLowerCase() &&

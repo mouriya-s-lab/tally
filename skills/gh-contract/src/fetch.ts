@@ -5,7 +5,8 @@ import { mkdir, rm } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { type Checkout, checkoutAt, checkoutDetached, cloneRepo, fetchRefs, headOf, isClean } from "./git.ts";
-import { type Comment, getIssue, getPr, hasGhcLabel, type IssueData, objectKind, type PrData } from "./github.ts";
+import { type Comment, getIssue, getPr, type IssueData, objectKind, type PrData } from "./github.ts";
+import { issueManaged, prManaged } from "./managed.ts";
 import { type Harness, type IssueMeta, parseIssue, parseMeta, type SceneBundle, type SessionRef } from "./issue.ts";
 import { arr, bool, field, obj, str } from "./json.ts";
 import { prDiff } from "./patch.ts";
@@ -410,7 +411,7 @@ export async function fetchWithReport(ref: Ref, outDir: string | null, checkoutP
     const checkouts = await resolveCheckouts(checkoutPaths);
     const issue = await getIssue(ref);
     core = issue;
-    ghcManaged = hasGhcLabel(issue.labels);
+    ghcManaged = await issueManaged(issue, getIssue);
     extras = await issueExtras(ref);
     claim = await readClaim(claimRoot(issue)).catch((e: unknown) => {
       notes.push(`无法读取领取锁：${e instanceof Error ? e.message : String(e)}`);
@@ -430,7 +431,7 @@ export async function fetchWithReport(ref: Ref, outDir: string | null, checkoutP
     const plan = await planReviewCheckout(ref.repo, checkoutPaths);
     const pr = await getPr(ref);
     core = pr;
-    ghcManaged = hasGhcLabel(pr.labels);
+    ghcManaged = await prManaged(pr, getIssue);
     extras = await prExtras(ref);
     try {
       const diff = await prDiff(ref);

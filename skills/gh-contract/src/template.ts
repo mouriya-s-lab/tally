@@ -40,7 +40,10 @@ const FACE_LIST = FACES.join("|");
 
 function headLines(spec: IssueTemplateSpec, session: string): string[] {
   const s = session.includes(" ") ? `Session：${session}` : `Session：omp ${session}`;
-  const bundle = "现场包：<ghc scene publish 输出的链接；目标 repo 私有时删去这一行>";
+  const bundle =
+    (spec.kind === "standalone" || spec.kind === "bug") && spec.scene === "时序与并发"
+      ? "现场包：<ghc scene publish 输出的链接（必含先行验证通过的 .qnt 模型）>"
+      : "现场包：<ghc scene publish 输出的链接>";
   switch (spec.kind) {
     case "standalone":
       return [`场景：${spec.scene}`, s, bundle];
@@ -127,6 +130,12 @@ function sectionBody(title: string, spec: IssueTemplateSpec): string[] {
     case "范围边界":
       if (noCode) return ["- <不改的部分及其归属>"];
       return ["- **不应残留**: <本次确有的旧路径、兜底、字面量>", "- **不在范围**: <邻近但不改的部分及其归属>"];
+    case "模型":
+      return [
+        "- **文件**: <现场包内的 .qnt 模型路径（修缺陷含复现反例的旧模型或反例轨迹，以及修复后的目标模型）>",
+        "- **验证**: <立项前穷举验证命令、穷举可达状态数（<= 1,000,000，禁随机抽样替代）与原样输出；修缺陷先写旧模型反例、再写新模型零反例>",
+        "- **映射**: <代码必须照此实现的状态变量、动作前置守卫、原子转移边界与不变式；禁止在模型外另加锁、标志位、补偿或兜底>",
+      ];
     case "部署":
       return [
         "- **执行边界**: <要执行变更的 workspace、主机或流水线；明确不碰的邻近资源>",

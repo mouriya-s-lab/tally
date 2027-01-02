@@ -3,17 +3,17 @@
 import { existsSync } from "node:fs";
 import { mkdir, rm } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
 import { type Checkout, checkoutAt, checkoutDetached, cloneRepo, fetchRefs, headOf, isClean } from "./git.ts";
 import { type Comment, getIssue, getPr, type IssueData, objectKind, type PrData } from "./github.ts";
 import { issueManaged, prManaged } from "./managed.ts";
-import { type Harness, type IssueMeta, parseIssue, parseMeta, type SceneBundle, type SessionRef } from "./issue.ts";
+import { type Harness, type IssueMeta, parseIssue, parseMeta, type SceneBundle, sceneOf, type SessionRef } from "./issue.ts";
 import { arr, bool, field, obj, str } from "./json.ts";
 import { prDiff } from "./patch.ts";
 import { EnvError, graphql, run, UsageError } from "./proc.ts";
 import { type Ref, refKey, type Repo, repoKey, sameRepo } from "./ref.ts";
 import { type Claim, claimRoot, readClaim } from "./claim.ts";
-import { countDrift, type DriftCounts, driftOf, parseManifest } from "./scene.ts";
+import { countDrift, type DriftCounts, driftOf, parseManifest, quintEntriesOf } from "./scene.ts";
 
 const PAGE = "pageInfo { hasNextPage endCursor }";
 
@@ -171,6 +171,30 @@ async function writeComments(dir: string, comments: readonly Comment[]): Promise
   }
 }
 
+function quintSceneNotes(issueBody: string, hasParent: boolean, repo: Repo, scene: SceneReport | null): string[] {
+  if (sceneOf(issueBody) !== "时序与并发") return [];
+  if (scene === null) {
+    return ["场景「时序与并发」缺少现场包：立项前须先完成 Quint 建模验证并通过 ghc scene publish 提交现场包"];
+  }
+  if (scene.outcome.kind !== "extracted") return [];
+  const qnts = scene.outcome.quintFiles ?? [];
+  if (qnts.length === 0) {
+    return [`现场包 ${scene.url} 内没有任何 .qnt 模型文件（场景「时序与并发」要求先行验证的 Quint 模型随现场包提交）`];
+  }
+  const parsed = parseIssue(issueBody, { repo, hasParent }).value;
+  if (parsed?.kind === "standard" && parsed.quintModel !== null && parsed.quintModel.files.length > 0) {
+    const missing = parsed.quintModel.files.filter((file) => {
+      const norm = file.replace(/^\.\/+/, "");
+      const base = basename(norm);
+      return !qnts.some((q) => q.relOrName === norm || q.relOrName.endsWith(`/${norm}`) || basename(q.relOrName) === base);
+    });
+    if (missing.length > 0) {
+      return [`现场包内缺少「## 模型」声明的 .qnt 文件：${missing.join("、")}（现场包现有 .qnt：${qnts.map((q) => q.label).join("、")}）`];
+    }
+  }
+  return [];
+}
+
 const MAX_PARENT_DEPTH = 5;
 
 type Held = { readonly from: string; readonly meta: IssueMeta };
@@ -204,8 +228,15 @@ async function metaChain(core: IssueData): Promise<{ readonly chain: readonly He
 
 export type IntentReport = { readonly from: string; readonly file: string };
 export type ChangedFile = { readonly label: string; readonly diffFile: string };
+export type QuintModelFile = { readonly label: string; readonly relOrName: string; readonly path: string };
 export type SceneOutcome =
-  | { readonly kind: "extracted"; readonly dir: string; readonly drift: DriftCounts; readonly changed: readonly ChangedFile[] }
+  | {
+      readonly kind: "extracted";
+      readonly dir: string;
+      readonly drift: DriftCounts;
+      readonly changed: readonly ChangedFile[];
+      readonly quintFiles?: readonly QuintModelFile[];
+    }
   | { readonly kind: "failed"; readonly error: string };
 export type SceneReport = { readonly url: string; readonly sha256: string; readonly from: string; readonly outcome: SceneOutcome };
 export type SessionReport = { readonly harness: Harness; readonly id: string; readonly from: string; readonly log: string | null };
@@ -272,6 +303,11 @@ export async function fetchScene(args: {
         changed.push({ label: `${d.entry.repo}:${d.entry.relPath}`, diffFile });
       }
       const counts = countDrift(manifest, drifts);
+      const quintFiles: QuintModelFile[] = quintEntriesOf(manifest).map((q) => ({
+        label: q.label,
+        relOrName: q.relOrName,
+        path: join(sceneDir, q.stored),
+      }));
       await Bun.write(
         join(sceneDir, "drift.json"),
         `${JSON.stringify(
@@ -291,7 +327,7 @@ export async function fetchScene(args: {
           2,
         )}\n`,
       );
-      return { kind: "extracted", dir: sceneDir, drift: counts, changed };
+      return { kind: "extracted", dir: sceneDir, drift: counts, changed, quintFiles };
     } catch (e) {
       return { kind: "failed", error: e instanceof Error ? e.message : String(e) };
     }
@@ -424,6 +460,7 @@ export async function fetchWithReport(ref: Ref, outDir: string | null, checkoutP
       intent = await writeIntent(walked.chain, dir);
       const held = walked.chain.find((h) => h.meta.scene !== null);
       if (held?.meta.scene) scene = await fetchScene({ bundle: held.meta.scene, from: held.from, dir, checkouts });
+      notes.push(...quintSceneNotes(issue.body, issue.parent !== null, issue.ref.repo, scene));
       sessions = await reportSessions(walked.chain);
     }
     extras.contractRefs = contractRefs;
@@ -493,6 +530,7 @@ export function sceneLines(report: Pick<FetchReport, "intent" | "scene" | "sessi
     const d = s.outcome.drift;
     lines.push(`现场包：${s.outcome.dir}（来自 ${s.from}；与检出对比：相同 ${d.same}、改动 ${d.changed}、已删 ${d.deleted}、未核对 ${d.unchecked}，参考文件 ${d.reference}；明细 ${join(s.outcome.dir, "drift.json")}）`);
     for (const c of s.outcome.changed) lines.push(`  改动 ${c.label}：${c.diffFile}`);
+    for (const q of s.outcome.quintFiles ?? []) lines.push(`  Quint 模型 ${q.label}：${q.path}`);
   }
   for (const x of report.sessions) {
     if (x.log === null) lines.push(`Session ${x.harness} ${x.id}（来自 ${x.from}）：本机没有日志`);
@@ -607,6 +645,7 @@ export async function materializeIssueContext(
       : await resolveMaterializeCheckouts(checkoutPaths, notes);
     scene = await (deps.fetchScene ?? fetchScene)({ bundle: held.meta.scene, from: held.from, dir, checkouts });
   }
+  notes.push(...quintSceneNotes(input.issue.body, input.issue.parent !== null, input.issue.ref.repo, scene));
   const sessions = await (deps.reportSessions ?? reportSessions)(walked.chain);
   const texts = [input.issue.body, ...input.issue.comments.map((c) => c.body)];
   const attachments = await (deps.downloadAttachments ?? downloadAttachments)(texts, join(dir, "attachments"));

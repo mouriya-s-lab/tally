@@ -2,7 +2,7 @@
 
 import { fileAt, type IssueData, type PrData } from "./github.ts";
 import { codeRepo, type IssueBody, isRootText } from "./issue.ts";
-import { bullets, findSection, headingSlugs, links, nonEmpty, parseDoc } from "./markdown.ts";
+import { bullets, findSection, headingSlugs, type Line, links, nonEmpty, parseDoc } from "./markdown.ts";
 import { type Diagnostic, err, warn } from "./model.ts";
 import { parseRef, type Ref, refKey, repoKey, sameRef, sameRepo, treeBranch } from "./ref.ts";
 
@@ -76,6 +76,46 @@ const STANDARD_SECTIONS = ["摘要", "实现说明"];
 const NO_CODE_SECTIONS = ["摘要", "做了什么", "调整思路", "增加", "减少"];
 const LEGACY_EVIDENCE = /Layer\s*\d|变更预演|落地核对|启动\s*\/\s*运行时|端到端业务行为|卫生检查|仓库检查|^分析$|^证据/;
 
+function hasModelMappingBullet(lines: readonly Line[]): boolean {
+  let fence: string | null = null;
+  let activeInline: string | null = null;
+  let activeTail: string[] = [];
+  const validContent = (inline: string | null, tail: readonly string[]): boolean => {
+    if (inline === null) return false;
+    const text = [inline, ...tail].join("\n").trim();
+    return text !== "" && !/^<[\s\S]*>$/.test(text);
+  };
+  for (const l of lines) {
+    const fm = /^\s*(```|~~~)/.exec(l.text);
+    if (fm !== null) {
+      const marker = fm[1] as string;
+      if (fence === null) fence = marker;
+      else if (fence === marker) fence = null;
+      if (activeInline !== null) activeTail.push(l.text);
+      continue;
+    }
+    if (fence !== null) {
+      if (activeInline !== null) activeTail.push(l.text);
+      continue;
+    }
+    const bm = /^[-*]\s+(.*)$/.exec(l.text);
+    if (bm !== null) {
+      if (validContent(activeInline, activeTail)) return true;
+      const km = /^\*\*模型映射\*\*\s*[：:]\s*(.*)$/.exec((bm[1] as string).trim());
+      if (km !== null) {
+        activeInline = (km[1] as string).trim();
+        activeTail = [];
+      } else {
+        activeInline = null;
+        activeTail = [];
+      }
+      continue;
+    }
+    if (activeInline !== null) activeTail.push(l.text);
+  }
+  return validContent(activeInline, activeTail);
+}
+
 export function checkBody(pr: PrData, issue: IssueBody): Diagnostic[] {
   const doc = parseDoc(pr.body);
   const d: Diagnostic[] = [];
@@ -83,12 +123,24 @@ export function checkBody(pr: PrData, issue: IssueBody): Diagnostic[] {
     case "integration":
       d.push(err("pr", "总体验收 issue 不经 PR 关闭：证据发在 issue 上"));
       return d;
-    case "standard":
+    case "standard": {
       for (const t of STANDARD_SECTIONS) if (findSection(doc, t) === undefined) d.push(err("pr-body", `缺少「## ${t}」段`));
       for (const s of doc.sections) {
         if (LEGACY_EVIDENCE.test(s.title)) d.push(err(at(s.line), `「## ${s.title}」：证据不写进交付 PR 正文，验收证据在中转阶段由 ghc ev publish 发布`));
       }
+      if (issue.scene === "时序与并发") {
+        const impl = findSection(doc, "实现说明");
+        if (impl !== undefined && !hasModelMappingBullet(impl.lines)) {
+          d.push(
+            err(
+              at(impl.line),
+              "时序与并发 issue 的交付 PR「## 实现说明」必须包含「- **模型映射**：…」交代模型状态/动作到代码符号与测试的对应关系",
+            ),
+          );
+        }
+      }
       return d;
+    }
     case "no-code": {
       for (const t of NO_CODE_SECTIONS) if (findSection(doc, t) === undefined) d.push(err("pr-body", `缺少「## ${t}」段`));
       const tagged = new Set<number>();

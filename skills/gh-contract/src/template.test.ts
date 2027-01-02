@@ -60,6 +60,24 @@ describe("ghc template", () => {
     expect(renderTemplate({ kind: "standalone", scene: "工具行为" }, SESSION)).not.toContain("![");
   });
 
+  test("concurrency scene template emits ## 模型 right before ## 预期结果 and requires a scene bundle without private-repo removal hints", () => {
+    for (const spec of [
+      { kind: "standalone", scene: "时序与并发" } as const,
+      { kind: "bug", scene: "时序与并发" } as const,
+      ...ROLES.map((role): TemplateSpec => ({ kind: "child", role, scene: "时序与并发" })),
+    ]) {
+      const text = renderTemplate(spec, SESSION);
+      expect(text).toContain("## 模型");
+      expect(text).toContain("- **文件**:");
+      expect(text).toContain("- **验证**:");
+      expect(text).toContain("- **映射**:");
+      expect(text.indexOf("## 模型")).toBeLessThan(text.indexOf("## 预期结果"));
+      expect(text).not.toContain("私有时删去");
+    }
+    expect(renderTemplate({ kind: "standalone", scene: "契约与状态" }, SESSION)).not.toContain("## 模型");
+    expect(renderTemplate({ kind: "standalone", scene: "契约与状态" }, SESSION)).not.toContain("私有时删去");
+  });
+
   test("bug template carries 类型：bug without 依赖关系 and round-trips through the parser", () => {
     for (const scene of SCENES) {
       const text = renderTemplate({ kind: "bug", scene }, SESSION);

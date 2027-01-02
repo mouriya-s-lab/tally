@@ -48,7 +48,7 @@ const HELP = `ghc — GitHub issue/PR 内容契约
   ghc scene create <name> --repo owner/repo [--json]
                                               新建现场包暂存区（调查时用）
   ghc scene commit <name> <path>... [--json]  把调查用到的文件/目录存入暂存区（同仓库同路径后者覆盖）
-  ghc scene publish <name> [--json]           发布到公开 Silo bucket，输出要写进 issue 头部的 现场包/Session 行
+  ghc scene publish <name> [--json]           发布到 Silo bucket，输出要写进 issue 头部的 现场包/Session 行
   ghc template --scene <场景> | --bug --scene <场景> | --role <角色> --scene <场景> | --shape <树形> | --no-code [--child] | --integration [--scene 基础设施] | --pr
                                               输出 issue 空模板，或普通 PR 正文模板（--pr，无证据要求）
   ghc issue create --repo <owner/repo> --title <t> --body-file <f> [--parent <owner/repo#N>] [--bug] [--json]
@@ -215,9 +215,9 @@ issue 的 --checkout 是现场包对比用的已有检出（可多个）；PR �
   "scene commit": `用法：ghc scene commit <name> <path>... [--json]
 把调研用到的文件/目录存入暂存区（同仓库同路径后者覆盖）。`,
   "scene publish": `用法：ghc scene publish <name> [--json]
-上传暂存区到公开 Silo bucket，输出写入 issue 头部的 现场包/Session 行。`,
+上传暂存区到 Silo bucket，输出写入 issue 头部的 现场包/Session 行。`,
   template: `用法：
-  ghc template --scene <界面|工具行为|契约与状态|规则与配置|基础设施> [--json]
+  ghc template --scene <界面|工具行为|契约与状态|时序与并发|规则与配置|基础设施> [--json]
   ghc template --bug --scene <场景> [--json]
   ghc template --role <owner|跟随|迁移|发现> --scene <场景> [--json]
   ghc template --shape <根因扩散|外部变更|新能力|发现成组|追溯> [--json]

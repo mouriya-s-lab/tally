@@ -25,7 +25,9 @@ import { checkPlacement, checkTreePr } from "./pr.ts";
 import { EnvError, UsageError } from "./proc.ts";
 import { type Ref, refKey, repoFromRemote } from "./ref.ts";
 import { defaultStep, requirementFor } from "./requirements.ts";
-import { PLAIN_PR_TEMPLATE } from "./template.ts";
+import { createChildIssue, createManagedIssue, openDeliveryPr } from "./contract/probe.ts";
+import { commitPaths, createScene, publishScene } from "./scene.ts";
+import { PLAIN_PR_TEMPLATE, renderTemplate } from "./template.ts";
 
 const repo = { owner: "acme", name: "app" };
 const errors = (text: string, hasParent = false) =>
@@ -197,7 +199,7 @@ describe("issue contract", () => {
   test("the head names the route and the session: missing, misplaced or unknown lines are errors", () => {
     expect(errors(standard({ head: ["场景：工具行为"] }))).toEqual(["头部缺少「Session：」行"]);
     expect(errors(standard({ head: [SESSION] }))).toEqual(["头部缺少「场景：」行"]);
-    expect(errors(standard({ head: ["场景：杂项", SESSION] }))).toEqual(["未知的场景「杂项」，可选：界面、工具行为、契约与状态、规则与配置、基础设施"]);
+    expect(errors(standard({ head: ["场景：杂项", SESSION] }))).toEqual(["未知的场景「杂项」，可选：界面、工具行为、契约与状态、时序与并发、规则与配置、基础设施"]);
     expect(errors(standard({ head: ["角色：owner", "场景：工具行为", SESSION] }))).toEqual(["头部只能写 「场景：」「Session：」「现场包：」 这几行，不写「角色：」"]);
     expect(errors(standard({ role: "迁移", head: ["场景：工具行为", SESSION] }), true)).toEqual(["头部缺少「角色：」行"]);
     expect(errors(standard({ head: ["场景：工具行为", "Session：claude abc"] }))).toEqual(["Session「claude abc」格式无效，应写成「<omp|agy|claude|codex> <会话 id>」"]);
@@ -4833,5 +4835,272 @@ describe("ghc label opt-in and merge-only mode", () => {
       { name: "test", state: "failure" },
       { name: "deploy/preview", state: "success" },
     ]);
+  });
+});
+
+describe("concurrency scene with upfront Quint model in scene bundle", () => {
+  const BUNDLE = `现场包：https://s3.237575.xyz/gh-issue/scenes/${"d".repeat(64)}.tar.gz`;
+  const MODEL = [
+    "## 模型",
+    "- **文件**: `cancel_bug.qnt`、`cancel.qnt`",
+    "- **验证**: `quint verify --max-steps=20 --invariant=safety cancel.qnt` 穷举 412 个可达状态（<= 1,000,000），旧模型在 4 步复现反例，新模型 0 反例且见证可达：",
+    "  ```text",
+    "  [ok] No violation found (412 states explored).",
+    "  ```",
+    "- **映射**: `epoch`、`inflight`、`released` 对应 `OrderService` 状态字段；`answerReserve` 前置守卫 `e == epoch && !released.has(it)` 与状态转移在同一事务内原子提交，不在模型外另加锁或补偿标志位",
+  ];
+
+  function concurrencyIssue(opts: {
+    readonly role?: "owner" | "跟随" | "迁移" | "发现";
+    readonly bug?: boolean;
+    readonly withBundle?: boolean;
+    readonly model?: readonly string[] | null;
+    readonly deps?: readonly string[];
+  } = {}): string {
+    const child = opts.role !== undefined;
+    const withBundle = opts.withBundle ?? !child;
+    const head = [
+      ...(opts.bug === true ? ["类型：bug"] : []),
+      ...(child ? [`角色：${opts.role}`] : []),
+      "场景：时序与并发",
+      SESSION,
+      ...(withBundle ? [BUNDLE] : []),
+    ];
+    const base = standard({
+      ...(opts.role !== undefined ? { role: opts.role } : {}),
+      scene: "时序与并发",
+      head,
+      faces: ["service"],
+      ...(opts.deps !== undefined ? { deps: [...opts.deps] } : {}),
+    });
+    const withoutDeps = opts.bug === true ? base.replace(/\n## 依赖关系[\s\S]*$/, "") : base;
+    if (opts.model === null) return withoutDeps;
+    const modelLines = opts.model ?? MODEL;
+    return withoutDeps.replace("## 预期结果", `${modelLines.join("\n")}\n## 预期结果`);
+  }
+
+  test("standalone and bug concurrency issues require 现场包 and a validated ## 模型 section", () => {
+    const validStandalone = concurrencyIssue();
+    const parsed = parseIssue(validStandalone, { repo, hasParent: false });
+    expect(parsed.diagnostics).toEqual([]);
+    expect(parsed.value?.kind).toBe("standard");
+    if (parsed.value?.kind === "standard") {
+      expect(parsed.value.scene).toBe("时序与并发");
+      expect(parsed.value.quintModel?.files).toEqual(["cancel_bug.qnt", "cancel.qnt"]);
+    }
+
+    const validBug = concurrencyIssue({ bug: true });
+    expect(errors(validBug)).toEqual([]);
+
+    expect(errors(concurrencyIssue({ withBundle: false }))).toContain("头部缺少「现场包：」行");
+    expect(errors(concurrencyIssue({ bug: true, withBundle: false }))).toContain("头部缺少「现场包：」行");
+    expect(errors(concurrencyIssue({ model: null }))).toContain("缺少「## 模型」段");
+
+    const rawTemplate = renderTemplate({ kind: "standalone", scene: "时序与并发" }, "01a2426c-b9b9-732e-a936-0f577e60011f");
+    const rawErrors = errors(rawTemplate);
+    expect(rawErrors).toContain("模型 **文件** 必须写明现场包内的 .qnt 模型路径（如 model.qnt）");
+    expect(rawErrors).toContain(
+      "模型 **验证** 必须附上立项前实际运行的 quint 穷举验证命令、可达状态数（<= 1,000,000）与原样输出（代码块、引用块或行内代码）",
+    );
+    expect(rawErrors).toContain("模型 **映射** 必须写清模型状态变量、动作前置守卫与原子转移边界到目标责任单元的对应关系");
+
+    const noVerbatim = concurrencyIssue({
+      model: [
+        "## 模型",
+        "- **文件**: cancel.qnt",
+        "- **验证**: 跑过 quint verify 共 320 个状态通过",
+        "- **映射**: 状态与动作一一对应",
+      ],
+    });
+    expect(errors(noVerbatim)).toEqual([
+      "模型 **验证** 必须附上立项前实际运行的 quint 穷举验证命令、可达状态数（<= 1,000,000）与原样输出（代码块、引用块或行内代码）",
+    ]);
+  });
+
+  test("tree children with 时序与并发 accept 现场包 on either the tree root or the child, and fail when both omit it", async () => {
+    const node = (n: number, text: string) => ({ ref: { repo, number: n }, repo, label: `acme/app#${n}`, text });
+    const ownerChild = concurrencyIssue({ role: "owner", withBundle: false });
+    const ownerWithOwnBundle = concurrencyIssue({ role: "owner", withBundle: true });
+    const integ = integrationText(["acme/app#2"], "acme/app#2", "acme/app#2");
+
+    const missingBundleTree = checkTree(node(1, rootText("新能力")), [node(2, ownerChild), node(3, integ)], refKey);
+    expect(missingBundleTree.diagnostics.filter((d) => d.severity === "error").map((d) => `${d.where} ${d.message}`)).toEqual([
+      "acme/app#2 场景「时序与并发」的 child 必须提交含先行验证 Quint 模型的现场包（写在树根或本 child 头部「现场包：」）",
+    ]);
+
+    const rootWithBundle = rootText("新能力").replace(SESSION, `${SESSION}\n${BUNDLE}`);
+    const inheritedTree = checkTree(node(1, rootWithBundle), [node(2, ownerChild), node(3, integ)], refKey);
+    expect(inheritedTree.diagnostics.filter((d) => d.severity === "error")).toEqual([]);
+
+    const childOwnBundleTree = checkTree(node(1, rootText("新能力")), [node(2, ownerWithOwnBundle), node(3, integ)], refKey);
+    expect(childOwnBundleTree.diagnostics.filter((d) => d.severity === "error")).toEqual([]);
+
+    const parentWithoutBundle = issueData(rootText("新能力"), { ref: { repo, number: 1 } });
+    const liveChildWithoutBundle = issueData(ownerChild, { ref: { repo, number: 2 }, parent: parentWithoutBundle.ref });
+    let capturedOut = "";
+    const origWrite = process.stdout.write.bind(process.stdout);
+    process.stdout.write = ((chunk: string | Uint8Array): boolean => {
+      capturedOut += typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8");
+      return true;
+    }) as typeof process.stdout.write;
+    let exitCode = 0;
+    try {
+      exitCode = await lint(
+        liveChildWithoutBundle.ref,
+        false,
+        { json: true },
+        {
+          objectKind: async () => "Issue",
+          getIssue: async (r) => (r.number === 1 ? parentWithoutBundle : liveChildWithoutBundle),
+          getPr: async () => prData(),
+        },
+      );
+    } finally {
+      process.stdout.write = origWrite;
+    }
+    expect(exitCode).toBe(1);
+    expect(capturedOut).toContain("场景「时序与并发」的 child 必须提交含先行验证 Quint 模型的现场包");
+  });
+
+  test("local draft lint and createManagedIssue/createChildIssue verify declared .qnt files exist in locally published scene bundle", async () => {
+    const stateDir = mkdtempSync(join(tmpdir(), "ghc-quint-scene-"));
+    const draftDir = mkdtempSync(join(tmpdir(), "ghc-quint-draft-"));
+    const prevState = process.env.XDG_STATE_HOME;
+    process.env.XDG_STATE_HOME = stateDir;
+    try {
+      const noteFile = join(draftDir, "notes.txt");
+      const bugModelFile = join(draftDir, "cancel_bug.qnt");
+      const fixedModelFile = join(draftDir, "cancel.qnt");
+      writeFileSync(noteFile, "notes\n");
+      writeFileSync(bugModelFile, "module cancel_bug { var x: int }\n");
+      writeFileSync(fixedModelFile, "module cancel { var x: int }\n");
+
+      await createScene("no-qnt", repo, null);
+      await commitPaths("no-qnt", [noteFile], null);
+      const pubNoQnt = await publishScene("no-qnt", {
+        upload: async (_tar, sha) => `https://s3.237575.xyz/gh-issue/scenes/${sha}.tar.gz`,
+      });
+      if (pubNoQnt.kind !== "published") throw new Error("expected published");
+
+      const draftMissingQnt = concurrencyIssue().replace(BUNDLE, `现场包：${pubNoQnt.url}`);
+      const draftPath = join(draftDir, "standalone.md");
+      writeFileSync(draftPath, draftMissingQnt);
+      const missingRes = await summarizeDraftFile(draftPath, repo, false);
+      expect(missingRes.diagnostics.map((d) => d.message)).toEqual([
+        "现场包（no-qnt）内没有任何 .qnt 模型文件；请先 ghc scene commit no-qnt <.qnt 文件> 并重新 ghc scene publish no-qnt",
+      ]);
+
+      await expect(
+        createManagedIssue(
+          { repo, title: "concurrency fix", body: draftMissingQnt },
+          {
+            getIssue: async () => issueData(),
+            ensureLabel: async () => {},
+            createIssue: async () => ({ ref: { repo, number: 1 }, nodeId: "N1", url: "u" }),
+            attachSubIssue: async () => {},
+          },
+        ),
+      ).rejects.toThrow("没有任何 .qnt 模型文件");
+
+      await createScene("partial-qnt", repo, null);
+      await commitPaths("partial-qnt", [fixedModelFile], null);
+      const pubPartial = await publishScene("partial-qnt", {
+        upload: async (_tar, sha) => `https://s3.237575.xyz/gh-issue/scenes/${sha}.tar.gz`,
+      });
+      if (pubPartial.kind !== "published") throw new Error("expected published");
+
+      const draftPartial = concurrencyIssue().replace(BUNDLE, `现场包：${pubPartial.url}`);
+      writeFileSync(draftPath, draftPartial);
+      const partialRes = await summarizeDraftFile(draftPath, repo, false);
+      expect(partialRes.diagnostics.map((d) => d.message)).toEqual([
+        "现场包（partial-qnt）内缺少「## 模型」声明的 .qnt 文件：cancel_bug.qnt（现有：cancel.qnt）",
+      ]);
+
+      await commitPaths("partial-qnt", [bugModelFile], null);
+      const pubFull = await publishScene("partial-qnt", {
+        upload: async (_tar, sha) => `https://s3.237575.xyz/gh-issue/scenes/${sha}.tar.gz`,
+      });
+      if (pubFull.kind !== "published") throw new Error("expected published");
+
+      const draftFull = concurrencyIssue().replace(BUNDLE, `现场包：${pubFull.url}`);
+      writeFileSync(draftPath, draftFull);
+      const fullRes = await summarizeDraftFile(draftPath, repo, false);
+      expect(fullRes.diagnostics).toEqual([]);
+
+      const parentNoScene = issueData(standard(), { ref: { repo, number: 1 } });
+      await expect(
+        createChildIssue(
+          { parent: parentNoScene.ref, repo, title: "child", body: concurrencyIssue({ role: "发现", withBundle: false }) },
+          {
+            getIssue: async () => parentNoScene,
+            ensureLabel: async () => {},
+            createIssue: async () => ({ ref: { repo, number: 2 }, nodeId: "N2", url: "u2" }),
+            attachSubIssue: async () => {},
+          },
+        ),
+      ).rejects.toThrow("必须由父 issue 或自身头部提供「现场包：」");
+    } finally {
+      if (prevState === undefined) delete process.env.XDG_STATE_HOME;
+      else process.env.XDG_STATE_HOME = prevState;
+      rmSync(stateDir, { recursive: true, force: true });
+      rmSync(draftDir, { recursive: true, force: true });
+    }
+  });
+
+  test("delivery PR for 时序与并发 issue requires - **模型映射** in ## 实现说明", async () => {
+    const issue = issueData(concurrencyIssue(), { ref: { repo, number: 7 } });
+    const prWithoutMapping = prData({
+      baseRefName: "tree/acme-app-7",
+      body: [
+        "Closes acme/app#7",
+        "",
+        "## 摘要",
+        "按 Quint 模型修复取消竞态。",
+        "",
+        "## 实现说明",
+        "- **机制**：在 `src/order.ts` 的 `answerReserve` 校验 `epoch`。",
+        "- **测试**：`src/order.test.ts` 的 `rejects stale reserve`。",
+        "- **不变边界**：正常提交流程保持不变。",
+        "- **契约与切换**：无跨仓契约改动。",
+        "- **选择与风险**：无。",
+      ].join("\n"),
+    });
+
+    const missingMapSummary = await summarizePr(prWithoutMapping.ref, {
+      getPr: async () => prWithoutMapping,
+      getIssue: async () => issue,
+    });
+    expect(missingMapSummary.diagnostics.map((d) => d.message)).toEqual([
+      "时序与并发 issue 的交付 PR「## 实现说明」必须包含「- **模型映射**：…」交代模型状态/动作到代码符号与测试的对应关系",
+    ]);
+
+    await expect(
+      openDeliveryPr(
+        {
+          issue: issue.ref,
+          repo,
+          head: "fix/7",
+          base: "tree/acme-app-7",
+          title: "fix: align order cancellation with Quint model",
+          body: prWithoutMapping.body,
+          issueBody: issue.body,
+        },
+        {
+          getIssue: async () => issue,
+          ensureLabel: async () => {},
+          createOrUpdatePr: async () => ({ ref: prWithoutMapping.ref, url: "u" }),
+        },
+      ),
+    ).rejects.toThrow("模型映射");
+
+    const prWithMapping = prData({
+      ...prWithoutMapping,
+      body: `${prWithoutMapping.body}\n- **模型映射**：\`cancel.qnt\` 的 \`epoch\`/\`inflight\`/\`released\` 对应 \`OrderService\` 字段，\`answerReserve\` 守卫落在 \`src/order.ts:answerReserve\`，轨迹回放见 \`src/order.test.ts\`。`,
+    });
+    const okSummary = await summarizePr(prWithMapping.ref, {
+      getPr: async () => prWithMapping,
+      getIssue: async () => issue,
+    });
+    expect(okSummary.diagnostics).toEqual([]);
   });
 });

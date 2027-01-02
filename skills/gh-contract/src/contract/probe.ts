@@ -50,9 +50,9 @@ import {
   prsFrom,
   removeLabel,
 } from "../github.ts";
-import { codeRepo, isBugText, type IssueBody, isRootText, owedDigest, parseIssue, parseRoot, shapeOf } from "../issue.ts";
+import { codeRepo, isBugText, type IssueBody, isRootText, owedDigest, parseIssue, parseMeta, parseRoot, sceneOf, shapeOf } from "../issue.ts";
 import { type LandOutcome, landPrDetailed, type TreeLandOutcome, landTreeDetailed } from "../land.ts";
-import { checkTree, isDynamicFindingChild, plannedReposOfTree } from "../lint.ts";
+import { checkTree, isDynamicFindingChild, plannedReposOfTree, verifyLocalQuintScene } from "../lint.ts";
 import { packCoverage, packCoverageProblem, TREE_DEPS, type TreeDeps, type TreeStatus, transitPackProblems, treeStatus } from "../merge.ts";
 import { missingTreePrCloses, type OpenedTreePr, openTreePrs, type SyncedTreePrCloses, syncTreePrCloses } from "../tree-pr.ts";
 import { type Diagnostic, err, proofOf } from "../model.ts";
@@ -267,10 +267,16 @@ export async function loadTallyGraph(rootRef: Ref, deps: GraphDeps = GRAPH_DEPS,
       if (d.severity === "error") lintErrors.push(`${d.where}: ${d.message}`);
     }
     const rootSpec = nodeSpecOf(rootIssue);
+    const rootHasScene = parseMeta(rootIssue.body).value?.scene !== null;
     for (const [i, child] of children.entries()) {
       const childParsed = parseIssue(child.body, { repo: child.ref.repo, hasParent: true });
       for (const d of childParsed.diagnostics) {
         if (d.severity === "error") lintErrors.push(`${refKey(child.ref)} ${d.where}: ${d.message}`);
+      }
+      if (sceneOf(child.body) === "时序与并发" && parseMeta(child.body).value?.scene === null && !rootHasScene) {
+        lintErrors.push(
+          `${refKey(child.ref)} body: 场景「时序与并发」的 child 必须提交含先行验证 Quint 模型的现场包（写在根 issue 或本 child 头部「现场包：」）`,
+        );
       }
       const childSpec = childSpecs[i]!;
       if (!sameRepo(child.ref.repo, rootSpec.codeRepo) || !sameRepo(childSpec.codeRepo, rootSpec.codeRepo)) {
@@ -1367,8 +1373,26 @@ export async function createChildIssue(
     );
   }
   let parentIssue: IssueData | null = null;
+  if (sceneOf(input.body) === "时序与并发") {
+    const childBundle = parseMeta(input.body).value?.scene ?? null;
+    let fallbackBundle = null;
+    if (childBundle === null) {
+      parentIssue = await deps.getIssue(input.parent);
+      fallbackBundle = parseMeta(parentIssue.body).value?.scene ?? null;
+      if (fallbackBundle === null) {
+        throw new UsageError("场景「时序与并发」的 child 必须由父 issue 或自身头部提供「现场包：」（含先行验证的 .qnt 模型）", {
+          nextSteps: ["先用 ghc scene create/commit/publish 发布含 .qnt 模型的现场包，再把「现场包：…」写入本 child 或父 issue 头部"],
+        });
+      }
+    }
+    const sceneDiags = await verifyLocalQuintScene(input.body, input.repo, true, fallbackBundle, "body");
+    if (sceneDiags.length > 0) {
+      const diagnostics = sceneDiags.map((d) => `${d.where}: ${d.message}`);
+      throw new UsageError(`child issue 现场包模型检查失败：${diagnostics.join("；")}`, { diagnostics });
+    }
+  }
   if (!sameRepo(input.repo, input.parent.repo)) {
-    parentIssue = await deps.getIssue(input.parent);
+    parentIssue ??= await deps.getIssue(input.parent);
     if (!isRootText(parentIssue.body)) {
       const parentCodeRepo = codeRepo(parentIssue.body, parentIssue.ref.repo);
       if (!sameRepo(input.repo, parentCodeRepo)) {
@@ -1471,6 +1495,11 @@ export async function createManagedIssue(
     });
   }
   if (!isRoot) {
+    const sceneDiags = await verifyLocalQuintScene(input.body, input.repo, false, null, "body");
+    if (sceneDiags.length > 0) {
+      const diagnostics = sceneDiags.map((d) => `${d.where}: ${d.message}`);
+      throw new UsageError(`issue 现场包模型检查失败：${diagnostics.join("；")}`, { diagnostics });
+    }
     const declaredRepo = codeRepo(input.body, input.repo);
     if (!sameRepo(declaredRepo, input.repo)) {
       throw new UsageError(
@@ -1584,15 +1613,19 @@ export async function openDeliveryPr(
     labels: [GHC_LABEL],
   };
   const diags: Diagnostic[] = [...checkIdentity(syntheticPr, input.issue).diagnostics];
+  let rawIssueBody = input.issueBody ?? null;
   let parsedBody: IssueBody | null = null;
-  if (input.issueBody != null) {
-    parsedBody = parseIssue(input.issueBody, { repo: input.issue.repo, hasParent: input.issueParent != null }).value;
+  if (rawIssueBody != null) {
+    parsedBody = parseIssue(rawIssueBody, { repo: input.issue.repo, hasParent: input.issueParent != null }).value;
   } else {
     const loaded = await deps.getIssue(input.issue);
+    rawIssueBody = loaded.body;
     parsedBody = parseIssue(loaded.body, { repo: loaded.ref.repo, hasParent: loaded.parent !== null }).value;
   }
   const bodyRule: IssueBody = parsedBody ?? {
     kind: "standard",
+    scene: rawIssueBody === null ? null : sceneOf(rawIssueBody),
+    quintModel: null,
     outcomes: [],
     acceptances: [],
     scope: { faces: [], packReason: null },

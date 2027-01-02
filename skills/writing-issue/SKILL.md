@@ -1,6 +1,6 @@
 ---
 name: writing-issue
-description: 起草或修订单个 GitHub issue 的场景路由：按 5 种可执行场景（--scene）、无代码变更（--no-code）或活跃 issue 修订分流，只读命中的 1 份细则；2+ 个可独立合入的 issue 或多专题规划转 writing-complex-issues。
+description: 起草或修订单个 GitHub issue 的场景路由：按 6 种可执行场景（--scene）、无代码变更（--no-code）或活跃 issue 修订分流，只读命中的 1 份细则；2+ 个可独立合入的 issue 或多专题规划转 writing-complex-issues。
 ---
 
 # writing-issue：单 issue 路由
@@ -11,7 +11,8 @@ description: 起草或修订单个 GitHub issue 的场景路由：按 5 种可�
 |---|---|---|
 | `界面`（TUI / Tern / Web 组件、布局、文案位置） | `ghc template --scene 界面` | [scene-gui.md](references/scene-gui.md) |
 | `工具行为`（工具、命令、CLI 逻辑与返回） | `ghc template --scene 工具行为` | [scene-cli.md](references/scene-cli.md) |
-| `契约与状态`（运行时状态、生命周期、协议、schema） | `ghc template --scene 契约与状态` | [scene-contract.md](references/scene-contract.md) |
+| `契约与状态`（无交错爆炸的运行时状态、生命周期、协议、schema） | `ghc template --scene 契约与状态` | [scene-contract.md](references/scene-contract.md) |
+| `时序与并发`（并发交错、异步时序、中断重试、崩溃恢复、多方状态机，须立项前 Quint 先行建模验证） | `ghc template --scene 时序与并发` | [scene-concurrency.md](references/scene-concurrency.md) |
 | `规则与配置`（lint、门禁、skill/prompt/rule、settings） | `ghc template --scene 规则与配置` | [scene-config.md](references/scene-config.md) |
 | `基础设施`（IaC、CI、发布、部署） | `ghc template --scene 基础设施` | [scene-iac.md](references/scene-iac.md) |
 | 独立 bug（以上任一场景的缺陷，须能独立解决） | `ghc template --bug --scene <场景>` | 该场景的细则 |
@@ -22,7 +23,7 @@ description: 起草或修订单个 GitHub issue 的场景路由：按 5 种可�
 
 bug 模板的头部是 `类型：bug`，没有 `## 依赖关系`：bug issue 必须独立解决，不等待任何 issue，只作独立顶层 issue。它的中转 PR 在合并队列里排在其他中转根前面，与它冲突的中转根要等它合入，所以需要先等别的改动、或本身不是缺陷的工作用常规模板。
 
-1. 调研一开始 `ghc scene create <名> --repo <owner/repo>`，边查边 `ghc scene commit <名> <文件>...`（只交文件不录命令），查完 `ghc scene publish <名>` 填入头部；私有 repo 删去 `现场包：` 行。`ghc` 用法见 `../gh-contract/SKILL.md`。
+1. 调研一开始 `ghc scene create <名> --repo <owner/repo>`，边查边 `ghc scene commit <名> <文件>...`（只交文件不录命令；`时序与并发` 场景必须先完成 Quint `.qnt` 建模与穷举验证并将 `.qnt` 模型与验证产物交入现场包），查完 `ghc scene publish <名>` 填入头部（`时序与并发` 必填 `现场包：`）。`ghc` 用法见 `../gh-contract/SKILL.md`。
 2. **原始意图**：从 `Session` 会话总结人和 AI 定稿后的结论（含人否掉的「不做 X」），不摘抄原话、不写讨论经过。
 3. **现场**：亲自取证写经过不写评价（入口写基准提交 `owner/repo@<sha>` 与环境），后续每段都能指回观察，指不回去的删掉；复现不出来的 bug 不立 issue，操作员说法与观察不符时按观察写并在会话告知。
 4. **目标与原因**：目标写现场哪件事不再发生或变成什么；原因写到责任单元的状态、规则、不变量或缺失能力（不写改法），外部 owner 状态写依赖或请求 owner、不在消费侧另立副本。
